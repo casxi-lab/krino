@@ -1,0 +1,138 @@
+# Contributing
+
+krino is newly initialized. krino itself has no code yet; the only Cargo
+package is the repository-task workspace in `xtask/`. Before proposing a
+change, enable the commit message hook once and run these commands from the
+repository root:
+
+```sh
+git config --local core.hooksPath .githooks
+cargo xtask check
+git diff --check
+git diff --cached --check
+```
+
+The first command enables the commit message hook in `.githooks/commit-msg`.
+`cargo xtask check` runs the required checks that the next section describes.
+The last two report whitespace errors in unstaged and staged changes.
+
+## Building and checking
+
+The Rust toolchain is pinned in `rust-toolchain.toml`, and rustup installs it
+on first use. The repository tasks are a Cargo workspace of their own in
+`xtask/`, with its own `Cargo.lock`, run as `cargo xtask`. `cargo xtask check`
+runs these steps in order and stops at the first one that fails:
+
+1. `fmt`, `clippy` with warnings as errors, and `test`, in the `xtask`
+   workspace;
+2. `docs`: relative links and anchors in the Markdown files;
+3. `commits`: the header of every commit message in `<base>..HEAD` keeps to
+   the rules of the commit message hook. The base is the commit that the
+   environment variable `CHECK_BASE` names; when it is unset, empty or all
+   zeros, the base is the merge base of `origin/main` and `HEAD`;
+4. `workflows`: `.github/workflows/` holds only regular files, and every
+   `.yml` or `.yaml` file there, in any subdirectory, is UTF-8 and one YAML
+   document with scalar keys, without anchors, aliases, merge keys, repeated
+   keys or characters that YAML parsers read differently. No workflow
+   mentions `pull_request_target` in any letter case, not even in a comment
+   or through an escape; every job sets its own `permissions`; and in a
+   workflow that runs on `pull_request`, no job requests write access and
+   nothing outside `on`, neither the workflow `env` nor any job, names
+   `secrets` in an expression, an `if` condition or a key, even inside a
+   string literal.
+
+The `docs` and `workflows` steps read only files that Git tracks, so build
+output and ignored files do not change the result; add a new file to the index
+with `git add` before running the check.
+
+`cargo xtask check --receipt <path>` also writes a JSON receipt of the run to
+`<path>`, whether the check passes or fails. It records, in this order, the
+receipt format version, the command (`cargo xtask check`), the commit checked
+out when the run started, whether the working tree was clean before and after
+the run, the result, each step with its name, status, duration in
+milliseconds, the reason it failed if it did, and the values it observed, the
+first line of `rustc --version`, the runner image (`ImageOS`, `ImageVersion`,
+read from `/etc/environment` when the process environment lacks them) and the
+GitHub Actions run (`GITHUB_RUN_ID`, `GITHUB_RUN_ATTEMPT`,
+`GITHUB_EVENT_NAME`, `GITHUB_REF`, `GITHUB_SHA`). A value that cannot be
+read, or an environment variable that is not set or is empty, is `null`. The
+receipt is the pretty form of `serde_json`, with two-space indentation, and
+ends in a newline.
+
+CI runs the check as the job `cargo xtask check` of
+`.github/workflows/check.yml` on a GitHub-hosted `ubuntu-24.04-arm` runner,
+for the head commit of every pull request to `main` and for every push to
+`main`. It sets `CHECK_BASE` to the base commit of the pull request or to the
+commit before the push, installs the toolchain of `rust-toolchain.toml` with
+rustup, and uploads the receipt as the artifact
+`check-receipt-<commit>-<attempt>`.
+
+The change that adds the first krino code also adds it to the check and updates
+this section and [AGENTS](AGENTS.md) to match.
+
+## Commit messages
+
+Commit messages use English Conventional Commits with a header of at most 72
+characters, for example `docs(scope): describe the check record`. The accepted
+types are `feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`,
+`ci`, `chore` and `revert`. Headers that start with `Merge `, `Revert `,
+`fixup! ` or `squash! ` are accepted as they are. The `commits` step of the
+check applies the same rules to the commits of a branch. Do not bypass the
+hook or change global Git configuration.
+
+## Documentation
+
+Documentation and code comments are English and written for a person who uses
+or builds on krino. A document states what a feature does, how to use it, its
+limits, and commands that actually run. Nothing is described as working before
+it does.
+
+Mathematics in Markdown is written in LaTeX. Inline formulas are written as
+`$...$` on one line, without a backslash followed by ASCII punctuation and
+without any of `* | < > & ~`; display formulas go in a fenced block with the
+info string `math`, never inside a list item, and `$$` is not used. Input
+syntax, commands, program input and output, code items, identifiers, file
+paths and option values keep code formatting.
+
+[Scope](docs/scope.md) describes the complete target scope of krino, one row
+per capability, with its status. When a capability is implemented, it gets one
+feature document at `docs/features/<area>/<feature>.md` that describes its
+interface, examples, limitations and tests, and the same change links that
+document from its row in the scope and updates the row's status.
+
+Plans and their records belong to the project's coordination records, kept
+outside this repository: milestone and task numbers, proposal and decision
+numbers, capability and interface codes, stage codes, agent narratives, review
+histories and evidence ledgers. No document or code comment here uses them. A
+document states the technical content:
+
+- an item that does not exist yet is named by the module or file that will hold
+  it and marked planned;
+- a limit that waits for other work states the condition that lifts it;
+- a decision is stated as the rule it made and where the rule applies.
+
+## Tests
+
+Tests and fixtures stay in this repository, next to the code they test. Raw
+output belongs under the ignored `artifacts/` or `target/`.
+
+Test elaboration, proof checking, compiling and running as separate
+capabilities, each with its own supported range and results. Test that correct
+proofs are accepted and wrong or corrupted ones rejected, that unfinished
+items, axioms and assumptions are shown, that a successful compile or a
+program that returns true never yields a passed proof, and that goals,
+diagnostics and results of an older source version are never shown against
+newer input. Test errors, cancellation and resource limits beside the
+successful paths. Precompiling on a host computer or checking elsewhere does
+not replace tests of the local chain on the device, and the joint tests that
+run Lean and Lake on krepi belong to krepi.
+
+Tests produce observations; they do not admit a release. The release decision
+is recorded separately in the coordination records. Creating a tag or
+publishing is a separate authorized action.
+
+## License
+
+krino is released under the [MIT License](LICENSE). The copyright holders are
+the casξ Authors, listed in [AUTHORS](AUTHORS). Contributions are accepted
+under the same license.
