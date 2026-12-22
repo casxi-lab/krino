@@ -111,6 +111,14 @@ document states the technical content:
 - a limit that waits for other work states the condition that lifts it;
 - a decision is stated as the rule it made and where the rule applies.
 
+## Private repositories
+
+Do not name a repository that is not public, link to it or give a path in it,
+whether in documents, code comments, tests, commit messages or pull requests.
+When a statement rests on material that readers of this repository cannot open,
+write its technical content here instead of pointing to the source. The
+[README](README.md#related-repositories) lists the related repositories.
+
 ## Tests
 
 Tests and fixtures stay in this repository, next to the code they test. Raw
