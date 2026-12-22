@@ -19,11 +19,17 @@ krino owns the formal workbench of casξ. It connects formal source editing,
 proof goals and diagnostics, elaboration, the checking of proof objects, and
 the compiling and running of programs to the proof system, each as a separate
 step, and it keeps a record of what each result rests on. Its implementation
-and tests belong in this repository. The port of the proof system itself and
-its component tests belong to the engine's own component, whose repository is
-an open question below. Lean and Lake are a required compatibility target;
-the Lean version, the library set and any other proof system have not been
-chosen.
+and tests belong in this repository.
+
+The proof system is Lean, with Lake as its build tool. Their port to krepi
+belongs in this repository too: the Lean runtime, the Lean and Lake programs,
+the changes the port makes to their source, the recipes that build them and
+their component tests. The Lean version and the library set are an open
+question below. Other proof systems are outside the scope of krino.
+
+The casξ device is built on the Raspberry Pi Compute Module 5 with carrier
+boards designed for it. The development boards are the Raspberry Pi 5 and the
+Compute Module 5 on its IO board.
 
 The specifications and proofs of the casξ kernel are not part of krino. The
 kernel's requirements, contracts, specifications, proofs and proof tooling
@@ -37,18 +43,20 @@ Other parts of casξ will provide what krino builds on:
 - **krepi**, the operating system, will provide the platform that Lean and
   Lake need on the device: the platform adaptation layer, the standard
   libraries, a shell and a native C and C++ toolchain, dynamic linking and
-  plugins, networking with TLS, and the build recipes for language engines. It
+  plugins, networking with TLS, and the recipes for the system image. It
   will also provide the job service (budgets, cancellation and isolated
   workers), the document service (versioned shared values in a problem's
   scope, and the check of the pre-bound checker endpoint and digests before a
-  check conclusion is accepted), the GUI bridge, and the isolation of the
-  compile, run and check processes. The joint tests that run Lean and Lake on
-  the device belong to krepi. The proof checker's internal workings are not
-  part of krepi.
-- **kosmo**, the user interface and shell, will provide the code editor, the
-  regions that show proof goals and diagnostics, the terminal view and the
-  stop control. The check proof command reaches the focused region through
-  krepi's GUI bridge.
+  check conclusion is accepted), the application platform that krino runs on,
+  and the isolation of the compile, run and check processes. The joint tests
+  that run Lean and Lake on the device belong to krepi. The proof checker's
+  internal workings are not part of krepi.
+- **kosmo**, the desktop environment and GUI framework, will provide the
+  framework that the interface of krino is built on, with the code editor, the
+  views that show proof goals and diagnostics, the terminal view and the stop
+  control. krino provides the document regions that use these views. Keyboard
+  focus and the dispatch of commands belong to kosmo, which delivers the check
+  proof command to the focused region.
 - **kalyx**, the computer algebra library, will compute mathematics. Its
   target scope includes certificates that an independent checker re-verifies
   and that can be exported to formal tools; whether krino uses them is an open
@@ -59,15 +67,16 @@ Other parts of casξ will provide what krino builds on:
 | Capability | What krino will provide | Builds on | Status |
 | --- | --- | --- | --- |
 | Formal source in documents | Formal source kept as the source content of a proof unit in a document and saved and restored with the document and its references; within a problem, the proof environment keeps its own logical context; proof objects shared with other regions are versioned values, never runtime pointers | kosmo code editor, krepi document service | `planned` |
-| Goals and diagnostics | Goal states and diagnostics from elaboration, returned as typed results for the source version they were computed from. Each text diagnostic carries the source file or unit, the source version and a half-open range of UTF-8 bytes; a diagnostic of an older version is never shown on newer input | kosmo proof-goal and diagnostic regions, krepi job service | `planned` |
-| Elaboration | Parsing, elaboration and tactic execution on the device, from the source and its fixed dependencies, producing diagnostics, goal states and elaborated objects. Elaboration is reported as its own result; finishing it is not an independent proof check | Lean and Lake port (see the open question on where it lives), krepi platform for Lean and Lake, krepi job service | `planned` |
+| Goals and diagnostics | Goal states and diagnostics from elaboration, returned as typed results for the source version they were computed from. Each text diagnostic carries the source file or unit, the source version and a half-open range of UTF-8 bytes; a diagnostic of an older version is never shown on newer input | kosmo proof-goal and diagnostic views, krepi job service | `planned` |
+| Elaboration | Parsing, elaboration and tactic execution on the device, from the source and its fixed dependencies, producing diagnostics, goal states and elaborated objects. Elaboration is reported as its own result; finishing it is not an independent proof check | Lean and Lake port, krepi platform for Lean and Lake, krepi job service | `planned` |
 | Proof checking | Checking of proof terms against a declared logic, context and library versions by a separate, restricted checking process that reads sealed proof objects and a fixed logical environment. Correct proofs are accepted and wrong or corrupted ones rejected; unfinished items, axioms and assumptions are shown explicitly; the result is bound to the source, dependency and checker versions | Lean and Lake port, krepi isolated workers and document service | `planned` |
 | Check records | Each check result records the checker, the logic and its version, an environment digest, the proposition, its dependencies, the axioms and assumptions, any unfinished (admitted) items, the library versions and the resources used. "Proof passed" is shown only when an explicit acceptance policy is met, and the formal check status is shown apart from any typeset proof text | krepi document service | `planned` |
-| Compiling | Compiling elaborated programs on the device from a fixed snapshot of source and dependencies into identifiable artifacts in a declared format that can be loaded again; syntax, type and dependency errors point to their location. Artifacts are bytecode or native images, as the chosen proof system supports, with their semantics stated when the proof system is chosen; running a program by arbitrary interpretation is not called compiling. On a route through generated C, the C file is an intermediate artifact, and the local C compile and link complete the step | Lean and Lake port, krepi native C and C++ toolchain, krepi job service | `planned` |
+| Compiling | Compiling elaborated programs on the device from a fixed snapshot of source and dependencies into identifiable artifacts in a declared format that can be loaded again; syntax, type and dependency errors point to their location. The artifact format is an open question below, and the feature document states it with its semantics; running a program by arbitrary interpretation is not called compiling. On a route through generated C, the C file is an intermediate artifact, and the local C compile and link complete the step | Lean and Lake port, krepi native C and C++ toolchain, krepi job service | `planned` |
 | Running | Loading and running declared artifacts with their input; output, exit reason, exceptions, stopping and budget are reported, and each artifact is tied to its source and toolchain versions. Proof terms and ordinary executables are labeled separately; a program that runs, or returns true, never counts as a proof. A restricted usage mode can turn off program execution; krepi enforces such a restriction at every service entry, including this one | Lean and Lake port, krepi job service, krepi policy and session services | `planned` |
 | Lean and Lake projects | Working on Lake projects in the workbench: their builds, runs and checks run as proof jobs, and their diagnostics, output and check records are reported like those of any other proof job. The build runs natively on the device from fixed source and dependencies, with the C compiling and linking it needs; downloaded prebuilt results never replace it, dependency sources are checked against locked digests, and plugins are isolated by process permissions. The on-device build, run, check and reproducible offline rebuild of Lake projects, with library imports, external git dependencies, external C libraries, shared-library targets, dynamic plugins, Lake scripts that call subprocesses and shell tools, and network and TLS errors, are part of krepi's joint tests | Lean and Lake port, krepi shell, native C and C++ toolchain, dynamic linking and plugins, networking and TLS | `planned` |
-| Proof jobs in documents | Proof jobs started from a document, for example with the check proof command delivered to the focused region; a check is a service request, not a system call of its own. Each job carries its document scope, source, environment and settings versions and a resource budget. Output is bounded; stop first requests cancellation and ends the isolated worker when the job exceeds its limit; cancelled, failed or stale jobs publish no further updates; each job publishes exactly one final state, and the document keeps the source and reports that state | krepi job service and GUI bridge, kosmo stop control | `planned` |
+| Proof jobs in documents | Proof jobs started from a document, for example with the check proof command delivered to the focused region; a check is a service request, not a system call of its own. Each job carries its document scope, source, environment and settings versions and a resource budget. Output is bounded; stop first requests cancellation and ends the isolated worker when the job exceeds its limit; cancelled, failed or stale jobs publish no further updates; each job publishes exactly one final state, and the document keeps the source and reports that state | krepi job service and document service, kosmo command dispatch and stop control | `planned` |
 | Parallel jobs | Proof jobs running on their own cores at the same time as computer algebra, plotting and Python jobs, within the budget of their parent scope. Independent compilation units are one kind of work that can be split; krino states which work it splits and tests that the split results are correct | krepi parallel jobs | `planned` |
+| Host checking bench | The steps of a proof job on an AArch64 Linux host, without the casξ device: elaborating, checking, recording, compiling, running and stopping, used through a line-mode front end. A host run does not test isolation, device memory or power loss, and it never shows "Proof passed". It is for development and does not replace the chain on the device. Every other row describes the device, so its status does not change when the capability works on a host | Lean and Lake on Linux | `planned` |
 
 ## Rules every proof job follows
 
@@ -95,9 +104,9 @@ something different for each:
   endpoint.
 - The checking process never directly loads user-supplied native plugins,
   build scripts or arbitrary executables, and it never holds the right to make
-  memory executable. If the chosen proof system checks with native evaluation
-  or extensions, that code and its extra assumptions belong to the declared
-  logical trusted base and are checked separately.
+  memory executable. Where Lean uses native evaluation or extensions in a
+  check, that code and its extra assumptions belong to the declared logical
+  trusted base and are checked separately.
 - Only an authenticated checker session submits a check conclusion. The
   conclusion is bound to the proposition, the source, environment and artifact
   digests, the checker and logic versions, and the axioms and unfinished
@@ -114,9 +123,8 @@ something different for each:
   either.
 - The checker's kernel is part of the logical trusted base. It is a different
   thing from the kernel of the casξ operating system.
-- If the chosen proof system merges several stages, its actual dependencies
-  and trusted base are recorded; three interface names do not make three
-  isolated domains.
+- Where Lean merges several stages, the actual dependencies and trusted base
+  are recorded; three interface names do not make three isolated domains.
 - The whole chain runs on the device. Precompiling on a host computer,
   downloading prebuilt results, syntax coloring alone, a checker without the
   front end and compiler, or computing on another computer and sending the
@@ -154,28 +162,21 @@ casξ as a whole is accepted against four flows. One of them involves krino.
 
 ## Open questions
 
-- **Proof system, version and library set.** Lean and Lake are a required
-  compatibility target. The Lean version, the library set and any other proof
-  system have not been chosen.
-- **Artifact format and trusted base.** Whether compiled artifacts are
-  bytecode or native images, and whether they go through generated C, is
-  stated when the proof system is chosen. If the chosen proof system merges
+- **Lean version and library set.** Neither has been chosen. krino will pin
+  one Lean version together with the Lake that belongs to it.
+- **Artifact format and trusted base.** The format of compiled artifacts, and
+  whether they go through generated C, has not been decided; the feature
+  document on compiling will state it. If the chosen Lean version merges
   stages or checks with native evaluation, its actual trusted base is recorded
-  at that point.
-- **Where the Lean and Lake port lives.** The source of a language engine port
-  and its component tests belong to the engine's component, and an
-  application's port source and tests belong to its own repository; krepi
-  provides the platform adaptation layer, the platform adaptation of the
-  engine, the build recipes and the joint tests. Which repository will hold
-  the Lean engine port is not yet recorded.
+  with that choice.
 - **Certificates from kalyx.** kalyx's target scope includes certificates that
   an independent checker re-verifies and that can be exported to formal
   tools. Whether krino uses such certificates, and what krino and kalyx would
   exchange, is not recorded.
-- **GUI, display and input stack and render path.** Not decided, including
-  kosmo's place in that stack. Proof jobs return typed results that kosmo's
-  views show; kosmo's platform adaptation follows that decision.
-- **Screen, keyboard and form.** Not chosen; no key count or size is fixed.
+- **Screen and keyboard.** The device comes in two forms, a landscape handheld
+  and a clamshell. The casξ hardware project, kyto, chooses the screen and the
+  keyboard of each form, and not all of them have been chosen. krino does not
+  depend on a key count or a screen size.
 - **Response times and budgets.** No numeric targets for start-up,
   cancellation or response time have been set; they are set after
   measurements on a prototype. Memory budgets, including the share of the

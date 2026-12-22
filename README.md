@@ -6,17 +6,20 @@
 # krino
 
 krino is the formal workbench of casξ, a portable workstation for mathematics,
-science and programming built on the Raspberry Pi 5. On the device it will
-let you edit Lean source, see proof goals and diagnostics, check proofs, and
-compile and run programs, each as a separate step, and it will record what
-each result rests on. The name comes from the Greek κρίνω, to judge.
+science and programming. The device is built on the Raspberry Pi Compute
+Module 5 with carrier boards designed for it; the development boards are the
+Raspberry Pi 5 and the Compute Module 5 on its IO board. On the device krino
+will let you edit Lean source, see proof goals and diagnostics, check proofs,
+and compile and run programs, each as a separate step, and it will record
+what each result rests on. The name comes from the Greek κρίνω, to judge.
 
 krino is the workbench for the proofs and programs you write. The
 specifications and proofs of the casξ kernel are not part of it: they stay in
 krepi, the casξ operating system, and krino neither holds them nor stands in
-for them. Lean and Lake are a required target; the Lean version, the library
-set and any other proof system have not been chosen. Computer algebra belongs
-to kalyx.
+for them. The proof system is Lean, with Lake as its build tool, and their
+port to krepi, including the Lean runtime, will live in this repository. The
+Lean version and the library set have not been chosen yet; other proof systems
+are outside the scope of krino. Computer algebra belongs to kalyx.
 
 ## What it will let you do
 
@@ -72,19 +75,20 @@ describes the steps of the check and the commit rules.
 ## Related repositories
 
 - **krepi** (`casxi-lab/krepi`): the casξ operating system. It will provide
-  the platform that Lean and Lake need on the device, the job and document
-  services, the GUI bridge and the isolation of the compile, run and check
-  processes. The specifications and proofs of the casξ kernel live there, not
-  in krino.
+  the platform that the Lean and Lake port runs on, the job and document
+  services, the application platform and the isolation of the compile, run and
+  check processes. The specifications and proofs of the casξ kernel live
+  there, not in krino.
 - **kalyx** (`casxi-lab/kalyx`): the casξ computer algebra library. It will
   compute mathematics; a simplification it returns never counts as a proof in
   krino. Whether krino will use the certificates that kalyx plans to export
   to formal tools is an open question.
-- **kosmo** (`casxi-lab/kosmo`): the casξ user interface and shell. It will
-  provide the code editor, the regions that show proof goals and diagnostics,
+- **kosmo** (`casxi-lab/kosmo`): the casξ desktop environment and GUI
+  framework. The interface of krino will be built on the framework, which will
+  provide the code editor, the views that show proof goals and diagnostics,
   the terminal view and the stop control.
-- **kyklo** (`casxi-lab/kyklo`): the casξ dynamic geometry application. A
-  geometric observation made there is not a formal proof.
+- **kyto** (`casxi-lab/kyto`): the hardware of the casξ device, with its
+  screens and keyboards.
 
 ## Documentation
 
