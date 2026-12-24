@@ -529,6 +529,7 @@ mod tests {
         named.git(&["update-ref", "refs/remotes/origin/main", &commit], None);
         let refs = named.git(&["for-each-ref"], None);
         assert_eq!(refs.lines().count(), 2, "{refs}");
+        let objects = named.git(&["count-objects"], None);
 
         let output = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -538,11 +539,14 @@ mod tests {
             .env("GIT_DIR", named.dir.join(".git"))
             .env("GIT_INDEX_FILE", named.dir.join(".git/index"))
             .env("GIT_WORK_TREE", &named.dir)
+            .env("GIT_COMMON_DIR", named.dir.join(".git"))
+            .env("GIT_OBJECT_DIRECTORY", named.dir.join(".git/objects"))
             .output()
             .unwrap();
         let printed = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{printed}");
         assert!(printed.contains("1 passed"), "{printed}");
         assert_eq!(named.git(&["for-each-ref"], None), refs);
+        assert_eq!(named.git(&["count-objects"], None), objects);
     }
 }

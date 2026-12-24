@@ -18,9 +18,26 @@ pub fn root() -> PathBuf {
         .to_path_buf()
 }
 
-/// The variables with which Git names a repository to the programs that it
-/// runs, such as a hook or a command of `git rebase --exec`.
-const NAMES_A_REPOSITORY: [&str; 3] = ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"];
+/// The variables that tie a Git command to one repository. Git sets some of
+/// them for the programs that it runs, such as a hook or a command of `git
+/// rebase --exec`. They are those of `git rev-parse --local-env-vars`, without
+/// the two that carry the options of `git -c`; Git itself drops the same ones
+/// before it works in a submodule.
+const NAMES_A_REPOSITORY: [&str; 13] = [
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+];
 
 /// A Git command on the repository that holds `dir`. It drops the variables
 /// that name another repository: with them, the command would read and write
@@ -186,7 +203,7 @@ mod tests {
         let changed: Vec<_> = command.get_envs().collect();
         assert_eq!(
             changed,
-            ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"].map(|name| (name.as_ref(), None))
+            NAMES_A_REPOSITORY.map(|name| (name.as_ref(), None))
         );
     }
 
