@@ -285,6 +285,8 @@ mod tests {
     use std::rc::Rc;
 
     use super::*;
+    use crate::repo::git_output;
+    use crate::scratch::Scratch;
 
     const ORDER: [&str; 9] = [
         "deps",
@@ -302,6 +304,22 @@ mod tests {
     fn steps_run_in_the_documented_order() {
         let names: Vec<&str> = steps().iter().map(|step| step.name).collect();
         assert_eq!(names, ORDER);
+    }
+
+    #[test]
+    fn every_step_of_xtask_itself_reads_the_repository() {
+        let scratch = Scratch::new();
+        scratch.write("README.md", "[A page](missing.md)\n");
+        scratch.write(".github/workflows/a.yml", "name: a\n");
+        for args in [&["init", "--quiet"][..], &["add", "."]] {
+            git_output(scratch.path(), args).unwrap();
+        }
+        for step in steps() {
+            if let Action::Internal(action) = step.action {
+                let result = action(scratch.path(), &mut Facts::new());
+                assert!(result.is_err(), "{}", step.name);
+            }
+        }
     }
 
     #[test]
