@@ -4,7 +4,8 @@ krino uses one release of Lean, with the Lake, the exporter and the proof
 checkers that this release contains. This page says which one it is, what a
 proof check rests on, and when another release replaces it.
 `toolchain/lean.toml` holds the exact values: the commit, the address and the
-SHA-256 digest of the release package, and the digests of the programs in it.
+SHA-256 digest of the release package, the commit of `con-ron`, the export
+format, and the digests of the programs that krino will start.
 
 | Item | Value |
 | --- | --- |
@@ -21,8 +22,8 @@ planned; [Scope](scope.md) gives the status of each capability.
 - It is the newest stable release at the time of the choice. Release
   candidates are not used.
 - Its package contains both checkers, so krino does not build a checker of its
-  own. Upstream tested the package as a whole before publishing it: `con-ron`
-  accepted the export of the `Init` library that `leanexport` had written.
+  own. In the job that built the package, upstream exported the `Init` library
+  with the `leanexport` of that build, and its `con-ron` accepted the export.
 
 ## Checkers
 
@@ -37,8 +38,8 @@ move to it.
   answer rests on the Lean compiler, the Lean runtime and GMP.
 - `con-ron` is a second kernel, written in Rust. It shares neither the compiler
   nor the runtime nor GMP with Lean. Its authors prove in Lean, on a
-  translation of its Rust source, that a file it accepts proves no theorem of
-  type `False`.
+  translation of its Rust source, that a file it accepts in its default mode
+  proves no theorem of type `False`.
 
 ## Export format
 
@@ -59,12 +60,15 @@ proof.
 
 The tactics `native_decide` and `bv_decide` compile a computation, run it and
 add its result as an axiom. A proof that uses one of them rests on the Lean
-compiler, not only on a kernel. `con-ron` does not accept such an axiom. Both
-checkers do accept the axioms `Lean.trustCompiler`, `Lean.ofReduceBool` and
-`Lean.ofReduceNat` of the core library, which also express trust in the
-compiler. That both checkers accept a proof therefore does not say which axioms
-it uses; krino will list them separately, and its acceptance policy will
-decide.
+compiler, not only on a kernel.
+
+The two checkers treat axioms differently. `leanchecker-paranoid` accepts every
+axiom. `con-ron` accepts the standard axioms `propext`, `Classical.choice` and
+`Quot.sound`, and refuses those of `native_decide` and `bv_decide`. When an
+export declares them, it also accepts `Lean.trustCompiler`, `Lean.ofReduceBool`
+and `Lean.ofReduceNat`, which older releases of Lean had and this one does not.
+Neither lists the axioms that an accepted proof uses; krino will list them, and
+its acceptance policy will decide.
 
 ## When the release changes
 
@@ -96,11 +100,13 @@ A change of the release updates these together:
 
 ### Moving to v4.38 or later
 
-The release candidates of v4.38.0 differ from v4.37.1 in three ways that
-concern krino:
+The release candidates of v4.38.0 differ from v4.37.1 in these ways, among
+others:
 
 - **GMP.** Lean no longer uses GMP. krino plans to build GMP for the device,
   so the maintainers decide about GMP again before they decide about the move.
 - **Export format.** It is 3.2.0, not 3.1.0.
+- **Compiled files.** Their header has format version 5, not 4, and each
+  release loads only files with its own version.
 - **Exit code of `con-ron`.** For a file that is not in the format it is 1, the
   code of a rejected proof, and no longer 3.

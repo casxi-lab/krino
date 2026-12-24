@@ -24,8 +24,9 @@ and tests belong in this repository.
 The proof system is Lean, with Lake as its build tool. Their port to krepi
 belongs in this repository too: the Lean runtime, the Lean and Lake programs,
 the changes the port makes to their source, the recipes that build them and
-their component tests. The Lean version and the library set are an open
-question below. Other proof systems are outside the scope of krino.
+their component tests. krino uses the release that
+[Lean version](lean-version.md) names; the library set is an open question
+below. Other proof systems are outside the scope of krino.
 
 The casξ device is built on the Raspberry Pi Compute Module 5 with carrier
 boards designed for it. The development boards are the Raspberry Pi 5 and the

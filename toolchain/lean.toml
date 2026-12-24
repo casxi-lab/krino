@@ -21,7 +21,8 @@ url = "https://github.com/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1
 sha256 = "58a922df91f3ffb084639f0cacc2cf370716c520a41d26c2a4da7e22fc31078f"
 
 # The SHA-256 digests of the programs that krino starts, in `bin/` of the
-# package.
+# package. `lean`, `lake` and `leanexport` load most of their code from the
+# shared libraries in `lib/lean/`, which only the digest of the package covers.
 [programs]
 lean = "0575085986a3f5e80231fe297f710449847b31248919325df4af334b8cd33735"
 lake = "88a5641a93b0d77b5387e5430ef28670a846d9cb9ea4f851f87aee9333b1c29f"

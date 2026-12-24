@@ -47,7 +47,7 @@ format and to compute digests.
 ## What stays outside
 
 The source of Lean, its release packages and Mathlib are not in this
-repository, neither as files nor as a submodule. `engine/` will name the
-commit of the Lean source, and `toolchain/` the release package with its
-digest; whoever needs them downloads them and compares. The `deps` step of
-`cargo xtask check` refuses a submodule.
+repository, neither as files nor as a submodule. `engine/` names the commit of
+the Lean source, and `toolchain/` the release package with its digest; whoever
+needs them downloads them and compares. The `deps` step of `cargo xtask check`
+refuses a submodule.
