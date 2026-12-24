@@ -1,0 +1,2 @@
+21
+'euclid_zero' depends on axioms: [propext, Quot.sound]

@@ -2,9 +2,11 @@
 structure of its argument. -/
 
 def euclid (a b : Nat) : Nat :=
-  if h : b = 0 then a else euclid b (a % b)
+  if h : b = 0 then a
+  else
+    have := Nat.mod_lt a (Nat.pos_of_ne_zero h)
+    euclid b (a % b)
 termination_by b
-decreasing_by exact Nat.mod_lt a (Nat.pos_of_ne_zero h)
 
 theorem euclid_zero (a : Nat) : euclid a 0 = a := by
   unfold euclid
