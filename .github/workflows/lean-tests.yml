@@ -1,6 +1,7 @@
 # The elaboration tests of Lean itself, with the release package of
 # toolchain/lean.toml. The run takes too long for every pull request, so it
-# starts when a change touches what it depends on, once a month, and by hand.
+# starts when a change touches one of the files listed below, once a month, and
+# by hand.
 # It is not a required check.
 name: lean-tests
 

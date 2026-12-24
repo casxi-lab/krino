@@ -146,8 +146,8 @@ from the patches:
 1. Take the module of every `.lean` file that a patch adds, changes or removes.
 2. Add every module of the patched source that imports a module of the set,
    because its compiled files can hold code and definitions of the imported
-   one. Every form of `import` counts, and so does the import of `Init` in a
-   file that does not start with `prelude`.
+   one. Every form of `import` counts, and so does the import of `Init` that a
+   file without `prelude` has.
 3. Repeat step 2 until it adds nothing.
 
 A file of a module in the set may have another content, but not another

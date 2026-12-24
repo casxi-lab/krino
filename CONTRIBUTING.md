@@ -61,9 +61,10 @@ runs these steps in order and stops at the first one that fails:
 
 The tests need `sha256sum` and a `tar` that can write and read zstd archives.
 
-The `deps`, `pins`, `docs`, `workflows` and `lean` steps read only files that
-Git tracks, so build output and ignored files do not change the result; add a new
-file to the index with `git add` before running the check. The `deps` step then
+Of the files in the repository, the `deps`, `pins`, `docs`, `workflows` and
+`lean` steps read only those that Git tracks, so other files do not change the
+result; add a new file to the index with `git add` before running the check. The
+`lean` step also reads the release package in `target/lean/`. The `deps` step
 also asks `cargo metadata` for the licenses, the build scripts and the
 procedural macros of the packages, for which Cargo downloads those that are
 missing.
@@ -94,8 +95,9 @@ The runner keeps the Lean release package in the cache of GitHub Actions. A new
 commit of a pull request stops the run of the commit before it.
 
 Two more workflows are not required for a merge. They run when the Lean
-release or the part of `xtask` that they use changes, once a month, and by
-hand; `engine` also runs for a change to the patches:
+release or one of the modules of `xtask` that do their work changes, once a
+month, and by hand; `engine` also runs for a change to the patches. The `paths`
+of each workflow list the files:
 
 - `lean-tests` runs `cargo xtask upstream-tests <report>`: the elaboration
   tests of Lean itself, with the release package. A test that fails must be in
