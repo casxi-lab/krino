@@ -11,22 +11,22 @@ on krepi yet.
 | `engine/patches.toml` | One `[[patch]]` entry for each patch, in the order in which they are applied |
 | `engine/patches/` | The patches. The directory appears with the first one |
 
-The source itself is not in this repository. A build takes a clone of the
-upstream repository at that commit and applies the patches to its working tree
+The source itself is not in this repository. A build will take a clone of the
+upstream repository at that commit and apply the patches to its working tree
 without committing them. Lean records the commit of its source in the programs
 and in the header of every compiled file (`.olean`), so a build of the port
-records the upstream commit, the same as the official release does, and
-`lean --githash` prints it. The commit therefore does not tell the two apart. A
-manifest with the digests of the patches and of the build's inputs will; it is
-planned with the build recipes.
+will record the upstream commit, the same as the official release does, and
+`lean --githash` will print it. The commit will therefore not tell the two
+apart. A manifest with the digests of the patches and of the build's inputs
+will; it is planned with the build recipes.
 
 ## What a patch may change
 
 A patch never changes the format of the compiled files: neither the fields of
 their header, with the commit and the flags in it, nor the layout of the
-objects in them. A compiled file of the official release then loads in the
-port, and one of the port loads in the official release, so krino can use
-libraries that others have compiled, and can compare the two builds file by
+objects in them. A compiled file of the official release will then load in the
+port, and one of the port in the official release, so krino will be able to use
+libraries that others have compiled, and to compare the two builds file by
 file.
 
 Every patch belongs to one of three classes:
@@ -50,10 +50,17 @@ rest of the source.
 
 ## Adding a patch
 
-A patch makes one change. It is the output of `git diff --no-renames` in a
-clone of the upstream repository at the commit of `engine/upstream.toml`, with
-the earlier patches applied and added to the index. Save it as a `.patch` file
-in `engine/patches/`, and add an entry to `engine/patches.toml`:
+A patch makes one change. Start from a clone of the upstream repository at the
+commit of `engine/upstream.toml`, with the earlier patches applied and added to
+the index. Make the change, tell Git about new files with
+`git add --intent-to-add`, and write the patch:
+
+```sh
+git diff --no-renames --default-prefix --binary > 0001-short-name.patch
+```
+
+The options give the patch the same form whatever the settings of Git are. Save
+it in `engine/patches/`, and add an entry to `engine/patches.toml`:
 
 ```toml
 [[patch]]
@@ -68,8 +75,9 @@ upstream = "Where the change was sent to upstream, or why it was not."
 The `pins` step of `cargo xtask check` compares `engine/upstream.toml` with
 `toolchain/lean.toml`. It refuses a patch without an entry and an entry without
 a patch, an entry with an empty field or another class, a file that
-`git apply` cannot read as a patch, a patch that renames or copies a file, and
-a patch that changes `src/Init`, `src/Std` or `stage0/`.
+`git apply` cannot read as a patch or that is not in the form above, a patch
+that renames or copies a file, and a patch that changes `src/Init`, `src/Std`
+or `stage0/`. It does not apply the patches.
 
 It does not build Lean, so it does not find a patch that changes the format in
 another way. A build of the core library, compared with the compiled files of

@@ -236,10 +236,14 @@ fn check_upstream(source: &Source, upstream: &Upstream, lock: &Lock, problems: &
     source.equals(&upstream.commit, lock.commit.get_ref(), problems);
 }
 
-/// The files that `patch` changes, as `git apply` reads them.
-fn changed_files(root: &Path, patch: &str) -> Result<Vec<String>, String> {
+/// One name for each change of a file in `patch`, as `git apply` reads it: the
+/// new name, or with `--reverse` in `options` the old one.
+fn changed_files(root: &Path, patch: &str, options: &[&str]) -> Result<Vec<String>, String> {
+    // Without the option, a setting of the user could refuse the patch.
     let mut git = repo::git(root)
-        .args(["apply", "--numstat", "-z", "-"])
+        .args(["apply", "--numstat", "-z", "--whitespace=nowarn"])
+        .args(options)
+        .arg("-")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -271,17 +275,35 @@ fn changed_files(root: &Path, patch: &str) -> Result<Vec<String>, String> {
 
 /// A patch by itself.
 fn check_patch(root: &Path, path: &str, text: &str, problems: &mut Problems) {
+    let mut changes = 0;
     for (index, line) in text.lines().enumerate() {
-        if line.starts_with("rename from ") || line.starts_with("copy from ") {
-            let message = "renames or copies a file; make the patch with `--no-renames`, \
-                           so that it names every file it changes";
-            problems.add(path, index + 1, message);
+        if let Some(names) = line.strip_prefix("diff --git ") {
+            changes += 1;
+            // `git apply` drops the first directory of a name.
+            if !names.starts_with("a/") && !names.starts_with("\"a/") {
+                let message = "has no `a/` before the file; make the patch with `--default-prefix`";
+                problems.add(path, index + 1, message);
+            }
         }
     }
-    let files = match changed_files(root, text) {
-        Ok(files) => files,
-        Err(error) => return problems.add(path, 0, error),
+    let names = |options: &[&str]| changed_files(root, text, options);
+    let (mut files, mut old) = match (names(&[]), names(&["--reverse"])) {
+        (Ok(files), Ok(old)) => (files, old),
+        (Err(error), _) | (_, Err(error)) => return problems.add(path, 0, error),
     };
+    if files.len() != changes {
+        let message = format!(
+            "has {changes} `diff --git` lines and {} changed files; make the patch with `git diff`",
+            files.len()
+        );
+        problems.add(path, 0, message);
+    }
+    files.sort();
+    old.sort();
+    if files != old {
+        let message = "renames or copies a file; make the patch with `--no-renames`";
+        return problems.add(path, 0, message);
+    }
     for file in files {
         let inside = |place: &str| {
             file.strip_prefix(place)

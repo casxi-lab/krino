@@ -159,14 +159,21 @@ fn a_missing_file_is_refused() {
 
 #[test]
 fn an_unknown_or_missing_field_is_refused() {
-    let (result, _) = Fixture::new()
-        .change(LOCK, "con-ron = \"89", "nanoda = \"89")
-        .check();
-    let error = result.unwrap_err();
-    assert!(
-        error.starts_with("toolchain/lean.toml:6: unknown field `nanoda`"),
-        "{error}"
-    );
+    for (path, before, line) in [
+        (LOCK, "[package]\n", 8),
+        (LOCK, "\n[programs]\n", 11),
+        (LOCK, "leanchecker-paranoid = ", 17),
+        (UPSTREAM, "tag = ", 2),
+        (PATCHES, "[[patch]]\nfile = \"0001", 1),
+        (PATCHES, "file = \"0002", 8),
+    ] {
+        let (result, _) = Fixture::new()
+            .change(path, before, &format!("more = 1\n{before}"))
+            .check();
+        let error = result.unwrap_err();
+        let expected = format!("{path}:{line}: unknown field `more`");
+        assert!(error.starts_with(&expected), "{error}");
+    }
     let (result, _) = Fixture::new()
         .change(LOCK, "leanchecker-paranoid = ", "# ")
         .check();
@@ -196,7 +203,7 @@ fn another_version_must_change_every_place() {
 
 #[test]
 fn a_version_that_is_not_a_release_is_refused() {
-    for version in ["3.1", "3.1.0.0", "3.1.0-rc1", "3..0", "v3.1.0", ""] {
+    for version in ["3.1", "3.1.0.0", "3.1.0-rc1", "3.1.a", "3..0", "v3.1.0", ""] {
         Fixture::new()
             .change(
                 LOCK,
@@ -219,6 +226,7 @@ fn a_digest_that_is_not_complete_is_refused() {
     let commit = "89abcdef0123456789abcdef0123456789abcdef";
     for other in [
         &commit[1..],
+        &format!("{commit}0"),
         &commit.to_uppercase(),
         &commit.replace('8', "g"),
     ] {
@@ -235,11 +243,13 @@ fn a_digest_that_is_not_complete_is_refused() {
         ('5', 17),
     ] {
         let digest = digit.to_string().repeat(64);
-        Fixture::new()
-            .change(LOCK, &digest, &digest[1..])
-            .fails(&[&format!(
-                "toolchain/lean.toml:{line}: must be 64 hexadecimal digits in lower case"
-            )]);
+        for other in [&digest[1..], &format!("{digest}0")] {
+            Fixture::new()
+                .change(LOCK, &digest, other)
+                .fails(&[&format!(
+                    "toolchain/lean.toml:{line}: must be 64 hexadecimal digits in lower case"
+                )]);
+        }
     }
     let mut fixture = Fixture::new();
     for path in [LOCK, UPSTREAM] {
@@ -251,12 +261,15 @@ fn a_digest_that_is_not_complete_is_refused() {
 
 #[test]
 fn the_last_day_is_six_months_after_the_release() {
-    Fixture::new()
-        .change(LOCK, "2027-06-17", "2027-06-18")
-        .fails(&["toolchain/lean.toml:4: must be 2027-06-17, six months after the release"]);
+    for until in ["2027-06-16", "2027-06-18"] {
+        Fixture::new()
+            .change(LOCK, "2027-06-17", until)
+            .fails(&["toolchain/lean.toml:4: must be 2027-06-17, six months after the release"]);
+    }
     for (released, until) in [
         ("2026-06-30", "2026-12-30"),
         ("2026-07-01", "2027-01-01"),
+        ("2026-07-31", "2027-01-31"),
         ("2026-08-31", "2027-02-28"),
         ("2027-08-31", "2028-02-29"),
         ("2099-08-30", "2100-02-28"),
@@ -276,9 +289,15 @@ fn the_last_day_is_six_months_after_the_release() {
 
 #[test]
 fn a_date_with_a_time_is_refused() {
-    Fixture::new()
-        .change(LOCK, "2026-12-17", "2026-12-17T13:52:55Z")
-        .fails(&["toolchain/lean.toml:3: must be a date without a time"]);
+    for (line, date) in [(3, "2026-12-17"), (4, "2027-06-17")] {
+        for time in ["13:52:55Z", "13:52:55"] {
+            Fixture::new()
+                .change(LOCK, date, &format!("{date}T{time}"))
+                .fails(&[&format!(
+                    "toolchain/lean.toml:{line}: must be a date without a time"
+                )]);
+        }
+    }
 }
 
 #[test]
@@ -338,6 +357,7 @@ fn a_patch_to_a_protected_file_is_refused() {
         "src/Init.lean",
         "src/Init/Core.lean",
         "src/Std.lean",
+        "src/Std/A.lean",
         "src/Std/Data/A.lean",
     ] {
         Fixture::new()
@@ -346,31 +366,69 @@ fn a_patch_to_a_protected_file_is_refused() {
                 "{path}: changes {file}, a part of the core library, which needs a decision of the maintainers first"
             )]);
     }
-    Fixture::new()
-        .file(path, &patch(&["stage0/src/CMakeLists.txt"]))
-        .fails(&[&format!(
-            "{path}: changes stage0/src/CMakeLists.txt, which upstream generates from the rest of the source"
-        )]);
-}
-
-#[test]
-fn a_patch_that_hides_a_file_is_refused() {
-    let path = "engine/patches/0002-compiler-name.patch";
-    for verb in ["rename", "copy"] {
-        let text = format!(
-            "diff --git a/src/Init/Core.lean b/src/Core.lean\nsimilarity index 100%\n\
-             {verb} from src/Init/Core.lean\n{verb} to src/Core.lean\n"
-        );
-        Fixture::new().file(path, &text).fails(&[&format!(
-            "{path}:3: renames or copies a file; make the patch with `--no-renames`, so that it names every file it changes"
+    for file in ["stage0/src/CMakeLists.txt", "stage0/stdlib/Init.c"] {
+        Fixture::new().file(path, &patch(&[file])).fails(&[&format!(
+            "{path}: changes {file}, which upstream generates from the rest of the source"
         )]);
     }
 }
 
 #[test]
+fn a_patch_that_renames_or_copies_a_file_is_refused() {
+    let path = "engine/patches/0002-compiler-name.patch";
+    let hunk = "--- a/src/Init/Core.lean\n+++ b/src/Core.lean\n@@ -1 +1 @@\n-first\n+second\n";
+    for lines in [
+        "rename from src/Init/Core.lean\nrename to src/Core.lean\n",
+        "rename old src/Init/Core.lean\nrename new src/Core.lean\n",
+        "copy from src/Init/Core.lean\ncopy to src/Core.lean\n",
+        hunk,
+    ] {
+        let text = format!("diff --git a/src/Init/Core.lean b/src/Core.lean\n{lines}");
+        Fixture::new().file(path, &text).fails(&[&format!(
+            "{path}: renames or copies a file; make the patch with `--no-renames`"
+        )]);
+    }
+}
+
+#[test]
+fn a_patch_in_another_form_is_refused() {
+    let path = "engine/patches/0002-compiler-name.patch";
+    let text = patch(&["src/a.cpp", "src/Init/Core.lean"]).replace("a/src/Init", "src/Init");
+    Fixture::new()
+        .file(path, &text.replace("b/src/Init", "src/Init"))
+        .fails(&[&format!(
+            "{path}:12: has no `a/` before the file; make the patch with `--default-prefix`"
+        )]);
+    Fixture::new()
+        .file(
+            path,
+            "--- a/src/a.cpp\n+++ b/src/a.cpp\n@@ -1 +1 @@\n-first\n+second\n",
+        )
+        .fails(&[&format!(
+            "{path}: has 0 `diff --git` lines and 1 changed files; make the patch with `git diff`"
+        )]);
+}
+
+#[test]
+fn a_new_file_and_a_quoted_name_pass() {
+    let text = "diff --git a/src/new.cpp b/src/new.cpp\nnew file mode 100644\n--- /dev/null\n\
+                +++ b/src/new.cpp\n@@ -0,0 +1 @@\n+rename from src/Init/Core.lean  \n\
+                diff --git \"a/src/\\303\\251.cpp\" \"b/src/\\303\\251.cpp\"\n\
+                old mode 100644\nnew mode 100755\n";
+    Fixture::new()
+        .file("engine/patches/0002-compiler-name.patch", text)
+        .change(PATCHES, "\"build\"", "\"frontend\"")
+        .passes();
+}
+
+#[test]
 fn a_file_that_is_not_a_patch_is_refused() {
     let path = "engine/patches/0002-compiler-name.patch";
-    for text in ["", "Nothing to apply.\n"] {
+    // The last one stops in the middle, after a line with a space at its end.
+    let cut = patch(&["src/a.cpp"])
+        .replace("+second", "+second ")
+        .replace("1,2 @@", "1,3 @@");
+    for text in ["", "Nothing to apply.\n", &cut] {
         let (result, _) = Fixture::new().file(path, text).check();
         let error = result.unwrap_err();
         let expected = format!("{path}: git apply cannot read it: ");
