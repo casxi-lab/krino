@@ -1,9 +1,9 @@
 # Third-party code and data: the Rust packages and data files that this
 # repository takes from others, the libraries in the programs that it hands
 # out, and what their licenses ask for. docs/third-party.md describes the
-# rules. The
-# deps step of `cargo xtask check` compares the entries with the manifests, the
-# lock files, the packages themselves and the directories of `data/`.
+# rules. The deps step of `cargo xtask check` compares the entries with the
+# manifests, the lock files, the packages themselves and the directories of
+# `data/`.
 #
 # [[crate]]: a package from crates.io in a Cargo.lock.
 #   version       the version in the lock file
@@ -183,5 +183,5 @@ name = "GMP"
 version = "6.3.0"
 license = "LGPL-3.0-or-later OR GPL-2.0-or-later"
 source = "https://gmplib.org/"
-linked-into = "Statically into the Lean library of the official release packages of Lean, which lean and lake load; into the checkers of these packages that are written in Lean; into the programs that the Lean compiler of these packages builds; and into the port of Lean in this repository, which is planned."
+linked-into = "Statically into the Lean library of the official release packages of Lean, which lean, lake and leanchecker load; into the checkers of these packages that are written in Lean and do not load that library; into the programs that the Lean compiler of these packages builds; and into the port of Lean in this repository, which is planned."
 obligations = "krino uses GMP under LGPL-3.0-or-later. Section 4 of the LGPL says what that asks of whoever hands out a program that contains GMP: state with each copy that it uses GMP and that the LGPL covers GMP and its use; add the texts of the LGPL and the GPL; where the program shows copyright notices, show that of GMP too, and where the two texts are; offer the source of this version of GMP, and what the user needs to link the program with a changed GMP, such as its object files; where section 6 of the GPL asks for it, as it can for a device sold to consumers, tell how to install the result; and forbid neither changes to GMP nor reverse engineering to debug them."

@@ -16,8 +16,11 @@ file and, where there is one, its line.
 - A manifest gives the exact version, `=x.y.z`. The lock file of every
   workspace is in the repository, and the check runs Cargo with `--locked`.
 - Every manifest belongs to a workspace that the check covers, as its root or
-  as a member. A symbolic link is refused, because Cargo would follow it to a
-  file that the check does not read as Cargo does.
+  as a member.
+- A symbolic link anywhere in the repository is refused, because Cargo would
+  follow it to a file that the check does not read as Cargo does. So is a name
+  that differs from `Cargo.toml`, `Cargo.lock`, `.cargo` or the `data/` in the
+  root only in upper and lower case.
 - Every package in a lock file has a `[[crate]]` entry, also one that only
   comes in through another package. An entry that no lock file needs is
   refused.
@@ -64,16 +67,16 @@ for the reviewer of the change. krino does not hand out a program yet.
 The first entry is GMP, the big-number library of Lean. It is here early
 because its license asks for more than a notice, and krino has to plan for
 that. In the official release packages of Lean it is linked statically into the
-Lean library and into the checkers written in Lean. The compiler in these
-packages links it into the programs that it builds, too, so what the entry
-lists also concerns a person who hands out a program of their own. The port in
-this repository will use GMP as well. GMP is offered under the LGPL, version 3
-or later, or the GPL, version 2 or later; krino uses it under the LGPL, and the
-entry lists what that asks for.
+Lean library, and into the checkers that are written in Lean and do not load
+that library. The compiler in these packages links it into the programs that it
+builds, too, so what the entry lists also concerns a person who hands out a
+program of their own. The port in this repository will use GMP as well. GMP is
+offered under the LGPL, version 3 or later, or the GPL, version 2 or later;
+krino uses it under the LGPL, and the entry lists what that asks for.
 
-The release packages also link libuv, OpenSSL, mimalloc, libunwind and libc++
-statically. They have no entry yet, because krino hands out neither these
-packages nor a program built with them.
+The release packages also link other libraries statically, among them libuv,
+OpenSSL, mimalloc, CaDiCaL, libunwind and libc++. They have no entry yet,
+because krino hands out neither these packages nor a program built with them.
 
 The Lean version that krino uses has not been chosen yet. The change that
 chooses it compares this entry with that version.
