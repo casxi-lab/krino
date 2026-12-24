@@ -21,9 +21,9 @@
 //! fails.
 
 use std::path::Path;
-use std::process::Command;
 
 use crate::check::Facts;
+use crate::repo::git_output;
 
 /// The environment variable that names the base commit.
 pub const BASE_VARIABLE: &str = "CHECK_BASE";
@@ -73,7 +73,7 @@ fn check_range(root: &Path, given: Option<&str>, facts: &mut Facts) -> Result<()
         Base::Given(value) => {
             facts.push(("base_from".to_string(), BASE_VARIABLE.to_string()));
             let spec = format!("{value}^{{commit}}");
-            git(root, &["rev-parse", "--verify", "--quiet", &spec]).map_err(|_| {
+            git_output(root, &["rev-parse", "--verify", "--quiet", &spec]).map_err(|_| {
                 format!("{BASE_VARIABLE}=`{value}` does not name a commit in this repository")
             })?
         }
@@ -82,7 +82,7 @@ fn check_range(root: &Path, given: Option<&str>, facts: &mut Facts) -> Result<()
                 "base_from".to_string(),
                 format!("merge base of {MAIN} and HEAD"),
             ));
-            git(root, &["merge-base", MAIN, "HEAD"]).map_err(|error| {
+            git_output(root, &["merge-base", MAIN, "HEAD"]).map_err(|error| {
                 format!(
                     "cannot find the merge base of {MAIN} and HEAD ({error}); fetch {MAIN} or set {BASE_VARIABLE} to the commit to check from"
                 )
@@ -92,7 +92,7 @@ fn check_range(root: &Path, given: Option<&str>, facts: &mut Facts) -> Result<()
     let base = String::from_utf8_lossy(&base).trim().to_string();
     facts.push(("base".to_string(), base.clone()));
     let range = format!("{base}..HEAD");
-    let log = git(root, &["log", "-z", "--reverse", "--format=%H%n%B", &range])?;
+    let log = git_output(root, &["log", "-z", "--reverse", "--format=%H%n%B", &range])?;
     let commits = parse_log(&log)?;
     facts.push(("commits".to_string(), commits.len().to_string()));
     println!("commits: {} in {range}", commits.len());
@@ -110,25 +110,6 @@ fn check_range(root: &Path, given: Option<&str>, facts: &mut Facts) -> Result<()
         Ok(())
     } else {
         Err(problems.join("\n"))
-    }
-}
-
-/// Runs git in `root` and returns its standard output, or its standard
-/// error as the error.
-fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let output = Command::new("git")
-        .args(args)
-        .current_dir(root)
-        .output()
-        .map_err(|error| format!("cannot run git: {error}"))?;
-    if output.status.success() {
-        Ok(output.stdout)
-    } else {
-        Err(format!(
-            "git {} failed: {}",
-            args.join(" "),
-            String::from_utf8_lossy(&output.stderr).trim()
-        ))
     }
 }
 
@@ -239,9 +220,10 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use std::path::PathBuf;
-    use std::process::Stdio;
+    use std::process::{Command, Stdio};
 
     use super::*;
+    use crate::repo;
 
     #[test]
     fn accepts_conventional_headers() {
@@ -422,9 +404,8 @@ mod tests {
         }
 
         fn git(&self, args: &[&str], input: Option<&str>) -> String {
-            let mut child = Command::new("git")
+            let mut child = repo::git(&self.dir)
                 .args(args)
-                .current_dir(&self.dir)
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_AUTHOR_NAME", "Test")
@@ -536,5 +517,36 @@ mod tests {
             "{detail}"
         );
         assert_eq!(fact(&facts, "base"), None);
+    }
+
+    #[test]
+    fn a_repository_that_git_names_in_the_environment_stays_as_it_is() {
+        // Git names its own repository to a hook and to a command of `git
+        // rebase --exec`. The test that commits and moves branches runs again
+        // in a process of its own, in the environment of such a program.
+        let named = Scratch::new("named");
+        let commit = named.commit(None, "docs: initialize the repository\n");
+        named.git(&["update-ref", "refs/remotes/origin/main", &commit], None);
+        let refs = named.git(&["for-each-ref"], None);
+        assert_eq!(refs.lines().count(), 2, "{refs}");
+        let objects = named.git(&["count-objects"], None);
+
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "commits::tests::checks_the_commits_after_the_base",
+            ])
+            .env("GIT_DIR", named.dir.join(".git"))
+            .env("GIT_INDEX_FILE", named.dir.join(".git/index"))
+            .env("GIT_WORK_TREE", &named.dir)
+            .env("GIT_COMMON_DIR", named.dir.join(".git"))
+            .env("GIT_OBJECT_DIRECTORY", named.dir.join(".git/objects"))
+            .output()
+            .unwrap();
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{printed}");
+        assert!(printed.contains("1 passed"), "{printed}");
+        assert_eq!(named.git(&["for-each-ref"], None), refs);
+        assert_eq!(named.git(&["count-objects"], None), objects);
     }
 }

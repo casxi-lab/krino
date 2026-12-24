@@ -11,12 +11,19 @@ rust-version = "1.99"
 [workspace]
 
 [dependencies]
+# The deps step reads the register, the lock files and the output of `cargo
+# metadata` into types that derive `Deserialize`.
+serde = { version = "=1.0.229", default-features = false, features = ["alloc", "derive"] }
 # The receipt of `cargo xtask check` keeps its fields in the order in which
 # they are written, so the insertion-ordered map of the `preserve_order`
 # feature is used. The receipt is written to a string, and its tests read it
 # back from one, so the standard-library support of the default feature is
 # left out.
 serde_json = { version = "=1.0.154", default-features = false, features = ["preserve_order"] }
+# The deps step reads TOML into types with the `serde` feature, and the
+# manifests into tables that keep the place of every key, for the line numbers
+# of its messages. Nothing is written as TOML, so `display` is left out.
+toml = { version = "=1.2.0", default-features = false, features = ["parse", "serde"] }
 # The workflows step uses the event parser on text that is already UTF-8,
 # so the input-decoding support of the default feature is left out.
 yaml-rust2 = { version = "=0.13.0", default-features = false }

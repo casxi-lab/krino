@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use crate::repo::{Entry, Tree};
-use crate::{commits, docs, receipt, workflows};
+use crate::{commits, deps, docs, receipt, workflows};
 
 /// The Cargo workspaces that the format, Clippy and test steps cover, as
 /// repository-relative directories.
@@ -61,7 +61,7 @@ pub struct Outcome {
     pub facts: Facts,
 }
 
-fn cargo() -> OsString {
+pub fn cargo() -> OsString {
     std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
 }
 
@@ -85,6 +85,10 @@ fn per_workspace(args: &[&str], trailing: &[&str]) -> Vec<Cmd> {
 /// The steps of `cargo xtask check`, in the order they run.
 pub fn steps() -> Vec<Step> {
     vec![
+        Step {
+            name: "deps",
+            action: Action::Internal(Box::new(deps::run)),
+        },
         Step {
             name: "fmt",
             action: Action::Commands(per_workspace(&["fmt", "--all", "--check"], &[])),
@@ -251,7 +255,15 @@ mod tests {
 
     use super::*;
 
-    const ORDER: [&str; 6] = ["fmt", "clippy", "test", "docs", "commits", "workflows"];
+    const ORDER: [&str; 7] = [
+        "deps",
+        "fmt",
+        "clippy",
+        "test",
+        "docs",
+        "commits",
+        "workflows",
+    ];
 
     #[test]
     fn steps_run_in_the_documented_order() {
@@ -349,6 +361,11 @@ mod tests {
     }
 
     #[test]
+    fn a_dependency_failure_stops_the_check() {
+        assert_fails_at("deps");
+    }
+
+    #[test]
     fn a_format_failure_stops_the_check() {
         assert_fails_at("fmt");
     }
@@ -383,11 +400,11 @@ mod tests {
         let ran = Rc::new(RefCell::new(Vec::new()));
         let outcomes = run_steps(Path::new("."), &with_failure("docs", &ran));
         assert_eq!(
-            outcomes[3].facts,
+            outcomes[4].facts,
             [("seen".to_string(), "before failing".to_string())]
         );
         assert_eq!(
-            outcomes[3].status,
+            outcomes[4].status,
             Status::Failed("forced failure".to_string())
         );
     }

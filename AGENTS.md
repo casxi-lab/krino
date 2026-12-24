@@ -69,6 +69,12 @@
   in the project's coordination records outside this repository. Documents and
   comments here state the technical content: the rule, the condition that
   lifts a limit, or the module that will hold a planned item.
+- Take a Rust package only from crates.io, at an exact version and with an
+  entry in `third-party.toml`; `docs/third-party.md` has the rules, also for
+  other libraries and for data files. Do not add a Git or path dependency, a
+  submodule, the source of Lean or a Lean release package. `docs/layout.md`
+  names the directories; a directory appears with the first change that needs
+  it.
 - Keep implementation, tests and fixtures in this repository, with tests and
   fixtures next to the code they test. Generated output belongs under the
   ignored `artifacts/` or `target/`.

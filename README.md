@@ -94,6 +94,10 @@ describes the steps of the check and the commit rules.
 
 - [Scope](docs/scope.md): the complete target scope of krino and the status of
   each capability.
+- [Repository layout](docs/layout.md): the directories of this repository and
+  the packages that krino will consist of.
+- [Third-party code and data](docs/third-party.md): what krino takes from
+  others, and the rules for adding to it.
 - [Contributing](CONTRIBUTING.md) and [repository instructions](AGENTS.md).
 
 ## License

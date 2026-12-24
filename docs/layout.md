@@ -1,0 +1,53 @@
+# Repository layout
+
+This page names the directories of this repository, what each one holds, and
+the Rust packages that krino will consist of. A directory or a package marked
+planned does not exist yet: it appears with the first change that puts
+something into it, and that change updates this page.
+
+## Directories
+
+| Path | Holds | Status |
+| --- | --- | --- |
+| `docs/` | The documentation, with one feature document per implemented capability in `docs/features/` | present; `docs/features/` planned |
+| `xtask/` | The repository checks, a Cargo workspace of its own that is not part of krino | present |
+| `.cargo/` | The alias that makes `cargo xtask` run the checks | present |
+| `.githooks/` | The commit message hook | present |
+| `.github/` | The CI workflows and the krino logo | present |
+| `third-party.toml` | The register of third-party code and data; [Third-party code and data](third-party.md) describes it | present |
+| `crates/` | The Rust packages of krino, one Cargo workspace | planned |
+| `engine/` | The port of Lean and Lake: which upstream commit it starts from, the patches to it, and the recipes that build it. It is not a Cargo workspace, because Lean is built with CMake | planned |
+| `toolchain/` | Which Lean release krino uses, with the digests of the release package and of the checkers in it | planned |
+| `corpus/` | The Lean sources that the checks run, with the results they must give | planned |
+| `data/` | Third-party data files, one directory for each source | planned |
+
+Build output and downloaded files belong under `target/` or `artifacts/`,
+which Git ignores.
+
+## Packages
+
+The names are working names; a package may get another one when it is added.
+
+| Package | Role | Status |
+| --- | --- | --- |
+| `krino-check` | Reads exported proofs, compares statements, lists axioms and unfinished items, applies the acceptance policy and writes the check record | planned |
+| `krino-job` | Runs elaboration, compiling, running and checking as jobs with budgets, cancellation and one final state | planned |
+| `krino-source` | Holds versions of the source, with the goals and diagnostics that belong to each version | planned |
+| `krino-build` | Compiles and runs programs written in Lean | planned |
+| `krino-lake` | Opens and builds Lake projects from fixed sources | planned |
+| `krino-cli` | The line-mode front end | planned |
+| `krino-view` | The types that carry goals, diagnostics and results to the views of kosmo | planned |
+| `krino-region` | The proof region inside a document | planned |
+| `krino-app` | The workbench application | planned |
+
+What a passed proof means rests on `krino-check`, so it takes the fewest
+packages from others: in principle only what it needs to read the export
+format and to compute digests.
+
+## What stays outside
+
+The source of Lean, its release packages and Mathlib are not in this
+repository, neither as files nor as a submodule. `engine/` will name the
+commit of the Lean source, and `toolchain/` the release package with its
+digest; whoever needs them downloads them and compares. The `deps` step of
+`cargo xtask check` refuses a submodule.
