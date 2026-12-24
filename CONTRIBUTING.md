@@ -101,12 +101,19 @@ of each workflow list the files:
 
 - `lean-tests` runs `cargo xtask upstream-tests <report>`: the elaboration
   tests of Lean itself, with the release package. A test that fails must be in
-  `corpus/upstream-failures.toml`, with the reason. The workflow also fails
-  when the last day of use in `toolchain/lean.toml` has passed.
+  `corpus/upstream-failures.toml`, with the reason. The command also fails when
+  the last day of use in `toolchain/lean.toml` has passed.
 - `engine` runs `cargo xtask engine-build <report>`: it builds Lean from source
   with the patches of the port and compares the core library with the release
   package. [The port of Lean](docs/engine.md#comparing-the-core-library)
   describes it.
+
+Do not rely on the monthly runs without a look at them. GitHub may drop a
+scheduled run under load, and it disables the schedules of a public repository
+after 60 days without activity. It sends the notification of a scheduled run
+only to the person who last changed the schedule, and a failed run does not
+stop a merge. The page of each workflow shows its last run and enables a
+disabled schedule again.
 
 To add a file to `corpus/core/`, add its entry to `corpus/core/corpus.toml` and
 an `.out` file with the output you expect. When the output differs, the step

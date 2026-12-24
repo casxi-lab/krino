@@ -98,8 +98,9 @@ A change of the release updates these together:
    downloads the package and compares its digest, those of the programs and the
    commit that `lean` prints. Whether the day of the release, the commit of
    `con-ron` and the export format are those of upstream is for the reviewer of
-   the change. The workflow `lean-tests`, which runs once a month, compares the
-   last day of use with the current date and fails when it has passed.
+   the change. The workflow `lean-tests` compares the last day of use with the
+   current date and fails when it has passed. It runs once a month, so it can
+   say so up to a month late, and nothing else compares the date.
 2. The table and the text of this page.
 3. The entry of GMP in `third-party.toml`.
 4. The output that `corpus/core/` expects, and `corpus/upstream-failures.toml`,
@@ -111,7 +112,8 @@ A change of the release updates these together:
    the release package: the options in `xtask/src/engine.rs`, the table in
    [The port of Lean](engine.md#comparing-the-core-library), and the version
    and the digest of libuv in `.github/workflows/engine.yml`. CMake only warns
-   about an option that the source no longer has.
+   about an option that the source no longer has, and its files may download
+   more than that page lists.
 
 ### Moving to v4.38 or later
 

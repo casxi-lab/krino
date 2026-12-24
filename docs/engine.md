@@ -103,15 +103,19 @@ hour on the runner of that workflow. It
    `target/engine/lean4`, and applies the patches without committing them;
 2. builds stage 2, which is what the release packages hold, and checks that the
    source is still that commit with those patches;
-3. checks that `lean --githash` prints the commit;
+3. checks that the built `lean --githash` prints the commit, and that this
+   `lean` refuses a compiled file whose header has another commit;
 4. compares every compiled file of the core library (`.olean`, `.olean.server`,
    `.olean.private`, `.ir`, `.ir.sig` and `.ilean`) with the one in the release
    package, first the header and then the whole file.
 
 It fails when a file is missing on one side or differs, and writes the names of
-these files to the JSON report. The workflow `engine` runs it when the source,
-the patches, the release or the code of the comparison changes, once a month,
-and by hand.
+these files to the JSON report. The refusal in step 3 is what the option
+`CHECK_OLEAN_VERSION` is for. No file shows whether the build had that option,
+because it changes only how Lean loads a file.
+
+The workflow `engine` runs the command when the source, the patches, the
+release or the code of the comparison changes, once a month, and by hand.
 
 The build uses the options of the job in which upstream builds the release
 package, except these:
@@ -122,14 +126,21 @@ package, except these:
 | `LEAN_HEADER_SNAPSHOTS`, `LEAN_TEST_VARS` | They are for the tests of Lean |
 | `LEAN_INSTALL_SUFFIX`, `LEAN_INSTALL_PREFIX` | Nothing is installed |
 
-It names two options that the job of upstream does not, with the values that
-this job has without them: `USE_GMP`, which is on unless it is switched off,
-and `LEAN_PLATFORM_TARGET`, for which the build otherwise asks the compiler.
+It names three options that the job of upstream does not. Two have the values
+that this job has without them: `USE_GMP`, which is on unless it is switched
+off, and `LEAN_PLATFORM_TARGET`, for which the build otherwise asks the
+compiler. The third, `LEANTAR`, is the path of the `leantar` in the release
+package: without it, the build downloads this program and compares no digest.
 
-The libuv of Ubuntu 24.04 is too old for this source, so the workflow builds
-libuv too, at the version and with the digest in upstream's own workflow
-`build-template.yml`. Only this build uses it, and nothing that comes out of
-the build is handed out.
+The build takes these from elsewhere:
+
+| From elsewhere | How it is checked |
+| --- | --- |
+| The packages of Ubuntu | By the package manager of Ubuntu. Their versions are not pinned |
+| libuv | By the version and the digest in upstream's own workflow `build-template.yml`. The workflow `engine` builds it, because the one in Ubuntu 24.04 is too old for this source |
+| CaDiCaL and mimalloc | They are not: the build clones them at the tags in upstream's `CMakeLists.txt`, and nobody compares the commits |
+
+Nothing that comes out of this build is handed out.
 
 ### Files that a patch may change
 
