@@ -14,7 +14,10 @@ format, and the digests of the programs that krino will start.
 | Checkers | `leanchecker-paranoid` and `con-ron`, both from the release package |
 | Export format | 3.1.0 |
 
-The checks and the applications of krino that will use this release are
+The repository checks run this release on a few small files, and two more
+workflows run the tests of Lean with it and compare a build from source with
+it; [Contributing](../CONTRIBUTING.md#building-and-checking) describes them.
+Checking proofs and the applications of krino that will use this release are
 planned; [Scope](scope.md) gives the status of each capability.
 
 ## Why this release
@@ -102,10 +105,13 @@ A change of the release updates these together:
 4. The output that `corpus/core/` expects, and `corpus/upstream-failures.toml`,
    when the new release gives another result for a reason that is understood.
 5. The places in the source of Lean and of the checkers that krino relies on,
-   such as the exit codes of the checkers and the header of the compiled
-   files. They are read again at the new commit.
-6. The version and the digest of libuv in `.github/workflows/engine.yml`, which
-   are those of the workflow that upstream builds its releases with.
+   such as the exit codes of the checkers, the header of the compiled files
+   and how upstream runs its own tests. They are read again at the new commit.
+6. What the build from source takes from the workflow in which upstream builds
+   the release package: the options in `xtask/src/engine.rs`, the table in
+   [The port of Lean](engine.md#comparing-the-core-library), and the version
+   and the digest of libuv in `.github/workflows/engine.yml`. CMake only warns
+   about an option that the source no longer has.
 
 ### Moving to v4.38 or later
 

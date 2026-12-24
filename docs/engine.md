@@ -11,14 +11,16 @@ on krepi yet.
 | `engine/patches.toml` | One `[[patch]]` entry for each patch, in the order in which they are applied. The names of the files are in the same order |
 | `engine/patches/` | The patches. The directory appears with the first one |
 
-The source itself is not in this repository. A build will take a clone of the
-upstream repository at that commit and apply the patches to its working tree
+The source itself is not in this repository. A build takes a clone of the
+upstream repository at that commit and applies the patches to its working tree
 without committing them. Lean records the commit of its source in the programs
-and in the header of every compiled file (`.olean`), so a build of the port
-will record the upstream commit, the same as the official release does, and
-`lean --githash` will print it. The commit will therefore not tell the two
-apart. A manifest with the digests of the patches and of the build's inputs
-will; it is planned with the build recipes.
+and in the header of every compiled file (`.olean`), so a build with patches
+records the upstream commit, the same as the official release does, and
+`lean --githash` prints it. The commit therefore does not tell the two apart.
+The recipes that build Lean for krepi will write a manifest with the digests of
+the patches and of the build's inputs, which does; they are planned.
+[Comparing the core library](#comparing-the-core-library) describes the build
+that exists, for 64-bit Arm Linux.
 
 ## What a patch may change
 
@@ -107,39 +109,51 @@ hour on the runner of that workflow. It
    package, first the header and then the whole file.
 
 It fails when a file is missing on one side or differs, and writes the names of
-these files to the JSON report. The workflow `engine` runs it for a change to
-`engine/` or `toolchain/`, and once a month.
+these files to the JSON report. The workflow `engine` runs it when the source,
+the patches, the release or the code of the comparison changes, once a month,
+and by hand.
 
-The build uses the options of upstream's own release build that decide what is
-in the compiled files. It leaves these out:
+The build uses the options of the job in which upstream builds the release
+package, except these:
 
 | Left out | Why |
 | --- | --- |
-| The compiler, the C library and the static libraries that upstream packs with Lean | They decide what the programs run on. The build takes Clang and the libraries of Ubuntu, except libuv, which is too old there |
-| `LEAN_HEADER_SNAPSHOTS` | It makes the tests of Lean faster |
+| `LEAN_STANDALONE`, `CADICAL_USE_LEANC_LINKER_FLAGS`, `OPENSSL_ROOT_DIR`, `CMAKE_C_COMPILER`, `CMAKE_CXX_COMPILER`, `CMAKE_C_COMPILER_WORKS`, `CMAKE_CXX_COMPILER_WORKS`, `CMAKE_CXX_FLAGS`, `LEAN_CXX_STDLIB`, `LEAN_EXTRA_LINKER_FLAGS`, `LEANC_INTERNAL_FLAGS`, `LEANC_INTERNAL_LINKER_FLAGS` | They pack a compiler, a C library and static libraries with Lean, so that its programs run on many systems. This build runs where it is made, with the Clang and the libraries of Ubuntu |
+| `LEAN_HEADER_SNAPSHOTS`, `LEAN_TEST_VARS` | They are for the tests of Lean |
 | `LEAN_INSTALL_SUFFIX`, `LEAN_INSTALL_PREFIX` | Nothing is installed |
+
+It names two options that the job of upstream does not, with the values that
+this job has without them: `USE_GMP`, which is on unless it is switched off,
+and `LEAN_PLATFORM_TARGET`, for which the build otherwise asks the compiler.
+
+The libuv of Ubuntu 24.04 is too old for this source, so the workflow builds
+libuv too, at the version and with the digest in upstream's own workflow
+`build-template.yml`. Only this build uses it, and nothing that comes out of
+the build is handed out.
 
 ### Files that a patch may change
 
 Without a patch, every compiled file must be the same to the byte. That also
-holds for patches that change no Lean file, because the C++ code and the
-runtime are not part of a compiled file. The build writes a few values into Lean
-files before it compiles them, such as the path of the C compiler; a patch
-leaves these values as they are.
+holds for patches that change no Lean file. The C++ code of Lean writes the
+compiled files but is not in them, so a patch to it that changes one of them
+has changed the format or how Lean compiles, and it is refused. The build writes
+the path of the C compiler into `Leanc.lean` before it compiles that file; a
+patch leaves this path as it is.
 
 A patch to a Lean file changes the compiled files of some modules. They follow
 from the patches:
 
 1. Take the module of every `.lean` file that a patch adds, changes or removes.
 2. Add every module of the patched source that imports a module of the set,
-   with any form of `import`, because its compiled files can hold code and
-   definitions of the imported one.
+   because its compiled files can hold code and definitions of the imported
+   one. Every form of `import` counts, and so does the import of `Init` in a
+   file that does not start with `prelude`.
 3. Repeat step 2 until it adds nothing.
 
 A file of a module in the set may have another content, but not another
-header. Every other file must be the same to the byte. When it is not, the
-patch has changed how Lean compiles and not only what it compiles, and it is
-refused.
+header, and the files of a module that a patch adds or removes are on one side
+only. Every other file must be the same to the byte. When it is not, the patch
+has changed how Lean compiles and not only what it compiles, and it is refused.
 
 The command does not compute this set yet: it refuses a patch to a `.lean`
 file. The first such patch adds the computation.

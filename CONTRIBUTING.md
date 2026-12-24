@@ -54,13 +54,15 @@ runs these steps in order and stops at the first one that fails:
    string literal;
 7. `lean`: the Lean release of `toolchain/lean.toml` gives the expected exit
    status and output for every file of `corpus/core/`. The step downloads the
-   release package, about 660 MB, to `target/lean/`, compares its digest and
-   those of the programs in it, and unpacks it, which takes about 4 GB. The
-   package runs on 64-bit Arm Linux only, so on another computer this last step
-   fails after the others have passed.
+   release package, about 660 MB, to `target/lean/`, compares its digest,
+   unpacks it, which takes about 4 GB, and compares the digests of the programs
+   that `toolchain/lean.toml` lists. The package runs on 64-bit Arm Linux only,
+   so on another computer this last step fails after the others have passed.
 
-The `deps`, `pins`, `docs` and `workflows` steps read only files that Git
-tracks, so build output and ignored files do not change the result; add a new
+The tests need `sha256sum` and a `tar` that can write and read zstd archives.
+
+The `deps`, `pins`, `docs`, `workflows` and `lean` steps read only files that
+Git tracks, so build output and ignored files do not change the result; add a new
 file to the index with `git add` before running the check. The `deps` step then
 also asks `cargo metadata` for the licenses, the build scripts and the
 procedural macros of the packages, for which Cargo downloads those that are
@@ -91,8 +93,9 @@ rustup, and uploads the receipt as the artifact
 The runner keeps the Lean release package in the cache of GitHub Actions. A new
 commit of a pull request stops the run of the commit before it.
 
-Two more workflows are not required for a merge. They run for a change to the
-files that they depend on, once a month, and by hand:
+Two more workflows are not required for a merge. They run when the Lean
+release or the part of `xtask` that they use changes, once a month, and by
+hand; `engine` also runs for a change to the patches:
 
 - `lean-tests` runs `cargo xtask upstream-tests <report>`: the elaboration
   tests of Lean itself, with the release package. A test that fails must be in
