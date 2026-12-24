@@ -3,15 +3,22 @@
 
 mod check;
 mod commits;
+mod corpus;
 mod deps;
 mod docs;
+mod engine;
 mod pins;
 mod problems;
 mod receipt;
 mod repo;
+#[cfg(test)]
+mod scratch;
+mod source;
+mod toolchain;
+mod upstream_tests;
 mod workflows;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// A command of `cargo xtask`.
@@ -24,7 +31,15 @@ struct Command {
 const COMMANDS: &[Command] = &[
     Command {
         name: "check",
-        about: "Run the dependency, Lean version, format, Clippy, test, documentation, commit message and workflow checks; with --receipt <path>, also write a JSON receipt of the run",
+        about: "Run the dependency, Lean version, format, Clippy, test, documentation, commit message and workflow checks, and Lean on the files of corpus/core; with --receipt <path>, also write a JSON receipt of the run",
+    },
+    Command {
+        name: "engine-build",
+        about: "Build Lean from source with the patches of the port, compare it with the release package, and write a JSON report to <path>",
+    },
+    Command {
+        name: "upstream-tests",
+        about: "Run the elaboration tests of Lean with the release package, and write a JSON report to <path>",
     },
     Command {
         name: "help",
@@ -35,7 +50,7 @@ const COMMANDS: &[Command] = &[
 fn print_help() {
     println!("Usage: cargo xtask <command>\n\nCommands:");
     for command in COMMANDS {
-        println!("  {:<8} {}", command.name, command.about);
+        println!("  {:<14} {}", command.name, command.about);
     }
 }
 
@@ -49,6 +64,8 @@ fn main() -> ExitCode {
     {
         ["check"] => check::run(repo::root(), None),
         ["check", "--receipt", path] => check::run(repo::root(), Some(PathBuf::from(path))),
+        ["engine-build", path] => engine::run(&repo::root(), Path::new(path)),
+        ["upstream-tests", path] => upstream_tests::run(&repo::root(), Path::new(path)),
         [] | ["help"] => {
             print_help();
             ExitCode::SUCCESS

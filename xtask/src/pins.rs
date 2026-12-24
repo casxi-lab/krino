@@ -17,6 +17,7 @@ use std::path::Path;
 use std::process::Stdio;
 
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use toml::Spanned;
 use toml::value::{Date, Datetime};
 
@@ -26,13 +27,13 @@ use crate::problems::{Problems, line_of};
 use crate::repo::{self, Tree};
 
 /// The Lean release.
-const LOCK: &str = "toolchain/lean.toml";
+pub const LOCK: &str = "toolchain/lean.toml";
 /// The source of the port.
 const UPSTREAM: &str = "engine/upstream.toml";
 /// The list of the patches.
 const PATCHES: &str = "engine/patches.toml";
 /// The directory of the patches.
-const PATCH_FILES: &str = "engine/patches/";
+pub const PATCH_FILES: &str = "engine/patches/";
 /// The end of a message about the form of a patch.
 const HOW: &str = "docs/engine.md says how to make a patch";
 /// The repository of Lean.
@@ -54,28 +55,28 @@ const CORE: &str = "a part of the core library, which needs a decision of the ma
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct Lock {
-    version: Spanned<String>,
-    commit: Spanned<String>,
+pub struct Lock {
+    pub version: Spanned<String>,
+    pub commit: Spanned<String>,
     released: Spanned<Datetime>,
     use_until: Spanned<Datetime>,
     export_format: Spanned<String>,
     con_ron: Spanned<String>,
-    package: Archive,
-    programs: Programs,
+    pub package: Archive,
+    pub programs: Programs,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Archive {
-    url: Spanned<String>,
-    sha256: Spanned<String>,
+pub struct Archive {
+    pub url: Spanned<String>,
+    pub sha256: Spanned<String>,
 }
 
 /// The digests of the programs that krino starts.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
-struct Programs {
+pub struct Programs {
     lean: Spanned<String>,
     lake: Spanned<String>,
     leanexport: Spanned<String>,
@@ -83,12 +84,25 @@ struct Programs {
     leanchecker_paranoid: Spanned<String>,
 }
 
+impl Programs {
+    /// The name and the digest of each program.
+    pub fn list(&self) -> [(&'static str, &Spanned<String>); 5] {
+        [
+            ("lean", &self.lean),
+            ("lake", &self.lake),
+            ("leanexport", &self.leanexport),
+            ("con-ron", &self.con_ron),
+            ("leanchecker-paranoid", &self.leanchecker_paranoid),
+        ]
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Upstream {
-    repository: Spanned<String>,
-    tag: Spanned<String>,
-    commit: Spanned<String>,
+pub struct Upstream {
+    pub repository: Spanned<String>,
+    pub tag: Spanned<String>,
+    pub commit: Spanned<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -218,15 +232,8 @@ fn check_lock(source: &Source, lock: &Lock, problems: &mut Problems) {
     let url =
         format!("{REPOSITORY}/releases/download/v{version}/lean-{version}-linux_aarch64.tar.zst");
     source.equals(&lock.package.url, &url, problems);
-    let programs = &lock.programs;
-    for digest in [
-        &lock.package.sha256,
-        &programs.lean,
-        &programs.lake,
-        &programs.leanexport,
-        &programs.con_ron,
-        &programs.leanchecker_paranoid,
-    ] {
+    source.hex(&lock.package.sha256, 64, problems);
+    for (_, digest) in lock.programs.list() {
         source.hex(digest, 64, problems);
     }
 }
@@ -247,7 +254,7 @@ fn begins_with(path: &str, start: &str) -> bool {
 
 /// One name for each change of a file in `patch`, as `git apply` reads it: the
 /// new name, or with `--reverse` in `options` the old one, the last change first.
-fn changed_files(root: &Path, patch: &str, options: &[&str]) -> Result<Vec<String>, String> {
+pub fn changed_files(root: &Path, patch: &str, options: &[&str]) -> Result<Vec<String>, String> {
     // Without the option, a setting of the user could refuse the patch.
     let mut git = repo::git(root)
         .args(["apply", "--numstat", "-z", "--whitespace=nowarn"])
@@ -370,6 +377,32 @@ fn check_patches(
     for (path, _) in files {
         problems.add(path, 0, format!("has no [[patch]] entry in {PATCHES}"));
     }
+}
+
+/// Reads one of the files of this step, for another command.
+fn read_one<T: DeserializeOwned>(tree: &Tree, path: &str) -> Result<T, String> {
+    let mut problems = Problems::default();
+    match read(tree, path, &mut problems) {
+        Some((_, value)) => Ok(value),
+        None => Err(problems.list().join("\n")),
+    }
+}
+
+/// The Lean release that `tree` names.
+pub fn lock(tree: &Tree) -> Result<Lock, String> {
+    read_one(tree, LOCK)
+}
+
+/// The source that the port in `tree` starts from.
+pub fn upstream(tree: &Tree) -> Result<Upstream, String> {
+    read_one(tree, UPSTREAM)
+}
+
+/// The names of the patches in `tree`, in the order in which they are applied.
+pub fn patches(tree: &Tree) -> Result<Vec<String>, String> {
+    let patches: Patches = read_one(tree, PATCHES)?;
+    let names = patches.patch.into_iter();
+    Ok(names.map(|patch| patch.file.into_inner()).collect())
 }
 
 /// The pins step.

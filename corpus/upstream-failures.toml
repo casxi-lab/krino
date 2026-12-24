@@ -1,0 +1,7 @@
+# The tests of Lean that `cargo xtask upstream-tests` expects to fail, each for
+# a reason that has nothing to do with the release package of
+# toolchain/lean.toml.
+#
+# [[failure]]
+#   test    the path of the file in the Lean source
+#   reason  why it fails, and how that was found out

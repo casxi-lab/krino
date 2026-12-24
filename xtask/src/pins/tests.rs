@@ -331,6 +331,15 @@ fn a_patch_without_an_entry_and_an_entry_without_a_patch_are_refused() {
         .fails(&[
             "engine/patches.toml:8: 0000-compiler-name.patch: the entries must be in the order of their names",
         ]);
+    // The third entry is after the first one and before the second.
+    let third = LIST.lines().skip(6).collect::<Vec<_>>().join("\n");
+    let third = third.replace("0002-compiler-name", "0001-more");
+    Fixture::new()
+        .file(PATCHES, &format!("{LIST}\n{third}\n"))
+        .file("engine/patches/0001-more.patch", &patch(&["src/a.cpp"]))
+        .fails(&[
+            "engine/patches.toml:14: 0001-more.patch: the entries must be in the order of their names",
+        ]);
 }
 
 #[test]
@@ -353,6 +362,7 @@ fn the_entry_of_a_patch_is_complete() {
     for name in [
         "0002-compiler-name.diff",
         "../patches/0002-compiler-name.patch",
+        "notes/0002-compiler-name.patch",
         ".patch",
     ] {
         Fixture::new()
@@ -460,7 +470,8 @@ fn a_binary_file_without_its_content_is_refused() {
 #[test]
 fn a_new_file_and_a_quoted_name_pass() {
     let text = "diff --git a/src/new.cpp b/src/new.cpp\nnew file mode 100644\n--- /dev/null\n\
-                +++ b/src/new.cpp\n@@ -0,0 +1 @@\n+diff --git src/Init/Core.lean  \n\
+                +++ b/src/new.cpp\n@@ -0,0 +1,2 @@\n\
+                +diff --git src/Init/Core.lean  \n+Binary files a and b differ\n\
                 diff --git \"a/src/\\303\\251.cpp\" \"b/src/\\303\\251.cpp\"\n\
                 old mode 100644\nnew mode 100755\n";
     Fixture::new()
