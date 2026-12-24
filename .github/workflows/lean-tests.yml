@@ -12,6 +12,8 @@ on:
       - corpus/upstream-failures.toml
       - engine/upstream.toml
       - toolchain/**
+      - xtask/src/pins.rs
+      - xtask/src/repo.rs
       - xtask/src/source.rs
       - xtask/src/toolchain.rs
       - xtask/src/upstream_tests.rs
@@ -22,6 +24,8 @@ on:
       - corpus/upstream-failures.toml
       - engine/upstream.toml
       - toolchain/**
+      - xtask/src/pins.rs
+      - xtask/src/repo.rs
       - xtask/src/source.rs
       - xtask/src/toolchain.rs
       - xtask/src/upstream_tests.rs
@@ -30,7 +34,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: lean-tests-${{ github.event.pull_request.number || github.sha }}
+  group: lean-tests-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:

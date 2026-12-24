@@ -12,6 +12,8 @@ on:
       - engine/**
       - toolchain/**
       - xtask/src/engine.rs
+      - xtask/src/pins.rs
+      - xtask/src/repo.rs
       - xtask/src/source.rs
       - xtask/src/toolchain.rs
   push:
@@ -21,6 +23,8 @@ on:
       - engine/**
       - toolchain/**
       - xtask/src/engine.rs
+      - xtask/src/pins.rs
+      - xtask/src/repo.rs
       - xtask/src/source.rs
       - xtask/src/toolchain.rs
   schedule:
@@ -28,7 +32,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: engine-${{ github.event.pull_request.number || github.sha }}
+  group: engine-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
 jobs:
