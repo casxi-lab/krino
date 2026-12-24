@@ -211,9 +211,9 @@ fn build(lean4: &Path, leantar: &Path) -> Result<(), String> {
 
 /// What `lean` prints when it refuses a file whose header has another commit.
 /// Fails when it does not refuse that file, or does not load the file as it
-/// compiled it. Only this shows that Lean was built with
-/// `CHECK_OLEAN_VERSION`: the option does not change what Lean writes, and CMake
-/// ignores an option that it does not know. The files are written to `dir`.
+/// compiled it. Only this shows that Lean was built with `CHECK_OLEAN_VERSION`:
+/// in stage 2 the option does not change what Lean writes, and CMake ignores an
+/// option that it does not know. The files are written to `dir`.
 fn check_loading(lean: &Path, dir: &Path) -> Result<String, String> {
     let io = |error: std::io::Error| format!("cannot use {}: {error}", dir.display());
     if dir.exists() {

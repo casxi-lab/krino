@@ -99,8 +99,9 @@ A change of the release updates these together:
    commit that `lean` prints. Whether the day of the release, the commit of
    `con-ron` and the export format are those of upstream is for the reviewer of
    the change. The workflow `lean-tests` compares the last day of use with the
-   current date and fails when it has passed. It runs once a month, so it can
-   say so up to a month late, and nothing else compares the date.
+   current date and fails when it has passed. It runs once a month, so it says
+   so up to a month late, or later when a run is dropped or the schedule is
+   disabled. Nothing else compares the date.
 2. The table and the text of this page.
 3. The entry of GMP in `third-party.toml`.
 4. The output that `corpus/core/` expects, and `corpus/upstream-failures.toml`,
@@ -109,7 +110,7 @@ A change of the release updates these together:
    such as the exit codes of the checkers, the header of the compiled files
    and how upstream runs its own tests. They are read again at the new commit.
 6. What the build from source takes from the workflow in which upstream builds
-   the release package: the options in `xtask/src/engine.rs`, the table in
+   the release package: the options in `xtask/src/engine.rs`, the tables in
    [The port of Lean](engine.md#comparing-the-core-library), and the version
    and the digest of libuv in `.github/workflows/engine.yml`. CMake only warns
    about an option that the source no longer has, and its files may download

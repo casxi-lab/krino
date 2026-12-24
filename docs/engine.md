@@ -111,8 +111,8 @@ hour on the runner of that workflow. It
 
 It fails when a file is missing on one side or differs, and writes the names of
 these files to the JSON report. The refusal in step 3 is what the option
-`CHECK_OLEAN_VERSION` is for. No file shows whether the build had that option,
-because it changes only how Lean loads a file.
+`CHECK_OLEAN_VERSION` is for. No compiled file of stage 2 shows whether the
+build had that option, because there it changes only how Lean loads a file.
 
 The workflow `engine` runs the command when the source, the patches, the
 release or the code of the comparison changes, once a month, and by hand.

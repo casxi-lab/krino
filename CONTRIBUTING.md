@@ -97,7 +97,7 @@ commit of a pull request stops the run of the commit before it.
 Two more workflows are not required for a merge. They run when the Lean
 release or one of the modules of `xtask` that do their work changes, once a
 month, and by hand; `engine` also runs for a change to the patches. The `paths`
-of each workflow list the files:
+of each workflow list the files.
 
 - `lean-tests` runs `cargo xtask upstream-tests <report>`: the elaboration
   tests of Lean itself, with the release package. A test that fails must be in
@@ -111,9 +111,9 @@ of each workflow list the files:
 Do not rely on the monthly runs without a look at them. GitHub may drop a
 scheduled run under load, and it disables the schedules of a public repository
 after 60 days without activity. It sends the notification of a scheduled run
-only to the person who last changed the schedule, and a failed run does not
-stop a merge. The page of each workflow shows its last run and enables a
-disabled schedule again.
+only to the person who last changed the schedule or enabled it again, and a
+failed run does not stop a merge. The page of each workflow shows its last run
+and enables a disabled schedule again.
 
 To add a file to `corpus/core/`, add its entry to `corpus/core/corpus.toml` and
 an `.out` file with the output you expect. When the output differs, the step
