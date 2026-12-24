@@ -3,10 +3,13 @@
 - krino is the formal workbench application. The requirements, contracts,
   specifications, proofs and proof tooling of the casξ kernel belong to krepi;
   never put them here, and never present a proof checked in krino as a proof
-  about the kernel. The platform that Lean and Lake need on the device, such
-  as the platform adaptation layer, the standard libraries and sysroot, the
-  native C and C++ toolchain and the build recipes, also belongs to krepi, and
-  computer algebra belongs to kalyx.
+  about the kernel. The port of Lean and Lake belongs here: the Lean runtime,
+  the Lean and Lake programs, the changes the port makes to their source, the
+  recipes that build them and their component tests. The platform that Lean
+  and Lake need on the device, such as the platform adaptation layer, the
+  standard libraries and sysroot, the native C and C++ toolchain and the
+  recipes for the system image, belongs to krepi, and computer algebra belongs
+  to kalyx.
 - Treat elaboration, proof checking, compiling and running as four separate
   capabilities, each with its own supported range and test results. Finishing
   elaboration is not an independent proof check.
@@ -18,9 +21,9 @@
   documents. The checker reads sealed proof objects and a fixed logical
   environment, never directly loads user-supplied native plugins, build
   scripts or arbitrary executables, and holds no right to make memory
-  executable. If the chosen proof system merges stages, record its actual
-  dependencies and trusted base; do not name three isolated domains that do
-  not exist.
+  executable. The proof system is Lean. If Lean merges stages, record its
+  actual dependencies and trusted base; do not name three isolated domains
+  that do not exist.
 - Only an authenticated checker session submits a check conclusion, bound to
   the proposition, the source, environment and artifact digests, the checker
   and logic versions, the axioms and the unfinished items. Nothing marks
@@ -73,8 +76,10 @@
   local `.githooks/commit-msg` hook. Preserve history. Do not create remotes,
   tags or releases without authorization.
 - krino itself has no code yet; the only Cargo package is the repository-task
-  workspace in `xtask/`. Before committing, run `cargo xtask check`,
-  `git diff --check` and `git diff --cached --check` and review the staged
-  diff. CI runs `cargo xtask check` on every pull request to `main` and every
-  push to `main`. The change that adds the first krino code also adds it to the
-  check and updates `CONTRIBUTING.md` and these instructions.
+  workspace in `xtask/`. CI runs `cargo xtask check` on every pull request to
+  `main` and every push to `main`, and its result decides: do not run it
+  locally first. When it fails, fix the change from the log, and reproduce the
+  failing step locally only when the log does not show the cause. Before
+  committing, run `git diff --check` and `git diff --cached --check` and
+  review the staged diff. The change that adds the first krino code also adds
+  it to the check and updates `CONTRIBUTING.md` and these instructions.
