@@ -7,13 +7,14 @@
 //! path; and the packages of the lock files are the `[[crate]]` entries of the
 //! register, in both directions. The directories of `data/` are the `[[data]]`
 //! entries. When all of that holds, the step asks `cargo metadata` for the
-//! packages themselves and compares their licenses, build scripts and
-//! procedural macros with the entries.
+//! packages themselves. Every manifest is that of a member, and every package
+//! of the lock file is there, comes from crates.io, and has the license, the
+//! build script and the procedural macro that its entry says.
 //!
 //! It reports every problem as `<path>[:<line>]: <message>`.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
 
@@ -24,7 +25,7 @@ use toml::de::{DeTable, DeValue};
 
 use crate::check::{self, Facts, WORKSPACES};
 use crate::problems::{Problems, line_of};
-use crate::repo::{Entry, Tree};
+use crate::repo::{Entry, Tree, parent};
 
 /// The register of third-party code and data.
 const REGISTER: &str = "third-party.toml";
@@ -70,8 +71,11 @@ const DECLARATION: [&str; 5] = [
 
 /// The command that lists the packages of a workspace, before the path of its
 /// manifest. With `--locked`, Cargo fails instead of changing the lock file.
-const METADATA: [&str; 7] = [
+/// The lock file holds the optional packages too, and `--all-features` lists
+/// them.
+const METADATA: [&str; 8] = [
     "metadata",
+    "--all-features",
     "--color",
     "never",
     "--format-version",
@@ -153,10 +157,15 @@ struct Locked {
 #[derive(Debug, Deserialize)]
 struct Metadata {
     packages: Vec<Found>,
+    /// The identifiers of the packages of the workspace.
+    workspace_members: Vec<String>,
+    workspace_root: String,
 }
 
 #[derive(Debug, Deserialize)]
 struct Found {
+    id: String,
+    manifest_path: String,
     name: String,
     version: String,
     source: Option<String>,
@@ -348,14 +357,27 @@ impl Listed<'_> {
     }
 }
 
+/// A dependency that a manifest declares.
+struct Declared {
+    name: String,
+    line: usize,
+    /// The version, when it is exact.
+    version: Option<String>,
+    has_path: bool,
+    /// Whether the root of the workspace gives the version.
+    inherited: bool,
+}
+
 /// A Cargo manifest and the problems of what it declares.
 struct Manifest<'t> {
     path: &'t str,
     text: &'t str,
     /// The name of its package, if it has one.
     package: Option<String>,
-    /// The dependencies that the package declares, with their lines.
-    declared: BTreeMap<String, usize>,
+    /// What the package itself uses.
+    declared: Vec<Declared>,
+    /// What it offers to the members of its workspace.
+    offered: Vec<Declared>,
 }
 
 impl<'t> Manifest<'t> {
@@ -376,7 +398,8 @@ impl<'t> Manifest<'t> {
             path,
             text,
             package,
-            declared: BTreeMap::new(),
+            declared: Vec::new(),
+            offered: Vec::new(),
         };
         for key in ["patch", "replace"] {
             if let Some((key, _)) = table.get_key_value(key) {
@@ -413,12 +436,21 @@ impl<'t> Manifest<'t> {
     fn dependencies(&mut self, table: &DeTable, own: bool, problems: &mut Problems) {
         for kind in DEPENDENCY_TABLES {
             for (key, value) in table_in(table, kind).into_iter().flatten() {
-                self.declaration(key, value.get_ref(), problems);
+                let value = value.get_ref();
+                self.declaration(key, value, problems);
+                let exact = version_of(value).filter(|version| is_exact(version));
+                let entry = value.as_table();
+                let declared = Declared {
+                    name: key.get_ref().to_string(),
+                    line: self.line(key),
+                    version: exact.map(|version| version[1..].to_string()),
+                    has_path: entry.is_some_and(|entry| entry.contains_key("path")),
+                    inherited: inherits(value),
+                };
                 if own {
-                    let line = self.line(key);
-                    self.declared
-                        .entry(key.get_ref().to_string())
-                        .or_insert(line);
+                    self.declared.push(declared);
+                } else {
+                    self.offered.push(declared);
                 }
             }
         }
@@ -444,13 +476,10 @@ impl<'t> Manifest<'t> {
             };
             self.report(entry, message, problems);
         }
-        let inherited = field("workspace").and_then(|value| value.get_ref().as_bool());
-        if inherited == Some(true) || field("path").is_some() {
+        if inherits(value) || field("path").is_some() {
             return;
         }
-        let version = value
-            .as_str()
-            .or_else(|| field("version").and_then(|version| version.get_ref().as_str()));
+        let version = version_of(value);
         if !version.is_some_and(is_exact) {
             let message = format!(
                 "{name}: the version must be exact, \"=x.y.z\", not {}",
@@ -459,6 +488,18 @@ impl<'t> Manifest<'t> {
             self.report(key, message, problems);
         }
     }
+}
+
+/// Whether a declaration takes that of the root of the workspace.
+fn inherits(value: &DeValue) -> bool {
+    let field = || value.as_table()?.get("workspace")?.get_ref().as_bool();
+    field() == Some(true)
+}
+
+/// The version that a declaration asks for.
+fn version_of<'t>(value: &'t DeValue) -> Option<&'t str> {
+    let field = || value.as_table()?.get("version")?.get_ref().as_str();
+    value.as_str().or_else(field)
 }
 
 fn table_in<'t, 'i>(table: &'t DeTable<'i>, key: &str) -> Option<&'t DeTable<'i>> {
@@ -520,16 +561,53 @@ fn check_lock(
     held
 }
 
-/// What the tracked files say, and the packages of each workspace that come
-/// from outside this repository.
-fn check_files(tree: &Tree, listed: &Listed, facts: &mut Facts, problems: &mut Problems) {
+/// Reports a part of `path` that has the name of something this step looks
+/// for, in other letters. A file system that does not tell the two apart gives
+/// Cargo the file under both names.
+fn check_spelling(path: &str, problems: &mut Problems) {
+    let first = path.split('/').next().map(|part| (part, DATA));
+    let named = path
+        .split('/')
+        .flat_map(|part| ["Cargo.toml", "Cargo.lock", ".cargo"].map(|name| (part, name)));
+    for (part, name) in named.chain(first) {
+        if part != name && part.eq_ignore_ascii_case(name) {
+            problems.add(path, 0, format!("{part} must be written {name}"));
+        }
+    }
+}
+
+/// What the tracked files of a workspace hold.
+struct Workspace {
+    dir: &'static str,
+    /// The paths of its manifests.
+    manifests: Vec<String>,
+    /// The packages in its lock file that come from outside this repository.
+    held: BTreeSet<(String, String)>,
+}
+
+/// Checks what the tracked files say.
+fn check_files(
+    tree: &Tree,
+    listed: &Listed,
+    facts: &mut Facts,
+    problems: &mut Problems,
+) -> Vec<Workspace> {
     listed.check(problems);
     listed.check_data(tree, problems);
     let mut manifests = Vec::new();
     for (path, entry) in tree.entries() {
-        if *entry == Entry::Submodule {
-            problems.add(path, 0, "is a submodule; this repository has none");
+        match entry {
+            Entry::Submodule => {
+                problems.add(path, 0, "is a submodule; this repository has none");
+            }
+            // Cargo would follow it to a file that this step takes for
+            // another one.
+            Entry::Symlink => {
+                problems.add(path, 0, "is a symbolic link; this repository has none");
+            }
+            Entry::File(_) => {}
         }
+        check_spelling(path, problems);
         let name = file_name(path);
         if name == "Cargo.toml" || name == "Cargo.lock" {
             let root = workspace_of(path)
@@ -546,32 +624,39 @@ fn check_files(tree: &Tree, listed: &Listed, facts: &mut Facts, problems: &mut P
                 None => problems.add(path, 0, "is not a UTF-8 file"),
             }
         }
-        if path == ".cargo/config.toml"
-            || path == ".cargo/config"
-            || path.ends_with("/.cargo/config.toml")
-            || path.ends_with("/.cargo/config")
-        {
+        if parent(path).split('/').any(|part| part == ".cargo") {
             match text {
                 Some(text) => check_configuration(path, text, problems),
                 None => problems.add(path, 0, "is not a UTF-8 file"),
             }
         }
     }
-    let mut held = BTreeSet::new();
+    let mut workspaces = Vec::new();
     for dir in WORKSPACES {
-        let names: BTreeSet<&str> = manifests
-            .iter()
-            .filter(|manifest| workspace_of(manifest.path) == Some(dir))
+        let own = || {
+            manifests
+                .iter()
+                .filter(move |manifest| workspace_of(manifest.path) == Some(dir))
+        };
+        let names = own()
             .filter_map(|manifest| manifest.package.as_deref())
             .collect();
-        let packages = check_lock(tree, dir, &names, listed, problems);
-        println!("deps: {dir}: {} packages from crates.io", packages.len());
-        facts.push((format!("{dir}_packages"), packages.len().to_string()));
-        held.extend(packages);
+        let held = check_lock(tree, dir, &names, listed, problems);
+        println!("deps: {dir}: {} packages from crates.io", held.len());
+        facts.push((format!("{dir}_packages"), held.len().to_string()));
+        workspaces.push(Workspace {
+            dir,
+            manifests: own().map(|manifest| manifest.path.to_string()).collect(),
+            held,
+        });
     }
     for entry in &listed.register.crates {
         let name = entry.name.get_ref();
-        if !held.contains(&(name.clone(), entry.version.clone())) {
+        let package = (name.clone(), entry.version.clone());
+        if !workspaces
+            .iter()
+            .any(|workspace| workspace.held.contains(&package))
+        {
             let message = format!("{name} {} is in no lock file", entry.version);
             listed.report(&entry.name, message, problems);
         }
@@ -579,50 +664,120 @@ fn check_files(tree: &Tree, listed: &Listed, facts: &mut Facts, problems: &mut P
     check_users(&manifests, listed, problems);
     let data = listed.register.data.len();
     facts.push(("data_directories".to_string(), data.to_string()));
+    workspaces
+}
+
+/// A dependency that a package uses.
+struct Use<'a> {
+    manifest: &'a str,
+    line: usize,
+    package: &'a str,
+    name: &'a str,
+    /// Without one, the version is a problem already.
+    version: Option<&'a str>,
+    /// A dependency with a path is a problem already too.
+    has_path: bool,
+}
+
+impl Use<'_> {
+    /// Whether `entry` is for this dependency. The version in a lock file can
+    /// have a `+` and more after it, which Cargo ignores in a manifest.
+    fn is_of(&self, entry: &Package) -> bool {
+        let release = |version: &str| version.split('+').next().map(str::to_string);
+        entry.name.get_ref() == self.name
+            && self
+                .version
+                .is_none_or(|version| release(version) == release(&entry.version))
+    }
+}
+
+/// What the packages of this repository use. The version of a dependency that
+/// a member inherits is that of the root of its workspace.
+fn uses<'a>(manifests: &'a [Manifest]) -> Vec<Use<'a>> {
+    let mut uses = Vec::new();
+    for manifest in manifests {
+        let root = workspace_of(manifest.path).map(|dir| format!("{dir}/Cargo.toml"));
+        let offered: Vec<&Declared> = manifests
+            .iter()
+            .filter(|other| root.as_deref() == Some(other.path))
+            .flat_map(|root| &root.offered)
+            .collect();
+        for used in &manifest.declared {
+            let source = match used.inherited {
+                true => offered.iter().find(|offered| offered.name == used.name),
+                false => Some(&used),
+            };
+            uses.push(Use {
+                manifest: manifest.path,
+                line: used.line,
+                package: manifest.package.as_deref().unwrap_or_default(),
+                name: &used.name,
+                version: source.and_then(|source| source.version.as_deref()),
+                has_path: source.is_some_and(|source| source.has_path),
+            });
+        }
+    }
+    uses
 }
 
 /// The dependencies that each package declares against the `used-by` of the
-/// entries, in both directions. The packages of this repository have no entry;
-/// one from crates.io that has the name of one of them is not in the register,
-/// which `check_lock` reports.
+/// entries, in both directions.
 fn check_users(manifests: &[Manifest], listed: &Listed, problems: &mut Problems) {
-    let own: BTreeSet<&str> = manifests
-        .iter()
-        .filter_map(|manifest| manifest.package.as_deref())
-        .collect();
-    let mut allowed: BTreeSet<(&str, &str)> = BTreeSet::new();
+    let uses = uses(manifests);
     for entry in &listed.register.crates {
-        let name = entry.name.get_ref().as_str();
         for user in &entry.used_by {
-            let user_name = user.get_ref().as_str();
-            allowed.insert((user_name, name));
-            let declares = manifests.iter().any(|manifest| {
-                manifest.package.as_deref() == Some(user_name)
-                    && manifest.declared.contains_key(name)
-            });
+            let declares = uses
+                .iter()
+                .any(|used| used.package == user.get_ref() && used.is_of(entry));
             if !declares {
-                let message = format!("{name}: {user_name} does not declare it");
+                let (name, version) = (entry.name.get_ref(), &entry.version);
+                let message = format!(
+                    "{name}: {} does not declare version {version}",
+                    user.get_ref()
+                );
                 listed.report(user, message, problems);
             }
         }
     }
-    for manifest in manifests {
-        let user = manifest.package.as_deref().unwrap_or_default();
-        for (name, line) in &manifest.declared {
-            if !own.contains(name.as_str()) && !allowed.contains(&(user, name.as_str())) {
-                let message =
-                    format!("{name}: no entry of {REGISTER} names {user} in its `used-by`");
-                problems.add(manifest.path, *line, message);
-            }
+    for used in uses.iter().filter(|used| !used.has_path) {
+        let allowed = listed.register.crates.iter().any(|entry| {
+            used.is_of(entry) && entry.used_by.iter().any(|by| by.get_ref() == used.package)
+        });
+        if !allowed {
+            let (name, package) = (used.name, used.package);
+            let message =
+                format!("{name}: no entry of {REGISTER} names {package} in its `used-by`");
+            problems.add(used.manifest, used.line, message);
         }
     }
 }
 
-/// The packages themselves against the register.
-fn check_packages(metadata: &Metadata, listed: &Listed, problems: &mut Problems) {
-    let outside = |package: &&Found| package.source.is_some();
-    for package in metadata.packages.iter().filter(outside) {
+/// The packages themselves against the files and the register.
+fn check_packages(
+    workspace: &Workspace,
+    metadata: &Metadata,
+    listed: &Listed,
+    problems: &mut Problems,
+) {
+    let dir = workspace.dir;
+    let root = format!("{dir}/Cargo.toml");
+    let mut members = BTreeSet::from([root.clone()]);
+    let mut missing = workspace.held.clone();
+    for package in &metadata.packages {
         let (name, version) = (&package.name, &package.version);
+        if metadata.workspace_members.contains(&package.id) {
+            let path = package.manifest_path.strip_prefix(&metadata.workspace_root);
+            members.extend(path.map(|path| format!("{dir}{path}")));
+            continue;
+        }
+        // The configuration of the computer can replace a package without a
+        // trace in the lock file.
+        if package.source.as_deref() != Some(CRATES_IO) {
+            let source = package.source.as_deref().unwrap_or("a path");
+            let message = format!("{name} {version} comes from {source}, not from crates.io");
+            problems.add(&root, 0, message);
+        }
+        missing.remove(&(name.clone(), version.clone()));
         let Some(entry) = listed.package(name, version) else {
             problems.add(REGISTER, 0, format!("{name} {version} is not here"));
             continue;
@@ -667,6 +822,16 @@ fn check_packages(metadata: &Metadata, listed: &Listed, problems: &mut Problems)
             listed.report(&entry.name, message, problems);
         }
     }
+    for path in &workspace.manifests {
+        if !members.contains(path) {
+            let message = format!("is not a member of the workspace {root}");
+            problems.add(path, 0, message);
+        }
+    }
+    for (name, version) in missing {
+        let message = format!("cargo metadata does not list {name} {version}");
+        problems.add(&format!("{dir}/Cargo.lock"), 0, message);
+    }
 }
 
 /// Runs `cargo metadata` on the workspace `dir`. Cargo downloads the packages
@@ -702,12 +867,15 @@ fn check(
     let mut problems = Problems::default();
     if let Some((text, register)) = read(tree, REGISTER, &mut problems) {
         let listed = Listed { text, register };
-        check_files(tree, &listed, facts, &mut problems);
-        // What the files say decides which packages Cargo would download.
+        let workspaces = check_files(tree, &listed, facts, &mut problems);
+        // Cargo downloads the packages that the files name, so these are
+        // checked first. That comes too late for the packages of xtask, which
+        // Cargo had to build to run this step.
         problems.result()?;
-        for dir in WORKSPACES {
+        for workspace in &workspaces {
+            let dir = workspace.dir;
             match metadata(dir) {
-                Ok(metadata) => check_packages(&metadata, &listed, &mut problems),
+                Ok(metadata) => check_packages(workspace, &metadata, &listed, &mut problems),
                 Err(error) => problems.add(&format!("{dir}/Cargo.toml"), 0, error),
             }
         }

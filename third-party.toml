@@ -1,5 +1,7 @@
-# Third-party code and data: everything that this repository takes from others
-# and what its license asks for. docs/third-party.md describes the rules. The
+# Third-party code and data: the Rust packages and data files that this
+# repository takes from others, the libraries in the programs that it hands
+# out, and what their licenses ask for. docs/third-party.md describes the
+# rules. The
 # deps step of `cargo xtask check` compares the entries with the manifests, the
 # lock files, the packages themselves and the directories of `data/`.
 #
@@ -13,7 +15,8 @@
 #   proc-macro    what it generates; only for a procedural macro
 #
 # [[library]]: a library that is not a Rust package and not in this repository,
-# but part of a program that krino runs or builds.
+# but part of a program that krino hands out. It gets its entry before krino
+# hands out the first such program; there is none yet.
 #   linked-into   the programs that contain it
 #   obligations   what its license asks of whoever hands out these programs
 #
@@ -134,7 +137,7 @@ purpose = "Parses Rust source, for serde_derive."
 name = "toml"
 version = "1.2.0+spec-1.1.0"
 license = "MIT OR Apache-2.0"
-purpose = "Reads the register, the manifests and the lock files."
+purpose = "Reads the register, the manifests, the lock files and the Cargo configuration."
 used-by = ["xtask"]
 
 [[crate]]
@@ -180,5 +183,5 @@ name = "GMP"
 version = "6.3.0"
 license = "LGPL-3.0-or-later OR GPL-2.0-or-later"
 source = "https://gmplib.org/"
-linked-into = "The programs of the official Lean release packages, statically; and the port of Lean in this repository, which is planned."
-obligations = "krino uses GMP under LGPL-3.0-or-later. Whoever hands out a program that contains it says so in a notice; adds the texts of the LGPL and the GPL; offers the source of this version of GMP; lets the user link the program with a changed GMP, for example by offering its object files; and tells how to install the result on the device."
+linked-into = "Statically into the Lean library of the official release packages of Lean, which lean and lake load; into the checkers of these packages that are written in Lean; into the programs that the Lean compiler of these packages builds; and into the port of Lean in this repository, which is planned."
+obligations = "krino uses GMP under LGPL-3.0-or-later. Section 4 of the LGPL says what that asks of whoever hands out a program that contains GMP: state with each copy that it uses GMP and that the LGPL covers GMP and its use; add the texts of the LGPL and the GPL; where the program shows copyright notices, show that of GMP too, and where the two texts are; offer the source of this version of GMP, and what the user needs to link the program with a changed GMP, such as its object files; where section 6 of the GPL asks for it, as it can for a device sold to consumers, tell how to install the result; and forbid neither changes to GMP nor reverse engineering to debug them."

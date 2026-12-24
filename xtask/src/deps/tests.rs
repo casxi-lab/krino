@@ -1,6 +1,9 @@
 //! The tests change small files that agree with each other, and expect exactly
 //! the problems that the change causes, at their lines.
 
+use std::collections::BTreeMap;
+use std::fs;
+
 use serde_json::{Value, json};
 
 use super::*;
@@ -86,6 +89,8 @@ struct Fixture {
 
 fn package(name: &str, version: &str, kinds: &[&str]) -> Value {
     json!({
+        "id": format!("{name}@{version}"),
+        "manifest_path": format!("/registry/{name}-{version}/Cargo.toml"),
         "name": name,
         "version": version,
         "source": CRATES_IO,
@@ -109,16 +114,21 @@ impl Fixture {
         let mut own = package("xtask", "0.0.0", &["bin"]);
         own["source"] = json!(null);
         own["license"] = json!("MIT");
+        own["manifest_path"] = json!("/repository/xtask/Cargo.toml");
         Fixture {
             files: files
                 .map(|(path, text)| (path.to_string(), text.to_string()))
                 .into(),
-            metadata: json!({ "packages": [
-                own,
-                package("serde", "1.0.229", &["lib", "custom-build"]),
-                package("serde_derive", "1.0.229", &["proc-macro"]),
-                package("toml", "1.2.0+spec-1.1.0", &["lib"]),
-            ] }),
+            metadata: json!({
+                "packages": [
+                    own,
+                    package("serde", "1.0.229", &["lib", "custom-build"]),
+                    package("serde_derive", "1.0.229", &["proc-macro"]),
+                    package("toml", "1.2.0+spec-1.1.0", &["lib"]),
+                ],
+                "workspace_members": ["xtask@0.0.0"],
+                "workspace_root": "/repository/xtask",
+            }),
         }
     }
 
@@ -165,12 +175,16 @@ impl Fixture {
     }
 
     fn check(&self) -> (Result<(), String>, Facts) {
+        self.check_tree(&self.tree())
+    }
+
+    fn check_tree(&self, tree: &Tree) -> (Result<(), String>, Facts) {
         let mut facts = Facts::new();
         let metadata = |dir: &str| {
             assert_eq!(dir, "xtask");
             Ok(serde_json::from_value(self.metadata.clone()).unwrap())
         };
-        let result = check(&self.tree(), &metadata, &mut facts);
+        let result = check(tree, &metadata, &mut facts);
         (result, facts)
     }
 
@@ -220,14 +234,16 @@ fn another_version_than_the_entry_has_is_refused() {
         )
         .fails(&[
             "third-party.toml:17: toml 1.1.0 is in no lock file",
+            "third-party.toml:21: toml: xtask does not declare version 1.1.0",
             "xtask/Cargo.lock:14: toml 1.2.0+spec-1.1.0 is not in third-party.toml",
+            "xtask/Cargo.toml:7: toml: no entry of third-party.toml names xtask in its `used-by`",
         ]);
 }
 
 #[test]
 fn a_version_that_is_not_exact_is_refused() {
     for version in [
-        "1.2.0", "^1.2.0", "=1.2", "=1", "*", ">=1.2.0", "=1.2.x", "",
+        "1.2.0", "^1.2.0", "=1.2", "=1", "*", ">=1.2.0", "=1.2.x", "=1.2.0.0", "=1..0", "",
     ] {
         let declaration = format!("toml = {version:?}");
         let message = format!(
@@ -244,6 +260,9 @@ fn a_version_that_is_not_exact_is_refused() {
             "toml = { features = [\"parse\"] }",
         )
         .fails(&["xtask/Cargo.toml:7: toml: the version must be exact, \"=x.y.z\", not missing"]);
+    for version in ["=1.2.0-rc.1", "=1.2.0+spec-1.1.0", "=0.0.10"] {
+        assert!(is_exact(version), "{version}");
+    }
 }
 
 #[test]
@@ -271,6 +290,18 @@ fn a_git_dependency_is_refused() {
         )
         .fails(&[
             "xtask/Cargo.toml:7: toml: is a Git dependency; a dependency comes from crates.io only",
+        ]);
+}
+
+#[test]
+fn a_package_of_another_registry_is_refused() {
+    let toml = "name = \"toml\"\nversion = \"1.2.0+spec-1.1.0\"\n";
+    let source = format!("{toml}source = \"{CRATES_IO}\"");
+    let other = format!("{toml}source = \"registry+https://example.org/index\"");
+    Fixture::new()
+        .change("xtask/Cargo.lock", &source, &other)
+        .fails(&[
+            "xtask/Cargo.lock:14: toml comes from registry+https://example.org/index, not from crates.io",
         ]);
 }
 
@@ -326,7 +357,10 @@ fn a_package_with_the_name_of_one_of_this_repository_needs_an_entry() {
             "xtask/Cargo.lock",
             "\n[[package]]\nname = \"krino-job\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
         )
-        .fails(&["xtask/Cargo.lock:24: krino-job 1.0.0 is not in third-party.toml"]);
+        .fails(&[
+            "xtask/Cargo.lock:24: krino-job 1.0.0 is not in third-party.toml",
+            "xtask/Cargo.toml:8: krino-job: no entry of third-party.toml names xtask in its `used-by`",
+        ]);
 }
 
 #[test]
@@ -365,14 +399,39 @@ fn a_replaced_source_is_refused() {
         .fails(&[
             "xtask/Cargo.toml:9: [patch] would take a package from another place than crates.io",
         ]);
+    Fixture::new()
+        .append(
+            "xtask/Cargo.toml",
+            "\n[replace]\n\"toml:1.2.0\" = { path = \"../toml\" }\n",
+        )
+        .fails(&[
+            "xtask/Cargo.toml:9: [replace] would take a package from another place than crates.io",
+        ]);
     let more = "\n[source.crates-io]\nreplace-with = \"mirror\"\n";
     Fixture::new()
         .append(".cargo/config.toml", more)
+        .file(".cargo/more.toml", "[env]\nA = \"b\"\n")
         .file("xtask/.cargo/config", "paths = [\"../toml\"]\n")
         .fails(&[
             ".cargo/config.toml:4: may have only [alias], not `source`",
+            ".cargo/more.toml:1: may have only [alias], not `env`",
             "xtask/.cargo/config:1: may have only [alias], not `paths`",
         ]);
+}
+
+#[test]
+fn a_submodule_and_a_symbolic_link_are_refused() {
+    let fixture = Fixture::new();
+    for (path, entry, message) in [
+        ("engine/lean4", Entry::Submodule, "is a submodule"),
+        ("xtask/.cargo", Entry::Symlink, "is a symbolic link"),
+        ("data", Entry::Symlink, "is a symbolic link"),
+    ] {
+        let mut tree = fixture.tree();
+        tree.insert(path, entry);
+        let expected = format!("{path}: {message}; this repository has none");
+        assert_eq!(fixture.check_tree(&tree).0, Err(expected));
+    }
 }
 
 #[test]
@@ -392,9 +451,11 @@ fn a_manifest_outside_the_workspaces_of_the_check_is_refused() {
         .file("tools/Cargo.toml", "[package]\nname = \"tools\"\n")
         .file("tools/Cargo.lock", "version = 4\n")
         .file("xtask/more/Cargo.lock", "version = 4\n")
+        .file("xtask-more/Cargo.toml", "")
         .fails(&[
             "tools/Cargo.lock: is not in a workspace that `cargo xtask check` covers",
             "tools/Cargo.toml: is not in a workspace that `cargo xtask check` covers",
+            "xtask-more/Cargo.toml: is not in a workspace that `cargo xtask check` covers",
             "xtask/more/Cargo.lock: is not in a workspace that `cargo xtask check` covers",
         ]);
 }
@@ -416,38 +477,100 @@ fn a_member_inherits_the_version_of_the_root() {
         "xtask/member/Cargo.toml:5: toml: no entry of third-party.toml names member in its `used-by`",
     ]);
     let purpose = "purpose = \"Reads TOML.\"\nused-by = [\"xtask\"";
-    let fixture = fixture.change(
+    let mut fixture = fixture.change(
         "third-party.toml",
         &format!("{purpose}]"),
         &format!("{purpose}, \"member\"]"),
     );
+    // Cargo does not know the manifest until it is a member.
+    fixture.fails(&["xtask/member/Cargo.toml: is not a member of the workspace xtask/Cargo.toml"]);
+    let mut member = package("member", "0.0.0", &["lib"]);
+    member["source"] = json!(null);
+    member["manifest_path"] = json!("/repository/xtask/member/Cargo.toml");
+    let packages = fixture.metadata["packages"].as_array_mut().unwrap();
+    packages.push(member);
+    let members = fixture.metadata["workspace_members"]
+        .as_array_mut()
+        .unwrap();
+    members.push(json!("member@0.0.0"));
     assert_eq!(fixture.check().0, Ok(()));
+}
+
+#[test]
+fn a_dependency_needs_its_user_in_the_entry_wherever_it_is_declared() {
+    let entry = "serde_derive: no entry of third-party.toml names xtask in its `used-by`";
+    let declaration = "serde_derive = \"=1.0.229\"\n";
+    for table in ["[build-dependencies]", "[target.'cfg(unix)'.dependencies]"] {
+        Fixture::new()
+            .append("xtask/Cargo.toml", &format!("\n{table}\n{declaration}"))
+            .fails(&[&format!("xtask/Cargo.toml:10: {entry}")]);
+    }
+    // What the root offers to the members, it does not use itself.
+    let offer = format!("\n[workspace.dependencies]\n{declaration}");
+    let offering = Fixture::new().append("xtask/Cargo.toml", &offer);
+    assert_eq!(offering.check().0, Ok(()));
+    // `workspace = false` is not a declaration of the root.
+    Fixture::new()
+        .change("xtask/Cargo.toml", "\"=1.2.0\"", "{ workspace = false }")
+        .fails(&["xtask/Cargo.toml:7: toml: the version must be exact, \"=x.y.z\", not missing"]);
+}
+
+#[test]
+fn the_user_is_in_the_entry_of_the_version_that_it_declares() {
+    let old = "\n[[package]]\nname = \"toml\"\nversion = \"0.9.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    let entry = "\n[[crate]]\nname = \"toml\"\nversion = \"0.9.0\"\nlicense = \"MIT\"\npurpose = \"For another package.\"\n";
+    let mut two = Fixture::new()
+        .append("xtask/Cargo.lock", old)
+        .append("third-party.toml", entry);
+    let mut other = package("toml", "0.9.0", &["lib"]);
+    other["license"] = json!("MIT");
+    two.metadata["packages"].as_array_mut().unwrap().push(other);
+    assert_eq!(two.check().0, Ok(()), "two versions of a package");
+
+    let user = "used-by = [\"xtask\"]\n";
+    let reads = "purpose = \"Reads TOML.\"\n";
+    two.change("third-party.toml", &format!("{reads}{user}"), reads)
+        .append("third-party.toml", user)
+        .fails(&[
+            "third-party.toml:43: toml: xtask does not declare version 0.9.0",
+            "xtask/Cargo.toml:7: toml: no entry of third-party.toml names xtask in its `used-by`",
+        ]);
 }
 
 #[test]
 fn an_entry_without_a_use_is_refused() {
     Fixture::new()
         .change("xtask/Cargo.toml", "toml = \"=1.2.0\"\n", "")
-        .fails(&["third-party.toml:21: toml: xtask does not declare it"]);
+        .fails(&["third-party.toml:21: toml: xtask does not declare version 1.2.0+spec-1.1.0"]);
     Fixture::new()
         .append(
             "third-party.toml",
             "\n[[crate]]\nname = \"syn\"\nversion = \"3.0.9\"\nlicense = \"MIT\"\npurpose = \"Rust.\"\n",
         )
         .fails(&["third-party.toml:40: syn 3.0.9 is in no lock file"]);
+    let users = "purpose = \"Reads TOML.\"\nused-by = [\"xtask\"";
+    Fixture::new()
+        .change("third-party.toml", users, &format!("{users}, \"other\""))
+        .fails(&["third-party.toml:21: toml: other does not declare version 1.2.0+spec-1.1.0"]);
 }
 
 #[test]
 fn an_entry_is_complete_and_unique() {
     Fixture::new()
         .change("third-party.toml", "purpose = \"Macros.\"", "purpose = \" \"")
+        .change("third-party.toml", "\"Asks rustc.\"", "\"\"")
+        .change("third-party.toml", "\"Generates code.\"", "\"\"")
+        .change("third-party.toml", "\"LGPL-3.0-or-later OR GPL-2.0-or-later\"", "\"\"")
         .change("third-party.toml", "obligations = \"Its source.\"", "obligations = \"\"")
         .append(
             "third-party.toml",
             "\n[[crate]]\nname = \"serde_derive\"\nversion = \"1.0.229\"\nlicense = \"GPL-3.0-only\"\npurpose = \"Macros.\"\n",
         )
         .fails(&[
+            "third-party.toml:7: serde: must not be empty",
             "third-party.toml:13: serde_derive: must not be empty",
+            "third-party.toml:14: serde_derive: must not be empty",
+            "third-party.toml:26: GMP: must not be empty",
             "third-party.toml:29: GMP: must not be empty",
             "third-party.toml:40: serde_derive 1.0.229 is here twice",
             "third-party.toml:42: serde_derive: the license \"GPL-3.0-only\" is not one of those in xtask/src/deps.rs",
@@ -487,6 +610,72 @@ fn a_package_that_differs_from_its_entry_is_refused() {
 }
 
 #[test]
+fn a_package_that_the_computer_takes_from_elsewhere_is_refused() {
+    let mirror = "registry+https://example.org/index";
+    Fixture::new()
+        .package("toml", "source", json!(null))
+        .package("serde", "source", json!(mirror))
+        .fails(&[
+            "xtask/Cargo.toml: serde 1.0.229 comes from registry+https://example.org/index, not from crates.io",
+            "xtask/Cargo.toml: toml 1.2.0+spec-1.1.0 comes from a path, not from crates.io",
+        ]);
+}
+
+#[test]
+fn cargo_metadata_lists_the_packages_of_the_lock_file() {
+    let mut fixture = Fixture::new();
+    fixture.metadata["packages"].as_array_mut().unwrap().pop();
+    fixture.fails(&["xtask/Cargo.lock: cargo metadata does not list toml 1.2.0+spec-1.1.0"]);
+    let mut fixture = Fixture::new();
+    let more = package("syn", "3.0.9", &["lib"]);
+    fixture.metadata["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(more);
+    fixture.fails(&["third-party.toml: syn 3.0.9 is not here"]);
+}
+
+#[test]
+fn cargo_metadata_does_not_change_the_lock_file() {
+    let name = format!("target/deps-test-{}", std::process::id());
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join(name);
+    let dir = root.join("made-up");
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), "").unwrap();
+    let package = |version: &str| format!("name = \"made-up\"\nversion = {version:?}\n");
+    let manifest = |version: &str| format!("[package]\n{}\n[workspace]\n", package(version));
+    let lock = format!("version = 4\n\n[[package]]\n{}", package("0.1.0"));
+    fs::write(dir.join("Cargo.lock"), &lock).unwrap();
+
+    fs::write(dir.join("Cargo.toml"), manifest("0.1.0")).unwrap();
+    let agreeing = metadata(&root, "made-up");
+    fs::write(dir.join("Cargo.toml"), manifest("0.2.0")).unwrap();
+    let other = metadata(&root, "made-up");
+    let after = fs::read_to_string(dir.join("Cargo.lock"));
+    fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(agreeing.unwrap().packages[0].name, "made-up");
+    let error = other.unwrap_err();
+    assert!(error.starts_with("cargo metadata failed: "), "{error}");
+    assert_eq!(after.unwrap(), lock);
+}
+
+#[test]
+fn a_name_in_other_letters_is_refused() {
+    Fixture::new()
+        .file(".Cargo/config.toml", CONFIGURATION)
+        .file("Data/symbols/table.json", "{}\n")
+        .file("tools/cargo.toml", "")
+        .file("tools/data/cargo.LOCK", "")
+        .fails(&[
+            ".Cargo/config.toml: .Cargo must be written .cargo",
+            "Data/symbols/table.json: Data must be written data",
+            "tools/cargo.toml: cargo.toml must be written Cargo.toml",
+            "tools/data/cargo.LOCK: cargo.LOCK must be written Cargo.lock",
+        ]);
+}
+
+#[test]
 fn a_data_directory_and_its_entry_belong_together() {
     Fixture::new()
         .file("data/loose.json", "{}\n")
@@ -513,6 +702,21 @@ fn a_data_directory_and_its_entry_belong_together() {
             "data/symbols/table.json: data/symbols has no [[data]] entry in third-party.toml",
             "third-party.toml:32: data: must be a directory directly in data/",
         ]);
+    let start = LIST.find("[[data]]").unwrap();
+    Fixture::new()
+        .append("third-party.toml", &format!("\n{}", &LIST[start..]))
+        .fails(&["third-party.toml:40: data/symbols is here twice"]);
+    Fixture::new()
+        .change(
+            "third-party.toml",
+            "path = \"data/symbols\"",
+            "path = \"data/symbols/a\"",
+        )
+        .fails(&[
+            "data/symbols/LICENSE: data/symbols has no [[data]] entry in third-party.toml",
+            "data/symbols/table.json: data/symbols has no [[data]] entry in third-party.toml",
+            "third-party.toml:32: data/symbols/a: must be a directory directly in data/",
+        ]);
 }
 
 #[test]
@@ -532,6 +736,59 @@ fn a_data_entry_names_its_source_and_its_license() {
             "third-party.toml:35: data/symbols: the license \"CC-BY-NC-4.0\" is not one of those in xtask/src/deps.rs",
             "third-party.toml:36: data/symbols: the license text xtask/Cargo.toml is not a tracked file inside it",
         ]);
+}
+
+#[test]
+fn the_text_of_a_data_license_is_there_and_beside_the_data() {
+    let problem = |file: &str| {
+        format!(
+            "third-party.toml:36: data/symbols: the license text {file} is not a tracked file inside it"
+        )
+    };
+    Fixture::new()
+        .file("data/symbols/LICENSE", " \n")
+        .fails(&[&problem("data/symbols/LICENSE")]);
+    Fixture::new()
+        .file("data/symbols-2/LICENSE", "Apache License\n")
+        .change(
+            "third-party.toml",
+            "\"data/symbols/LICENSE\"",
+            "\"data/symbols-2/LICENSE\"",
+        )
+        .fails(&[
+            "data/symbols-2/LICENSE: data/symbols-2 has no [[data]] entry in third-party.toml",
+            &problem("data/symbols-2/LICENSE"),
+        ]);
+    Fixture::new()
+        .change(
+            "third-party.toml",
+            "https://example.org/symbols",
+            "http://example.org/symbols",
+        )
+        .change(
+            "third-party.toml",
+            "purpose = \"Symbols.\"",
+            "purpose = \"\"",
+        )
+        .fails(&[
+            "third-party.toml:33: data/symbols: the source must be an https address",
+            "third-party.toml:37: data/symbols: must not be empty",
+        ]);
+}
+
+#[test]
+fn a_file_that_is_not_text_is_refused() {
+    for path in [
+        "xtask/more/Cargo.toml",
+        ".cargo/config",
+        "xtask/.cargo/config.toml",
+    ] {
+        let fixture = Fixture::new();
+        let mut tree = fixture.tree();
+        tree.insert(path, Entry::File(vec![0xff]));
+        let expected = format!("{path}: is not a UTF-8 file");
+        assert_eq!(fixture.check_tree(&tree).0, Err(expected));
+    }
 }
 
 #[test]

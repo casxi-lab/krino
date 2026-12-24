@@ -1,20 +1,23 @@
 # Third-party code and data
 
 krino uses packages, libraries and data that others wrote. `third-party.toml`
-in the repository root is the register of all of them, with their licenses.
-This page states what may be used and how to add it. The `deps` step of
-`cargo xtask check` compares the register with the repository, and reports
-each difference with its file and line.
+in the repository root is the register, with their licenses. This page states
+what may be used and how to add it. The `deps` step of `cargo xtask check`
+compares the register with the repository, and reports each difference with its
+file and, where there is one, its line.
 
 ## Rust packages
 
 - A dependency comes from crates.io. A Git repository, a path, another
-  registry and a `[patch]` or `[replace]` table are refused, and so is a Cargo
-  configuration in the repository that sets anything but `[alias]`. A
-  dependency between two packages of this repository is a path dependency too
-  and is refused as well; there is no such pair yet.
+  registry and a `[patch]` or `[replace]` table are refused, and so is a file
+  in a `.cargo` directory that sets anything but `[alias]`. A dependency
+  between two packages of this repository is a path dependency too and is
+  refused as well; there is no such pair yet.
 - A manifest gives the exact version, `=x.y.z`. The lock file of every
   workspace is in the repository, and the check runs Cargo with `--locked`.
+- Every manifest belongs to a workspace that the check covers, as its root or
+  as a member. A symbolic link is refused, because Cargo would follow it to a
+  file that the check does not read as Cargo does.
 - Every package in a lock file has a `[[crate]]` entry, also one that only
   comes in through another package. An entry that no lock file needs is
   refused.
@@ -41,30 +44,36 @@ each difference with its file and line.
   the list in `xtask/src/deps.rs`. A package that MIT, Apache-2.0, Unicode-3.0
   and Zlib do not cover needs a decision of the maintainers first.
 
-To add or update a package, change the manifest, let Cargo update the lock
-file, and run `cargo xtask check`: the `deps` step names the entries that are
-missing, that differ or that nothing needs any more. Read the build script and
-the macros of a new package before you describe them.
+To add or update a package, change the manifest and let Cargo update the lock
+file. Read the build script and the macros of a new package before anything
+builds it: `cargo xtask` compiles the packages of `xtask` before its first step
+runs. Then run `cargo xtask check`. The `deps` step names the entries that are
+missing, that differ or that nothing needs any more.
 
 These rules find mistakes. They do not find a package that hides what it does:
 the step compares what a package declares, not its source.
 
 ## Libraries that are not Rust packages
 
-A library that is linked into a program that krino runs or builds has a
+Before krino hands out a program, each library that is linked into it has a
 `[[library]]` entry: its version, its license, where its source is, the
 programs that contain it, and what its license asks of whoever hands out these
 programs. The step checks that every field is there; whether they are right is
-for the reviewer of the change.
+for the reviewer of the change. krino does not hand out a program yet.
 
-The only one is GMP, the big-number library of Lean. The official release
-packages of Lean contain it, linked statically, and the port in this
-repository will use it too. GMP is offered under the LGPL, version 3 or later,
-or the GPL, version 2 or later; krino uses it under the LGPL. krino does not
-hand out a program that contains GMP yet. Before it does, that release needs
-what the entry lists: the notice and the license texts, the source of the GMP
-version it contains, and what a person needs to link the program with a changed
-GMP and to install the result on the device.
+The first entry is GMP, the big-number library of Lean. It is here early
+because its license asks for more than a notice, and krino has to plan for
+that. In the official release packages of Lean it is linked statically into the
+Lean library and into the checkers written in Lean. The compiler in these
+packages links it into the programs that it builds, too, so what the entry
+lists also concerns a person who hands out a program of their own. The port in
+this repository will use GMP as well. GMP is offered under the LGPL, version 3
+or later, or the GPL, version 2 or later; krino uses it under the LGPL, and the
+entry lists what that asks for.
+
+The release packages also link libuv, OpenSSL, mimalloc, libunwind and libc++
+statically. They have no entry yet, because krino hands out neither these
+packages nor a program built with them.
 
 The Lean version that krino uses has not been chosen yet. The change that
 chooses it compares this entry with that version.

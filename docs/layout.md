@@ -11,6 +11,7 @@ something into it, and that change updates this page.
 | --- | --- | --- |
 | `docs/` | The documentation, with one feature document per implemented capability in `docs/features/` | present; `docs/features/` planned |
 | `xtask/` | The repository checks, a Cargo workspace of its own that is not part of krino | present |
+| `.cargo/` | The alias that makes `cargo xtask` run the checks | present |
 | `.githooks/` | The commit message hook | present |
 | `.github/` | The CI workflows and the krino logo | present |
 | `third-party.toml` | The register of third-party code and data; [Third-party code and data](third-party.md) describes it | present |
@@ -46,7 +47,7 @@ format and to compute digests.
 ## What stays outside
 
 The source of Lean, its release packages and Mathlib are not in this
-repository, neither as files nor as a submodule. `engine/` and `toolchain/`
-will name them by version, commit and digest, and whoever needs them downloads
-them and compares the digest. The `deps` step of `cargo xtask check` refuses a
-submodule.
+repository, neither as files nor as a submodule. `engine/` will name the
+commit of the Lean source, and `toolchain/` the release package with its
+digest; whoever needs them downloads them and compares. The `deps` step of
+`cargo xtask check` refuses a submodule.
