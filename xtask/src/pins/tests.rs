@@ -133,6 +133,8 @@ fn files_that_agree_pass() {
 fn the_files_of_this_repository_pass() {
     let mut facts = Facts::new();
     assert_eq!(run(&repo::root(), &mut facts), Ok(()));
+    let names: Vec<&str> = facts.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["lean", "patches"]);
 }
 
 #[test]
@@ -385,7 +387,7 @@ fn a_patch_that_renames_or_copies_a_file_is_refused() {
     ] {
         let text = format!("diff --git a/src/Init/Core.lean b/src/Core.lean\n{lines}");
         Fixture::new().file(path, &text).fails(&[&format!(
-            "{path}: renames or copies a file; make the patch with `--no-renames`"
+            "{path}: renames or copies a file; docs/engine.md says how to make a patch"
         )]);
     }
 }
@@ -397,22 +399,24 @@ fn a_patch_in_another_form_is_refused() {
     Fixture::new()
         .file(path, &text.replace("b/src/Init", "src/Init"))
         .fails(&[&format!(
-            "{path}:12: has no `a/` before the file; make the patch with `--default-prefix`"
+            "{path}:12: has no `a/` before the file; docs/engine.md says how to make a patch"
         )]);
-    Fixture::new()
-        .file(
-            path,
-            "--- a/src/a.cpp\n+++ b/src/a.cpp\n@@ -1 +1 @@\n-first\n+second\n",
-        )
-        .fails(&[&format!(
-            "{path}: has 0 `diff --git` lines and 1 changed files; make the patch with `git diff`"
+    let change = "--- a/src/a.cpp\n+++ b/src/a.cpp\n@@ -1 +1 @@\n-first\n+second\n";
+    let header = "diff --git a/src/a.cpp b/src/a.cpp\n";
+    for (headers, text) in [
+        (0, change.to_string()),
+        (2, format!("{header}\n{header}{change}")),
+    ] {
+        Fixture::new().file(path, &text).fails(&[&format!(
+            "{path}: has {headers} `diff --git` lines and 1 changed files; docs/engine.md says how to make a patch"
         )]);
+    }
 }
 
 #[test]
 fn a_new_file_and_a_quoted_name_pass() {
     let text = "diff --git a/src/new.cpp b/src/new.cpp\nnew file mode 100644\n--- /dev/null\n\
-                +++ b/src/new.cpp\n@@ -0,0 +1 @@\n+rename from src/Init/Core.lean  \n\
+                +++ b/src/new.cpp\n@@ -0,0 +1 @@\n+diff --git src/Init/Core.lean  \n\
                 diff --git \"a/src/\\303\\251.cpp\" \"b/src/\\303\\251.cpp\"\n\
                 old mode 100644\nnew mode 100755\n";
     Fixture::new()

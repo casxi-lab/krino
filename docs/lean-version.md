@@ -64,11 +64,12 @@ compiler, not only on a kernel.
 
 The two checkers treat axioms differently. `leanchecker-paranoid` accepts every
 axiom. `con-ron` accepts the standard axioms `propext`, `Classical.choice` and
-`Quot.sound`, and refuses those of `native_decide` and `bv_decide`. When an
-export declares them, it also accepts `Lean.trustCompiler`, `Lean.ofReduceBool`
-and `Lean.ofReduceNat`, which older releases of Lean had and this one does not.
-Neither lists the axioms that an accepted proof uses; krino will list them, and
-its acceptance policy will decide.
+`Quot.sound`, and refuses a proof that uses another one, such as those of
+`native_decide` and `bv_decide`. The exceptions are `Lean.trustCompiler`,
+`Lean.ofReduceBool` and `Lean.ofReduceNat`, which older releases of Lean had
+and this one does not: `con-ron` accepts them when an export declares them.
+Neither checker lists the axioms that an accepted proof uses; krino will list
+them, and its acceptance policy will decide.
 
 ## When the release changes
 

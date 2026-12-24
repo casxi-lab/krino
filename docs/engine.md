@@ -56,11 +56,12 @@ the index. Make the change, tell Git about new files with
 `git add --intent-to-add`, and write the patch:
 
 ```sh
-git diff --no-renames --default-prefix --binary > 0001-short-name.patch
+git diff-files --patch --no-renames --binary > 0001-short-name.patch
 ```
 
-The options give the patch the same form whatever the settings of Git are. Save
-it in `engine/patches/`, and add an entry to `engine/patches.toml`:
+Unlike `git diff`, this command does not read the settings of Git that change
+the names or the form of a patch, such as `diff.relative`. Save the patch in
+`engine/patches/`, and add an entry to `engine/patches.toml`:
 
 ```toml
 [[patch]]
@@ -75,9 +76,9 @@ upstream = "Where the change was sent to upstream, or why it was not."
 The `pins` step of `cargo xtask check` compares `engine/upstream.toml` with
 `toolchain/lean.toml`. It refuses a patch without an entry and an entry without
 a patch, an entry with an empty field or another class, a file that
-`git apply` cannot read as a patch or that is not in the form above, a patch
-that renames or copies a file, and a patch that changes `src/Init`, `src/Std`
-or `stage0/`. It does not apply the patches.
+`git apply` cannot read as a patch, a patch whose changes do not each begin
+with a `diff --git a/` line, a patch that renames or copies a file, and a patch
+that changes `src/Init`, `src/Std` or `stage0/`. It does not apply the patches.
 
 It does not build Lean, so it does not find a patch that changes the format in
 another way. A build of the core library, compared with the compiled files of

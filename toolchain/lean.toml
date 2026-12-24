@@ -20,7 +20,7 @@ con-ron = "45af676e734c2abdf6d3178f86bdf945b701b963"
 url = "https://github.com/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1-linux_aarch64.tar.zst"
 sha256 = "58a922df91f3ffb084639f0cacc2cf370716c520a41d26c2a4da7e22fc31078f"
 
-# The SHA-256 digests of the programs that krino starts, in `bin/` of the
+# The SHA-256 digests of the programs that krino will start, in `bin/` of the
 # package. `lean`, `lake` and `leanexport` load most of their code from the
 # shared libraries in `lib/lean/`, which only the digest of the package covers.
 [programs]

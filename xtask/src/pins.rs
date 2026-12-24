@@ -33,6 +33,8 @@ const UPSTREAM: &str = "engine/upstream.toml";
 const PATCHES: &str = "engine/patches.toml";
 /// The directory of the patches.
 const PATCH_FILES: &str = "engine/patches/";
+/// The end of a message about the form of a patch.
+const HOW: &str = "docs/engine.md says how to make a patch";
 /// The repository of Lean.
 const REPOSITORY: &str = "https://github.com/leanprover/lean4";
 
@@ -281,7 +283,7 @@ fn check_patch(root: &Path, path: &str, text: &str, problems: &mut Problems) {
             changes += 1;
             // `git apply` drops the first directory of a name.
             if !names.starts_with("a/") && !names.starts_with("\"a/") {
-                let message = "has no `a/` before the file; make the patch with `--default-prefix`";
+                let message = format!("has no `a/` before the file; {HOW}");
                 problems.add(path, index + 1, message);
             }
         }
@@ -293,7 +295,7 @@ fn check_patch(root: &Path, path: &str, text: &str, problems: &mut Problems) {
     };
     if files.len() != changes {
         let message = format!(
-            "has {changes} `diff --git` lines and {} changed files; make the patch with `git diff`",
+            "has {changes} `diff --git` lines and {} changed files; {HOW}",
             files.len()
         );
         problems.add(path, 0, message);
@@ -301,8 +303,7 @@ fn check_patch(root: &Path, path: &str, text: &str, problems: &mut Problems) {
     files.sort();
     old.sort();
     if files != old {
-        let message = "renames or copies a file; make the patch with `--no-renames`";
-        return problems.add(path, 0, message);
+        return problems.add(path, 0, format!("renames or copies a file; {HOW}"));
     }
     for file in files {
         let inside = |place: &str| {
