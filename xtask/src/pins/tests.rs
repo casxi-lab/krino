@@ -307,7 +307,9 @@ fn a_patch_without_an_entry_and_an_entry_without_a_patch_are_refused() {
     Fixture::new()
         .file("engine/patches/0003-more.patch", &patch(&["src/a.cpp"]))
         .file("engine/patches/notes/README.md", "Notes.\n")
+        .file("engine/Patches/0004-more.patch", &patch(&["src/a.cpp"]))
         .fails(&[
+            "engine/Patches/0004-more.patch: has no [[patch]] entry in engine/patches.toml",
             "engine/patches/0003-more.patch: has no [[patch]] entry in engine/patches.toml",
             "engine/patches/notes/README.md: has no [[patch]] entry in engine/patches.toml",
         ]);
@@ -319,7 +321,16 @@ fn a_patch_without_an_entry_and_an_entry_without_a_patch_are_refused() {
     Fixture::new()
         .change(PATCHES, "0002-compiler-name", "0001-event-loop")
         .without("engine/patches/0002-compiler-name.patch")
-        .fails(&["engine/patches.toml:8: 0001-event-loop.patch is here twice"]);
+        .fails(&[
+            "engine/patches.toml:8: 0001-event-loop.patch: the entries must be in the order of their names",
+        ]);
+    Fixture::new()
+        .change(PATCHES, "0002-compiler-name", "0000-compiler-name")
+        .without("engine/patches/0002-compiler-name.patch")
+        .file("engine/patches/0000-compiler-name.patch", &patch(&["src/a.cpp"]))
+        .fails(&[
+            "engine/patches.toml:8: 0000-compiler-name.patch: the entries must be in the order of their names",
+        ]);
 }
 
 #[test]
@@ -342,6 +353,7 @@ fn the_entry_of_a_patch_is_complete() {
     for name in [
         "0002-compiler-name.diff",
         "../patches/0002-compiler-name.patch",
+        ".patch",
     ] {
         Fixture::new()
             .change(PATCHES, "0002-compiler-name.patch", name)
@@ -358,6 +370,7 @@ fn a_patch_to_a_protected_file_is_refused() {
     for file in [
         "src/Init.lean",
         "src/Init/Core.lean",
+        "SRC/init/Core.lean",
         "src/Std.lean",
         "src/Std/A.lean",
         "src/Std/Data/A.lean",
@@ -371,6 +384,20 @@ fn a_patch_to_a_protected_file_is_refused() {
     for file in ["stage0/src/CMakeLists.txt", "stage0/stdlib/Init.c"] {
         Fixture::new().file(path, &patch(&[file])).fails(&[&format!(
             "{path}: changes {file}, which upstream generates from the rest of the source"
+        )]);
+    }
+}
+
+#[test]
+fn a_patch_with_another_kind_of_path_is_refused() {
+    let path = "engine/patches/0002-compiler-name.patch";
+    for file in [
+        "./src/Init/Core.lean",
+        "src/a/../Init.lean",
+        "/src/Init.lean",
+    ] {
+        Fixture::new().file(path, &patch(&[file])).fails(&[&format!(
+            "{path}: changes {file}, which is not a plain path"
         )]);
     }
 }
@@ -390,6 +417,13 @@ fn a_patch_that_renames_or_copies_a_file_is_refused() {
             "{path}: renames or copies a file; docs/engine.md says how to make a patch"
         )]);
     }
+    let rename = |from: &str, to: &str| {
+        format!("diff --git a/{from} b/{to}\nrename from {from}\nrename to {to}\n")
+    };
+    let swap = rename("src/a.cpp", "src/b.cpp") + &rename("src/b.cpp", "src/a.cpp");
+    Fixture::new().file(path, &swap).fails(&[&format!(
+        "{path}: renames or copies a file; docs/engine.md says how to make a patch"
+    )]);
 }
 
 #[test]
@@ -411,6 +445,16 @@ fn a_patch_in_another_form_is_refused() {
             "{path}: has {headers} `diff --git` lines and 1 changed files; docs/engine.md says how to make a patch"
         )]);
     }
+}
+
+#[test]
+fn a_binary_file_without_its_content_is_refused() {
+    let path = "engine/patches/0002-compiler-name.patch";
+    let text = "diff --git a/src/a.bin b/src/a.bin\nindex bdc955b..8835708 100644\n\
+                Binary files a/src/a.bin and b/src/a.bin differ\n";
+    Fixture::new().file(path, text).fails(&[&format!(
+        "{path}:3: lacks the content of a binary file; docs/engine.md says how to make a patch"
+    )]);
 }
 
 #[test]

@@ -92,7 +92,9 @@ A change of the release updates these together:
 1. `toolchain/lean.toml` and `engine/upstream.toml`. The `pins` step of `cargo
    xtask check` compares the two files and refuses a last day of use that is
    not six months after the release. It does not compare that day with the
-   current date.
+   current date, and it downloads nothing: whether the commit, the day of the
+   release, the export format and the digests are those of upstream is for the
+   reviewer of the change.
 2. The table and the text of this page.
 3. The entry of GMP in `third-party.toml`.
 4. The places in the source of Lean and of the checkers that krino relies on,

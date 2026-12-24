@@ -8,7 +8,7 @@ on krepi yet.
 | File | Holds |
 | --- | --- |
 | `engine/upstream.toml` | The repository, the tag and the commit of the Lean source. They belong to the release in `toolchain/lean.toml`, see [Lean version](lean-version.md) |
-| `engine/patches.toml` | One `[[patch]]` entry for each patch, in the order in which they are applied |
+| `engine/patches.toml` | One `[[patch]]` entry for each patch, in the order in which they are applied. The names of the files are in the same order |
 | `engine/patches/` | The patches. The directory appears with the first one |
 
 The source itself is not in this repository. A build will take a clone of the
@@ -52,8 +52,9 @@ rest of the source.
 
 A patch makes one change. Start from a clone of the upstream repository at the
 commit of `engine/upstream.toml`, with the earlier patches applied and added to
-the index. Make the change, tell Git about new files with
-`git add --intent-to-add`, and write the patch:
+the index. Leave the change itself out of the index, because the command below
+does not see what is there: delete a file with `rm`, not `git rm`, and tell Git
+about a new one with `git add --intent-to-add`. Then write the patch:
 
 ```sh
 git diff-files --patch --no-renames --binary > 0001-short-name.patch
@@ -61,7 +62,8 @@ git diff-files --patch --no-renames --binary > 0001-short-name.patch
 
 Unlike `git diff`, this command does not read the settings of Git that change
 the names or the form of a patch, such as `diff.relative`. Save the patch in
-`engine/patches/`, and add an entry to `engine/patches.toml`:
+`engine/patches/` with the next number in front of its name, and add an entry
+at the end of `engine/patches.toml`:
 
 ```toml
 [[patch]]
@@ -74,11 +76,16 @@ upstream = "Where the change was sent to upstream, or why it was not."
 ## What the check covers
 
 The `pins` step of `cargo xtask check` compares `engine/upstream.toml` with
-`toolchain/lean.toml`. It refuses a patch without an entry and an entry without
-a patch, an entry with an empty field or another class, a file that
-`git apply` cannot read as a patch, a patch whose changes do not each begin
-with a `diff --git a/` line, a patch that renames or copies a file, and a patch
-that changes `src/Init`, `src/Std` or `stage0/`. It does not apply the patches.
+`toolchain/lean.toml`. About the patches, it refuses
+
+- a patch without an entry, an entry without a patch, an entry with an empty
+  field or another class, and entries that are not in the order of their names;
+- a file that `git apply` cannot read as a patch, or that is not in the form
+  that the command above gives: it has a `diff --git a/` line for every change,
+  plain paths and the content of binary files, and renames and copies nothing;
+- a patch that changes `src/Init`, `src/Std` or `stage0/`.
+
+It does not apply the patches.
 
 It does not build Lean, so it does not find a patch that changes the format in
 another way. A build of the core library, compared with the compiled files of

@@ -18,8 +18,9 @@ specifications and proofs of the casξ kernel are not part of it: they stay in
 krepi, the casξ operating system, and krino neither holds them nor stands in
 for them. The proof system is Lean, with Lake as its build tool, and their
 port to krepi, including the Lean runtime, will live in this repository. krino
-uses Lean v4.37.1; the library set has not been chosen yet. Other proof systems
-are outside the scope of krino. Computer algebra belongs to kalyx.
+uses the release that [Lean version](docs/lean-version.md) names; the library
+set has not been chosen yet. Other proof systems are outside the scope of
+krino. Computer algebra belongs to kalyx.
 
 ## What it will let you do
 

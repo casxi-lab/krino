@@ -238,8 +238,15 @@ fn check_upstream(source: &Source, upstream: &Upstream, lock: &Lock, problems: &
     source.equals(&upstream.commit, lock.commit.get_ref(), problems);
 }
 
+/// Whether `path` begins with `start`, in capital or small letters: some file
+/// systems do not tell them apart.
+fn begins_with(path: &str, start: &str) -> bool {
+    path.get(..start.len())
+        .is_some_and(|text| text.eq_ignore_ascii_case(start))
+}
+
 /// One name for each change of a file in `patch`, as `git apply` reads it: the
-/// new name, or with `--reverse` in `options` the old one.
+/// new name, or with `--reverse` in `options` the old one, the last change first.
 fn changed_files(root: &Path, patch: &str, options: &[&str]) -> Result<Vec<String>, String> {
     // Without the option, a setting of the user could refuse the patch.
     let mut git = repo::git(root)
@@ -286,10 +293,13 @@ fn check_patch(root: &Path, path: &str, text: &str, problems: &mut Problems) {
                 let message = format!("has no `a/` before the file; {HOW}");
                 problems.add(path, index + 1, message);
             }
+        } else if line.starts_with("Binary files ") {
+            let message = format!("lacks the content of a binary file; {HOW}");
+            problems.add(path, index + 1, message);
         }
     }
     let names = |options: &[&str]| changed_files(root, text, options);
-    let (mut files, mut old) = match (names(&[]), names(&["--reverse"])) {
+    let (files, mut old) = match (names(&[]), names(&["--reverse"])) {
         (Ok(files), Ok(old)) => (files, old),
         (Err(error), _) | (_, Err(error)) => return problems.add(path, 0, error),
     };
@@ -300,15 +310,18 @@ fn check_patch(root: &Path, path: &str, text: &str, problems: &mut Problems) {
         );
         problems.add(path, 0, message);
     }
-    files.sort();
-    old.sort();
+    old.reverse();
     if files != old {
         return problems.add(path, 0, format!("renames or copies a file; {HOW}"));
     }
     for file in files {
+        if file.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            let message = format!("changes {file}, which is not a plain path");
+            problems.add(path, 0, message);
+        }
         let inside = |place: &str| {
-            file.strip_prefix(place)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            begins_with(&file, place)
+                && matches!(file.as_bytes().get(place.len()), None | Some(b'/'))
         };
         if let Some((_, why)) = PROTECTED.iter().find(|(place, _)| inside(place)) {
             problems.add(path, 0, format!("changes {file}, {why}"));
@@ -324,7 +337,7 @@ fn check_patches(
     patches: &Patches,
     problems: &mut Problems,
 ) {
-    let mut listed = BTreeSet::new();
+    let mut listed: BTreeSet<String> = BTreeSet::new();
     for patch in &patches.patch {
         let name = patch.file.get_ref();
         for text in [&patch.reason, &patch.upstream] {
@@ -332,7 +345,7 @@ fn check_patches(
                 source.report(text, format!("{name}: must not be empty"), problems);
             }
         }
-        if name.contains('/') || !name.ends_with(".patch") {
+        if name.contains('/') || name.starts_with('.') || !name.ends_with(".patch") {
             let message = format!("{name}: must be the name of a .patch file in {PATCH_FILES}");
             source.report(&patch.file, message, problems);
             continue;
@@ -345,13 +358,15 @@ fn check_patches(
                 source.report(&patch.file, message, problems);
             }
         }
-        if !listed.insert(path) {
-            source.report(&patch.file, format!("{name} is here twice"), problems);
+        if listed.last().is_some_and(|last| *last >= path) {
+            let message = format!("{name}: the entries must be in the order of their names");
+            source.report(&patch.file, message, problems);
         }
+        listed.insert(path);
     }
     let files = tree
         .entries()
-        .filter(|(path, _)| path.starts_with(PATCH_FILES) && !listed.contains(*path));
+        .filter(|(path, _)| begins_with(path, PATCH_FILES) && !listed.contains(*path));
     for (path, _) in files {
         problems.add(path, 0, format!("has no [[patch]] entry in {PATCHES}"));
     }
