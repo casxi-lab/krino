@@ -3,7 +3,8 @@
 //! compares the core library with the one in the release package.
 //!
 //! This is the check that a patch keeps the format of the compiled files:
-//! every file must be the same to the byte. `docs/engine.md` describes it.
+//! every file must be the same to the byte, and the built Lean must refuse a
+//! file of another commit. `docs/engine.md` describes it.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -21,7 +22,7 @@ use crate::toolchain;
 /// The options of the job in which upstream builds the release package, without
 /// those that `docs/engine.md` lists with the reason. That job does not name
 /// `USE_GMP`, which is on by default, nor `LEAN_PLATFORM_TARGET`, for which the
-/// build asks the compiler.
+/// build asks the compiler. `build` adds `LEANTAR`.
 const OPTIONS: [&str; 7] = [
     "-DWFAIL=ON",
     "-DCHECK_OLEAN_VERSION=ON",
@@ -50,6 +51,9 @@ const COMPILED: [(&str, bool); 6] = [
 /// The length of the header: the version of the format, the flags, the version
 /// and the commit of Lean, and the address.
 const HEADER: usize = 88;
+
+/// The first byte of the commit in the header.
+const COMMIT: usize = 40;
 
 /// The ending of a compiled file, and whether it starts with the header.
 fn compiled(path: &str) -> Option<(&'static str, bool)> {
@@ -161,7 +165,8 @@ fn apply(root: &Path, lean4: &Path, patches: &[String]) -> Result<BTreeSet<Strin
             .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         // Git names only the files below the directory in which it runs.
         files.extend(pins::changed_files(lean4, &text, &[])?);
-        source::run(repo::git(lean4).args(["apply", "--index"]).arg(&path))?;
+        let options = ["apply", "--index", "--whitespace=nowarn"];
+        source::run(repo::git(lean4).args(options).arg(&path))?;
     }
     Ok(files)
 }
@@ -190,23 +195,74 @@ fn check_source(lean4: &Path, commit: &str, files: &BTreeSet<String>) -> Result<
 
 /// Configures the build and builds stage 2, which the release packages hold.
 /// The compiler comes from the environment, because upstream's build does not
-/// pass an option for it to every stage.
-fn build(lean4: &Path) -> Result<(), String> {
+/// pass an option for it to every stage. Without a path to `leantar`, the build
+/// downloads that program and compares no digest.
+fn build(lean4: &Path, leantar: &Path) -> Result<(), String> {
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     let clang = [("CC", "clang"), ("CXX", "clang++")];
     let mut cmake = Command::new("cmake");
     cmake.args(["--preset", "release"]).args(OPTIONS);
+    cmake.arg(format!("-DLEANTAR={}", leantar.display()));
     source::run(cmake.envs(clang).current_dir(lean4))?;
     let mut make = Command::new("make");
     make.args(["-C", BUILD, "stage2", &format!("-j{workers}")]);
     source::run(make.envs(clang).current_dir(lean4))
 }
 
+/// Fails unless `lean` loads a file that it compiled, and refuses it when the
+/// header has another commit. Only this shows that Lean was built with
+/// `CHECK_OLEAN_VERSION`: the option does not change what Lean writes, and CMake
+/// ignores an option that it does not know. The files are written to `dir`.
+fn check_loading(lean: &Path, dir: &Path) -> Result<(), String> {
+    let io = |error: std::io::Error| format!("cannot use {}: {error}", dir.display());
+    if dir.exists() {
+        fs::remove_dir_all(dir).map_err(io)?;
+    }
+    fs::create_dir_all(dir).map_err(io)?;
+    fs::write(dir.join("Imported.lean"), "def one := 1\n").map_err(io)?;
+    fs::write(dir.join("Main.lean"), "import Imported\n#eval one\n").map_err(io)?;
+    let run = |args: &[&str]| -> Result<(bool, String), String> {
+        let output = Command::new(lean)
+            .args(args)
+            .current_dir(dir)
+            .env_clear()
+            .env("LEAN_PATH", dir)
+            .output()
+            .map_err(|error| format!("cannot run {}: {error}", lean.display()))?;
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text += &String::from_utf8_lossy(&output.stderr);
+        Ok((output.status.success(), text))
+    };
+    let shown = lean.display();
+    for args in [
+        &["-o", "Imported.olean", "Imported.lean"][..],
+        &["Main.lean"],
+    ] {
+        let (passed, text) = run(args)?;
+        if !passed {
+            return Err(format!("{shown} fails on a small file: {text}"));
+        }
+    }
+    let file = dir.join("Imported.olean");
+    let mut bytes = fs::read(&file).map_err(io)?;
+    let byte = bytes
+        .get_mut(COMMIT)
+        .ok_or_else(|| format!("{} is too short", file.display()))?;
+    *byte = if *byte == b'0' { b'1' } else { b'0' };
+    fs::write(&file, bytes).map_err(io)?;
+    let (passed, text) = run(&["Main.lean"])?;
+    if passed || !text.contains("incompatible header") {
+        return Err(format!(
+            "{shown} does not refuse a compiled file of another commit: {text}"
+        ));
+    }
+    Ok(())
+}
+
 fn check(root: &Path, report: &mut Value) -> Result<(), String> {
     toolchain::supported()?;
     let tree = Tree::load(root)?;
-    let lock = pins::lock(&tree)?;
-    let upstream = pins::upstream(&tree)?;
+    let (lock, upstream) = pins::release(&tree)?;
     let patches = pins::patches(&tree)?;
     let commit = lock.commit.get_ref();
     report["lean"] = json!(lock.version.get_ref());
@@ -217,6 +273,8 @@ fn check(root: &Path, report: &mut Value) -> Result<(), String> {
     // Before the build, so that a failed download does not cost an hour.
     let package = toolchain::install(root, &lock, &toolchain::curl)?;
     toolchain::check_commit(&package.program("lean"), commit)?;
+    let loading = root.join("target/engine/loading");
+    check_loading(&package.program("lean"), &loading)?;
     let lean4 = source::clone(root, &upstream)?;
     let files = apply(root, &lean4, &patches)?;
     if let Some(file) = files.iter().find(|file| file.ends_with(".lean")) {
@@ -226,13 +284,15 @@ fn check(root: &Path, report: &mut Value) -> Result<(), String> {
     }
     check_source(&lean4, commit, &files)?;
     let started = Instant::now();
-    build(&lean4)?;
+    build(&lean4, &package.program("leantar"))?;
     report["build_seconds"] = json!(started.elapsed().as_secs());
     // The build must not have changed what it was built from.
     check_source(&lean4, commit, &files)?;
 
     let stage2 = lean4.join(BUILD).join("stage2");
     report["githash"] = json!(toolchain::check_commit(&stage2.join("bin/lean"), commit)?);
+    check_loading(&stage2.join("bin/lean"), &loading)?;
+    report["refuses_another_commit"] = json!(true);
     let comparison = compare(&stage2.join("lib/lean"), &package.dir.join("lib/lean"))?;
     report["comparison"] = comparison.json();
     println!("{:#}", comparison.json());
@@ -349,6 +409,49 @@ mod tests {
         let result = compare(&a, &b).unwrap();
         assert_eq!(result.content, ["Init.ilean"]);
         assert_eq!(result.header, [""; 0]);
+    }
+
+    #[test]
+    fn lean_must_refuse_a_file_of_another_commit() {
+        // A script stands for lean. With `-o` it writes a file of zeros, and
+        // without it does what `import` says about that file.
+        let checked = |import: &str| {
+            let scratch = Scratch::new();
+            let script = format!(
+                "PATH=/usr/bin:/bin\nif [ \"$1\" = -o ]; then\n  \
+                 printf '%088d' 0 > \"$2\"\nelse\n  {import}\nfi\n"
+            );
+            scratch.write("lean.sh", format!("#!/bin/sh\n{script}"));
+            let lean = scratch.path().join("lean.sh");
+            source::run(Command::new("chmod").arg("+x").arg(&lean)).unwrap();
+            let dir = scratch.path().join("loading");
+            // What an earlier run left there does not stay.
+            scratch.write("loading/more", "");
+            let result = check_loading(&lean, &dir);
+            assert!(!dir.join("more").exists());
+            result
+        };
+        let zeros = "[ \"$(cut -c 41 \"$LEAN_PATH/Imported.olean\")\" = 0 ]";
+        let refuses = format!("{zeros} || {{ echo incompatible header; exit 1; }}");
+        assert_eq!(checked(&refuses), Ok(()));
+        for (import, message) in [
+            ("true", "does not refuse a compiled file of another commit"),
+            (
+                &format!("{zeros} || {{ echo another reason; exit 1; }}"),
+                "of another commit: another reason",
+            ),
+            (
+                &format!("{zeros} || echo incompatible header"),
+                "does not refuse a compiled file of another commit",
+            ),
+            (
+                "echo incompatible header; exit 1",
+                "fails on a small file: incompatible header",
+            ),
+        ] {
+            let error = checked(import).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
     }
 
     #[test]

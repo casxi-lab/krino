@@ -13,6 +13,7 @@ on:
       - corpus/upstream-failures.toml
       - engine/upstream.toml
       - toolchain/**
+      - xtask/src/main.rs
       - xtask/src/pins.rs
       - xtask/src/repo.rs
       - xtask/src/source.rs
@@ -25,6 +26,7 @@ on:
       - corpus/upstream-failures.toml
       - engine/upstream.toml
       - toolchain/**
+      - xtask/src/main.rs
       - xtask/src/pins.rs
       - xtask/src/repo.rs
       - xtask/src/source.rs
@@ -55,26 +57,19 @@ jobs:
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
 
-      - name: Compare the date with the last day of use
-        run: |
-          last=$(sed -n 's/^use-until = //p' toolchain/lean.toml)
-          today=$(date -u +%F)
-          echo "Today is $today. The last day of use is $last."
-          test ! "$today" \> "$last"
-
       - name: Keep the Lean release package
-        if: ${{ !cancelled() }}
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/lean/*.tar.zst
           key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('toolchain/lean.toml') }}
 
+      # The command also compares the date with the last day of use.
       - name: Run the tests
-        if: ${{ !cancelled() }}
+        id: tests
         run: cargo xtask upstream-tests artifacts/lean-tests.json
 
       - name: Upload the report
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lean-tests-${{ github.event.pull_request.head.sha || github.sha }}-${{ github.run_attempt }}

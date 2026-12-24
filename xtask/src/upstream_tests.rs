@@ -6,6 +6,9 @@
 //! output. A test may fail for a reason that has nothing to do with the package;
 //! `corpus/upstream-failures.toml` lists such a test with the reason. The
 //! command fails when another test fails, and says when a listed one passes.
+//!
+//! The command also fails when the last day of use of the release has passed.
+//! It does so after the tests, so that the report has both.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -24,7 +27,7 @@ use crate::pins;
 use crate::problems::Problems;
 use crate::repo::Tree;
 use crate::source;
-use crate::toolchain::{self, Package};
+use crate::toolchain;
 
 /// The directories of the tests: files that Lean accepts, and files in which
 /// it reports an error.
@@ -32,8 +35,8 @@ const SUITES: [&str; 2] = ["tests/elab", "tests/elab_fail"];
 
 const KNOWN: &str = "corpus/upstream-failures.toml";
 
-/// How long one test may take, for `timeout`.
-const LIMIT: &str = "600";
+/// Runs one test for at most ten minutes.
+const LIMIT: [&str; 3] = ["timeout", "--kill-after=10", "600"];
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -70,29 +73,35 @@ fn tests_of(lean4: &Path, suite: &str) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-/// Runs one test the way upstream's `tests/with_env.sh.in` does. The error is
+/// Runs one test the way upstream's `tests/with_env.sh.in` does, through the
+/// command `limit`. The test gets no other environment variables than these,
+/// because Lean and the scripts read some, such as `LEAN_PATH`. The error is
 /// what a test that failed printed, or why it did not run.
-fn run_test(lean4: &Path, package: &Package, test: &str) -> Result<(), String> {
+fn run_test(lean4: &Path, package: &Path, limit: &[&str], test: &str) -> Result<(), String> {
     let (suite, name) = test
         .rsplit_once('/')
         .ok_or_else(|| format!("{test} is in no directory"))?;
-    let path = std::env::var("PATH").unwrap_or_default();
-    let bin = package.dir.join("bin");
-    let output = Command::new("timeout")
-        .args(["--kill-after=10", LIMIT, "bash", "-c"])
-        .arg("source \"$TEST_DIR/util.sh\" && source ./run_test.sh")
+    let variable = |name| std::env::var(name).unwrap_or_default();
+    let path = format!("{}:{}", package.join("bin").display(), variable("PATH"));
+    let output = Command::new(limit[0])
+        .args(&limit[1..])
+        // Not `&&`: the first script could then go on after a failure.
+        .args(["bash", "-c"])
+        .arg("source \"$TEST_DIR/util.sh\"; source ./run_test.sh")
         .args(["run_test.sh", name])
         .current_dir(lean4.join(suite))
-        .env("PATH", format!("{}:{path}", bin.display()))
+        .env_clear()
+        .env("PATH", path)
+        .env("HOME", variable("HOME"))
         .env("STAGE", "2")
-        .env("BUILD_DIR", &package.dir)
+        .env("BUILD_DIR", package)
         .env("SRC_DIR", lean4.join("src"))
         .env("TEST_DIR", lean4.join("tests"))
         .env("SCRIPT_DIR", lean4.join("script"))
         .env("CXX", "c++")
         .stdin(Stdio::null())
         .output()
-        .map_err(|error| format!("cannot run timeout: {error}"))?;
+        .map_err(|error| format!("cannot run {}: {error}", limit[0]))?;
     if output.status.success() {
         return Ok(());
     }
@@ -140,12 +149,14 @@ fn compare<'a>(
         if failure.reason.get_ref().trim().is_empty() {
             problems.add(KNOWN, 0, format!("{test}: has no reason"));
         }
+        if !listed.insert(test) {
+            problems.add(KNOWN, 0, format!("{test}: is here twice"));
+        }
         if !tests.iter().any(|name| name == test) {
             problems.add(KNOWN, 0, format!("{test}: is not a test"));
         } else if !failed.contains_key(test) {
             passed.push(test);
         }
-        listed.insert(test);
     }
     let new = failed
         .keys()
@@ -155,6 +166,15 @@ fn compare<'a>(
     (new, passed)
 }
 
+/// Adds a problem when `today` is after `last`, the last day of use. Both are
+/// written as `2027-06-17`.
+fn check_age(last: &str, today: &str, problems: &mut Problems) {
+    println!("Today is {today}. The last day of use is {last}.");
+    if today > last {
+        problems.add(pins::LOCK, 0, format!("the last day of use was {last}"));
+    }
+}
+
 fn check(root: &Path, report: &mut Value) -> Result<(), String> {
     toolchain::supported()?;
     let tree = Tree::load(root)?;
@@ -162,8 +182,11 @@ fn check(root: &Path, report: &mut Value) -> Result<(), String> {
     let known = read::<Known>(&tree, KNOWN, &mut problems);
     problems.result()?;
     let known = known.map(|(_, known)| known.failure).unwrap_or_default();
-    let lock = pins::lock(&tree)?;
-    let upstream = pins::upstream(&tree)?;
+    let (lock, upstream) = pins::release(&tree)?;
+    let today = toolchain::output("date", ["-u", "+%F"])?;
+    report["today"] = json!(today.trim());
+    report["last_day_of_use"] = json!(lock.last_day());
+    check_age(&lock.last_day(), today.trim(), &mut problems);
     let package = toolchain::install(root, &lock, &toolchain::curl)?;
     toolchain::check_commit(&package.program("lean"), lock.commit.get_ref())?;
     let lean4 = source::clone(root, &upstream)?;
@@ -180,7 +203,8 @@ fn check(root: &Path, report: &mut Value) -> Result<(), String> {
     let workers = std::thread::available_parallelism().map_or(1, usize::from);
     println!("{} tests, {workers} at a time", tests.len());
     let started = Instant::now();
-    let failed = run_all(&tests, workers, &|test| run_test(&lean4, &package, test));
+    let run = |test: &str| run_test(&lean4, &package.dir, &LIMIT, test);
+    let failed = run_all(&tests, workers, &run);
     report["seconds"] = json!(started.elapsed().as_secs());
     report["passed"] = json!(tests.len() - failed.len());
     report["failed"] = json!(failed);
@@ -272,6 +296,65 @@ mod tests {
     }
 
     #[test]
+    fn a_test_runs_with_the_package_and_a_clean_environment() {
+        let scratch = Scratch::new();
+        scratch.write("bin/lean", "#!/bin/sh\necho \"lean $1\"\n");
+        let lean = scratch.path().join("bin/lean");
+        source::run(Command::new("chmod").arg("+x").arg(&lean)).unwrap();
+        let test = |util: &str, script: &str| {
+            scratch.write("lean4/tests/util.sh", util);
+            scratch.write("lean4/tests/elab/run_test.sh", script);
+            let lean4 = scratch.path().join("lean4");
+            run_test(&lean4, scratch.path(), &["env"], "tests/elab/a.lean")
+        };
+        let util = "set -eo pipefail\n";
+        assert_eq!(
+            test(util, "[ \"$(lean \"$1\")\" = \"lean a.lean\" ]\n"),
+            Ok(())
+        );
+        // Cargo sets this variable for the tests of xtask.
+        assert!(std::env::var("CARGO_MANIFEST_DIR").is_ok());
+        assert_eq!(test(util, "[ -z \"$CARGO_MANIFEST_DIR\" ]\n"), Ok(()));
+        let error = test(util, "echo out; echo why >&2; false\n").unwrap_err();
+        assert_eq!(error, "out\nwhy\nexit status: 1\n");
+        assert!(test("set -e\nfalse\n", "true\n").is_err());
+        let error = run_test(scratch.path(), scratch.path(), &["env"], "a.lean").unwrap_err();
+        assert_eq!(error, "a.lean is in no directory");
+    }
+
+    #[test]
+    fn a_release_is_too_old_after_its_last_day() {
+        for (today, expected) in [
+            ("2027-06-16", &[][..]),
+            ("2027-06-17", &[]),
+            (
+                "2027-06-18",
+                &["toolchain/lean.toml: the last day of use was 2027-06-17"],
+            ),
+        ] {
+            let mut problems = Problems::default();
+            check_age("2027-06-17", today, &mut problems);
+            assert_eq!(problems.list(), expected, "{today}");
+        }
+    }
+
+    #[test]
+    fn the_list_of_this_repository_is_complete() {
+        let tree = Tree::load(&crate::repo::root()).unwrap();
+        let mut problems = Problems::default();
+        let known = read::<Known>(&tree, KNOWN, &mut problems);
+        let known = known.expect("the list is valid").1.failure;
+        let tests: Vec<String> = known
+            .iter()
+            .map(|failure| failure.test.get_ref().clone())
+            .collect();
+        let suite = |test: &String| SUITES.iter().any(|suite| test.starts_with(suite));
+        assert!(tests.iter().all(suite), "{tests:?}");
+        let _ = compare(&tests, &BTreeMap::new(), &known, &mut problems);
+        assert_eq!(problems.result(), Ok(()));
+    }
+
+    #[test]
     fn a_failure_is_new_unless_it_is_listed() {
         let tests = names(&["a", "b", "c"]);
         let failed = BTreeMap::from([("a".into(), String::new()), ("b".into(), String::new())]);
@@ -284,13 +367,14 @@ mod tests {
 
     #[test]
     fn a_listed_failure_is_a_test_and_has_a_reason() {
-        let known = known(&[("a", " "), ("x", "The runner.")]);
+        let known = known(&[("a", " "), ("x", "The runner."), ("a", "The runner.")]);
         let mut problems = Problems::default();
         let _ = compare(&names(&["a"]), &BTreeMap::new(), &known, &mut problems);
         assert_eq!(
             problems.list(),
             [
                 "corpus/upstream-failures.toml: a: has no reason",
+                "corpus/upstream-failures.toml: a: is here twice",
                 "corpus/upstream-failures.toml: x: is not a test",
             ]
         );

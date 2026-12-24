@@ -60,6 +60,9 @@ fn cases(tree: &Tree, problems: &mut Problems) -> Vec<Expected> {
     let Some((text, corpus)) = read::<Corpus>(tree, LIST, problems) else {
         return found;
     };
+    if corpus.case.is_empty() {
+        problems.add(LIST, 0, "has no [[case]]");
+    }
     let mut files = BTreeSet::from([LIST.to_string()]);
     for case in &corpus.case {
         let name = case.name.get_ref();
@@ -255,6 +258,12 @@ mod tests {
             let message = format!("{path}: belongs to no [[case]] of corpus/core/corpus.toml");
             assert_eq!(listed(&files).1, [message]);
         }
+    }
+
+    #[test]
+    fn a_list_without_a_case_is_refused() {
+        let problems = listed(&[(LIST, "# Nothing.\n")]).1;
+        assert_eq!(problems, ["corpus/core/corpus.toml: has no [[case]]"]);
     }
 
     #[test]

@@ -73,6 +73,13 @@ pub struct Archive {
     pub sha256: Spanned<String>,
 }
 
+impl Lock {
+    /// The last day on which krino uses the release, as `2027-06-17`.
+    pub fn last_day(&self) -> String {
+        self.use_until.get_ref().to_string()
+    }
+}
+
 /// The digests of the programs that krino starts.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -393,9 +400,14 @@ pub fn lock(tree: &Tree) -> Result<Lock, String> {
     read_one(tree, LOCK)
 }
 
-/// The source that the port in `tree` starts from.
-pub fn upstream(tree: &Tree) -> Result<Upstream, String> {
-    read_one(tree, UPSTREAM)
+/// The Lean release that `tree` names, and its source.
+pub fn release(tree: &Tree) -> Result<(Lock, Upstream), String> {
+    let lock = lock(tree)?;
+    let upstream: Upstream = read_one(tree, UPSTREAM)?;
+    if lock.commit.get_ref() != upstream.commit.get_ref() {
+        return Err(format!("{LOCK} and {UPSTREAM} name different commits"));
+    }
+    Ok((lock, upstream))
 }
 
 /// The names of the patches in `tree`, in the order in which they are applied.

@@ -138,11 +138,20 @@ fn other_commands_read_the_same_files() {
     let files = Fixture::new();
     let tree = files.tree();
     assert_eq!(lock(&tree).unwrap().version.get_ref(), "4.37.1");
-    assert_eq!(upstream(&tree).unwrap().tag.get_ref(), "v4.37.1");
+    let (lock, upstream) = release(&tree).unwrap();
+    assert_eq!(lock.last_day(), "2027-06-17");
+    assert_eq!(upstream.tag.get_ref(), "v4.37.1");
     let names = ["0001-event-loop.patch", "0002-compiler-name.patch"].map(str::to_string);
     assert_eq!(patches(&tree), Ok(names.to_vec()));
-    let files = files.file(PATCHES, "[[patch]]\n");
+    let files =
+        files
+            .file(PATCHES, "[[patch]]\n")
+            .change(UPSTREAM, "commit = \"0123", "commit = \"1123");
     assert!(patches(&files.tree()).is_err());
+    assert_eq!(
+        release(&files.tree()).unwrap_err(),
+        "toolchain/lean.toml and engine/upstream.toml name different commits"
+    );
 }
 
 #[test]
