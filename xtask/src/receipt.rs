@@ -18,6 +18,7 @@ use std::process::Command;
 use serde_json::{Map, Value, json};
 
 use crate::check::{Outcome, Status};
+use crate::repo;
 
 /// The version of the receipt format.
 pub const FORMAT: u32 = 1;
@@ -47,7 +48,10 @@ pub struct GitState {
 impl GitState {
     /// Reads the state of the working copy at `root`.
     pub fn read(root: &Path) -> GitState {
-        let git = |args: &[&str]| output_of(root, "git", args);
+        let git = |args: &[&str]| {
+            let printed = repo::git_output(root, args).ok()?;
+            String::from_utf8(printed).ok()
+        };
         let commit = git(&["rev-parse", "HEAD"]).map(|out| out.trim().to_string());
         let clean = git(&["status", "--porcelain", "--untracked-files=all"])
             .map(|out| out.trim().is_empty());

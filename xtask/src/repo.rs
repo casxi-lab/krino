@@ -1,7 +1,8 @@
 //! The repository as Git tracks it.
 //!
-//! The docs and workflows steps read tracked files only, so a fresh clone and
-//! a working copy with build output or ignored files give the same result.
+//! The deps, docs and workflows steps read tracked files only, so a fresh
+//! clone and a working copy with build output or ignored files give the same
+//! result.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -15,6 +16,40 @@ pub fn root() -> PathBuf {
         .parent()
         .expect("the xtask crate is inside the repository")
         .to_path_buf()
+}
+
+/// The variables with which Git names a repository to the programs that it
+/// runs, such as a hook or a command of `git rebase --exec`.
+const NAMES_A_REPOSITORY: [&str; 3] = ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"];
+
+/// A Git command on the repository that holds `dir`. It drops the variables
+/// that name another repository: with them, the command would read and write
+/// that one instead.
+pub fn git(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.current_dir(dir);
+    for name in NAMES_A_REPOSITORY {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// Runs git on the repository that holds `dir` and returns its standard
+/// output, or its standard error as the error.
+pub fn git_output(dir: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
+    let output = git(dir)
+        .args(args)
+        .output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if output.status.success() {
+        Ok(output.stdout)
+    } else {
+        Err(format!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        ))
+    }
 }
 
 /// A tracked entry.
@@ -39,19 +74,9 @@ impl Tree {
     /// Reads the tracked entries of the working copy at `root`. The content
     /// of a regular file is read from the working tree.
     pub fn load(root: &Path) -> Result<Tree, String> {
-        let output = Command::new("git")
-            .args(["ls-files", "--stage", "-z"])
-            .current_dir(root)
-            .output()
-            .map_err(|error| format!("cannot run git ls-files: {error}"))?;
-        if !output.status.success() {
-            return Err(format!(
-                "git ls-files failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-        }
+        let listed = git_output(root, &["ls-files", "--stage", "-z"])?;
         let mut tree = Tree::default();
-        for record in output.stdout.split(|&byte| byte == 0) {
+        for record in listed.split(|&byte| byte == 0) {
             if record.is_empty() {
                 continue;
             }
@@ -153,6 +178,24 @@ pub fn join(base: &str, relative: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn git_takes_no_repository_from_the_environment() {
+        let command = git(Path::new("somewhere"));
+        assert_eq!(command.get_current_dir(), Some(Path::new("somewhere")));
+        let changed: Vec<_> = command.get_envs().collect();
+        assert_eq!(
+            changed,
+            ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"].map(|name| (name.as_ref(), None))
+        );
+    }
+
+    #[test]
+    fn an_error_names_the_command_and_what_git_said() {
+        let error = git_output(&root(), &["rev-parse", "--verify", "no-such-name"]).unwrap_err();
+        let detail = error.strip_prefix("git rev-parse --verify no-such-name failed: ");
+        assert!(detail.is_some_and(|detail| !detail.is_empty()), "{error}");
+    }
 
     #[test]
     fn join_resolves_relative_paths() {
