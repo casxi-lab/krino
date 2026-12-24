@@ -18,8 +18,10 @@ use crate::repo::{self, Tree};
 use crate::source;
 use crate::toolchain;
 
-/// The options of the release build of upstream that decide what is in the
-/// compiled files. `docs/engine.md` lists those that are left out, and why.
+/// The options of the job in which upstream builds the release package, without
+/// those that `docs/engine.md` lists with the reason. That job does not name
+/// `USE_GMP`, which is on by default, nor `LEAN_PLATFORM_TARGET`, for which the
+/// build asks the compiler.
 const OPTIONS: [&str; 7] = [
     "-DWFAIL=ON",
     "-DCHECK_OLEAN_VERSION=ON",
@@ -49,12 +51,11 @@ const COMPILED: [(&str, bool); 6] = [
 /// and the commit of Lean, and the address.
 const HEADER: usize = 88;
 
-/// The ending of a compiled file.
+/// The ending of a compiled file, and whether it starts with the header.
 fn compiled(path: &str) -> Option<(&'static str, bool)> {
     COMPILED
         .into_iter()
-        .filter(|(ending, _)| path.ends_with(ending))
-        .max_by_key(|(ending, _)| ending.len())
+        .find(|(ending, _)| path.ends_with(ending))
 }
 
 /// The compiled files below `dir`, by their path in it.
@@ -159,13 +160,20 @@ fn apply(root: &Path, lean4: &Path, patches: &[String]) -> Result<BTreeSet<Strin
     Ok(files)
 }
 
-/// Fails unless the clone is at `commit` and differs from it in `files` only.
+/// Fails unless the clone is at `commit` and differs from it by the patches
+/// only: in `files`, and with the content that `apply` put in the index.
 fn check_source(lean4: &Path, commit: &str, files: &BTreeSet<String>) -> Result<(), String> {
     let head = source::head(lean4)?;
     if head != commit {
         return Err(format!("the source is at {head}, not at {commit}"));
     }
-    let changed = source::changed(lean4)?;
+    let edited = source::changed(lean4, &[])?;
+    if !edited.is_empty() {
+        return Err(format!(
+            "{edited:?} differ from the source with the patches"
+        ));
+    }
+    let changed = source::changed(lean4, &["HEAD"])?;
     if changed.iter().ne(files) {
         return Err(format!(
             "the source differs from the commit in {changed:?}, and the patches change {files:?}"
@@ -200,6 +208,9 @@ fn check(root: &Path, report: &mut Value) -> Result<(), String> {
     report["patches"] = json!(patches);
     report["options"] = json!(OPTIONS);
 
+    // Before the build, so that a failed download does not cost an hour.
+    let package = toolchain::install(root, &lock, &toolchain::curl)?;
+    toolchain::check_commit(&package.program("lean"), commit)?;
     let lean4 = source::clone(root, &upstream)?;
     let files = apply(root, &lean4, &patches)?;
     if let Some(file) = files.iter().find(|file| file.ends_with(".lean")) {
@@ -216,8 +227,6 @@ fn check(root: &Path, report: &mut Value) -> Result<(), String> {
 
     let stage2 = lean4.join(BUILD).join("stage2");
     toolchain::check_commit(&stage2.join("bin/lean"), commit)?;
-    let package = toolchain::install(root, &lock, &toolchain::curl)?;
-    toolchain::check_commit(&package.program("lean"), commit)?;
     let result = compare(&stage2.join("lib/lean"), &package.dir.join("lib/lean"))?;
     report["comparison"] = result.json();
     println!("{:#}", result.json());
@@ -246,7 +255,7 @@ mod tests {
     }
 
     #[test]
-    fn the_ending_of_a_compiled_file_is_the_longest() {
+    fn a_compiled_file_is_known_by_its_ending() {
         for (path, expected) in [
             ("Init.olean", Some((".olean", true))),
             ("Init/Core.olean.server", Some((".olean.server", true))),
@@ -329,6 +338,17 @@ mod tests {
     }
 
     #[test]
+    fn a_file_without_a_header_differs_in_its_content() {
+        let scratch = Scratch::new();
+        scratch.write("a/Init.ilean", file(1, ""));
+        scratch.write("b/Init.ilean", file(2, ""));
+        let (a, b) = (scratch.path().join("a"), scratch.path().join("b"));
+        let result = compare(&a, &b).unwrap();
+        assert_eq!(result.content, ["Init.ilean"]);
+        assert_eq!(result.header, [""; 0]);
+    }
+
+    #[test]
     fn patches_change_the_working_tree_and_not_the_commit() {
         let scratch = Scratch::new();
         scratch.write("lean4/src/a.txt", "one\n");
@@ -359,13 +379,16 @@ mod tests {
                  @@ -1 +1 @@\n-{from}\n+{to}\n"
             )
         };
-        scratch.write("engine/patches/1.patch", patch("one", "two"));
+        let new = "diff --git a/src/new.txt b/src/new.txt\nnew file mode 100644\n\
+                   --- /dev/null\n+++ b/src/new.txt\n@@ -0,0 +1 @@\n+new\n";
+        scratch.write("engine/patches/1.patch", patch("one", "two") + new);
         scratch.write("engine/patches/2.patch", patch("two", "three"));
         let names = ["1.patch", "2.patch"].map(str::to_string);
         let none = BTreeSet::new();
         assert_eq!(check_source(&lean4, &commit, &none), Ok(()));
         let files = apply(scratch.path(), &lean4, &names).unwrap();
-        assert_eq!(files, BTreeSet::from(["src/a.txt".to_string()]));
+        let both = ["src/a.txt", "src/new.txt"].map(str::to_string);
+        assert_eq!(files, BTreeSet::from(both));
         assert_eq!(
             fs::read_to_string(lean4.join("src/a.txt")).unwrap(),
             "three\n"
@@ -373,6 +396,13 @@ mod tests {
         assert_eq!(check_source(&lean4, &commit, &files), Ok(()));
         assert!(check_source(&lean4, &commit, &none).is_err());
         assert!(check_source(&lean4, &"0".repeat(40), &files).is_err());
+        let mut more = files.clone();
+        more.insert("src/z.txt".to_string());
+        assert!(check_source(&lean4, &commit, &more).is_err());
+        // A change after the patches, in a file that a patch changes.
+        scratch.write("lean4/src/a.txt", "four\n");
+        assert!(check_source(&lean4, &commit, &files).is_err());
+        scratch.write("lean4/src/a.txt", "three\n");
         // The second patch does not apply twice.
         assert!(apply(scratch.path(), &lean4, &names[1..]).is_err());
     }

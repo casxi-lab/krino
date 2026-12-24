@@ -323,6 +323,33 @@ mod tests {
     }
 
     #[test]
+    fn a_report_has_the_result_and_what_was_found_before_a_failure() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("reports/report.json");
+        let run = |path: &Path, result: Result<(), String>| {
+            let work = |report: &mut Value| {
+                report["found"] = json!(1);
+                result.clone()
+            };
+            format!("{:?}", report(path, &work))
+        };
+        let [success, failure] =
+            [ExitCode::SUCCESS, ExitCode::FAILURE].map(|code| format!("{code:?}"));
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        assert_eq!(run(&path, Ok(())), success);
+        assert_eq!(read(), json!({ "found": 1, "result": "passed" }));
+        assert_eq!(run(&path, Err("no".to_string())), failure);
+        assert_eq!(
+            read(),
+            json!({ "found": 1, "result": "failed", "error": "no" })
+        );
+        // A report that cannot be written is a failure too.
+        let file = scratch.write("file", "");
+        assert_eq!(run(&file.join("report.json"), Ok(())), failure);
+    }
+
+    #[test]
     fn command_steps_cover_every_workspace() {
         for step in steps() {
             if let Action::Commands(commands) = step.action {

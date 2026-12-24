@@ -40,7 +40,7 @@ struct Case {
 }
 
 /// A case with its expected output.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Expected {
     name: String,
     exit: i32,
@@ -50,7 +50,7 @@ struct Expected {
 /// What Lean did with a file.
 struct Produced {
     exit: Option<i32>,
-    output: String,
+    output: Vec<u8>,
     errors: String,
 }
 
@@ -105,7 +105,7 @@ fn run_lean(lean: &Path, dir: &Path, name: &str) -> Result<Produced, String> {
         .map_err(|error| format!("cannot run {}: {error}", lean.display()))?;
     Ok(Produced {
         exit: output.status.code(),
-        output: String::from_utf8_lossy(&output.stdout).into_owned(),
+        output: output.stdout,
         errors: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
 }
@@ -119,10 +119,11 @@ fn difference(expected: &Expected, produced: &Produced) -> Option<String> {
             .map_or("a signal".to_string(), |exit| exit.to_string());
         found.push(format!("the exit status is {exit}, not {}", expected.exit));
     }
-    if produced.output != expected.output {
+    if produced.output != expected.output.as_bytes() {
         found.push(format!(
             "the output is not that of {}.out. It is:\n{}",
-            expected.name, produced.output
+            expected.name,
+            String::from_utf8_lossy(&produced.output)
         ));
     }
     if !produced.errors.is_empty() {
@@ -205,7 +206,7 @@ mod tests {
     fn produced(exit: i32, output: &str) -> Produced {
         Produced {
             exit: Some(exit),
-            output: output.to_string(),
+            output: output.into(),
             errors: String::new(),
         }
     }
@@ -248,18 +249,18 @@ mod tests {
             files.remove(index);
             assert_eq!(listed(&files).1, [message]);
         }
-        let mut files = files();
-        files.push(("corpus/core/more.lean", ""));
-        assert_eq!(
-            listed(&files).1,
-            ["corpus/core/more.lean: belongs to no [[case]] of corpus/core/corpus.toml"]
-        );
+        for path in ["corpus/core/more.lean", "corpus/core/more.out"] {
+            let mut files = files();
+            files.push((path, ""));
+            let message = format!("{path}: belongs to no [[case]] of corpus/core/corpus.toml");
+            assert_eq!(listed(&files).1, [message]);
+        }
     }
 
     #[test]
     fn a_case_that_is_listed_twice_or_has_no_purpose_is_refused() {
         let twice = CASES.replace("\"bad\"", "\"good\"");
-        let empty = CASES.replace("An error.", "");
+        let empty = CASES.replace("An error.", " ");
         for (text, message) in [
             (&twice, "corpus/core/corpus.toml:7: good is here twice"),
             (
@@ -282,6 +283,16 @@ mod tests {
         };
         let good = produced(1, "bad.lean:1:23: error: no\n");
         assert_eq!(difference(&case, &good), None);
+        // A byte that is not UTF-8 is not the character that stands for it.
+        let replaced = Expected {
+            output: "\u{fffd}".to_string(),
+            ..case.clone()
+        };
+        let other = Produced {
+            output: vec![0xff],
+            ..produced(1, "")
+        };
+        assert!(difference(&replaced, &other).is_some());
         for (other, message) in [
             (produced(0, &case.output), "the exit status is 0, not 1"),
             (
@@ -336,7 +347,7 @@ mod tests {
         scratch.write("beside", "in the directory\n");
         let produced = run_lean(Path::new("/bin/sh"), scratch.path(), "case").unwrap();
         assert_eq!(produced.exit, Some(4));
-        assert_eq!(produced.output, "in the directory\nno home\n");
+        assert_eq!(produced.output, b"in the directory\nno home\n");
         assert_eq!(produced.errors, "why\n");
         assert!(run_lean(Path::new("no-such-lean"), scratch.path(), "case").is_err());
     }

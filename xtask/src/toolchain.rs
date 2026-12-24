@@ -255,15 +255,25 @@ mod tests {
     fn a_program_with_another_digest_is_refused() {
         let scratch = Scratch::new();
         let (archive, mut lock) = made_up_package(&scratch);
-        let real = fs::read_to_string(crate::repo::root().join(crate::pins::LOCK)).unwrap();
-        lock.programs = toml::from_str::<Lock>(&real).unwrap().programs;
+        let programs = lock.programs.list();
+        let programs = programs.map(|(name, digest)| (name, digest.get_ref().clone()));
         let download = |_: &str, to: &Path| {
             fs::copy(&archive, to)
                 .map(drop)
                 .map_err(|error| error.to_string())
         };
-        let error = install(scratch.path(), &lock, &download).unwrap_err();
-        assert!(error.contains("bin/lean has the SHA-256 digest"), "{error}");
+        let other = "0".repeat(64);
+        for (changed, found) in &programs {
+            let entry = |(name, digest): &(&str, String)| {
+                let digest = if name == changed { &other } else { digest };
+                format!("{name} = {digest:?}\n")
+            };
+            let text: String = programs.iter().map(entry).collect();
+            lock.programs = toml::from_str(&text).unwrap();
+            let error = install(scratch.path(), &lock, &download).unwrap_err();
+            let expected = format!("bin/{changed} has the SHA-256 digest {found}, ");
+            assert!(error.contains(&expected), "{error}");
+        }
     }
 
     #[test]

@@ -52,9 +52,10 @@ pub fn head(dir: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&printed).trim().to_string())
 }
 
-/// The tracked files in `dir` that differ from the commit, in path order.
-pub fn changed(dir: &Path) -> Result<Vec<String>, String> {
-    let args = ["diff", "--name-only", "--no-renames", "-z", "HEAD"];
+/// The tracked files in `dir` that differ from the index or, with the argument
+/// `HEAD`, from the commit, in path order.
+pub fn changed(dir: &Path, from: &[&str]) -> Result<Vec<String>, String> {
+    let args = [&["diff", "--name-only", "--no-renames", "-z"], from].concat();
     let printed = repo::git_output(dir, &args)?;
     let mut files: Vec<String> = String::from_utf8_lossy(&printed)
         .split_terminator('\0')
@@ -107,12 +108,22 @@ mod tests {
         let upstream = upstream(&scratch);
         let dir = clone(scratch.path(), &upstream).unwrap();
         assert!(dir.join(".git").is_dir());
-        assert_eq!(changed(&dir), Ok(Vec::new()));
+        let a = || Ok(vec!["src/a.txt".to_string()]);
+        assert_eq!(changed(&dir, &["HEAD"]), Ok(Vec::new()));
         fs::write(dir.join("src/a.txt"), "b\n").unwrap();
-        assert_eq!(changed(&dir), Ok(vec!["src/a.txt".to_string()]));
+        assert_eq!(changed(&dir, &["HEAD"]), a());
+        assert_eq!(changed(&dir, &[]), a());
+        repo::git_output(&dir, &["add", "."]).unwrap();
+        assert_eq!(changed(&dir, &["HEAD"]), a());
+        assert_eq!(changed(&dir, &[]), Ok(Vec::new()));
+        // A file with a new name is two changes.
+        repo::git_output(&dir, &["reset", "--quiet", "--hard"]).unwrap();
+        repo::git_output(&dir, &["mv", "src/a.txt", "src/b.txt"]).unwrap();
+        let both = ["src/a.txt", "src/b.txt"].map(str::to_string).to_vec();
+        assert_eq!(changed(&dir, &["HEAD"]), Ok(both));
         // A second clone does not keep the change.
         let dir = clone(scratch.path(), &upstream).unwrap();
-        assert_eq!(changed(&dir), Ok(Vec::new()));
+        assert_eq!(changed(&dir, &["HEAD"]), Ok(Vec::new()));
     }
 
     #[test]

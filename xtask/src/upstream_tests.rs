@@ -3,9 +3,9 @@
 //!
 //! The tests are the files of [`SUITES`] at the commit of
 //! `engine/upstream.toml`, and upstream's own scripts run them and compare the
-//! output. Some fail for a reason that has nothing to do with the package;
-//! `corpus/upstream-failures.toml` lists them with the reason. The command
-//! fails when another test fails, and says when a listed one passes.
+//! output. A test may fail for a reason that has nothing to do with the package;
+//! `corpus/upstream-failures.toml` lists such a test with the reason. The
+//! command fails when another test fails, and says when a listed one passes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -50,7 +50,8 @@ struct Failure {
 }
 
 /// The tests of `suite` in the source at `lean4`, in order. As in upstream's
-/// own list, a file with a `.no_test` file beside it is none.
+/// own list, a file with a `.no_test` file beside it is none. A suite without a
+/// test is an error, because upstream may have moved the files.
 fn tests_of(lean4: &Path, suite: &str) -> Result<Vec<String>, String> {
     let dir = lean4.join(suite);
     let error = |error| format!("cannot read {}: {error}", dir.display());
@@ -61,6 +62,9 @@ fn tests_of(lean4: &Path, suite: &str) -> Result<Vec<String>, String> {
         if name.ends_with(".lean") && !dir.join(format!("{name}.no_test")).exists() {
             found.push(format!("{suite}/{name}"));
         }
+    }
+    if found.is_empty() {
+        return Err(format!("{suite} has no tests"));
     }
     found.sort();
     Ok(found)
@@ -238,6 +242,11 @@ mod tests {
             ["tests/elab/a.lean", "tests/elab/b.lean"]
         );
         assert!(tests_of(scratch.path(), "tests/other").is_err());
+        scratch.write("tests/empty/README.md", "");
+        assert_eq!(
+            tests_of(scratch.path(), "tests/empty"),
+            Err("tests/empty has no tests".to_string())
+        );
     }
 
     #[test]

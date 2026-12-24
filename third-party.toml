@@ -117,7 +117,7 @@ proc-macro = "Generates the implementation of `Deserialize` for each type that d
 name = "serde_json"
 version = "1.0.154"
 license = "MIT OR Apache-2.0"
-purpose = "Writes the receipt of the check and reads the output of `cargo metadata`."
+purpose = "Writes the receipt of the check and the reports of the other commands, and reads the output of `cargo metadata`."
 used-by = ["xtask"]
 build-script = "Chooses the width of its arithmetic from the target architecture."
 

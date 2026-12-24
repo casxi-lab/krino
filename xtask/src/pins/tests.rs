@@ -98,14 +98,18 @@ impl Fixture {
         self
     }
 
-    fn check(&self) -> (Result<(), String>, Facts) {
+    fn tree(&self) -> Tree {
         let files: Vec<(&str, &str)> = self
             .0
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_str()))
             .collect();
+        Tree::from_files(&files)
+    }
+
+    fn check(&self) -> (Result<(), String>, Facts) {
         let mut facts = Facts::new();
-        let result = check(&repo::root(), &Tree::from_files(&files), &mut facts);
+        let result = check(&repo::root(), &self.tree(), &mut facts);
         (result, facts)
     }
 
@@ -127,6 +131,18 @@ fn files_that_agree_pass() {
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     assert_eq!(facts, [("lean", "4.37.1"), ("patches", "2")]);
+}
+
+#[test]
+fn other_commands_read_the_same_files() {
+    let files = Fixture::new();
+    let tree = files.tree();
+    assert_eq!(lock(&tree).unwrap().version.get_ref(), "4.37.1");
+    assert_eq!(upstream(&tree).unwrap().tag.get_ref(), "v4.37.1");
+    let names = ["0001-event-loop.patch", "0002-compiler-name.patch"].map(str::to_string);
+    assert_eq!(patches(&tree), Ok(names.to_vec()));
+    let files = files.file(PATCHES, "[[patch]]\n");
+    assert!(patches(&files.tree()).is_err());
 }
 
 #[test]
