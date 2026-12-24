@@ -24,8 +24,9 @@ and tests belong in this repository.
 The proof system is Lean, with Lake as its build tool. Their port to krepi
 belongs in this repository too: the Lean runtime, the Lean and Lake programs,
 the changes the port makes to their source, the recipes that build them and
-their component tests. The Lean version and the library set are an open
-question below. Other proof systems are outside the scope of krino.
+their component tests. krino uses the release that
+[Lean version](lean-version.md) names; the library set is an open question
+below. Other proof systems are outside the scope of krino.
 
 The casξ device is built on the Raspberry Pi Compute Module 5 with carrier
 boards designed for it. The development boards are the Raspberry Pi 5 and the
@@ -162,13 +163,13 @@ casξ as a whole is accepted against four flows. One of them involves krino.
 
 ## Open questions
 
-- **Lean version and library set.** Neither has been chosen. krino will pin
-  one Lean version together with the Lake that belongs to it.
+- **Library set.** It has not been chosen. The Lean version has, together with
+  the Lake that belongs to it; see [Lean version](lean-version.md).
 - **Artifact format and trusted base.** The format of compiled artifacts, and
   whether they go through generated C, has not been decided; the feature
-  document on compiling will state it. If the chosen Lean version merges
-  stages or checks with native evaluation, its actual trusted base is recorded
-  with that choice.
+  document on compiling will state it. What a proof check rests on with the
+  chosen Lean version is recorded in
+  [Lean version](lean-version.md#what-a-check-rests-on).
 - **Certificates from kalyx.** kalyx's target scope includes certificates that
   an independent checker re-verifies and that can be exported to formal
   tools. Whether krino uses such certificates, and what krino and kalyx would

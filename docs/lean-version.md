@@ -1,0 +1,115 @@
+# Lean version
+
+krino uses one release of Lean, with the Lake, the exporter and the proof
+checkers that this release contains. This page says which one it is, what a
+proof check rests on, and when another release replaces it.
+`toolchain/lean.toml` holds the exact values: the commit, the address and the
+SHA-256 digest of the release package, the commit of `con-ron`, the export
+format, and the digests of the programs that krino will start.
+
+| Item | Value |
+| --- | --- |
+| Lean release | v4.37.1, published on 2026-12-17 |
+| Last day of use | 2027-06-17 |
+| Checkers | `leanchecker-paranoid` and `con-ron`, both from the release package |
+| Export format | 3.1.0 |
+
+The checks and the applications of krino that will use this release are
+planned; [Scope](scope.md) gives the status of each capability.
+
+## Why this release
+
+- It is the newest stable release at the time of the choice. Release
+  candidates are not used.
+- Its package contains both checkers, so krino does not build a checker of its
+  own. In the job that built the package, upstream exported the `Init` library
+  with the `leanexport` of that build, and its `con-ron` accepted the export.
+
+## Checkers
+
+A proof counts as checked only when both checkers accept the exported proof.
+Neither can be left out, and no other checker replaces one of them without a
+decision of the maintainers. If a Lean release comes without one of the two, or
+with one that cannot read the export format of that release, krino does not
+move to it.
+
+- `leanchecker-paranoid` is the kernel of Lean itself, the same code that runs
+  in `lean`, linked with a memory allocator that detects more errors. Its
+  answer rests on the Lean compiler, the Lean runtime and GMP.
+- `con-ron` is a second kernel, written in Rust. It shares neither the compiler
+  nor the runtime nor GMP with Lean. Its authors prove in Lean, on a
+  translation of its Rust source, that a file it accepts in its default mode
+  proves no theorem of type `False`.
+
+## Export format
+
+krino accepts exports in format 3.1.0 only, the format that the `leanexport` of
+this release writes. Neither checker compares the format version in the first
+line of the file, so the program of krino that hands an export to them will do
+it; it is planned as part of `krino-check`. When the release changes, the
+accepted format changes with it; two formats are never accepted at the same
+time.
+
+## What a check rests on
+
+The program `lean` does three things in one process: it elaborates source, it
+checks the result with its kernel, and it compiles definitions. It also runs
+the macros and tactics that the source contains. So krino will not count a file
+that `lean` accepts as checked: the check is a separate step on the exported
+proof.
+
+The tactics `native_decide` and `bv_decide` compile a computation, run it and
+add its result as an axiom. A proof that uses one of them rests on the Lean
+compiler, not only on a kernel.
+
+The two checkers treat axioms differently. `leanchecker-paranoid` accepts every
+axiom. `con-ron` accepts the standard axioms `propext`, `Classical.choice` and
+`Quot.sound`, and refuses a proof that uses another one, such as those of
+`native_decide` and `bv_decide`. The exceptions are `Lean.trustCompiler`,
+`Lean.ofReduceBool` and `Lean.ofReduceNat`, which older releases of Lean had
+and this one does not: `con-ron` accepts them when an export declares them.
+Neither checker lists the axioms that an accepted proof uses; krino will list
+them, and its acceptance policy will decide.
+
+## When the release changes
+
+- **Patch releases.** krino follows every patch release of its minor version,
+  such as v4.37.2 after v4.37.1.
+- **Minor versions.** For each version of krino the maintainers consider
+  whether to move to a newer minor version of Lean. The move needs their
+  decision before the change is made.
+- **Age.** krino uses no release for longer than six months, counted from the
+  day on which upstream published it. A patch release starts the six months
+  again from its own date. If no newer release has two usable checkers when the
+  time is over, the maintainers decide what to do.
+
+Once a month the patches of the port will also be tried on the newest stable
+release, which keeps a later move small. That does not change the release that
+krino uses. It is planned.
+
+A change of the release updates these together:
+
+1. `toolchain/lean.toml` and `engine/upstream.toml`. The `pins` step of `cargo
+   xtask check` compares the two files and refuses a last day of use that is
+   not six months after the release. It does not compare that day with the
+   current date, and it downloads nothing: whether the commit, the day of the
+   release, the export format and the digests are those of upstream is for the
+   reviewer of the change.
+2. The table and the text of this page.
+3. The entry of GMP in `third-party.toml`.
+4. The places in the source of Lean and of the checkers that krino relies on,
+   such as the exit codes of the checkers and the header of the compiled
+   files. They are read again at the new commit.
+
+### Moving to v4.38 or later
+
+The release candidates of v4.38.0 differ from v4.37.1 in these ways, among
+others:
+
+- **GMP.** Lean no longer uses GMP. krino plans to build GMP for the device,
+  so the maintainers decide about GMP again before they decide about the move.
+- **Export format.** It is 3.2.0, not 3.1.0.
+- **Compiled files.** Their header has format version 5, not 4, and each
+  release loads only files with its own version.
+- **Exit code of `con-ron`.** For a file that is not in the format it is 1, the
+  code of a rejected proof, and no longer 3.

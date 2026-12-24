@@ -7,7 +7,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use crate::repo::{Entry, Tree};
-use crate::{commits, deps, docs, receipt, workflows};
+use crate::{commits, deps, docs, pins, receipt, workflows};
 
 /// The Cargo workspaces that the format, Clippy and test steps cover, as
 /// repository-relative directories.
@@ -88,6 +88,10 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "deps",
             action: Action::Internal(Box::new(deps::run)),
+        },
+        Step {
+            name: "pins",
+            action: Action::Internal(Box::new(pins::run)),
         },
         Step {
             name: "fmt",
@@ -255,8 +259,9 @@ mod tests {
 
     use super::*;
 
-    const ORDER: [&str; 7] = [
+    const ORDER: [&str; 8] = [
         "deps",
+        "pins",
         "fmt",
         "clippy",
         "test",
@@ -366,6 +371,11 @@ mod tests {
     }
 
     #[test]
+    fn a_pins_failure_stops_the_check() {
+        assert_fails_at("pins");
+    }
+
+    #[test]
     fn a_format_failure_stops_the_check() {
         assert_fails_at("fmt");
     }
@@ -400,11 +410,11 @@ mod tests {
         let ran = Rc::new(RefCell::new(Vec::new()));
         let outcomes = run_steps(Path::new("."), &with_failure("docs", &ran));
         assert_eq!(
-            outcomes[4].facts,
+            outcomes[5].facts,
             [("seen".to_string(), "before failing".to_string())]
         );
         assert_eq!(
-            outcomes[4].status,
+            outcomes[5].status,
             Status::Failed("forced failure".to_string())
         );
     }

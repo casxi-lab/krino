@@ -1,0 +1,402 @@
+//! The pins step: the Lean release that krino uses, the source that its port
+//! starts from, and the patches of the port.
+//!
+//! `toolchain/lean.toml` names the release, `engine/upstream.toml` the source,
+//! and `engine/patches.toml` the patches in `engine/patches/`. The step checks
+//! that the first two name the same release, that the last day of use is six
+//! months after the release, and that the entries and the files of the patches
+//! are the same. It asks `git apply` which files each patch changes, and
+//! refuses a patch to a file that the port may not change.
+//!
+//! It downloads nothing and does not look at the date, so its result depends
+//! on the tracked files only.
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::Path;
+use std::process::Stdio;
+
+use serde::Deserialize;
+use toml::Spanned;
+use toml::value::{Date, Datetime};
+
+use crate::check::Facts;
+use crate::deps::read;
+use crate::problems::{Problems, line_of};
+use crate::repo::{self, Tree};
+
+/// The Lean release.
+const LOCK: &str = "toolchain/lean.toml";
+/// The source of the port.
+const UPSTREAM: &str = "engine/upstream.toml";
+/// The list of the patches.
+const PATCHES: &str = "engine/patches.toml";
+/// The directory of the patches.
+const PATCH_FILES: &str = "engine/patches/";
+/// The end of a message about the form of a patch.
+const HOW: &str = "docs/engine.md says how to make a patch";
+/// The repository of Lean.
+const REPOSITORY: &str = "https://github.com/leanprover/lean4";
+
+/// What a patch may not change, as a file or a directory of the Lean source,
+/// and why.
+const PROTECTED: [(&str, &str); 5] = [
+    ("src/Init", CORE),
+    ("src/Init.lean", CORE),
+    ("src/Std", CORE),
+    ("src/Std.lean", CORE),
+    (
+        "stage0",
+        "which upstream generates from the rest of the source",
+    ),
+];
+const CORE: &str = "a part of the core library, which needs a decision of the maintainers first";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Lock {
+    version: Spanned<String>,
+    commit: Spanned<String>,
+    released: Spanned<Datetime>,
+    use_until: Spanned<Datetime>,
+    export_format: Spanned<String>,
+    con_ron: Spanned<String>,
+    package: Archive,
+    programs: Programs,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Archive {
+    url: Spanned<String>,
+    sha256: Spanned<String>,
+}
+
+/// The digests of the programs that krino starts.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct Programs {
+    lean: Spanned<String>,
+    lake: Spanned<String>,
+    leanexport: Spanned<String>,
+    con_ron: Spanned<String>,
+    leanchecker_paranoid: Spanned<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Upstream {
+    repository: Spanned<String>,
+    tag: Spanned<String>,
+    commit: Spanned<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Patches {
+    #[serde(default)]
+    patch: Vec<Patch>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Patch {
+    file: Spanned<String>,
+    #[serde(rename = "class")]
+    _class: Class,
+    reason: Spanned<String>,
+    upstream: Spanned<String>,
+}
+
+/// What a patch is for. There is no class for a change of the format of the
+/// compiled files: the port does not make one.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Class {
+    Platform,
+    Build,
+    Frontend,
+}
+
+/// Whether `text` is three numbers with dots between them.
+fn is_version(text: &str) -> bool {
+    let numbers: Vec<&str> = text.split('.').collect();
+    numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Whether `text` is `length` hexadecimal digits in lower case.
+fn is_hex(text: &str, length: usize) -> bool {
+    text.len() == length
+        && text
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// The same day six months later, or the last day of that month when it is
+/// shorter.
+fn six_months_after(date: Date) -> Date {
+    let (year, month) = match date.month {
+        ..=6 => (date.year, date.month + 6),
+        _ => (date.year + 1, date.month - 6),
+    };
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let last = match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    };
+    let day = date.day.min(last);
+    Date { year, month, day }
+}
+
+/// A file and its text, for the lines of its problems.
+struct Source<'t> {
+    path: &'static str,
+    text: &'t str,
+}
+
+impl Source<'_> {
+    fn report<T>(&self, at: &Spanned<T>, message: impl Into<String>, problems: &mut Problems) {
+        problems.add(self.path, line_of(self.text, at.span().start), message);
+    }
+
+    /// Reports `value` unless it is `expected`.
+    fn equals(&self, value: &Spanned<String>, expected: &str, problems: &mut Problems) {
+        if value.get_ref() != expected {
+            self.report(value, format!("must be {expected:?}"), problems);
+        }
+    }
+
+    fn hex(&self, value: &Spanned<String>, length: usize, problems: &mut Problems) {
+        if !is_hex(value.get_ref(), length) {
+            let message = format!("must be {length} hexadecimal digits in lower case");
+            self.report(value, message, problems);
+        }
+    }
+
+    fn version(&self, value: &Spanned<String>, problems: &mut Problems) {
+        if !is_version(value.get_ref()) {
+            self.report(value, "must be a version x.y.z", problems);
+        }
+    }
+
+    /// The date of `value`, which has neither a time nor an offset.
+    fn date(&self, value: &Spanned<Datetime>, problems: &mut Problems) -> Option<Date> {
+        match value.get_ref() {
+            Datetime {
+                date: Some(date),
+                time: None,
+                offset: None,
+            } => Some(*date),
+            _ => {
+                self.report(value, "must be a date without a time", problems);
+                None
+            }
+        }
+    }
+}
+
+fn check_lock(source: &Source, lock: &Lock, problems: &mut Problems) {
+    source.version(&lock.version, problems);
+    source.version(&lock.export_format, problems);
+    source.hex(&lock.commit, 40, problems);
+    source.hex(&lock.con_ron, 40, problems);
+    let released = source.date(&lock.released, problems);
+    let until = source.date(&lock.use_until, problems);
+    if let (Some(released), Some(until)) = (released, until) {
+        let last = six_months_after(released);
+        if until != last {
+            let message = format!("must be {last}, six months after the release");
+            source.report(&lock.use_until, message, problems);
+        }
+    }
+    let version = lock.version.get_ref();
+    let url =
+        format!("{REPOSITORY}/releases/download/v{version}/lean-{version}-linux_aarch64.tar.zst");
+    source.equals(&lock.package.url, &url, problems);
+    let programs = &lock.programs;
+    for digest in [
+        &lock.package.sha256,
+        &programs.lean,
+        &programs.lake,
+        &programs.leanexport,
+        &programs.con_ron,
+        &programs.leanchecker_paranoid,
+    ] {
+        source.hex(digest, 64, problems);
+    }
+}
+
+fn check_upstream(source: &Source, upstream: &Upstream, lock: &Lock, problems: &mut Problems) {
+    source.equals(&upstream.repository, REPOSITORY, problems);
+    let tag = format!("v{}", lock.version.get_ref());
+    source.equals(&upstream.tag, &tag, problems);
+    source.equals(&upstream.commit, lock.commit.get_ref(), problems);
+}
+
+/// Whether `path` begins with `start`, in capital or small letters: some file
+/// systems do not tell them apart.
+fn begins_with(path: &str, start: &str) -> bool {
+    path.get(..start.len())
+        .is_some_and(|text| text.eq_ignore_ascii_case(start))
+}
+
+/// One name for each change of a file in `patch`, as `git apply` reads it: the
+/// new name, or with `--reverse` in `options` the old one, the last change first.
+fn changed_files(root: &Path, patch: &str, options: &[&str]) -> Result<Vec<String>, String> {
+    // Without the option, a setting of the user could refuse the patch.
+    let mut git = repo::git(root)
+        .args(["apply", "--numstat", "-z", "--whitespace=nowarn"])
+        .args(options)
+        .arg("-")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    let mut input = git.stdin.take().expect("the standard input is a pipe");
+    // Git reads all of the patch before it writes. When it stops early, its
+    // status and its message say why.
+    let _ = input.write_all(patch.as_bytes());
+    drop(input);
+    let output = git
+        .wait_with_output()
+        .map_err(|error| format!("cannot run git: {error}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("git apply cannot read it: {}", detail.trim()));
+    }
+    // Each record is the added lines, the deleted lines and the path, with
+    // tabs between them.
+    String::from_utf8_lossy(&output.stdout)
+        .split_terminator('\0')
+        .map(|record| {
+            let path = record.splitn(3, '\t').nth(2);
+            path.map(str::to_string)
+                .ok_or_else(|| format!("unexpected git apply record {record:?}"))
+        })
+        .collect()
+}
+
+/// A patch by itself.
+fn check_patch(root: &Path, path: &str, text: &str, problems: &mut Problems) {
+    let mut changes = 0;
+    for (index, line) in text.lines().enumerate() {
+        if let Some(names) = line.strip_prefix("diff --git ") {
+            changes += 1;
+            // `git apply` drops the first directory of a name.
+            if !names.starts_with("a/") && !names.starts_with("\"a/") {
+                let message = format!("has no `a/` before the file; {HOW}");
+                problems.add(path, index + 1, message);
+            }
+        } else if line.starts_with("Binary files ") {
+            let message = format!("lacks the content of a binary file; {HOW}");
+            problems.add(path, index + 1, message);
+        }
+    }
+    let names = |options: &[&str]| changed_files(root, text, options);
+    let (files, mut old) = match (names(&[]), names(&["--reverse"])) {
+        (Ok(files), Ok(old)) => (files, old),
+        (Err(error), _) | (_, Err(error)) => return problems.add(path, 0, error),
+    };
+    if files.len() != changes {
+        let message = format!(
+            "has {changes} `diff --git` lines and {} changed files; {HOW}",
+            files.len()
+        );
+        problems.add(path, 0, message);
+    }
+    old.reverse();
+    if files != old {
+        return problems.add(path, 0, format!("renames or copies a file; {HOW}"));
+    }
+    for file in files {
+        if file.split('/').any(|part| matches!(part, "" | "." | "..")) {
+            let message = format!("changes {file}, which is not a plain path");
+            problems.add(path, 0, message);
+        }
+        let inside = |place: &str| {
+            begins_with(&file, place)
+                && matches!(file.as_bytes().get(place.len()), None | Some(b'/'))
+        };
+        if let Some((_, why)) = PROTECTED.iter().find(|(place, _)| inside(place)) {
+            problems.add(path, 0, format!("changes {file}, {why}"));
+        }
+    }
+}
+
+/// The entries of the patches against the files, in both directions.
+fn check_patches(
+    root: &Path,
+    tree: &Tree,
+    source: &Source,
+    patches: &Patches,
+    problems: &mut Problems,
+) {
+    let mut listed: BTreeSet<String> = BTreeSet::new();
+    for patch in &patches.patch {
+        let name = patch.file.get_ref();
+        for text in [&patch.reason, &patch.upstream] {
+            if text.get_ref().trim().is_empty() {
+                source.report(text, format!("{name}: must not be empty"), problems);
+            }
+        }
+        if name.contains('/') || name.starts_with('.') || !name.ends_with(".patch") {
+            let message = format!("{name}: must be the name of a .patch file in {PATCH_FILES}");
+            source.report(&patch.file, message, problems);
+            continue;
+        }
+        let path = format!("{PATCH_FILES}{name}");
+        match tree.text(&path) {
+            Some(text) => check_patch(root, &path, text, problems),
+            None => {
+                let message = format!("{path} is missing or is not a UTF-8 file");
+                source.report(&patch.file, message, problems);
+            }
+        }
+        if listed.last().is_some_and(|last| *last >= path) {
+            let message = format!("{name}: the entries must be in the order of their names");
+            source.report(&patch.file, message, problems);
+        }
+        listed.insert(path);
+    }
+    let files = tree
+        .entries()
+        .filter(|(path, _)| begins_with(path, PATCH_FILES) && !listed.contains(*path));
+    for (path, _) in files {
+        problems.add(path, 0, format!("has no [[patch]] entry in {PATCHES}"));
+    }
+}
+
+/// The pins step.
+pub fn run(root: &Path, facts: &mut Facts) -> Result<(), String> {
+    check(root, &Tree::load(root)?, facts)
+}
+
+/// Checks the tracked files. `git apply` runs in `root`, and reads the patches
+/// from its standard input.
+fn check(root: &Path, tree: &Tree, facts: &mut Facts) -> Result<(), String> {
+    let mut problems = Problems::default();
+    if let Some((text, lock)) = read::<Lock>(tree, LOCK, &mut problems) {
+        println!("pins: Lean {}", lock.version.get_ref());
+        facts.push(("lean".to_string(), lock.version.get_ref().clone()));
+        check_lock(&Source { path: LOCK, text }, &lock, &mut problems);
+        if let Some((text, upstream)) = read::<Upstream>(tree, UPSTREAM, &mut problems) {
+            let path = UPSTREAM;
+            check_upstream(&Source { path, text }, &upstream, &lock, &mut problems);
+        }
+    }
+    if let Some((text, patches)) = read::<Patches>(tree, PATCHES, &mut problems) {
+        facts.push(("patches".to_string(), patches.patch.len().to_string()));
+        let path = PATCHES;
+        check_patches(root, tree, &Source { path, text }, &patches, &mut problems);
+    }
+    problems.result()
+}
+
+#[cfg(test)]
+mod tests;

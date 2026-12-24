@@ -188,7 +188,7 @@ impl Found {
 }
 
 /// Reads a tracked TOML file into `T`, or reports why that fails.
-fn read<'t, T: DeserializeOwned>(
+pub fn read<'t, T: DeserializeOwned>(
     tree: &'t Tree,
     path: &str,
     problems: &mut Problems,

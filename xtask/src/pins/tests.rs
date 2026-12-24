@@ -1,0 +1,486 @@
+//! The tests change small files that agree with each other, and expect exactly
+//! the problems that the change causes, at their lines.
+
+use std::collections::BTreeMap;
+
+use super::*;
+
+const LOCKED: &str = r#"version = "4.37.1"
+commit = "0123456789abcdef0123456789abcdef01234567"
+released = 2026-12-17
+use-until = 2027-06-17
+export-format = "3.1.0"
+con-ron = "89abcdef0123456789abcdef0123456789abcdef"
+
+[package]
+url = "https://github.com/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1-linux_aarch64.tar.zst"
+sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[programs]
+lean = "1111111111111111111111111111111111111111111111111111111111111111"
+lake = "2222222222222222222222222222222222222222222222222222222222222222"
+leanexport = "3333333333333333333333333333333333333333333333333333333333333333"
+con-ron = "4444444444444444444444444444444444444444444444444444444444444444"
+leanchecker-paranoid = "5555555555555555555555555555555555555555555555555555555555555555"
+"#;
+
+const BASE: &str = r#"repository = "https://github.com/leanprover/lean4"
+tag = "v4.37.1"
+commit = "0123456789abcdef0123456789abcdef01234567"
+"#;
+
+const LIST: &str = r#"[[patch]]
+file = "0001-event-loop.patch"
+class = "platform"
+reason = "The system has no epoll."
+upstream = "Not sent yet."
+
+[[patch]]
+file = "0002-compiler-name.patch"
+class = "build"
+reason = "The compiler has another name."
+upstream = "https://example.org/1"
+"#;
+
+/// A patch that changes a line of each of `files`.
+fn patch(files: &[&str]) -> String {
+    let mut text = String::from("From: A Person <person@example.org>\nSubject: A change\n\n---\n");
+    for file in files {
+        text += &format!(
+            "diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n\
+             @@ -1,2 +1,2 @@\n first\n--- a/src/Init/Core.lean\n+second\n"
+        );
+    }
+    text
+}
+
+/// The files of a small repository.
+struct Fixture(BTreeMap<String, String>);
+
+impl Fixture {
+    fn new() -> Fixture {
+        let files = [
+            (LOCK, LOCKED.to_string()),
+            (UPSTREAM, BASE.to_string()),
+            (PATCHES, LIST.to_string()),
+            (
+                "engine/patches/0001-event-loop.patch",
+                patch(&["src/runtime/libuv.cpp", "src/Initialize.lean"]),
+            ),
+            (
+                "engine/patches/0002-compiler-name.patch",
+                patch(&["src/CMakeLists.txt"]),
+            ),
+        ];
+        Fixture(
+            files
+                .map(|(path, text)| (path.to_string(), text))
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    /// Replaces `from`, which `path` holds once, by `to`.
+    fn change(mut self, path: &str, from: &str, to: &str) -> Fixture {
+        let text = self.0.get_mut(path).expect("the file exists");
+        assert_eq!(text.matches(from).count(), 1, "{from:?} in {path}");
+        *text = text.replace(from, to);
+        self
+    }
+
+    fn file(mut self, path: &str, text: &str) -> Fixture {
+        self.0.insert(path.to_string(), text.to_string());
+        self
+    }
+
+    fn without(mut self, path: &str) -> Fixture {
+        assert!(self.0.remove(path).is_some(), "{path} exists");
+        self
+    }
+
+    fn check(&self) -> (Result<(), String>, Facts) {
+        let files: Vec<(&str, &str)> = self
+            .0
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        let mut facts = Facts::new();
+        let result = check(&repo::root(), &Tree::from_files(&files), &mut facts);
+        (result, facts)
+    }
+
+    fn passes(&self) {
+        assert_eq!(self.check().0, Ok(()));
+    }
+
+    fn fails(&self, problems: &[&str]) {
+        assert_eq!(self.check().0, Err(problems.join("\n")));
+    }
+}
+
+#[test]
+fn files_that_agree_pass() {
+    let (result, facts) = Fixture::new().check();
+    assert_eq!(result, Ok(()));
+    let facts: Vec<(&str, &str)> = facts
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    assert_eq!(facts, [("lean", "4.37.1"), ("patches", "2")]);
+}
+
+#[test]
+fn the_files_of_this_repository_pass() {
+    let mut facts = Facts::new();
+    assert_eq!(run(&repo::root(), &mut facts), Ok(()));
+    let names: Vec<&str> = facts.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names, ["lean", "patches"]);
+}
+
+#[test]
+fn no_patch_at_all_passes() {
+    Fixture::new()
+        .file(PATCHES, "# There is none yet.\n")
+        .without("engine/patches/0001-event-loop.patch")
+        .without("engine/patches/0002-compiler-name.patch")
+        .passes();
+}
+
+#[test]
+fn a_missing_file_is_refused() {
+    for path in [LOCK, UPSTREAM, PATCHES] {
+        let mut fixture = Fixture::new().without(path);
+        if path == PATCHES {
+            fixture = fixture
+                .without("engine/patches/0001-event-loop.patch")
+                .without("engine/patches/0002-compiler-name.patch");
+        }
+        fixture.fails(&[&format!("{path}: is missing or is not a UTF-8 file")]);
+    }
+}
+
+#[test]
+fn an_unknown_or_missing_field_is_refused() {
+    for (path, before, line) in [
+        (LOCK, "[package]\n", 8),
+        (LOCK, "\n[programs]\n", 11),
+        (LOCK, "leanchecker-paranoid = ", 17),
+        (UPSTREAM, "tag = ", 2),
+        (PATCHES, "[[patch]]\nfile = \"0001", 1),
+        (PATCHES, "file = \"0002", 8),
+    ] {
+        let (result, _) = Fixture::new()
+            .change(path, before, &format!("more = 1\n{before}"))
+            .check();
+        let error = result.unwrap_err();
+        let expected = format!("{path}:{line}: unknown field `more`");
+        assert!(error.starts_with(&expected), "{error}");
+    }
+    let (result, _) = Fixture::new()
+        .change(LOCK, "leanchecker-paranoid = ", "# ")
+        .check();
+    let error = result.unwrap_err();
+    assert!(
+        error.contains("missing field `leanchecker-paranoid`"),
+        "{error}"
+    );
+}
+
+#[test]
+fn another_version_must_change_every_place() {
+    Fixture::new()
+        .change(LOCK, "version = \"4.37.1\"", "version = \"4.37.2\"")
+        .fails(&[
+            "engine/upstream.toml:2: must be \"v4.37.2\"",
+            "toolchain/lean.toml:9: must be \"https://github.com/leanprover/lean4/releases/download/v4.37.2/lean-4.37.2-linux_aarch64.tar.zst\"",
+        ]);
+    let commit = "fedcba9876543210fedcba9876543210fedcba98";
+    Fixture::new()
+        .change(LOCK, "0123456789abcdef0123456789abcdef01234567", commit)
+        .fails(&[&format!("engine/upstream.toml:3: must be {commit:?}")]);
+    Fixture::new()
+        .change(UPSTREAM, "leanprover/lean4", "example/lean4")
+        .fails(&["engine/upstream.toml:1: must be \"https://github.com/leanprover/lean4\""]);
+}
+
+#[test]
+fn a_version_that_is_not_a_release_is_refused() {
+    for version in ["3.1", "3.1.0.0", "3.1.0-rc1", "3.1.a", "3..0", "v3.1.0", ""] {
+        Fixture::new()
+            .change(
+                LOCK,
+                "export-format = \"3.1.0\"",
+                &format!("export-format = {version:?}"),
+            )
+            .fails(&["toolchain/lean.toml:5: must be a version x.y.z"]);
+    }
+    let release = "4.38.0-rc2";
+    let mut fixture = Fixture::new();
+    for path in [LOCK, UPSTREAM] {
+        let text = fixture.0.get_mut(path).unwrap();
+        *text = text.replace("4.37.1", release);
+    }
+    fixture.fails(&["toolchain/lean.toml:1: must be a version x.y.z"]);
+}
+
+#[test]
+fn a_digest_that_is_not_complete_is_refused() {
+    let commit = "89abcdef0123456789abcdef0123456789abcdef";
+    for other in [
+        &commit[1..],
+        &format!("{commit}0"),
+        &commit.to_uppercase(),
+        &commit.replace('8', "g"),
+    ] {
+        Fixture::new()
+            .change(LOCK, commit, other)
+            .fails(&["toolchain/lean.toml:6: must be 40 hexadecimal digits in lower case"]);
+    }
+    for (digit, line) in [
+        ('0', 10),
+        ('1', 13),
+        ('2', 14),
+        ('3', 15),
+        ('4', 16),
+        ('5', 17),
+    ] {
+        let digest = digit.to_string().repeat(64);
+        for other in [&digest[1..], &format!("{digest}0")] {
+            Fixture::new()
+                .change(LOCK, &digest, other)
+                .fails(&[&format!(
+                    "toolchain/lean.toml:{line}: must be 64 hexadecimal digits in lower case"
+                )]);
+        }
+    }
+    let mut fixture = Fixture::new();
+    for path in [LOCK, UPSTREAM] {
+        let text = fixture.0.get_mut(path).unwrap();
+        *text = text.replace("commit = \"0", "commit = \"");
+    }
+    fixture.fails(&["toolchain/lean.toml:2: must be 40 hexadecimal digits in lower case"]);
+}
+
+#[test]
+fn the_last_day_is_six_months_after_the_release() {
+    for until in ["2027-06-16", "2027-06-18"] {
+        Fixture::new()
+            .change(LOCK, "2027-06-17", until)
+            .fails(&["toolchain/lean.toml:4: must be 2027-06-17, six months after the release"]);
+    }
+    for (released, until) in [
+        ("2026-06-30", "2026-12-30"),
+        ("2026-07-01", "2027-01-01"),
+        ("2026-07-31", "2027-01-31"),
+        ("2026-08-31", "2027-02-28"),
+        ("2027-08-31", "2028-02-29"),
+        ("2099-08-30", "2100-02-28"),
+        ("1999-08-30", "2000-02-29"),
+        ("2026-03-31", "2026-09-30"),
+        ("2026-01-31", "2026-07-31"),
+        ("2026-10-31", "2027-04-30"),
+        ("2026-12-31", "2027-06-30"),
+        ("2026-05-31", "2026-11-30"),
+    ] {
+        Fixture::new()
+            .change(LOCK, "2026-12-17", released)
+            .change(LOCK, "2027-06-17", until)
+            .passes();
+    }
+}
+
+#[test]
+fn a_date_with_a_time_is_refused() {
+    for (line, date) in [(3, "2026-12-17"), (4, "2027-06-17")] {
+        for time in ["13:52:55Z", "13:52:55"] {
+            Fixture::new()
+                .change(LOCK, date, &format!("{date}T{time}"))
+                .fails(&[&format!(
+                    "toolchain/lean.toml:{line}: must be a date without a time"
+                )]);
+        }
+    }
+}
+
+#[test]
+fn a_patch_without_an_entry_and_an_entry_without_a_patch_are_refused() {
+    Fixture::new()
+        .file("engine/patches/0003-more.patch", &patch(&["src/a.cpp"]))
+        .file("engine/patches/notes/README.md", "Notes.\n")
+        .file("engine/Patches/0004-more.patch", &patch(&["src/a.cpp"]))
+        .fails(&[
+            "engine/Patches/0004-more.patch: has no [[patch]] entry in engine/patches.toml",
+            "engine/patches/0003-more.patch: has no [[patch]] entry in engine/patches.toml",
+            "engine/patches/notes/README.md: has no [[patch]] entry in engine/patches.toml",
+        ]);
+    Fixture::new()
+        .without("engine/patches/0002-compiler-name.patch")
+        .fails(&[
+            "engine/patches.toml:8: engine/patches/0002-compiler-name.patch is missing or is not a UTF-8 file",
+        ]);
+    Fixture::new()
+        .change(PATCHES, "0002-compiler-name", "0001-event-loop")
+        .without("engine/patches/0002-compiler-name.patch")
+        .fails(&[
+            "engine/patches.toml:8: 0001-event-loop.patch: the entries must be in the order of their names",
+        ]);
+    Fixture::new()
+        .change(PATCHES, "0002-compiler-name", "0000-compiler-name")
+        .without("engine/patches/0002-compiler-name.patch")
+        .file("engine/patches/0000-compiler-name.patch", &patch(&["src/a.cpp"]))
+        .fails(&[
+            "engine/patches.toml:8: 0000-compiler-name.patch: the entries must be in the order of their names",
+        ]);
+}
+
+#[test]
+fn the_entry_of_a_patch_is_complete() {
+    let (result, _) = Fixture::new()
+        .change(PATCHES, "\"platform\"", "\"format\"")
+        .check();
+    let error = result.unwrap_err();
+    assert!(
+        error.starts_with("engine/patches.toml:3: unknown variant `format`"),
+        "{error}"
+    );
+    Fixture::new()
+        .change(PATCHES, "The system has no epoll.", " ")
+        .change(PATCHES, "https://example.org/1", "")
+        .fails(&[
+            "engine/patches.toml:4: 0001-event-loop.patch: must not be empty",
+            "engine/patches.toml:11: 0002-compiler-name.patch: must not be empty",
+        ]);
+    for name in [
+        "0002-compiler-name.diff",
+        "../patches/0002-compiler-name.patch",
+        ".patch",
+    ] {
+        Fixture::new()
+            .change(PATCHES, "0002-compiler-name.patch", name)
+            .without("engine/patches/0002-compiler-name.patch")
+            .fails(&[&format!(
+                "engine/patches.toml:8: {name}: must be the name of a .patch file in engine/patches/"
+            )]);
+    }
+}
+
+#[test]
+fn a_patch_to_a_protected_file_is_refused() {
+    let path = "engine/patches/0002-compiler-name.patch";
+    for file in [
+        "src/Init.lean",
+        "src/Init/Core.lean",
+        "SRC/init/Core.lean",
+        "src/Std.lean",
+        "src/Std/A.lean",
+        "src/Std/Data/A.lean",
+    ] {
+        Fixture::new()
+            .file(path, &patch(&["src/CMakeLists.txt", file]))
+            .fails(&[&format!(
+                "{path}: changes {file}, a part of the core library, which needs a decision of the maintainers first"
+            )]);
+    }
+    for file in ["stage0/src/CMakeLists.txt", "stage0/stdlib/Init.c"] {
+        Fixture::new().file(path, &patch(&[file])).fails(&[&format!(
+            "{path}: changes {file}, which upstream generates from the rest of the source"
+        )]);
+    }
+}
+
+#[test]
+fn a_patch_with_another_kind_of_path_is_refused() {
+    let path = "engine/patches/0002-compiler-name.patch";
+    for file in [
+        "./src/Init/Core.lean",
+        "src/a/../Init.lean",
+        "/src/Init.lean",
+    ] {
+        Fixture::new().file(path, &patch(&[file])).fails(&[&format!(
+            "{path}: changes {file}, which is not a plain path"
+        )]);
+    }
+}
+
+#[test]
+fn a_patch_that_renames_or_copies_a_file_is_refused() {
+    let path = "engine/patches/0002-compiler-name.patch";
+    let hunk = "--- a/src/Init/Core.lean\n+++ b/src/Core.lean\n@@ -1 +1 @@\n-first\n+second\n";
+    for lines in [
+        "rename from src/Init/Core.lean\nrename to src/Core.lean\n",
+        "rename old src/Init/Core.lean\nrename new src/Core.lean\n",
+        "copy from src/Init/Core.lean\ncopy to src/Core.lean\n",
+        hunk,
+    ] {
+        let text = format!("diff --git a/src/Init/Core.lean b/src/Core.lean\n{lines}");
+        Fixture::new().file(path, &text).fails(&[&format!(
+            "{path}: renames or copies a file; docs/engine.md says how to make a patch"
+        )]);
+    }
+    let rename = |from: &str, to: &str| {
+        format!("diff --git a/{from} b/{to}\nrename from {from}\nrename to {to}\n")
+    };
+    let swap = rename("src/a.cpp", "src/b.cpp") + &rename("src/b.cpp", "src/a.cpp");
+    Fixture::new().file(path, &swap).fails(&[&format!(
+        "{path}: renames or copies a file; docs/engine.md says how to make a patch"
+    )]);
+}
+
+#[test]
+fn a_patch_in_another_form_is_refused() {
+    let path = "engine/patches/0002-compiler-name.patch";
+    let text = patch(&["src/a.cpp", "src/Init/Core.lean"]).replace("a/src/Init", "src/Init");
+    Fixture::new()
+        .file(path, &text.replace("b/src/Init", "src/Init"))
+        .fails(&[&format!(
+            "{path}:12: has no `a/` before the file; docs/engine.md says how to make a patch"
+        )]);
+    let change = "--- a/src/a.cpp\n+++ b/src/a.cpp\n@@ -1 +1 @@\n-first\n+second\n";
+    let header = "diff --git a/src/a.cpp b/src/a.cpp\n";
+    for (headers, text) in [
+        (0, change.to_string()),
+        (2, format!("{header}\n{header}{change}")),
+    ] {
+        Fixture::new().file(path, &text).fails(&[&format!(
+            "{path}: has {headers} `diff --git` lines and 1 changed files; docs/engine.md says how to make a patch"
+        )]);
+    }
+}
+
+#[test]
+fn a_binary_file_without_its_content_is_refused() {
+    let path = "engine/patches/0002-compiler-name.patch";
+    let text = "diff --git a/src/a.bin b/src/a.bin\nindex bdc955b..8835708 100644\n\
+                Binary files a/src/a.bin and b/src/a.bin differ\n";
+    Fixture::new().file(path, text).fails(&[&format!(
+        "{path}:3: lacks the content of a binary file; docs/engine.md says how to make a patch"
+    )]);
+}
+
+#[test]
+fn a_new_file_and_a_quoted_name_pass() {
+    let text = "diff --git a/src/new.cpp b/src/new.cpp\nnew file mode 100644\n--- /dev/null\n\
+                +++ b/src/new.cpp\n@@ -0,0 +1 @@\n+diff --git src/Init/Core.lean  \n\
+                diff --git \"a/src/\\303\\251.cpp\" \"b/src/\\303\\251.cpp\"\n\
+                old mode 100644\nnew mode 100755\n";
+    Fixture::new()
+        .file("engine/patches/0002-compiler-name.patch", text)
+        .change(PATCHES, "\"build\"", "\"frontend\"")
+        .passes();
+}
+
+#[test]
+fn a_file_that_is_not_a_patch_is_refused() {
+    let path = "engine/patches/0002-compiler-name.patch";
+    // The last one stops in the middle, after a line with a space at its end.
+    let cut = patch(&["src/a.cpp"])
+        .replace("+second", "+second ")
+        .replace("1,2 @@", "1,3 @@");
+    for text in ["", "Nothing to apply.\n", &cut] {
+        let (result, _) = Fixture::new().file(path, text).check();
+        let error = result.unwrap_err();
+        let expected = format!("{path}: git apply cannot read it: ");
+        assert!(error.starts_with(&expected), "{error}");
+        assert_eq!(error.lines().count(), 1, "{error}");
+    }
+}

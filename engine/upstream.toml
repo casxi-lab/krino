@@ -1,0 +1,6 @@
+# The Lean source that the port starts from: the release that
+# toolchain/lean.toml names, as a Git commit. docs/engine.md says how the port
+# uses it.
+repository = "https://github.com/leanprover/lean4"
+tag = "v4.37.1"
+commit = "6be762c4573d467cf3159beda61a8e74cc269a36"
