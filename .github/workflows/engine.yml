@@ -51,7 +51,26 @@ jobs:
       - name: Install what the build of Lean needs
         run: |
           sudo apt-get update
-          sudo apt-get install --yes clang cmake git libgmp-dev libssl-dev libuv1-dev make pkgconf
+          sudo apt-get install --yes clang cmake git libgmp-dev libssl-dev make pkgconf
+
+      # Lean needs libuv 1.50 or later, and Ubuntu 24.04 has 1.48. This is the
+      # version in the release packages, with the digest that the workflow of
+      # upstream gives.
+      - name: Build libuv
+        env:
+          VERSION: 1.53.0
+          SHA256: 21425fa398be98b51181a1885df31428092d5435c4373a396351e427322e5f1b
+        run: |
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location --retry 3 --output libuv.tar.gz \
+            "https://dist.libuv.org/dist/v$VERSION/libuv-v$VERSION-dist.tar.gz"
+          echo "$SHA256  libuv.tar.gz" | sha256sum --check
+          tar -xf libuv.tar.gz
+          cd "libuv-$VERSION"
+          ./configure --prefix="$RUNNER_TEMP/libuv" --disable-shared --with-pic
+          make -j"$(nproc)"
+          make install
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/libuv/lib/pkgconfig" >> "$GITHUB_ENV"
 
       - name: Build Lean and compare the core library
         run: cargo xtask engine-build artifacts/engine-build.json

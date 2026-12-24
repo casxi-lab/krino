@@ -104,6 +104,8 @@ A change of the release updates these together:
 5. The places in the source of Lean and of the checkers that krino relies on,
    such as the exit codes of the checkers and the header of the compiled
    files. They are read again at the new commit.
+6. The version and the digest of libuv in `.github/workflows/engine.yml`, which
+   are those of the workflow that upstream builds its releases with.
 
 ### Moving to v4.38 or later
 

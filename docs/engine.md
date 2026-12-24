@@ -94,8 +94,8 @@ another way. The next section describes the check that does.
 
 `cargo xtask engine-build <report>` builds Lean from source and compares the
 result with the release package of `toolchain/lean.toml`. It runs on 64-bit Arm
-Linux, needs the packages that `.github/workflows/engine.yml` installs, and
-takes about an hour on the runner of that workflow. It
+Linux, needs what `.github/workflows/engine.yml` installs, and takes about an
+hour on the runner of that workflow. It
 
 1. clones the source at the commit of `engine/upstream.toml` into
    `target/engine/lean4`, and applies the patches without committing them;
@@ -115,7 +115,7 @@ in the compiled files. It leaves these out:
 
 | Left out | Why |
 | --- | --- |
-| The compiler, the C library and the static libraries that upstream packs with Lean | They decide what the programs run on. The build takes Clang and the libraries of Ubuntu |
+| The compiler, the C library and the static libraries that upstream packs with Lean | They decide what the programs run on. The build takes Clang and the libraries of Ubuntu, except libuv, which is too old there |
 | `LEAN_HEADER_SNAPSHOTS` | It makes the tests of Lean faster |
 | `LEAN_INSTALL_SUFFIX`, `LEAN_INSTALL_PREFIX` | Nothing is installed |
 
