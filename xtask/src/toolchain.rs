@@ -134,11 +134,11 @@ pub fn install(root: &Path, lock: &Lock, download: Download) -> Result<Package, 
     Ok(package)
 }
 
-/// Fails unless `lean` was built from `commit`.
-pub fn check_commit(lean: &Path, commit: &str) -> Result<(), String> {
+/// The commit that `lean --githash` prints. Fails when it is not `commit`.
+pub fn check_commit(lean: &Path, commit: &str) -> Result<String, String> {
     let printed = output(lean, ["--githash"])?;
     if printed.trim() == commit {
-        Ok(())
+        Ok(printed.trim().to_string())
     } else {
         Err(format!(
             "`{} --githash` prints {}, not {commit}",
@@ -279,7 +279,10 @@ mod tests {
     #[test]
     fn a_program_of_another_commit_is_refused() {
         // `echo` prints its argument, `--githash`.
-        assert_eq!(check_commit(Path::new("echo"), "--githash"), Ok(()));
+        assert_eq!(
+            check_commit(Path::new("echo"), "--githash"),
+            Ok("--githash".to_string())
+        );
         assert_eq!(
             check_commit(Path::new("echo"), "0123"),
             Err("`echo --githash` prints --githash, not 0123".to_string())

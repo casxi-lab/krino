@@ -97,8 +97,9 @@ struct Comparison {
 }
 
 impl Comparison {
-    fn is_equal(&self) -> bool {
-        !self.files.is_empty()
+    /// Fails when there is any difference, or when nothing was compared.
+    fn result(&self) -> Result<(), String> {
+        let equal = !self.files.is_empty()
             && [
                 &self.only_in_build,
                 &self.only_in_package,
@@ -106,7 +107,12 @@ impl Comparison {
                 &self.content,
             ]
             .iter()
-            .all(|files| files.is_empty())
+            .all(|files| files.is_empty());
+        if equal {
+            Ok(())
+        } else {
+            Err("the core library is not that of the release package".to_string())
+        }
     }
 
     fn json(&self) -> Value {
@@ -226,15 +232,11 @@ fn check(root: &Path, report: &mut Value) -> Result<(), String> {
     check_source(&lean4, commit, &files)?;
 
     let stage2 = lean4.join(BUILD).join("stage2");
-    toolchain::check_commit(&stage2.join("bin/lean"), commit)?;
-    let result = compare(&stage2.join("lib/lean"), &package.dir.join("lib/lean"))?;
-    report["comparison"] = result.json();
-    println!("{:#}", result.json());
-    if result.is_equal() {
-        Ok(())
-    } else {
-        Err("the core library is not that of the release package".to_string())
-    }
+    report["githash"] = json!(toolchain::check_commit(&stage2.join("bin/lean"), commit)?);
+    let comparison = compare(&stage2.join("lib/lean"), &package.dir.join("lib/lean"))?;
+    report["comparison"] = comparison.json();
+    println!("{:#}", comparison.json());
+    comparison.result()
 }
 
 /// Entry point of `cargo xtask engine-build <report>`.
@@ -281,7 +283,7 @@ mod tests {
         }
         let (a, b) = (scratch.path().join("a"), scratch.path().join("b"));
         let equal = compare(&a, &b).unwrap();
-        assert!(equal.is_equal(), "{equal:?}");
+        assert_eq!(equal.result(), Ok(()), "{equal:?}");
         assert_eq!(equal.files, BTreeMap::from([(".ilean", 1), (".olean", 2)]));
 
         scratch.write("a/Init.olean", file(2, "init"));
@@ -290,7 +292,7 @@ mod tests {
         scratch.write("a/New.olean", file(1, ""));
         scratch.write("b/Old.ir", file(1, ""));
         let other = compare(&a, &b).unwrap();
-        assert!(!other.is_equal());
+        assert!(other.result().is_err());
         assert_eq!(other.header, ["Init.olean"]);
         assert_eq!(other.content, ["Init/Core.ilean", "Init/Core.olean"]);
         assert_eq!(other.only_in_build, ["New.olean"]);
@@ -303,8 +305,9 @@ mod tests {
             files: BTreeMap::from([(".olean", 1)]),
             ..Comparison::default()
         };
-        assert!(base().is_equal());
-        assert!(!Comparison::default().is_equal(), "nothing was compared");
+        assert_eq!(base().result(), Ok(()));
+        let nothing = Comparison::default().result();
+        assert!(nothing.is_err(), "nothing was compared");
         let name = || vec!["x".to_string()];
         for other in [
             Comparison {
@@ -324,7 +327,7 @@ mod tests {
                 ..base()
             },
         ] {
-            assert!(!other.is_equal(), "{other:?}");
+            assert!(other.result().is_err(), "{other:?}");
         }
     }
 
