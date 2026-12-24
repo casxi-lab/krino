@@ -209,11 +209,12 @@ fn build(lean4: &Path, leantar: &Path) -> Result<(), String> {
     source::run(make.envs(clang).current_dir(lean4))
 }
 
-/// Fails unless `lean` loads a file that it compiled, and refuses it when the
-/// header has another commit. Only this shows that Lean was built with
+/// What `lean` prints when it refuses a file whose header has another commit.
+/// Fails when it does not refuse that file, or does not load the file as it
+/// compiled it. Only this shows that Lean was built with
 /// `CHECK_OLEAN_VERSION`: the option does not change what Lean writes, and CMake
 /// ignores an option that it does not know. The files are written to `dir`.
-fn check_loading(lean: &Path, dir: &Path) -> Result<(), String> {
+fn check_loading(lean: &Path, dir: &Path) -> Result<String, String> {
     let io = |error: std::io::Error| format!("cannot use {}: {error}", dir.display());
     if dir.exists() {
         fs::remove_dir_all(dir).map_err(io)?;
@@ -256,7 +257,7 @@ fn check_loading(lean: &Path, dir: &Path) -> Result<(), String> {
             "{shown} does not refuse a compiled file of another commit: {text}"
         ));
     }
-    Ok(())
+    Ok(text)
 }
 
 fn check(root: &Path, report: &mut Value) -> Result<(), String> {
@@ -291,8 +292,7 @@ fn check(root: &Path, report: &mut Value) -> Result<(), String> {
 
     let stage2 = lean4.join(BUILD).join("stage2");
     report["githash"] = json!(toolchain::check_commit(&stage2.join("bin/lean"), commit)?);
-    check_loading(&stage2.join("bin/lean"), &loading)?;
-    report["refuses_another_commit"] = json!(true);
+    report["refusal"] = json!(check_loading(&stage2.join("bin/lean"), &loading)?);
     let comparison = compare(&stage2.join("lib/lean"), &package.dir.join("lib/lean"))?;
     report["comparison"] = comparison.json();
     println!("{:#}", comparison.json());
@@ -433,11 +433,11 @@ mod tests {
         };
         let zeros = "[ \"$(cut -c 41 \"$LEAN_PATH/Imported.olean\")\" = 0 ]";
         let refuses = format!("{zeros} || {{ echo incompatible header; exit 1; }}");
-        assert_eq!(checked(&refuses), Ok(()));
+        assert_eq!(checked(&refuses), Ok("incompatible header\n".to_string()));
         for (import, message) in [
             ("true", "does not refuse a compiled file of another commit"),
             (
-                &format!("{zeros} || {{ echo another reason; exit 1; }}"),
+                &format!("{zeros} || {{ echo another reason >&2; exit 1; }}"),
                 "of another commit: another reason",
             ),
             (

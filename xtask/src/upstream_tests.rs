@@ -317,7 +317,7 @@ mod tests {
         assert_eq!(test(util, "[ -z \"$CARGO_MANIFEST_DIR\" ]\n"), Ok(()));
         let error = test(util, "echo out; echo why >&2; false\n").unwrap_err();
         assert_eq!(error, "out\nwhy\nexit status: 1\n");
-        assert!(test("set -e\nfalse\n", "true\n").is_err());
+        assert!(test("set -e\nfalse\ntrue\n", "true\n").is_err());
         let error = run_test(scratch.path(), scratch.path(), &["env"], "a.lean").unwrap_err();
         assert_eq!(error, "a.lean is in no directory");
     }
