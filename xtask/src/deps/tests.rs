@@ -236,7 +236,7 @@ fn another_version_than_the_entry_has_is_refused() {
             "third-party.toml:17: toml 1.1.0 is in no lock file",
             "third-party.toml:21: toml: xtask does not declare version 1.1.0",
             "xtask/Cargo.lock:14: toml 1.2.0+spec-1.1.0 is not in third-party.toml",
-            "xtask/Cargo.toml:7: toml: no entry of third-party.toml names xtask in its `used-by`",
+            "xtask/Cargo.toml:7: toml: no entry of third-party.toml for version 1.2.0 names xtask in its `used-by`",
         ]);
 }
 
@@ -359,7 +359,7 @@ fn a_package_with_the_name_of_one_of_this_repository_needs_an_entry() {
         )
         .fails(&[
             "xtask/Cargo.lock:24: krino-job 1.0.0 is not in third-party.toml",
-            "xtask/Cargo.toml:8: krino-job: no entry of third-party.toml names xtask in its `used-by`",
+            "xtask/Cargo.toml:8: krino-job: no entry of third-party.toml for version 1.0.0 names xtask in its `used-by`",
         ]);
 }
 
@@ -411,10 +411,12 @@ fn a_replaced_source_is_refused() {
     Fixture::new()
         .append(".cargo/config.toml", more)
         .file(".cargo/more.toml", "[env]\nA = \"b\"\n")
+        .file(".cargo/more/net.toml", "[http]\n")
         .file("xtask/.cargo/config", "paths = [\"../toml\"]\n")
         .fails(&[
             ".cargo/config.toml:4: may have only [alias], not `source`",
             ".cargo/more.toml:1: may have only [alias], not `env`",
+            ".cargo/more/net.toml:1: may have only [alias], not `http`",
             "xtask/.cargo/config:1: may have only [alias], not `paths`",
         ]);
 }
@@ -474,7 +476,7 @@ fn a_member_inherits_the_version_of_the_root() {
         )
         .file("xtask/member/Cargo.toml", member);
     fixture.fails(&[
-        "xtask/member/Cargo.toml:5: toml: no entry of third-party.toml names member in its `used-by`",
+        "xtask/member/Cargo.toml:5: toml: no entry of third-party.toml for version 1.2.0 names member in its `used-by`",
     ]);
     let purpose = "purpose = \"Reads TOML.\"\nused-by = [\"xtask\"";
     let mut fixture = fixture.change(
@@ -498,7 +500,7 @@ fn a_member_inherits_the_version_of_the_root() {
 
 #[test]
 fn a_dependency_needs_its_user_in_the_entry_wherever_it_is_declared() {
-    let entry = "serde_derive: no entry of third-party.toml names xtask in its `used-by`";
+    let entry = "serde_derive: no entry of third-party.toml for version 1.0.229 names xtask in its `used-by`";
     let declaration = "serde_derive = \"=1.0.229\"\n";
     for table in ["[build-dependencies]", "[target.'cfg(unix)'.dependencies]"] {
         Fixture::new()
@@ -515,8 +517,9 @@ fn a_dependency_needs_its_user_in_the_entry_wherever_it_is_declared() {
         .fails(&["xtask/Cargo.toml:7: toml: the version must be exact, \"=x.y.z\", not missing"]);
 }
 
-#[test]
-fn the_user_is_in_the_entry_of_the_version_that_it_declares() {
+/// The files with a second version of a package, which only another package
+/// uses. Its entry is the last text of the register.
+fn two_versions_of_a_package() -> Fixture {
     let old = "\n[[package]]\nname = \"toml\"\nversion = \"0.9.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
     let entry = "\n[[crate]]\nname = \"toml\"\nversion = \"0.9.0\"\nlicense = \"MIT\"\npurpose = \"For another package.\"\n";
     let mut two = Fixture::new()
@@ -525,7 +528,13 @@ fn the_user_is_in_the_entry_of_the_version_that_it_declares() {
     let mut other = package("toml", "0.9.0", &["lib"]);
     other["license"] = json!("MIT");
     two.metadata["packages"].as_array_mut().unwrap().push(other);
-    assert_eq!(two.check().0, Ok(()), "two versions of a package");
+    two
+}
+
+#[test]
+fn the_user_is_in_the_entry_of_the_version_that_it_declares() {
+    let two = two_versions_of_a_package();
+    assert_eq!(two.check().0, Ok(()));
 
     let user = "used-by = [\"xtask\"]\n";
     let reads = "purpose = \"Reads TOML.\"\n";
@@ -533,8 +542,42 @@ fn the_user_is_in_the_entry_of_the_version_that_it_declares() {
         .append("third-party.toml", user)
         .fails(&[
             "third-party.toml:43: toml: xtask does not declare version 0.9.0",
-            "xtask/Cargo.toml:7: toml: no entry of third-party.toml names xtask in its `used-by`",
+            "xtask/Cargo.toml:7: toml: no entry of third-party.toml for version 1.2.0 names xtask in its `used-by`",
         ]);
+}
+
+#[test]
+fn the_user_is_in_the_entry_of_the_version_that_it_inherits() {
+    two_versions_of_a_package()
+        .append(
+            "xtask/Cargo.toml",
+            "\n[workspace.dependencies]\nserde = \"=1.0.229\"\ntoml = \"=1.2.0\"\n",
+        )
+        .append(
+            "xtask/Cargo.lock",
+            "\n[[package]]\nname = \"member\"\nversion = \"0.0.0\"\n",
+        )
+        .file(
+            "xtask/member/Cargo.toml",
+            "[package]\nname = \"member\"\n\n[dependencies]\ntoml.workspace = true\n",
+        )
+        .append("third-party.toml", "used-by = [\"member\"]\n")
+        .fails(&[
+            "third-party.toml:44: toml: member does not declare version 0.9.0",
+            "xtask/member/Cargo.toml:5: toml: no entry of third-party.toml for version 1.2.0 names member in its `used-by`",
+        ]);
+}
+
+#[test]
+fn the_root_of_a_workspace_need_not_be_a_package() {
+    let root = "[workspace]\nmembers = [\"member\"]\n\n[workspace.dependencies]\nserde = \"=1.0.229\"\ntoml = \"=1.2.0\"\n";
+    let member = "[package]\nname = \"xtask\"\n\n[dependencies]\nserde.workspace = true\ntoml.workspace = true\n";
+    let path = json!("/repository/xtask/member/Cargo.toml");
+    let fixture = Fixture::new()
+        .file("xtask/Cargo.toml", root)
+        .file("xtask/member/Cargo.toml", member)
+        .package("xtask", "manifest_path", path);
+    assert_eq!(fixture.check().0, Ok(()));
 }
 
 #[test]
@@ -673,6 +716,9 @@ fn a_name_in_other_letters_is_refused() {
             "tools/cargo.toml: cargo.toml must be written Cargo.toml",
             "tools/data/cargo.LOCK: cargo.LOCK must be written Cargo.lock",
         ]);
+    // The rules for `data/` are for the one in the root.
+    let below = Fixture::new().file("docs/Data/notes.md", "Notes.\n");
+    assert_eq!(below.check().0, Ok(()));
 }
 
 #[test]

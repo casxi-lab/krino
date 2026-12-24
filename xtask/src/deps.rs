@@ -115,7 +115,7 @@ struct Package {
 }
 
 /// A library that is not a Rust package and not in this repository, but part
-/// of a program that krino runs or builds.
+/// of a program that krino hands out.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Library {
@@ -745,8 +745,12 @@ fn check_users(manifests: &[Manifest], listed: &Listed, problems: &mut Problems)
         });
         if !allowed {
             let (name, package) = (used.name, used.package);
+            let version = used
+                .version
+                .map(|version| format!(" for version {version}"))
+                .unwrap_or_default();
             let message =
-                format!("{name}: no entry of {REGISTER} names {package} in its `used-by`");
+                format!("{name}: no entry of {REGISTER}{version} names {package} in its `used-by`");
             problems.add(used.manifest, used.line, message);
         }
     }

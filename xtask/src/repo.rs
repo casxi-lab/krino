@@ -207,10 +207,23 @@ mod tests {
         let command = git(Path::new("somewhere"));
         assert_eq!(command.get_current_dir(), Some(Path::new("somewhere")));
         let changed: Vec<_> = command.get_envs().collect();
-        assert_eq!(
-            changed,
-            NAMES_A_REPOSITORY.map(|name| (name.as_ref(), None))
-        );
+        // The names are here again, so that a wrong one above is found.
+        let dropped = [
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_CONFIG",
+            "GIT_DIR",
+            "GIT_GRAFT_FILE",
+            "GIT_IMPLICIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_NO_REPLACE_OBJECTS",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_PREFIX",
+            "GIT_REPLACE_REF_BASE",
+            "GIT_SHALLOW_FILE",
+            "GIT_WORK_TREE",
+        ];
+        assert_eq!(changed, dropped.map(|name| (name.as_ref(), None)));
     }
 
     #[test]
