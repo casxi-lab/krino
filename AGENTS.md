@@ -75,6 +75,11 @@
   submodule, the source of Lean or a Lean release package. `docs/layout.md`
   names the directories; a directory appears with the first change that needs
   it.
+- Do not change the Lean release in `toolchain/lean.toml`, the two checkers or
+  the accepted export format without a decision of the maintainers;
+  `docs/lean-version.md` has the rules. A patch in `engine/patches/` never
+  changes the format of the compiled files, and one to the core library needs
+  a decision first; `docs/engine.md` has the rules.
 - Keep implementation, tests and fixtures in this repository, with tests and
   fixtures next to the code they test. Generated output belongs under the
   ignored `artifacts/` or `target/`.

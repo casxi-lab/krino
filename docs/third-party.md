@@ -78,8 +78,9 @@ The release packages also link other libraries statically, among them libuv,
 OpenSSL, mimalloc, CaDiCaL, libunwind and libc++. They have no entry yet,
 because krino hands out neither these packages nor a program built with them.
 
-The Lean version that krino uses has not been chosen yet. The change that
-chooses it compares this entry with that version.
+The version in the entry is the one in the release packages of Lean v4.37.1,
+the release that krino uses. [Lean version](lean-version.md) says what happens
+to GMP when krino moves to a later one.
 
 ## Data files
 

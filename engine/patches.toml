@@ -1,0 +1,9 @@
+# The patches of the port to the Lean source of engine/upstream.toml, in the
+# order in which they are applied. There is none yet. docs/engine.md says what
+# a patch may change.
+#
+# [[patch]]
+#   file      its name in engine/patches/
+#   class     "platform", "build" or "frontend"
+#   reason    what does not work without it
+#   upstream  where the change was sent to upstream, or why it was not

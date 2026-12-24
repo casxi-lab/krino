@@ -16,8 +16,8 @@ something into it, and that change updates this page.
 | `.github/` | The CI workflows and the krino logo | present |
 | `third-party.toml` | The register of third-party code and data; [Third-party code and data](third-party.md) describes it | present |
 | `crates/` | The Rust packages of krino, one Cargo workspace | planned |
-| `engine/` | The port of Lean and Lake: which upstream commit it starts from, the patches to it, and the recipes that build it. It is not a Cargo workspace, because Lean is built with CMake | planned |
-| `toolchain/` | Which Lean release krino uses, with the digests of the release package and of the checkers in it | planned |
+| `engine/` | The port of Lean and Lake: which upstream commit it starts from, the patches to it, and the recipes that build it. It is not a Cargo workspace, because Lean is built with CMake. [The port of Lean](engine.md) describes it | present; patches and recipes planned |
+| `toolchain/` | Which Lean release krino uses, with the digests of the release package and of the programs in it. [Lean version](lean-version.md) describes it | present |
 | `corpus/` | The Lean sources that the checks run, with the results they must give | planned |
 | `data/` | Third-party data files, one directory for each source | planned |
 

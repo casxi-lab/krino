@@ -1,0 +1,76 @@
+# The port of Lean
+
+`engine/` is the place of the port of Lean and Lake to krepi. It holds which
+upstream source the port starts from and the patches to that source; the
+recipes that build it are planned. There is no patch yet, and Lean does not run
+on krepi yet.
+
+| File | Holds |
+| --- | --- |
+| `engine/upstream.toml` | The repository, the tag and the commit of the Lean source. They belong to the release in `toolchain/lean.toml`, see [Lean version](lean-version.md) |
+| `engine/patches.toml` | One `[[patch]]` entry for each patch, in the order in which they are applied |
+| `engine/patches/` | The patches. The directory appears with the first one |
+
+The source itself is not in this repository. A build takes a clone of the
+upstream repository at that commit and applies the patches to its working tree
+without committing them. Lean records the commit of its source in the programs
+and in the header of every compiled file (`.olean`), so a build of the port
+records the upstream commit, the same as the official release does, and
+`lean --githash` prints it. The commit therefore does not tell the two apart. A
+manifest with the digests of the patches and of the build's inputs will; it is
+planned with the build recipes.
+
+## What a patch may change
+
+A patch never changes the format of the compiled files: neither the fields of
+their header, with the commit and the flags in it, nor the layout of the
+objects in them. A compiled file of the official release then loads in the
+port, and one of the port loads in the official release, so krino can use
+libraries that others have compiled, and can compare the two builds file by
+file.
+
+Every patch belongs to one of three classes:
+
+| Class | For |
+| --- | --- |
+| `platform` | What krepi does in another way than the systems that upstream supports, such as files, processes, signals and memory |
+| `build` | The build system and the choice of compilers and libraries |
+| `frontend` | The programs `lean` and `lake`, such as their options and how they report results |
+
+There is no class for a change of the format. These changes are not patches,
+and need a decision of the maintainers before anyone makes them:
+
+- a change that alters the format of the compiled files, the commit or the
+  flags in their header;
+- a change to the core library, `src/Init` or `src/Std`, because it alters the
+  content of the compiled files that every program and proof builds on.
+
+No patch changes `stage0/` either. Upstream generates that directory from the
+rest of the source.
+
+## Adding a patch
+
+A patch makes one change. It is the output of `git diff --no-renames` in a
+clone of the upstream repository at the commit of `engine/upstream.toml`, with
+the earlier patches applied and added to the index. Save it as a `.patch` file
+in `engine/patches/`, and add an entry to `engine/patches.toml`:
+
+```toml
+[[patch]]
+file = "0001-short-name.patch"
+class = "platform"
+reason = "What does not work without the patch."
+upstream = "Where the change was sent to upstream, or why it was not."
+```
+
+## What the check covers
+
+The `pins` step of `cargo xtask check` compares `engine/upstream.toml` with
+`toolchain/lean.toml`. It refuses a patch without an entry and an entry without
+a patch, an entry with an empty field or another class, a file that
+`git apply` cannot read as a patch, a patch that renames or copies a file, and
+a patch that changes `src/Init`, `src/Std` or `stage0/`.
+
+It does not build Lean, so it does not find a patch that changes the format in
+another way. A build of the core library, compared with the compiled files of
+the official release, will find that; it is planned.

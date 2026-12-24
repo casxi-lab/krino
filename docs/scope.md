@@ -162,13 +162,13 @@ casξ as a whole is accepted against four flows. One of them involves krino.
 
 ## Open questions
 
-- **Lean version and library set.** Neither has been chosen. krino will pin
-  one Lean version together with the Lake that belongs to it.
+- **Library set.** It has not been chosen. The Lean version has, together with
+  the Lake that belongs to it; see [Lean version](lean-version.md).
 - **Artifact format and trusted base.** The format of compiled artifacts, and
   whether they go through generated C, has not been decided; the feature
-  document on compiling will state it. If the chosen Lean version merges
-  stages or checks with native evaluation, its actual trusted base is recorded
-  with that choice.
+  document on compiling will state it. What a proof check rests on with the
+  chosen Lean version is recorded in
+  [Lean version](lean-version.md#what-a-check-rests-on).
 - **Certificates from kalyx.** kalyx's target scope includes certificates that
   an independent checker re-verifies and that can be exported to formal
   tools. Whether krino uses such certificates, and what krino and kalyx would

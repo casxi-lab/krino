@@ -17,8 +17,8 @@ krino is the workbench for the proofs and programs you write. The
 specifications and proofs of the casξ kernel are not part of it: they stay in
 krepi, the casξ operating system, and krino neither holds them nor stands in
 for them. The proof system is Lean, with Lake as its build tool, and their
-port to krepi, including the Lean runtime, will live in this repository. The
-Lean version and the library set have not been chosen yet; other proof systems
+port to krepi, including the Lean runtime, will live in this repository. krino
+uses Lean v4.37.1; the library set has not been chosen yet. Other proof systems
 are outside the scope of krino. Computer algebra belongs to kalyx.
 
 ## What it will let you do
@@ -96,6 +96,10 @@ describes the steps of the check and the commit rules.
   each capability.
 - [Repository layout](docs/layout.md): the directories of this repository and
   the packages that krino will consist of.
+- [Lean version](docs/lean-version.md): the Lean release that krino uses, its
+  checkers and export format, and when another release replaces it.
+- [The port of Lean](docs/engine.md): which upstream source the port to krepi
+  starts from, and what a patch to it may change.
 - [Third-party code and data](docs/third-party.md): what krino takes from
   others, and the rules for adding to it.
 - [Contributing](CONTRIBUTING.md) and [repository instructions](AGENTS.md).

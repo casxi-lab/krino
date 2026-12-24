@@ -31,14 +31,18 @@ runs these steps in order and stops at the first one that fails:
    packages, their licenses and the third-party data files are those of
    `third-party.toml`. [Third-party code and data](docs/third-party.md)
    describes the rules and how to add a package;
-2. `fmt`, `clippy` with warnings as errors, and `test`, in the `xtask`
+2. `pins`: `toolchain/lean.toml` and `engine/upstream.toml` name the same Lean
+   release, and the patches in `engine/patches/` are those of
+   `engine/patches.toml`. [Lean version](docs/lean-version.md) and
+   [The port of Lean](docs/engine.md) describe the rules;
+3. `fmt`, `clippy` with warnings as errors, and `test`, in the `xtask`
    workspace;
-3. `docs`: relative links and anchors in the Markdown files;
-4. `commits`: the header of every commit message in `<base>..HEAD` keeps to
+4. `docs`: relative links and anchors in the Markdown files;
+5. `commits`: the header of every commit message in `<base>..HEAD` keeps to
    the rules of the commit message hook. The base is the commit that the
    environment variable `CHECK_BASE` names; when it is unset, empty or all
    zeros, the base is the merge base of `origin/main` and `HEAD`;
-5. `workflows`: `.github/workflows/` holds only regular files, and every
+6. `workflows`: `.github/workflows/` holds only regular files, and every
    `.yml` or `.yaml` file there, in any subdirectory, is UTF-8 and one YAML
    document with scalar keys, without anchors, aliases, merge keys, repeated
    keys or characters that YAML parsers read differently. No workflow
@@ -49,11 +53,12 @@ runs these steps in order and stops at the first one that fails:
    `secrets` in an expression, an `if` condition or a key, even inside a
    string literal.
 
-The `deps`, `docs` and `workflows` steps read only files that Git tracks, so
-build output and ignored files do not change the result; add a new file to the
-index with `git add` before running the check. The `deps` step then also asks
-`cargo metadata` for the licenses, the build scripts and the procedural macros
-of the packages, for which Cargo downloads those that are missing.
+The `deps`, `pins`, `docs` and `workflows` steps read only files that Git
+tracks, so build output and ignored files do not change the result; add a new
+file to the index with `git add` before running the check. The `deps` step then
+also asks `cargo metadata` for the licenses, the build scripts and the
+procedural macros of the packages, for which Cargo downloads those that are
+missing.
 
 `cargo xtask check --receipt <path>` also writes a JSON receipt of the run to
 `<path>`, whether the check passes or fails. It records, in this order, the
