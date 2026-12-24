@@ -18,7 +18,7 @@ something into it, and that change updates this page.
 | `crates/` | The Rust packages of krino, one Cargo workspace | planned |
 | `engine/` | The port of Lean and Lake: which upstream commit it starts from, the patches to it, and the recipes that build it. It is not a Cargo workspace, because Lean is built with CMake. [The port of Lean](engine.md) describes it | present; patches and recipes planned |
 | `toolchain/` | Which Lean release krino uses, with the digests of the release package and of the programs in it. [Lean version](lean-version.md) describes it | present |
-| `corpus/` | The Lean sources that the checks run, with the results they must give | planned |
+| `corpus/` | The Lean sources that the checks run, with the results they must give: `corpus/core/` for files that use the core library only. `corpus/upstream-failures.toml` lists the tests of Lean itself that fail for a known reason | present |
 | `data/` | Third-party data files, one directory for each source | planned |
 
 Build output and downloaded files belong under `target/` or `artifacts/`,

@@ -51,11 +51,20 @@ runs these steps in order and stops at the first one that fails:
    workflow that runs on `pull_request`, no job requests write access and
    nothing outside `on`, neither the workflow `env` nor any job, names
    `secrets` in an expression, an `if` condition or a key, even inside a
-   string literal.
+   string literal;
+7. `lean`: the Lean release of `toolchain/lean.toml` gives the expected exit
+   status and output for every file of `corpus/core/`. The step downloads the
+   release package, about 660 MB, to `target/lean/`, compares its digest,
+   unpacks it, which takes about 4 GB, and compares the digests of the programs
+   that `toolchain/lean.toml` lists. The package runs on 64-bit Arm Linux only,
+   so on another computer this last step fails after the others have passed.
 
-The `deps`, `pins`, `docs` and `workflows` steps read only files that Git
-tracks, so build output and ignored files do not change the result; add a new
-file to the index with `git add` before running the check. The `deps` step then
+The tests need `sha256sum` and a `tar` that can write and read zstd archives.
+
+Of the files in the repository, the `deps`, `pins`, `docs`, `workflows` and
+`lean` steps read only those that Git tracks, so other files do not change the
+result; add a new file to the index with `git add` before running the check. The
+`lean` step also reads the release package in `target/lean/`. The `deps` step
 also asks `cargo metadata` for the licenses, the build scripts and the
 procedural macros of the packages, for which Cargo downloads those that are
 missing.
@@ -81,6 +90,34 @@ for the head commit of every pull request to `main` and for every push to
 commit before the push, installs the toolchain of `rust-toolchain.toml` with
 rustup, and uploads the receipt as the artifact
 `check-receipt-<commit>-<attempt>`.
+
+The runner keeps the Lean release package in the cache of GitHub Actions. A new
+commit of a pull request stops the run of the commit before it.
+
+Two more workflows are not required for a merge. They run when the Lean
+release or one of the modules of `xtask` that do their work changes, once a
+month, and by hand; `engine` also runs for a change to the patches. The `paths`
+of each workflow list the files.
+
+- `lean-tests` runs `cargo xtask upstream-tests <report>`: the elaboration
+  tests of Lean itself, with the release package. A test that fails must be in
+  `corpus/upstream-failures.toml`, with the reason. The command also fails when
+  the last day of use in `toolchain/lean.toml` has passed.
+- `engine` runs `cargo xtask engine-build <report>`: it builds Lean from source
+  with the patches of the port and compares the core library with the release
+  package. [The port of Lean](docs/engine.md#comparing-the-core-library)
+  describes it.
+
+Do not rely on the monthly runs without a look at them. GitHub may drop a
+scheduled run under load, and it disables the schedules of a public repository
+after 60 days without activity. It sends the notification of a scheduled run
+only to the person who last changed the schedule or enabled it again, and a
+failed run does not stop a merge. The page of each workflow shows its last run
+and enables a disabled schedule again.
+
+To add a file to `corpus/core/`, add its entry to `corpus/core/corpus.toml` and
+an `.out` file with the output you expect. When the output differs, the step
+prints what Lean wrote; read it before you copy it.
 
 The change that adds the first krino code also adds it to the check and updates
 this section and [AGENTS](AGENTS.md) to match.

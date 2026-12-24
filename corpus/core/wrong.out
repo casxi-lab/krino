@@ -1,0 +1,19 @@
+wrong.lean:4:2: error: Tactic `decide` proved that the proposition
+  2 + 2 = 5
+is false
+wrong.lean:6:0: error: Not a definitional equality: the left-hand side
+  n + 1
+is not definitionally equal to the right-hand side
+  n
+wrong.lean:7:2: error: Type mismatch
+  rfl
+has type
+  ?m.9 = ?m.9
+but is expected to have type
+  n + 1 = n
+wrong.lean:10:2: error: Type mismatch
+  Nat.zero_le n
+has type
+  0 ≤ n
+but is expected to have type
+  n = n

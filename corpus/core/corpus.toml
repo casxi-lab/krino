@@ -1,0 +1,48 @@
+# Small Lean files that use the core library only. The lean step of `cargo
+# xtask check` runs the Lean release of toolchain/lean.toml on each of them, in
+# this directory, and compares the exit status and the output.
+#
+# [[case]]
+#   name  the file is <name>.lean, and <name>.out holds the output
+#   exit  the exit status: 0, or 1 when Lean reports an error
+#   for   what the file is for
+
+[[case]]
+name = "induction"
+exit = 0
+for = "A proof by induction, with simp and omega."
+
+[[case]]
+name = "indexed"
+exit = 0
+for = "An inductive type with an index, and functions and a proof about it."
+
+[[case]]
+name = "quotient"
+exit = 0
+for = "A quotient type, and the axioms of a proof."
+
+[[case]]
+name = "numbers"
+exit = 0
+for = "Large numbers in the kernel."
+
+[[case]]
+name = "recursion"
+exit = 0
+for = "Well-founded recursion."
+
+[[case]]
+name = "evaluation"
+exit = 0
+for = "The output of programs."
+
+[[case]]
+name = "unfinished"
+exit = 0
+for = "A proof with sorry: a warning, not an error."
+
+[[case]]
+name = "wrong"
+exit = 1
+for = "Wrong proofs: an error for each."

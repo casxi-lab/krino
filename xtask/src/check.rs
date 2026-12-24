@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
+
 use crate::repo::{Entry, Tree};
-use crate::{commits, deps, docs, pins, receipt, workflows};
+use crate::{commits, corpus, deps, docs, pins, receipt, workflows};
 
 /// The Cargo workspaces that the format, Clippy and test steps cover, as
 /// repository-relative directories.
@@ -119,6 +121,10 @@ pub fn steps() -> Vec<Step> {
         Step {
             name: "workflows",
             action: Action::Internal(Box::new(check_workflows)),
+        },
+        Step {
+            name: "lean",
+            action: Action::Internal(Box::new(corpus::run)),
         },
     ]
 }
@@ -252,14 +258,37 @@ pub fn run(root: PathBuf, receipt: Option<PathBuf>) -> ExitCode {
     code
 }
 
+/// Runs `work` with an empty report, and writes the report to `path` with the
+/// result, also when `work` fails.
+pub fn report(path: &Path, work: &dyn Fn(&mut Value) -> Result<(), String>) -> ExitCode {
+    let mut report = json!({});
+    let result = work(&mut report);
+    report["result"] = json!(if result.is_ok() { "passed" } else { "failed" });
+    if let Err(error) = &result {
+        eprintln!("{error}");
+        report["error"] = json!(error);
+    }
+    let written = receipt::write(path, &format!("{report:#}\n"));
+    if let Err(error) = &written {
+        eprintln!("cannot write the report {}: {error}", path.display());
+    }
+    if result.is_ok() && written.is_ok() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
     use super::*;
+    use crate::repo::git_output;
+    use crate::scratch::Scratch;
 
-    const ORDER: [&str; 8] = [
+    const ORDER: [&str; 9] = [
         "deps",
         "pins",
         "fmt",
@@ -268,12 +297,56 @@ mod tests {
         "docs",
         "commits",
         "workflows",
+        "lean",
     ];
 
     #[test]
     fn steps_run_in_the_documented_order() {
         let names: Vec<&str> = steps().iter().map(|step| step.name).collect();
         assert_eq!(names, ORDER);
+    }
+
+    #[test]
+    fn every_step_of_xtask_itself_reads_the_repository() {
+        let scratch = Scratch::new();
+        scratch.write("README.md", "[A page](missing.md)\n");
+        scratch.write(".github/workflows/a.yml", "name: a\n");
+        for args in [&["init", "--quiet"][..], &["add", "."]] {
+            git_output(scratch.path(), args).unwrap();
+        }
+        for step in steps() {
+            if let Action::Internal(action) = step.action {
+                let result = action(scratch.path(), &mut Facts::new());
+                assert!(result.is_err(), "{}", step.name);
+            }
+        }
+    }
+
+    #[test]
+    fn a_report_has_the_result_and_what_was_found_before_a_failure() {
+        let scratch = Scratch::new();
+        let path = scratch.path().join("reports/report.json");
+        let run = |path: &Path, result: Result<(), String>| {
+            let work = |report: &mut Value| {
+                report["found"] = json!(1);
+                result.clone()
+            };
+            format!("{:?}", report(path, &work))
+        };
+        let [success, failure] =
+            [ExitCode::SUCCESS, ExitCode::FAILURE].map(|code| format!("{code:?}"));
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        assert_eq!(run(&path, Ok(())), success);
+        assert_eq!(read(), json!({ "found": 1, "result": "passed" }));
+        assert_eq!(run(&path, Err("no".to_string())), failure);
+        assert_eq!(
+            read(),
+            json!({ "found": 1, "result": "failed", "error": "no" })
+        );
+        // A report that cannot be written is a failure too.
+        let file = scratch.write("file", "");
+        assert_eq!(run(&file.join("report.json"), Ok(())), failure);
     }
 
     #[test]
@@ -401,8 +474,13 @@ mod tests {
     }
 
     #[test]
-    fn a_workflows_failure_fails_the_check_after_every_other_step() {
+    fn a_workflows_failure_stops_the_check() {
         assert_fails_at("workflows");
+    }
+
+    #[test]
+    fn a_lean_failure_fails_the_check_after_every_other_step() {
+        assert_fails_at("lean");
     }
 
     #[test]

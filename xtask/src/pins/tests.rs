@@ -98,14 +98,18 @@ impl Fixture {
         self
     }
 
-    fn check(&self) -> (Result<(), String>, Facts) {
+    fn tree(&self) -> Tree {
         let files: Vec<(&str, &str)> = self
             .0
             .iter()
             .map(|(path, text)| (path.as_str(), text.as_str()))
             .collect();
+        Tree::from_files(&files)
+    }
+
+    fn check(&self) -> (Result<(), String>, Facts) {
         let mut facts = Facts::new();
-        let result = check(&repo::root(), &Tree::from_files(&files), &mut facts);
+        let result = check(&repo::root(), &self.tree(), &mut facts);
         (result, facts)
     }
 
@@ -127,6 +131,27 @@ fn files_that_agree_pass() {
         .map(|(name, value)| (name.as_str(), value.as_str()))
         .collect();
     assert_eq!(facts, [("lean", "4.37.1"), ("patches", "2")]);
+}
+
+#[test]
+fn other_commands_read_the_same_files() {
+    let files = Fixture::new();
+    let tree = files.tree();
+    assert_eq!(lock(&tree).unwrap().version.get_ref(), "4.37.1");
+    let (lock, upstream) = release(&tree).unwrap();
+    assert_eq!(lock.last_day(), "2027-06-17");
+    assert_eq!(upstream.tag.get_ref(), "v4.37.1");
+    let names = ["0001-event-loop.patch", "0002-compiler-name.patch"].map(str::to_string);
+    assert_eq!(patches(&tree), Ok(names.to_vec()));
+    let files =
+        files
+            .file(PATCHES, "[[patch]]\n")
+            .change(UPSTREAM, "commit = \"0123", "commit = \"1123");
+    assert!(patches(&files.tree()).is_err());
+    assert_eq!(
+        release(&files.tree()).unwrap_err(),
+        "toolchain/lean.toml and engine/upstream.toml name different commits"
+    );
 }
 
 #[test]
@@ -331,6 +356,15 @@ fn a_patch_without_an_entry_and_an_entry_without_a_patch_are_refused() {
         .fails(&[
             "engine/patches.toml:8: 0000-compiler-name.patch: the entries must be in the order of their names",
         ]);
+    // The third entry is after the first one and before the second.
+    let third = LIST.lines().skip(6).collect::<Vec<_>>().join("\n");
+    let third = third.replace("0002-compiler-name", "0001-more");
+    Fixture::new()
+        .file(PATCHES, &format!("{LIST}\n{third}\n"))
+        .file("engine/patches/0001-more.patch", &patch(&["src/a.cpp"]))
+        .fails(&[
+            "engine/patches.toml:14: 0001-more.patch: the entries must be in the order of their names",
+        ]);
 }
 
 #[test]
@@ -353,6 +387,7 @@ fn the_entry_of_a_patch_is_complete() {
     for name in [
         "0002-compiler-name.diff",
         "../patches/0002-compiler-name.patch",
+        "notes/0002-compiler-name.patch",
         ".patch",
     ] {
         Fixture::new()
@@ -460,7 +495,8 @@ fn a_binary_file_without_its_content_is_refused() {
 #[test]
 fn a_new_file_and_a_quoted_name_pass() {
     let text = "diff --git a/src/new.cpp b/src/new.cpp\nnew file mode 100644\n--- /dev/null\n\
-                +++ b/src/new.cpp\n@@ -0,0 +1 @@\n+diff --git src/Init/Core.lean  \n\
+                +++ b/src/new.cpp\n@@ -0,0 +1,2 @@\n\
+                +diff --git src/Init/Core.lean  \n+Binary files a and b differ\n\
                 diff --git \"a/src/\\303\\251.cpp\" \"b/src/\\303\\251.cpp\"\n\
                 old mode 100644\nnew mode 100755\n";
     Fixture::new()

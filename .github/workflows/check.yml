@@ -3,6 +3,9 @@
 # commits after CHECK_BASE: the base of the pull request, or the commit before
 # the push. Actions are pinned to full commit SHAs; the comment names the
 # release.
+#
+# A new commit of a pull request stops the run of the commit before it. Runs on
+# main are never stopped.
 name: check
 
 on:
@@ -11,10 +14,15 @@ on:
   push:
     branches: [main]
 
+concurrency:
+  group: check-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   check:
     name: cargo xtask check
     runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -27,6 +35,14 @@ jobs:
 
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
+
+      # The lean step compares the package with toolchain/lean.toml, also when
+      # it comes from this cache.
+      - name: Keep the Lean release package
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/lean/*.tar.zst
+          key: lean-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('toolchain/lean.toml') }}
 
       - name: Run cargo xtask check
         env:

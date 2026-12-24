@@ -70,8 +70,11 @@ cargo xtask check
 ```
 
 The checks are a Rust program in `xtask/`; rustup installs the toolchain
-pinned in `rust-toolchain.toml` on first use. [Contributing](CONTRIBUTING.md)
-describes the steps of the check and the commit rules.
+pinned in `rust-toolchain.toml` on first use. The last step downloads the Lean
+release package, about 660 MB, and passes on 64-bit Arm Linux only; on another
+computer it fails after the other steps have run.
+[Contributing](CONTRIBUTING.md) describes the steps of the check and the commit
+rules.
 
 ## Related repositories
 
