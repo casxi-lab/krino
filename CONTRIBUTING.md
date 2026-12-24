@@ -27,14 +27,18 @@ on first use. The repository tasks are a Cargo workspace of their own in
 `xtask/`, with its own `Cargo.lock`, run as `cargo xtask`. `cargo xtask check`
 runs these steps in order and stops at the first one that fails:
 
-1. `fmt`, `clippy` with warnings as errors, and `test`, in the `xtask`
+1. `deps`: every dependency comes from crates.io at an exact version, and the
+   packages, their licenses and the third-party data files are those of
+   `third-party.toml`. [Third-party code and data](docs/third-party.md)
+   describes the rules and how to add a package;
+2. `fmt`, `clippy` with warnings as errors, and `test`, in the `xtask`
    workspace;
-2. `docs`: relative links and anchors in the Markdown files;
-3. `commits`: the header of every commit message in `<base>..HEAD` keeps to
+3. `docs`: relative links and anchors in the Markdown files;
+4. `commits`: the header of every commit message in `<base>..HEAD` keeps to
    the rules of the commit message hook. The base is the commit that the
    environment variable `CHECK_BASE` names; when it is unset, empty or all
    zeros, the base is the merge base of `origin/main` and `HEAD`;
-4. `workflows`: `.github/workflows/` holds only regular files, and every
+5. `workflows`: `.github/workflows/` holds only regular files, and every
    `.yml` or `.yaml` file there, in any subdirectory, is UTF-8 and one YAML
    document with scalar keys, without anchors, aliases, merge keys, repeated
    keys or characters that YAML parsers read differently. No workflow
@@ -45,9 +49,11 @@ runs these steps in order and stops at the first one that fails:
    `secrets` in an expression, an `if` condition or a key, even inside a
    string literal.
 
-The `docs` and `workflows` steps read only files that Git tracks, so build
-output and ignored files do not change the result; add a new file to the index
-with `git add` before running the check.
+The `deps`, `docs` and `workflows` steps read only files that Git tracks, so
+build output and ignored files do not change the result; add a new file to the
+index with `git add` before running the check. The `deps` step then also asks
+`cargo metadata` for the licenses, the build scripts and the procedural macros
+of the packages, for which Cargo downloads those that are missing.
 
 `cargo xtask check --receipt <path>` also writes a JSON receipt of the run to
 `<path>`, whether the check passes or fails. It records, in this order, the
@@ -98,11 +104,12 @@ info string `math`, never inside a list item, and `$$` is not used. Input
 syntax, commands, program input and output, code items, identifiers, file
 paths and option values keep code formatting.
 
-[Scope](docs/scope.md) describes the complete target scope of krino, one row
-per capability, with its status. When a capability is implemented, it gets one
-feature document at `docs/features/<area>/<feature>.md` that describes its
-interface, examples, limitations and tests, and the same change links that
-document from its row in the scope and updates the row's status.
+[Repository layout](docs/layout.md) names the directories and what each one
+holds. [Scope](docs/scope.md) describes the complete target scope of krino,
+one row per capability, with its status. When a capability is implemented, it
+gets one feature document at `docs/features/<area>/<feature>.md` that
+describes its interface, examples, limitations and tests, and the same change
+links that document from its row in the scope and updates the row's status.
 
 Plans and their records belong to the project's coordination records, kept
 outside this repository: milestone and task numbers, proposal and decision
@@ -114,14 +121,6 @@ document states the technical content:
   it and marked planned;
 - a limit that waits for other work states the condition that lifts it;
 - a decision is stated as the rule it made and where the rule applies.
-
-## Private repositories
-
-Do not name a repository that is not public, link to it or give a path in it,
-whether in documents, code comments, tests, commit messages or pull requests.
-When a statement rests on material that readers of this repository cannot open,
-write its technical content here instead of pointing to the source. The
-[README](README.md#related-repositories) lists the related repositories.
 
 ## Tests
 
