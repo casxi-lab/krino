@@ -66,9 +66,9 @@ fn tests_of(lean4: &Path, suite: &str) -> Result<Vec<String>, String> {
     Ok(found)
 }
 
-/// Runs one test the way upstream's `tests/with_env.sh.in` does. Returns
-/// whether it passed, and what it printed.
-fn run_test(lean4: &Path, package: &Package, test: &str) -> Result<(bool, String), String> {
+/// Runs one test the way upstream's `tests/with_env.sh.in` does. The error is
+/// what a test that failed printed, or why it did not run.
+fn run_test(lean4: &Path, package: &Package, test: &str) -> Result<(), String> {
     let (suite, name) = test
         .rsplit_once('/')
         .ok_or_else(|| format!("{test} is in no directory"))?;
@@ -89,10 +89,13 @@ fn run_test(lean4: &Path, package: &Package, test: &str) -> Result<(bool, String
         .stdin(Stdio::null())
         .output()
         .map_err(|error| format!("cannot run timeout: {error}"))?;
+    if output.status.success() {
+        return Ok(());
+    }
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text += &String::from_utf8_lossy(&output.stderr);
     text += &format!("{}\n", output.status);
-    Ok((output.status.success(), text))
+    Err(text)
 }
 
 /// Runs `run` on every test with `workers` threads. Returns the output of the
@@ -100,7 +103,7 @@ fn run_test(lean4: &Path, package: &Package, test: &str) -> Result<(bool, String
 fn run_all(
     tests: &[String],
     workers: usize,
-    run: &(dyn Fn(&str) -> Result<(bool, String), String> + Sync),
+    run: &(dyn Fn(&str) -> Result<(), String> + Sync),
 ) -> BTreeMap<String, String> {
     let next = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::new());
@@ -108,13 +111,10 @@ fn run_all(
         for _ in 0..workers {
             scope.spawn(|| {
                 while let Some(test) = tests.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let output = match run(test) {
-                        Ok((true, _)) => continue,
-                        Ok((false, output)) => output,
-                        Err(error) => error,
-                    };
-                    let mut failed = failed.lock().expect("no thread panics with the lock");
-                    failed.insert(test.clone(), output);
+                    if let Err(output) = run(test) {
+                        let mut failed = failed.lock().expect("no thread panics with the lock");
+                        failed.insert(test.clone(), output);
+                    }
                 }
             });
         }
@@ -247,9 +247,9 @@ mod tests {
         let failed = run_all(&tests, 4, &|test| {
             ran.lock().unwrap().push(test.to_string());
             match test {
-                "7" => Ok((false, "seven".to_string())),
+                "7" => Err("seven".to_string()),
                 "9" => Err("nine".to_string()),
-                _ => Ok((true, String::new())),
+                _ => Ok(()),
             }
         });
         let mut ran = ran.into_inner().unwrap();
