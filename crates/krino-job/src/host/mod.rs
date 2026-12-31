@@ -41,6 +41,8 @@ use {
 #[cfg(target_os = "linux")]
 static RUNTIME_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 #[cfg(target_os = "linux")]
+static SCOPE_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(target_os = "linux")]
 const SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 #[cfg(target_os = "linux")]
 const START_WAIT_FOR_STOP: Duration = Duration::from_millis(500);
@@ -371,7 +373,6 @@ pub struct HostBackend {
     active: BTreeMap<JobId, ActiveHostJob>,
     records: BTreeMap<JobId, HostJobRecord>,
     finished_jobs: BTreeSet<JobId>,
-    job_seq: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -436,7 +437,6 @@ impl HostBackend {
             active: BTreeMap::new(),
             records: BTreeMap::new(),
             finished_jobs: BTreeSet::new(),
-            job_seq: 0,
         })
     }
 
@@ -997,17 +997,15 @@ impl HostBackend {
     }
 
     fn build_command(
-        &mut self,
+        &self,
         req: &BackendJobRequest,
         spec: &HostCommandSpec,
         env: &WorkerBudgetEnv,
     ) -> (Command, Option<String>, Option<PathBuf>) {
         let (mut cmd, unit, prefix) = if self.uses_cgroup_v2 {
-            self.job_seq = self.job_seq.saturating_add(1);
-            let unit = cgroup::scope_unit_name(std::process::id(), req.id, self.job_seq);
-            let prefix = self
-                .runtime_dir
-                .join(format!("job-{}-{}", req.id.get(), self.job_seq));
+            let seq = SCOPE_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+            let unit = cgroup::scope_unit_name(std::process::id(), req.id, seq);
+            let prefix = self.runtime_dir.join(format!("job-{}-{seq}", req.id.get()));
             let mut c = Command::new("systemd-run");
             let u_arg = format!("--unit={unit}");
             c.args(["--user", "--scope", "--quiet", &u_arg, "-p", "Delegate=yes"]);
