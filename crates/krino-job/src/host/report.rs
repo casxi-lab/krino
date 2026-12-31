@@ -404,6 +404,9 @@ pub fn poll_stage_reports(
     let Some(bytes) = read_regular_file_bounded(report_path, MAX_REPORT_BYTES)
         .map_err(|e| format!("report read failed: {e}"))?
     else {
+        if !already_emitted.is_empty() {
+            return Err("report file disappeared after emitting stage lines".to_owned());
+        }
         return Ok(Vec::new());
     };
     let parsed = parse_report_bytes(role, &bytes)?;
@@ -451,6 +454,16 @@ pub fn resolve_final_report(
     let bytes = match read_res {
         Ok(Some(b)) => b,
         Ok(None) => {
+            if !already_emitted_stages.is_empty() {
+                return (
+                    Vec::new(),
+                    FinishReport::Failed(FailureReason::ProtocolError),
+                    Some(HandoffReport::protocol_error(
+                        "report file disappeared after emitting stage lines",
+                        emitted_count,
+                    )),
+                );
+            }
             if exit_status == ProcessExitStatus::Signaled {
                 return (
                     Vec::new(),

@@ -932,3 +932,65 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
 
     dir.cleanup().expect("cleanup");
 }
+
+#[test]
+fn report_file_disappeared_after_emitted_stages_is_protocol_error() {
+    let mut dir = HandoffDir::new("report-disappeared").expect("dir");
+    let missing_report = dir.path().join("vanished.report");
+    let digest = SnapshotDigest::new([0x44u8; 32]);
+    let emitted = vec![(1u32, CompletedOutcome::Succeeded(CompletionKind::Standard))];
+
+    // Before any stage lines are emitted, a missing report file is benign during polling.
+    assert_eq!(
+        poll_stage_reports(&missing_report, WorkerRole::Compile, &[]).expect("empty poll"),
+        Vec::new()
+    );
+
+    // Once stage lines were emitted, disappearance during polling is a protocol error.
+    let poll_err = poll_stage_reports(&missing_report, WorkerRole::Compile, &emitted)
+        .expect_err("missing report after emitted stages must fail");
+    assert!(
+        poll_err.contains("disappeared"),
+        "expected 'disappeared' in poll error, got '{poll_err}'"
+    );
+
+    // Disappearance after emitted stages is always ProtocolError in resolve_final_report,
+    // regardless of require_structured or ProcessExitStatus::Signaled.
+    let final_cases = [
+        ("exited0_unstructured", false, ProcessExitStatus::Exited(0)),
+        ("exited0_structured", true, ProcessExitStatus::Exited(0)),
+        ("signaled_unstructured", false, ProcessExitStatus::Signaled),
+        ("signaled_structured", true, ProcessExitStatus::Signaled),
+    ];
+    for (label, require_structured, exit_status) in final_cases {
+        let (remaining, finish, handoff) = resolve_final_report(
+            &missing_report,
+            WorkerRole::Compile,
+            require_structured,
+            true,
+            exit_status,
+            digest,
+            None,
+            DEFAULT_MAX_EXPORT_BYTES,
+            &emitted,
+        );
+        assert!(
+            remaining.is_empty(),
+            "case '{label}' should emit no remaining stages"
+        );
+        assert_eq!(
+            finish,
+            FinishReport::Failed(FailureReason::ProtocolError),
+            "case '{label}' must map to ProtocolError"
+        );
+        let hr = handoff.expect("case must produce HandoffReport");
+        assert_eq!(hr.stages_reported, emitted.len());
+        let err = hr.protocol_error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("disappeared"),
+            "case '{label}' expected 'disappeared' in protocol_error, got '{err}'"
+        );
+    }
+
+    dir.cleanup().expect("cleanup");
+}
