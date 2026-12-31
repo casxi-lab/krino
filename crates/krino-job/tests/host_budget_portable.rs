@@ -464,15 +464,17 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
     let proto = FinishReport::Failed(FailureReason::ProtocolError);
     let crash = FinishReport::Failed(FailureReason::WorkerCrash);
 
-    let cases: Vec<(
-        &str,
+    type ReportCase = (
+        &'static str,
         WorkerRole,
         ProcessExitStatus,
         Vec<u8>,
         Vec<(u32, CompletedOutcome)>,
         FinishReport,
-        &str,
-    )> = vec![
+        &'static str,
+    );
+
+    let cases: Vec<ReportCase> = vec![
         (
             "duplicate final",
             WorkerRole::Compile,
