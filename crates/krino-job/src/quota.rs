@@ -65,9 +65,19 @@ impl QuotaConfig {
 /// ([`crate::InteractiveElabSession`]) is a real leaf job and occupies one live
 /// quota slot whenever it runs under `QuotaBackend`. Therefore, when
 /// `max_live == 1`, other jobs submitted while an interactive session is active
-/// remain `Queued` (bounded starvation until the interactive session closes or
-/// `max_live >= 2`), while still honoring cancellation, version superseding,
-/// and submission-based time limits.
+/// wait in `Queued` until the interactive session closes (only jobs carrying a
+/// [`crate::JobBudget::time_limit_ns`] have a bounded wait), while still
+/// honoring cancellation, version superseding, and submission-based time
+/// limits. If an interactive session restarts its worker, the replacement
+/// worker queues at the back of the FIFO queue.
+///
+/// # Unconfirmed host teardown
+///
+/// When a host backend reports a terminal event with unconfirmed teardown
+/// (`TeardownScope::Unconfirmed`), `QuotaBackend` still releases the logical
+/// quota slot upon observing the terminal event. Live OS processes may
+/// therefore transiently exceed `max_live`; the host backend does not claim to
+/// prevent OS over-subscription after unconfirmed teardown.
 #[derive(Debug)]
 pub struct QuotaBackend<B: JobBackend> {
     inner: B,
@@ -213,12 +223,8 @@ impl<B: JobBackend> JobBackend for QuotaBackend<B> {
         if self.remove_queued(id) {
             return;
         }
-        if self.live.remove(&id) {
-            self.inner.stop_queued(id);
-            self.dispatch_waiting();
-        } else {
-            self.inner.stop_queued(id);
-        }
+        self.live.remove(&id);
+        self.inner.stop_queued(id);
     }
 
     fn try_next_event(&mut self) -> Option<BackendEvent> {

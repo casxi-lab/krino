@@ -9,10 +9,19 @@
 //! - Environment or settings version changes recycle the worker incarnation
 //!   after observing its single terminal state and emit
 //!   [`ElabSessionNotice::IncrementalStateLost`].
-//! - Per-request cancellations use the injected [`JobClock`]; a request that
-//!   ignores cancellation past `request_cancel_grace_ns` triggers worker
-//!   cancellation, forced kill, and bounded automatic restart up to
-//!   `max_restarts`.
+//! - Per-request cancellations use the injected [`JobClock`] and arm only once
+//!   the worker job is `Running`. The worker must answer cancellation within
+//!   `request_cancel_grace_ns` (including for requests it has not started
+//!   processing yet); failing to do so counts as a hung request
+//!   ([`RestartReason::HungRequest`]), aborts all other concurrently in-flight
+//!   requests as [`ElabRequestOutcome::LostToRestart`], and triggers worker
+//!   teardown with bounded automatic restart up to the cumulative,
+//!   non-resetting session-wide [`ElabSessionConfig::max_restarts`] cap.
+//! - [`ElabSessionConfig::worker_budget`] limits (`time_limit_ns` and
+//!   `max_output_bytes`) apply to the entire lifetime of each worker
+//!   incarnation. Whether a hung-request teardown exited cooperatively or
+//!   required forced kill is recorded on [`TerminalState::is_forced`] in
+//!   [`InteractiveElabSession::terminated_workers`].
 
 #![forbid(unsafe_code)]
 
@@ -25,9 +34,12 @@ use crate::layer::{JobLayer, LayerSubmitError};
 use crate::port::{JobBackend, JobBudget, JobClock, SessionPort, SnapshotDigest};
 use crate::role::{CompileRoleConfig, WorkerRoleConfig};
 use crate::types::{
-    CancelCount, CancelReason, FailureReason, JobId, JobSpec, SessionId, SubmitError,
-    TerminalState, Versions,
+    CancelCount, CancelReason, JobId, JobPhase, JobSpec, SessionId, SubmitError, TerminalState,
+    Versions,
 };
+
+/// Maximum size in bytes allowed for a single interactive elaboration request payload.
+pub const MAX_ELAB_REQUEST_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// Monotonic per-session identifier for an interactive elaboration request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -112,7 +124,7 @@ pub enum ElabRequestOutcome {
     Cancelled,
     /// Request was superseded by a newer source version.
     Superseded,
-    /// Request failed due to fatal worker exit or protocol error.
+    /// Request failed due to fatal worker exit or protocol/transport error.
     Failed(String),
     /// Request was aborted because the worker incarnation restarted.
     LostToRestart,
@@ -123,8 +135,12 @@ pub enum ElabRequestOutcome {
 pub enum RestartReason {
     /// Environment or settings version changed.
     EnvOrSettingsChanged,
-    /// A cancelling request exceeded its grace window and required forced kill.
-    HungRequestForceKilled,
+    /// A cancelling request exceeded `request_cancel_grace_ns` and triggered
+    /// worker teardown. If the worker exited cooperatively on stop signal, no
+    /// forced kill occurred; forced vs cooperative termination is recorded on
+    /// [`TerminalState::is_forced`] in
+    /// [`InteractiveElabSession::terminated_workers`].
+    HungRequest,
 }
 
 /// Reason an [`InteractiveElabSession`] permanently closed.
@@ -132,9 +148,15 @@ pub enum RestartReason {
 pub enum SessionCloseReason {
     /// Explicit close requested by the user.
     UserStopped,
-    /// Worker exited unexpectedly or violated transport protocol.
+    /// Unexpected worker terminal state observed while active.
     FatalWorkerExit(TerminalState),
-    /// Hung-request restarts reached [`ElabSessionConfig::max_restarts`].
+    /// Transport I/O or protocol framing error forced session teardown (the
+    /// worker's actual terminal state is recorded in
+    /// [`InteractiveElabSession::terminated_workers`]).
+    ProtocolError,
+    /// Submitting or preparing a replacement worker incarnation failed.
+    LaunchFailed,
+    /// Cumulative hung-request restarts reached [`ElabSessionConfig::max_restarts`].
     RestartLimitExceeded,
     /// Underlying [`JobLayer`] was shut down.
     Shutdown,
@@ -151,7 +173,7 @@ pub enum ElabSessionNotice {
         new_job: Option<JobId>,
         /// Cause of the incarnation loss.
         reason: RestartReason,
-        /// Cumulative count of hung-request restarts performed so far.
+        /// Cumulative count of hung-request restarts performed across the session.
         restart_count: u32,
     },
     /// A stale or post-cancel response was dropped before delivery.
@@ -173,12 +195,15 @@ pub enum ElabSessionNotice {
 /// Configuration for [`InteractiveElabSession`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ElabSessionConfig {
-    /// Resource budget applied to each worker incarnation.
+    /// Resource budget applied to the entire lifetime of each worker incarnation
+    /// (`time_limit_ns` and `max_output_bytes` span the full incarnation).
     pub worker_budget: JobBudget,
-    /// Logical-clock grace window in nanoseconds for per-request cancellation
-    /// before escalating to worker cancellation and forced kill.
+    /// Logical-clock grace window in nanoseconds (armed once the worker is
+    /// `Running`) within which the worker must answer per-request cancellation,
+    /// including for requests it has not started processing yet.
     pub request_cancel_grace_ns: u64,
-    /// Maximum automatic restarts permitted after hung-request force-kills.
+    /// Cumulative session-wide limit on automatic hung-request restarts (never
+    /// resets).
     pub max_restarts: u32,
     /// Immutable input snapshot digest bound to each worker incarnation.
     pub snapshot_digest: SnapshotDigest,
@@ -208,9 +233,11 @@ pub enum ElabSessionError {
     Closed(SessionCloseReason),
     /// Session is waiting for a replacement worker incarnation to start.
     Restarting,
+    /// Caller supplied an invalid request payload; the session remains active.
+    InvalidRequest(String),
     /// Submitting a worker job or opening the internal worker session failed.
     Submit(LayerSubmitError),
-    /// Underlying [`ElabTransport`] reported an error.
+    /// Underlying [`ElabTransport`] reported a fatal I/O error.
     Transport(String),
     /// Target request identifier is not currently active.
     UnknownRequest(ElabRequestId),
@@ -221,6 +248,7 @@ impl fmt::Display for ElabSessionError {
         match self {
             Self::Closed(reason) => write!(f, "interactive elaboration session closed: {reason:?}"),
             Self::Restarting => f.write_str("interactive elaboration session is restarting"),
+            Self::InvalidRequest(msg) => write!(f, "invalid elaboration request: {msg}"),
             Self::Submit(err) => write!(f, "worker submission failed: {err}"),
             Self::Transport(msg) => write!(f, "elaboration transport error: {msg}"),
             Self::UnknownRequest(id) => write!(f, "unknown active elaboration request {id}"),
@@ -232,9 +260,11 @@ impl Error for ElabSessionError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Submit(err) => Some(err),
-            Self::Closed(_) | Self::Restarting | Self::Transport(_) | Self::UnknownRequest(_) => {
-                None
-            }
+            Self::Closed(_)
+            | Self::Restarting
+            | Self::InvalidRequest(_)
+            | Self::Transport(_)
+            | Self::UnknownRequest(_) => None,
         }
     }
 }
@@ -266,6 +296,8 @@ pub trait ElabTransport {
     fn send_graceful_shutdown(&mut self) -> Result<(), String>;
     /// Polls all ready responses from the active worker incarnation without blocking.
     fn poll_responses(&mut self) -> Result<Vec<ElabResponse>, String>;
+    /// Best-effort cleanup of per-request transport files once a request settles.
+    fn cleanup_request_files(&mut self, _id: ElabRequestId) {}
 }
 
 /// Deterministic in-memory [`ElabTransport`] for pure-core tests on
@@ -366,8 +398,8 @@ enum SessionPhase {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InFlightState {
     InFlight,
-    CancellingUser { deadline_ns: u64 },
-    CancellingSuperseded { deadline_ns: u64 },
+    CancellingUser { deadline_ns: Option<u64> },
+    CancellingSuperseded { deadline_ns: Option<u64> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -433,6 +465,11 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
     }
 
     /// Submits an elaboration request bound to the session's current source version.
+    ///
+    /// Invalid payloads (containing `\n`, `\r`, `\0`, or exceeding
+    /// [`MAX_ELAB_REQUEST_PAYLOAD_BYTES`]) return
+    /// [`ElabSessionError::InvalidRequest`] without harming the active session.
+    /// Underlying transport I/O failures trigger fatal protocol teardown.
     pub fn submit_request<B: JobBackend, C: JobClock>(
         &mut self,
         layer: &mut JobLayer<B, C>,
@@ -441,12 +478,25 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
         if layer.is_shutdown() {
             return Err(ElabSessionError::Closed(SessionCloseReason::Shutdown));
         }
-        match self.phase {
-            SessionPhase::Active { .. } => {}
+        let worker_job = match self.phase {
+            SessionPhase::Active { worker_job } => worker_job,
             SessionPhase::Restarting { .. } => return Err(ElabSessionError::Restarting),
             SessionPhase::Closing { reason, .. } | SessionPhase::Closed(reason) => {
                 return Err(ElabSessionError::Closed(reason));
             }
+        };
+        let payload = payload.into();
+        if payload.contains(['\n', '\r', '\0']) {
+            return Err(ElabSessionError::InvalidRequest(
+                "request payload must not contain newline, carriage return, or NUL".to_owned(),
+            ));
+        }
+        if payload.len() > MAX_ELAB_REQUEST_PAYLOAD_BYTES {
+            return Err(ElabSessionError::InvalidRequest(format!(
+                "request payload size {} exceeds maximum {} bytes",
+                payload.len(),
+                MAX_ELAB_REQUEST_PAYLOAD_BYTES
+            )));
         }
         let raw_id = self.next_request_id;
         let Some(id) = ElabRequestId::new(raw_id) else {
@@ -458,11 +508,12 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
         let req = ElabRequest {
             id,
             source_version: self.versions.source,
-            payload: payload.into(),
+            payload,
         };
-        self.transport
-            .send_request(&req)
-            .map_err(ElabSessionError::Transport)?;
+        if let Err(err) = self.transport.send_request(&req) {
+            self.enter_protocol_error(layer, worker_job, err.clone());
+            return Err(ElabSessionError::Transport(err));
+        }
         self.in_flight.insert(
             id,
             ActiveRequest {
@@ -475,45 +526,13 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
 
     /// Requests per-request cancellation of `req_id` using the injected clock
     /// without cancelling or terminating the long-lived worker job.
+    ///
+    /// Cancellation grace arms only once the worker job is `Running`.
     pub fn cancel_request<B: JobBackend, C: JobClock>(
         &mut self,
         layer: &mut JobLayer<B, C>,
         req_id: ElabRequestId,
     ) -> Result<(), ElabSessionError> {
-        match self.phase {
-            SessionPhase::Active { .. } => {}
-            SessionPhase::Restarting { .. } => return Err(ElabSessionError::Restarting),
-            SessionPhase::Closing { reason, .. } | SessionPhase::Closed(reason) => {
-                return Err(ElabSessionError::Closed(reason));
-            }
-        }
-        let Some(current) = self.in_flight.get(&req_id).copied() else {
-            return Err(ElabSessionError::UnknownRequest(req_id));
-        };
-        if !matches!(current.state, InFlightState::InFlight) {
-            return Ok(());
-        }
-        self.transport
-            .send_cancel(req_id)
-            .map_err(ElabSessionError::Transport)?;
-        let deadline_ns = layer
-            .clock_mut()
-            .now_ns()
-            .saturating_add(self.config.request_cancel_grace_ns);
-        if let Some(entry) = self.in_flight.get_mut(&req_id) {
-            entry.state = InFlightState::CancellingUser { deadline_ns };
-        }
-        Ok(())
-    }
-
-    /// Advances versions on `user_session` (superseding normal jobs) while
-    /// keeping the interactive worker alive on source-only changes or recycling
-    /// it when `env` or `settings` change.
-    pub fn advance_versions<B: JobBackend, C: JobClock>(
-        &mut self,
-        layer: &mut JobLayer<B, C>,
-        newer: Versions,
-    ) -> Result<CancelCount, ElabSessionError> {
         let worker_job = match self.phase {
             SessionPhase::Active { worker_job } => worker_job,
             SessionPhase::Restarting { .. } => return Err(ElabSessionError::Restarting),
@@ -521,56 +540,111 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
                 return Err(ElabSessionError::Closed(reason));
             }
         };
-        let count = layer.advance_versions(self.user_session, newer);
+        let Some(current) = self.in_flight.get(&req_id).copied() else {
+            return Err(ElabSessionError::UnknownRequest(req_id));
+        };
+        if !matches!(current.state, InFlightState::InFlight) {
+            return Ok(());
+        }
+        if let Err(err) = self.transport.send_cancel(req_id) {
+            self.enter_protocol_error(layer, worker_job, err.clone());
+            return Err(ElabSessionError::Transport(err));
+        }
+        let worker_running = layer.machine().phase(worker_job) == Some(JobPhase::Running);
+        let deadline_ns = worker_running.then(|| {
+            layer
+                .clock_mut()
+                .now_ns()
+                .saturating_add(self.config.request_cancel_grace_ns)
+        });
+        if let Some(entry) = self.in_flight.get_mut(&req_id) {
+            entry.state = InFlightState::CancellingUser { deadline_ns };
+        }
+        Ok(())
+    }
+
+    /// Advances versions monotonically on `user_session` (passing component-wise
+    /// merged versions to `layer.advance_versions`) while keeping the
+    /// interactive worker alive on source-only changes or recycling it when
+    /// `env` or `settings` change.
+    ///
+    /// Also permitted while restarting so user-session jobs are superseded and
+    /// the replacement worker spawns with the latest merged versions.
+    pub fn advance_versions<B: JobBackend, C: JobClock>(
+        &mut self,
+        layer: &mut JobLayer<B, C>,
+        newer: Versions,
+    ) -> Result<CancelCount, ElabSessionError> {
         let old_versions = self.versions;
         let merged = Versions::new(
             old_versions.source.max(newer.source),
             old_versions.env.max(newer.env),
             old_versions.settings.max(newer.settings),
         );
-        self.versions = merged;
+        match self.phase {
+            SessionPhase::Active { worker_job } => {
+                let count = layer.advance_versions(self.user_session, merged);
+                self.versions = merged;
 
-        if merged.env == old_versions.env && merged.settings == old_versions.settings {
-            let deadline_ns = layer
-                .clock_mut()
-                .now_ns()
-                .saturating_add(self.config.request_cancel_grace_ns);
-            let to_cancel: Vec<ElabRequestId> = self
-                .in_flight
-                .iter()
-                .filter_map(|(&id, req)| {
-                    (req.source_version < merged.source
-                        && matches!(req.state, InFlightState::InFlight))
-                    .then_some(id)
-                })
-                .collect();
-            for id in to_cancel {
-                self.transport
-                    .send_cancel(id)
-                    .map_err(ElabSessionError::Transport)?;
-                if let Some(entry) = self.in_flight.get_mut(&id) {
-                    entry.state = InFlightState::CancellingSuperseded { deadline_ns };
-                }
-            }
-        } else {
-            let pending = std::mem::take(&mut self.in_flight);
-            for (id, req) in pending {
-                let outcome = match req.state {
-                    InFlightState::CancellingSuperseded { .. } => ElabRequestOutcome::Superseded,
-                    InFlightState::InFlight | InFlightState::CancellingUser { .. } => {
-                        ElabRequestOutcome::LostToRestart
+                if merged.env == old_versions.env && merged.settings == old_versions.settings {
+                    let worker_running =
+                        layer.machine().phase(worker_job) == Some(JobPhase::Running);
+                    let deadline_ns = worker_running.then(|| {
+                        layer
+                            .clock_mut()
+                            .now_ns()
+                            .saturating_add(self.config.request_cancel_grace_ns)
+                    });
+                    let to_cancel: Vec<ElabRequestId> = self
+                        .in_flight
+                        .iter()
+                        .filter_map(|(&id, req)| {
+                            (req.source_version < merged.source
+                                && matches!(req.state, InFlightState::InFlight))
+                            .then_some(id)
+                        })
+                        .collect();
+                    for id in to_cancel {
+                        if let Err(err) = self.transport.send_cancel(id) {
+                            self.enter_protocol_error(layer, worker_job, err.clone());
+                            return Err(ElabSessionError::Transport(err));
+                        }
+                        if let Some(entry) = self.in_flight.get_mut(&id) {
+                            entry.state = InFlightState::CancellingSuperseded { deadline_ns };
+                        }
                     }
-                };
-                self.outcomes.insert(id, outcome);
+                } else {
+                    let pending = std::mem::take(&mut self.in_flight);
+                    for (id, req) in pending {
+                        self.transport.cleanup_request_files(id);
+                        let outcome = match req.state {
+                            InFlightState::CancellingSuperseded { .. } => {
+                                ElabRequestOutcome::Superseded
+                            }
+                            InFlightState::InFlight | InFlightState::CancellingUser { .. } => {
+                                ElabRequestOutcome::LostToRestart
+                            }
+                        };
+                        self.outcomes.insert(id, outcome);
+                    }
+                    let _ = self.transport.send_graceful_shutdown();
+                    let _ = layer.cancel(worker_job, CancelReason::Superseded);
+                    self.phase = SessionPhase::Restarting {
+                        old_job: worker_job,
+                        reason: RestartReason::EnvOrSettingsChanged,
+                    };
+                }
+                Ok(count)
             }
-            let _ = self.transport.send_graceful_shutdown();
-            let _ = layer.cancel(worker_job, CancelReason::Superseded);
-            self.phase = SessionPhase::Restarting {
-                old_job: worker_job,
-                reason: RestartReason::EnvOrSettingsChanged,
-            };
+            SessionPhase::Restarting { .. } => {
+                let count = layer.advance_versions(self.user_session, merged);
+                self.versions = merged;
+                Ok(count)
+            }
+            SessionPhase::Closing { reason, .. } | SessionPhase::Closed(reason) => {
+                Err(ElabSessionError::Closed(reason))
+            }
         }
-        Ok(count)
     }
 
     /// Initiates permanent user-requested shutdown of the interactive session
@@ -580,6 +654,7 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
             SessionPhase::Active { worker_job } => {
                 let pending = std::mem::take(&mut self.in_flight);
                 for (id, _) in pending {
+                    self.transport.cleanup_request_files(id);
                     self.outcomes.insert(id, ElabRequestOutcome::Cancelled);
                 }
                 let _ = self.transport.send_graceful_shutdown();
@@ -600,9 +675,10 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
         }
     }
 
-    /// Polls transport responses, enforces per-request cancellation grace
-    /// deadlines against the injected clock, consumes worker terminal states
-    /// exactly once, and drives bounded incarnation restarts or closure.
+    /// Polls transport responses, arms and enforces per-request cancellation
+    /// grace deadlines against the injected clock once the worker is `Running`,
+    /// consumes worker terminal states exactly once, and drives bounded
+    /// incarnation restarts or closure.
     pub fn poll<B: JobBackend, C: JobClock>(
         &mut self,
         layer: &mut JobLayer<B, C>,
@@ -610,7 +686,7 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
         if matches!(self.phase, SessionPhase::Closed(_)) {
             return Ok(());
         }
-        self.poll_responses_step(layer)?;
+        self.poll_responses_step(layer);
         self.check_cancel_deadlines_step(layer);
         self.check_worker_terminal_step(layer)
     }
@@ -656,7 +732,7 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
         }
     }
 
-    /// Returns how many hung-request restarts have occurred so far.
+    /// Returns the cumulative count of hung-request restarts across the session.
     pub const fn hang_restart_count(&self) -> u32 {
         self.hang_restart_count
     }
@@ -676,14 +752,14 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
         std::mem::take(&mut self.notices)
     }
 
-    /// Returns the earliest active per-request cancellation deadline, if any.
+    /// Returns the earliest armed per-request cancellation deadline, if any.
     pub fn next_cancel_deadline_ns(&self) -> Option<u64> {
         self.in_flight
             .values()
             .filter_map(|req| match req.state {
                 InFlightState::InFlight => None,
                 InFlightState::CancellingUser { deadline_ns }
-                | InFlightState::CancellingSuperseded { deadline_ns } => Some(deadline_ns),
+                | InFlightState::CancellingSuperseded { deadline_ns } => deadline_ns,
             })
             .min()
     }
@@ -698,14 +774,36 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
         &mut self.transport
     }
 
-    fn poll_responses_step<B: JobBackend, C: JobClock>(
+    fn enter_protocol_error<B: JobBackend, C: JobClock>(
         &mut self,
         layer: &mut JobLayer<B, C>,
-    ) -> Result<(), ElabSessionError> {
-        let responses = self
-            .transport
-            .poll_responses()
-            .map_err(ElabSessionError::Transport)?;
+        worker_job: JobId,
+        msg: String,
+    ) {
+        let pending = std::mem::take(&mut self.in_flight);
+        for (id, _) in pending {
+            self.transport.cleanup_request_files(id);
+            self.outcomes
+                .insert(id, ElabRequestOutcome::Failed(msg.clone()));
+        }
+        let _ = layer.cancel(worker_job, CancelReason::SessionClosed);
+        self.phase = SessionPhase::Closing {
+            worker_job,
+            reason: SessionCloseReason::ProtocolError,
+        };
+        let _ = self.check_worker_terminal_step(layer);
+    }
+
+    fn poll_responses_step<B: JobBackend, C: JobClock>(&mut self, layer: &mut JobLayer<B, C>) {
+        let responses = match self.transport.poll_responses() {
+            Ok(res) => res,
+            Err(err) => {
+                if let SessionPhase::Active { worker_job } = self.phase {
+                    self.enter_protocol_error(layer, worker_job, err);
+                }
+                return;
+            }
+        };
         for resp in responses {
             let SessionPhase::Active { worker_job } = self.phase else {
                 self.notices.push(ElabSessionNotice::StaleResponseDropped {
@@ -716,18 +814,7 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
                 continue;
             };
             if let ElabResponseKind::ProtocolError(msg) = resp.kind {
-                let pending = std::mem::take(&mut self.in_flight);
-                for (id, _) in pending {
-                    self.outcomes
-                        .insert(id, ElabRequestOutcome::Failed(msg.clone()));
-                }
-                let _ = layer.cancel(worker_job, CancelReason::SessionClosed);
-                self.phase = SessionPhase::Closing {
-                    worker_job,
-                    reason: SessionCloseReason::FatalWorkerExit(TerminalState::Failed(
-                        FailureReason::ProtocolError,
-                    )),
-                };
+                self.enter_protocol_error(layer, worker_job, msg);
                 break;
             }
             let Some(active) = self.in_flight.get(&resp.id).copied() else {
@@ -741,11 +828,13 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
             match (active.state, resp.kind) {
                 (InFlightState::CancellingSuperseded { .. }, ElabResponseKind::Cancelled) => {
                     self.in_flight.remove(&resp.id);
+                    self.transport.cleanup_request_files(resp.id);
                     self.outcomes
                         .insert(resp.id, ElabRequestOutcome::Superseded);
                 }
                 (InFlightState::CancellingSuperseded { .. }, ElabResponseKind::Ok { .. }) => {
                     self.in_flight.remove(&resp.id);
+                    self.transport.cleanup_request_files(resp.id);
                     self.notices.push(ElabSessionNotice::StaleResponseDropped {
                         request: resp.id,
                         response_source_version: resp.source_version,
@@ -756,10 +845,12 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
                 }
                 (InFlightState::CancellingUser { .. }, ElabResponseKind::Cancelled) => {
                     self.in_flight.remove(&resp.id);
+                    self.transport.cleanup_request_files(resp.id);
                     self.outcomes.insert(resp.id, ElabRequestOutcome::Cancelled);
                 }
                 (InFlightState::CancellingUser { .. }, ElabResponseKind::Ok { .. }) => {
                     self.in_flight.remove(&resp.id);
+                    self.transport.cleanup_request_files(resp.id);
                     self.notices.push(ElabSessionNotice::StaleResponseDropped {
                         request: resp.id,
                         response_source_version: resp.source_version,
@@ -775,35 +866,45 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
                         incremental_seq,
                     },
                 ) => {
-                    if resp.source_version != self.versions.source
-                        || resp.source_version != active.source_version
+                    if resp.source_version != active.source_version
+                        || resp.source_version != self.versions.source
                     {
-                        self.notices.push(ElabSessionNotice::StaleResponseDropped {
-                            request: resp.id,
-                            response_source_version: resp.source_version,
-                            current_source_version: self.versions.source,
-                        });
-                    } else {
-                        self.in_flight.remove(&resp.id);
-                        self.outcomes.insert(
-                            resp.id,
-                            ElabRequestOutcome::Completed {
-                                source_version: resp.source_version,
-                                payload,
-                                worker_pid,
-                                incremental_seq,
-                            },
+                        self.enter_protocol_error(
+                            layer,
+                            worker_job,
+                            format!(
+                                "in-flight response for {} carried mismatched source version {} (expected {})",
+                                resp.id, resp.source_version, active.source_version
+                            ),
                         );
+                        break;
                     }
+                    self.in_flight.remove(&resp.id);
+                    self.transport.cleanup_request_files(resp.id);
+                    self.outcomes.insert(
+                        resp.id,
+                        ElabRequestOutcome::Completed {
+                            source_version: resp.source_version,
+                            payload,
+                            worker_pid,
+                            incremental_seq,
+                        },
+                    );
                 }
                 (InFlightState::InFlight, ElabResponseKind::Cancelled) => {
-                    self.in_flight.remove(&resp.id);
-                    self.outcomes.insert(resp.id, ElabRequestOutcome::Cancelled);
+                    self.enter_protocol_error(
+                        layer,
+                        worker_job,
+                        format!(
+                            "unsolicited cancellation response for in-flight {}",
+                            resp.id
+                        ),
+                    );
+                    break;
                 }
                 (_, ElabResponseKind::ProtocolError(_)) => unreachable!(),
             }
         }
-        Ok(())
     }
 
     fn check_cancel_deadlines_step<B: JobBackend, C: JobClock>(
@@ -813,20 +914,35 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
         let SessionPhase::Active { worker_job } = self.phase else {
             return;
         };
-        if layer.terminal(worker_job).is_some() {
+        if layer.machine().phase(worker_job) != Some(JobPhase::Running) {
             return;
         }
         let now = layer.clock_mut().now_ns();
+        let armed_deadline = now.saturating_add(self.config.request_cancel_grace_ns);
+        for req in self.in_flight.values_mut() {
+            match &mut req.state {
+                InFlightState::InFlight => {}
+                InFlightState::CancellingUser { deadline_ns }
+                | InFlightState::CancellingSuperseded { deadline_ns } => {
+                    if deadline_ns.is_none() {
+                        *deadline_ns = Some(armed_deadline);
+                    }
+                }
+            }
+        }
         let expired = self.in_flight.values().any(|req| match req.state {
             InFlightState::InFlight => false,
             InFlightState::CancellingUser { deadline_ns }
-            | InFlightState::CancellingSuperseded { deadline_ns } => now >= deadline_ns,
+            | InFlightState::CancellingSuperseded { deadline_ns } => {
+                deadline_ns.is_some_and(|dl| now >= dl)
+            }
         });
         if !expired {
             return;
         }
         let pending = std::mem::take(&mut self.in_flight);
         for (id, req) in pending {
+            self.transport.cleanup_request_files(id);
             let outcome = match req.state {
                 InFlightState::CancellingUser { .. } => ElabRequestOutcome::Cancelled,
                 InFlightState::CancellingSuperseded { .. } => ElabRequestOutcome::Superseded,
@@ -837,7 +953,7 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
         let _ = layer.cancel(worker_job, CancelReason::SessionClosed);
         self.phase = SessionPhase::Restarting {
             old_job: worker_job,
-            reason: RestartReason::HungRequestForceKilled,
+            reason: RestartReason::HungRequest,
         };
     }
 
@@ -879,7 +995,7 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
                         .push(ElabSessionNotice::SessionClosed { reason: close });
                     return Ok(());
                 }
-                if reason == RestartReason::HungRequestForceKilled
+                if reason == RestartReason::HungRequest
                     && self.hang_restart_count >= self.config.max_restarts
                 {
                     self.notices.push(ElabSessionNotice::IncrementalStateLost {
@@ -894,7 +1010,7 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
                         .push(ElabSessionNotice::SessionClosed { reason: close });
                     return Ok(());
                 }
-                if reason == RestartReason::HungRequestForceKilled {
+                if reason == RestartReason::HungRequest {
                     self.hang_restart_count = self.hang_restart_count.saturating_add(1);
                 }
                 let new_job = match layer.submit_single(
@@ -912,9 +1028,7 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
                         return Ok(());
                     }
                     Err(err) => {
-                        let close = SessionCloseReason::FatalWorkerExit(TerminalState::Failed(
-                            FailureReason::InternalError,
-                        ));
+                        let close = SessionCloseReason::LaunchFailed;
                         self.phase = SessionPhase::Closed(close);
                         self.notices
                             .push(ElabSessionNotice::SessionClosed { reason: close });
@@ -925,10 +1039,9 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
                     let _ = layer.cancel(new_job, CancelReason::SessionClosed);
                     self.phase = SessionPhase::Closing {
                         worker_job: new_job,
-                        reason: SessionCloseReason::FatalWorkerExit(TerminalState::Failed(
-                            FailureReason::InternalError,
-                        )),
+                        reason: SessionCloseReason::LaunchFailed,
                     };
+                    let _ = self.check_worker_terminal_step(layer);
                     return Err(ElabSessionError::Transport(err));
                 }
                 self.phase = SessionPhase::Active {
@@ -945,6 +1058,7 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
                 if layer.is_shutdown() {
                     let pending = std::mem::take(&mut self.in_flight);
                     for (id, _) in pending {
+                        self.transport.cleanup_request_files(id);
                         self.outcomes.insert(id, ElabRequestOutcome::Cancelled);
                     }
                     let close = SessionCloseReason::Shutdown;
@@ -955,6 +1069,7 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
                     let msg = format!("worker exited fatally: {term:?}");
                     let pending = std::mem::take(&mut self.in_flight);
                     for (id, _) in pending {
+                        self.transport.cleanup_request_files(id);
                         self.outcomes
                             .insert(id, ElabRequestOutcome::Failed(msg.clone()));
                     }

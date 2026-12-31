@@ -777,46 +777,79 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     caps simultaneously live inner jobs at `max_live`, keeping overflow
     submissions queued with real `JobId`s inside `JobLayer` so queued jobs
     honor cancellation, version superseding, and submission-based
-    `JobBudget::time_limit_ns` deadlines with zero inner process spawns, and
-    backfills waiting jobs as soon as live jobs emit terminal events or are
-    stopped while queued. Under `QuotaBackend`, an interactive elaboration
-    session worker is a real leaf job and occupies one live quota slot; with
-    `max_live == 1`, other jobs submitted while an interactive session is active
-    stay `Queued` (bounded starvation until the session closes or
-    `max_live >= 2`) while still honoring cancel, superseding, and time limits.
+    `JobBudget::time_limit_ns` deadlines with zero inner process spawns.
+    Backfilling happens strictly inside `try_next_event` and `wait_next_event`
+    (never inside `stop_queued`), so batch cancellations such as
+    `JobLayer::shutdown` and `JobLayer::advance_versions` never start queued
+    jobs only to stop them immediately. Under `QuotaBackend`, an interactive
+    elaboration session worker is a real leaf job and occupies one live quota
+    slot: with `max_live == 1`, other jobs wait in `Queued` until the
+    interactive session closes (only jobs carrying a `time_limit_ns` have a
+    bounded wait), and a restarted session worker queues at the back of the
+    FIFO queue. When a host backend reports a terminal event with unconfirmed
+    teardown (`TeardownScope::Unconfirmed`), the quota slot is still released
+    on the terminal event, so live OS processes may transiently exceed
+    `max_live`; the host backend does not claim to prevent OS over-subscription
+    after unconfirmed teardown.
   - `InteractiveElabSession<T: ElabTransport>` is a path-free pure-core
     controller over `JobLayer` that owns one long-lived compile worker job on a
-    dedicated internal `SessionId` separate from `user_session`. Source-only
-    `advance_versions` supersedes normal jobs on `user_session` while keeping
-    the interactive worker incarnation alive, cancelling only stale in-flight
-    requests and dropping late stale responses (`StaleResponseDropped`).
-    Environment or settings version changes recycle the worker incarnation
-    after consuming its exact single terminal state and emit
-    `ElabSessionNotice::IncrementalStateLost`. Per-request cancellations use
-    the injected `JobClock` without terminating the worker; a request that
-    ignores cancellation past `request_cancel_grace_ns` triggers worker
-    cancellation, forced kill, and bounded automatic restart up to
-    `max_restarts` (`SessionCloseReason::RestartLimitExceeded` when exhausted),
-    whereas user `close` (`UserStopped`) and fatal worker exits or protocol
-    errors (`FatalWorkerExit`) never restart.
+    dedicated internal `SessionId` separate from `user_session`.
+    `submit_request` validates payloads up front (rejecting `\n`, `\r`, `\0`,
+    and sizes above `MAX_ELAB_REQUEST_PAYLOAD_BYTES = 64 KiB` with
+    `ElabSessionError::InvalidRequest` without harming the active session).
+    `advance_versions` computes component-wise merged monotonic versions,
+    passes those merged versions to `layer.advance_versions` (including while
+    `Restarting`, so the replacement worker spawns with the latest versions),
+    keeps the interactive worker alive on source-only changes while cancelling
+    stale in-flight requests and dropping late stale responses
+    (`StaleResponseDropped`), and recycles the worker incarnation on `env` or
+    `settings` changes after consuming its exact single terminal state
+    (`ElabSessionNotice::IncrementalStateLost`). Per-request cancellation grace
+    (`request_cancel_grace_ns`) arms only once the worker job is `Running` (not
+    while `Queued`); the worker must answer cancellation within
+    `request_cancel_grace_ns`, including for requests it has not started
+    processing yet, and failing to do so triggers `RestartReason::HungRequest`,
+    aborts all other concurrently in-flight requests as `LostToRestart`, and
+    restarts up to the cumulative, non-resetting session-wide `max_restarts`
+    cap (`SessionCloseReason::RestartLimitExceeded` when exhausted). Under
+    `RestartReason::HungRequest`, if the worker exits cooperatively on stop
+    signal no forced kill occurred; forced vs cooperative termination is
+    recorded on `TerminalState::is_forced()` in `terminated_workers()`.
+    `worker_budget.time_limit_ns` and `max_output_bytes` apply to the entire
+    lifetime of each worker incarnation. `SessionCloseReason` distinguishes
+    `UserStopped`, `FatalWorkerExit(TerminalState)` (unexpected worker exit
+    while active), `ProtocolError` (transport I/O or protocol framing error,
+    including mismatched source versions or unsolicited cancellations on
+    in-flight requests), `LaunchFailed`, `RestartLimitExceeded`, and
+    `Shutdown`; none of these restart.
   - `HostElabTransport` implements `ElabTransport` over a private `0o700`
-    session root with per-incarnation `inc-<job_id>/` directories, atomic
-    `.tmp`-to-final writes, bounded non-blocking regular-file reads via
-    `read_regular_file_bounded` (`MAX_ELAB_RESPONSE_BYTES = 64 KiB`, rejecting
-    FIFOs, symlinks, and oversized files as `ProtocolError` without blocking),
-    and immediate deletion of consumed response files. The accompanying
+    session root with per-incarnation `inc-<job_id>/` directories,
+    `create_new(true)` atomic `.tmp`-to-final writes (never following
+    pre-planted symlinks or blocking on FIFOs), bounded directory scans
+    (`MAX_ELAB_SCAN_ENTRIES = 256`, `MAX_ELAB_RESPONSES_PER_POLL = 64`),
+    non-blocking regular-file reads via `read_regular_file_bounded`
+    (`MAX_ELAB_RESPONSE_BYTES = 64 KiB`, requiring trailing `\n` and matching
+    filename/body request IDs), strict error reporting when removing consumed
+    `resp-*.txt` files fails, per-request `req-`/`cancel-` cleanup on request
+    settlement, and recorded `incarnation_cleanup_errors()` when removing
+    finished incarnation directories fails. The accompanying
     `krino-worker-elab-session` binary is a test-only mock interactive
     elaboration worker (not `lean --server`).
   - `crates/krino-job/tests/quota_and_session.rs` verifies `QuotaBackend`
     (quota-2 lower and upper concurrency bounds on both `ControllableBackend`
-    and Linux `HostBackend` with simultaneously alive OS PIDs and 6 distinct
-    `0o700` cleaned `TMPDIR`s, queued cancel/supersede/time-limit/shutdown with
-    zero spawns, and `max_live == 1` vs `max_live == 2` interactive session
-    quota policy) and `InteractiveElabSession` + `HostElabTransport` (multi-request
-    PID reuse, per-request cancel, source-only vs env/settings version policy,
-    late stale-response dropping, hung-request forced kill and fresh-PID
-    restart up to `max_restarts`, user close, fatal crash, and FIFO/symlink/size
-    safety).
+    and Linux `HostBackend` with simultaneously alive OS PIDs checked across
+    all known PIDs and 6 distinct `0o700` cleaned `TMPDIR`s, queued
+    cancel/supersede/time-limit/shutdown with zero spawns including batch
+    `stop_queued` non-backfill, and `max_live == 1` vs `max_live == 2`
+    interactive session quota policy) and `InteractiveElabSession` +
+    `HostElabTransport` (multi-request PID reuse, per-request cancel,
+    queued-worker grace deferral, source-only vs env/settings/merged/restarting
+    version policy, late stale-response dropping, hung-request forced kill and
+    fresh-PID restart up to `max_restarts`, user close, fatal crash, invalid
+    caller payloads, `create_new(true)` symlink/FIFO write hardening, framing
+    and scan/count bounds, `chmod 000`/`0500` I/O failure teardown, request
+    file cleanup on cancel-vs-response races, and incarnation cleanup error
+    recording).
 
 Run the full test suite for `crates/` with:
 

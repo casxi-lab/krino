@@ -1,30 +1,39 @@
 //! Host filesystem transport for [`crate::InteractiveElabSession`].
 //!
 //! Uses a private `0o700` session root directory with one `inc-<job_id>/`
-//! subdirectory per worker incarnation, atomic `<name>.tmp` -> `<name>` request
-//! writes, bounded non-blocking regular-file response reads via
-//! [`read_regular_file_bounded`], and immediate deletion of consumed response
-//! files.
+//! subdirectory per worker incarnation, `create_new(true)` atomic
+//! `<name>.tmp` -> `<name>` request writes, bounded directory scans and
+//! non-blocking regular-file response reads via [`read_regular_file_bounded`],
+//! and strict deletion of consumed response files.
 
 #![forbid(unsafe_code)]
 
 use std::fs;
-use std::io;
 #[cfg(unix)]
 use std::io::Read;
+use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::host::scratch::read_regular_file_bounded;
-use crate::session::{ElabRequest, ElabRequestId, ElabResponse, ElabResponseKind, ElabTransport};
+use crate::session::{
+    ElabRequest, ElabRequestId, ElabResponse, ElabResponseKind, ElabTransport,
+    MAX_ELAB_REQUEST_PAYLOAD_BYTES,
+};
 use crate::types::JobId;
 
 static SESSION_ROOT_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Maximum size in bytes allowed for a single interactive elaboration response file.
 pub const MAX_ELAB_RESPONSE_BYTES: u64 = 64 * 1024;
+
+/// Maximum number of directory entries scanned during a single incarnation poll.
+pub const MAX_ELAB_SCAN_ENTRIES: usize = 256;
+
+/// Maximum number of response files accepted during a single incarnation poll.
+pub const MAX_ELAB_RESPONSES_PER_POLL: usize = 64;
 
 const MAX_ELAB_RESPONSE_USIZE: usize = 64 * 1024;
 
@@ -55,8 +64,17 @@ fn create_private_dir_if_missing(path: &Path) -> io::Result<()> {
 fn write_atomic(dir: &Path, final_name: &str, content: &[u8]) -> Result<(), String> {
     let tmp_path = dir.join(format!("{final_name}.tmp"));
     let final_path = dir.join(final_name);
-    fs::write(&tmp_path, content)
-        .map_err(|e| format!("failed writing '{}': {e}", tmp_path.display()))?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| format!("failed creating '{}': {e}", tmp_path.display()))?;
+    if let Err(e) = file.write_all(content).and_then(|()| file.flush()) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("failed writing '{}': {e}", tmp_path.display()));
+    }
+    drop(file);
     fs::rename(&tmp_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
         format!("failed renaming to '{}': {e}", final_path.display())
@@ -79,12 +97,11 @@ fn parse_u32_strict(s: &str) -> Option<u32> {
     }
 }
 
-fn fallback_id_from_filename(name: &str) -> ElabRequestId {
+fn parse_id_from_filename(name: &str) -> Option<ElabRequestId> {
     name.strip_prefix("resp-")
         .and_then(|s| s.strip_suffix(".txt"))
         .and_then(parse_u64_strict)
         .and_then(ElabRequestId::new)
-        .unwrap_or_else(|| ElabRequestId::new(1).expect("1 is non-zero"))
 }
 
 fn set_once<T>(slot: &mut Option<T>, field: &str, value: T) -> Result<(), String> {
@@ -96,6 +113,9 @@ fn set_once<T>(slot: &mut Option<T>, field: &str, value: T) -> Result<(), String
 }
 
 fn parse_response_bytes(bytes: &[u8]) -> Result<ElabResponse, String> {
+    if bytes.is_empty() || !bytes.ends_with(b"\n") {
+        return Err("unterminated response file without trailing newline".to_owned());
+    }
     if bytes.contains(&0) || bytes.contains(&b'\r') {
         return Err("response contains forbidden NUL or CR byte".to_owned());
     }
@@ -174,6 +194,7 @@ pub struct HostElabTransport {
     root: PathBuf,
     active_job: Option<JobId>,
     active_dir: Option<PathBuf>,
+    incarnation_cleanup_errors: Vec<(JobId, String)>,
     cleaned: bool,
 }
 
@@ -213,6 +234,7 @@ impl HostElabTransport {
             root,
             active_job: None,
             active_dir: None,
+            incarnation_cleanup_errors: Vec::new(),
             cleaned: false,
         })
     }
@@ -231,6 +253,11 @@ impl HostElabTransport {
     /// Returns the active incarnation directory path, if any.
     pub fn active_dir(&self) -> Option<&Path> {
         self.active_dir.as_deref()
+    }
+
+    /// Returns errors observed while removing finished incarnation directories.
+    pub fn incarnation_cleanup_errors(&self) -> &[(JobId, String)] {
+        &self.incarnation_cleanup_errors
     }
 
     /// Explicitly removes the session root directory and marks it cleaned.
@@ -277,7 +304,12 @@ impl ElabTransport for HostElabTransport {
 
     fn finish_incarnation(&mut self, job: JobId) {
         let dir = Self::incarnation_dir(&self.root, job);
-        let _ = fs::remove_dir_all(&dir);
+        if let Err(err) = fs::remove_dir_all(&dir)
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            self.incarnation_cleanup_errors
+                .push((job, format!("failed removing '{}': {err}", dir.display())));
+        }
         if self.active_job == Some(job) {
             self.active_job = None;
             self.active_dir = None;
@@ -289,6 +321,13 @@ impl ElabTransport for HostElabTransport {
             return Err(
                 "request payload must not contain newline, carriage return, or NUL".to_owned(),
             );
+        }
+        if req.payload.len() > MAX_ELAB_REQUEST_PAYLOAD_BYTES {
+            return Err(format!(
+                "request payload size {} exceeds maximum {} bytes",
+                req.payload.len(),
+                MAX_ELAB_REQUEST_PAYLOAD_BYTES
+            ));
         }
         let dir = self.require_active_dir()?;
         let body = format!(
@@ -311,6 +350,13 @@ impl ElabTransport for HostElabTransport {
         write_atomic(dir, "shutdown.txt", b"shutdown\n")
     }
 
+    fn cleanup_request_files(&mut self, id: ElabRequestId) {
+        if let Some(dir) = &self.active_dir {
+            let _ = fs::remove_file(dir.join(format!("req-{}.txt", id.get())));
+            let _ = fs::remove_file(dir.join(format!("cancel-{}.txt", id.get())));
+        }
+    }
+
     fn poll_responses(&mut self) -> Result<Vec<ElabResponse>, String> {
         let Some(dir) = self.active_dir.clone() else {
             return Ok(Vec::new());
@@ -325,21 +371,41 @@ impl ElabTransport for HostElabTransport {
                 ));
             }
         };
+        let mut scanned = 0usize;
         let mut files: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries {
+            scanned += 1;
+            if scanned > MAX_ELAB_SCAN_ENTRIES {
+                return Err(format!(
+                    "incarnation directory '{}' exceeded scan entry limit ({MAX_ELAB_SCAN_ENTRIES})",
+                    dir.display()
+                ));
+            }
             let entry = entry.map_err(|e| format!("dir entry error: {e}"))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with("resp-") && name.ends_with(".txt") {
                 files.push((name, entry.path()));
+                if files.len() > MAX_ELAB_RESPONSES_PER_POLL {
+                    return Err(format!(
+                        "incarnation directory '{}' exceeded response count limit ({MAX_ELAB_RESPONSES_PER_POLL})",
+                        dir.display()
+                    ));
+                }
             }
         }
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
         let mut responses = Vec::with_capacity(files.len());
         for (name, path) in files {
-            let fallback_id = fallback_id_from_filename(&name);
+            let parsed_file_id = parse_id_from_filename(&name);
+            let fallback_id =
+                parsed_file_id.unwrap_or_else(|| ElabRequestId::new(1).expect("1 is non-zero"));
             let read_res = read_regular_file_bounded(&path, MAX_ELAB_RESPONSE_USIZE);
-            let _ = fs::remove_file(&path);
+            if let Err(err) = fs::remove_file(&path)
+                && err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(format!("failed removing consumed response '{name}': {err}"));
+            }
             match read_res {
                 Ok(None) => {}
                 Err(err) => {
@@ -352,7 +418,18 @@ impl ElabTransport for HostElabTransport {
                     });
                 }
                 Ok(Some(bytes)) => match parse_response_bytes(&bytes) {
-                    Ok(resp) => responses.push(resp),
+                    Ok(resp) => match parsed_file_id {
+                        Some(file_id) if file_id == resp.id => responses.push(resp),
+                        _ => {
+                            responses.push(ElabResponse {
+                                id: fallback_id,
+                                source_version: 0,
+                                kind: ElabResponseKind::ProtocolError(
+                                    "response filename id does not match body id".to_owned(),
+                                ),
+                            });
+                        }
+                    },
                     Err(err) => {
                         responses.push(ElabResponse {
                             id: fallback_id,

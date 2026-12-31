@@ -77,9 +77,10 @@ pub use controllable::{ControllableBackend, ManualClock};
 pub use coordinator::{CheckingCoordinator, CommitReceipt, CoordinatorError, PresentationKind};
 pub use host::{
     BoundedReadError, DEFAULT_MAX_EXPORT_BYTES, FinalReportKind, HandoffDir, HandoffReport,
-    HostElabTransport, HostJobRecord, MAX_ELAB_RESPONSE_BYTES, MAX_REPORT_BYTES, MemoryEnforcement,
-    REPORT_FILE_ENV, ScratchCleanup, StopTimeline, TeardownScope, WorkerBudgetEnv,
-    format_digest_hex, parse_digest_hex, read_regular_file_bounded,
+    HostElabTransport, HostJobRecord, MAX_ELAB_RESPONSE_BYTES, MAX_ELAB_RESPONSES_PER_POLL,
+    MAX_ELAB_SCAN_ENTRIES, MAX_REPORT_BYTES, MemoryEnforcement, REPORT_FILE_ENV, ScratchCleanup,
+    StopTimeline, TeardownScope, WorkerBudgetEnv, format_digest_hex, parse_digest_hex,
+    read_regular_file_bounded,
 };
 #[cfg(target_os = "linux")]
 pub use host::{CgroupPolicy, HostBackend, HostBackendConfig, HostCommandSpec, HostError};
@@ -104,7 +105,7 @@ pub use role::{
 pub use session::{
     ElabRequest, ElabRequestId, ElabRequestOutcome, ElabResponse, ElabResponseKind,
     ElabSessionConfig, ElabSessionError, ElabSessionNotice, ElabTransport, InMemoryElabTransport,
-    InteractiveElabSession, RestartReason, SessionCloseReason,
+    InteractiveElabSession, MAX_ELAB_REQUEST_PAYLOAD_BYTES, RestartReason, SessionCloseReason,
 };
 pub use transition::{
     CancelTransition, CompositeChildInput, CompositeTransition, SingleStageProgress,
