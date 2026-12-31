@@ -123,11 +123,7 @@ enum ParsedFinal {
 struct ParsedReport {
     stages: Vec<(u32, CompletedOutcome)>,
     final_entry: Option<ParsedFinal>,
-}
-
-enum ParseError {
-    Unterminated(String),
-    Invalid(String),
+    trailing_partial_err: Option<&'static str>,
 }
 
 fn parse_u32_strict(s: &str) -> Option<u32> {
@@ -284,33 +280,26 @@ fn parse_final_line(tokens: &[&str]) -> Result<ParsedFinal, String> {
     }
 }
 
-fn parse_report_bytes(
-    role: WorkerRole,
-    bytes: &[u8],
-    allow_trailing_partial: bool,
-) -> Result<ParsedReport, ParseError> {
+fn parse_report_bytes(role: WorkerRole, bytes: &[u8]) -> Result<ParsedReport, String> {
     if !bytes
         .iter()
         .all(|&b| b == b'\n' || (0x20..=0x7E).contains(&b))
     {
-        return Err(ParseError::Invalid(
-            "report contains non-printable, control, or non-ASCII bytes".to_owned(),
-        ));
+        return Err("report contains non-printable, control, or non-ASCII bytes".to_owned());
     }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|_| ParseError::Invalid("report is not valid ASCII".to_owned()))?;
-    let (complete_slice, has_trailing_partial) = match text.rfind('\n') {
-        Some(pos) => (&text[..pos + 1], pos + 1 != text.len()),
+    let text = std::str::from_utf8(bytes).map_err(|_| "report is not valid ASCII".to_owned())?;
+    let (complete_slice, trailing_partial_err) = match text.rfind('\n') {
+        Some(pos) => (
+            &text[..pos + 1],
+            (pos + 1 != text.len()).then_some("unterminated trailing report line"),
+        ),
         None => {
-            if text.is_empty() || allow_trailing_partial {
-                return Ok(ParsedReport {
-                    stages: Vec::new(),
-                    final_entry: None,
-                });
-            }
-            return Err(ParseError::Unterminated(
-                "unterminated report line without newline".to_owned(),
-            ));
+            let err = (!text.is_empty()).then_some("unterminated report line without newline");
+            return Ok(ParsedReport {
+                stages: Vec::new(),
+                final_entry: None,
+                trailing_partial_err: err,
+            });
         }
     };
 
@@ -322,42 +311,30 @@ fn parse_report_bytes(
         }
         let tokens: Vec<&str> = raw_line.split(' ').collect();
         if tokens.iter().any(|t| t.is_empty()) {
-            return Err(ParseError::Invalid(format!(
-                "malformed spacing in report line '{raw_line}'"
-            )));
+            return Err(format!("malformed spacing in report line '{raw_line}'"));
         }
         match tokens[0] {
             "stage" => {
                 if final_entry.is_some() {
-                    return Err(ParseError::Invalid(
-                        "stage line appeared after final line".to_owned(),
-                    ));
+                    return Err("stage line appeared after final line".to_owned());
                 }
-                stages.push(parse_stage_line(role, &tokens).map_err(ParseError::Invalid)?);
+                stages.push(parse_stage_line(role, &tokens)?);
             }
             "final" => {
                 if final_entry.is_some() {
-                    return Err(ParseError::Invalid(
-                        "duplicate final line in report".to_owned(),
-                    ));
+                    return Err("duplicate final line in report".to_owned());
                 }
-                final_entry = Some(parse_final_line(&tokens).map_err(ParseError::Invalid)?);
+                final_entry = Some(parse_final_line(&tokens)?);
             }
             other => {
-                return Err(ParseError::Invalid(format!(
-                    "unknown report record tag '{other}'"
-                )));
+                return Err(format!("unknown report record tag '{other}'"));
             }
         }
-    }
-    if !allow_trailing_partial && has_trailing_partial {
-        return Err(ParseError::Unterminated(
-            "unterminated trailing report line".to_owned(),
-        ));
     }
     Ok(ParsedReport {
         stages,
         final_entry,
+        trailing_partial_err,
     })
 }
 
@@ -429,9 +406,7 @@ pub fn poll_stage_reports(
     else {
         return Ok(Vec::new());
     };
-    let parsed = parse_report_bytes(role, &bytes, true).map_err(|err| match err {
-        ParseError::Unterminated(msg) | ParseError::Invalid(msg) => msg,
-    })?;
+    let parsed = parse_report_bytes(role, &bytes)?;
     if parsed.stages.len() < already_emitted.len() {
         return Err("report file shrank during execution".to_owned());
     }
@@ -514,19 +489,9 @@ pub fn resolve_final_report(
         }
     };
 
-    let parsed = match parse_report_bytes(role, &bytes, false) {
+    let parsed = match parse_report_bytes(role, &bytes) {
         Ok(p) => p,
-        Err(ParseError::Unterminated(err)) if exit_status == ProcessExitStatus::Signaled => {
-            return (
-                Vec::new(),
-                FinishReport::Failed(FailureReason::WorkerCrash),
-                Some(HandoffReport::protocol_error(
-                    format!("worker signaled with incomplete report: {err}"),
-                    emitted_count,
-                )),
-            );
-        }
-        Err(ParseError::Unterminated(err) | ParseError::Invalid(err)) => {
+        Err(err) => {
             return (
                 Vec::new(),
                 FinishReport::Failed(FailureReason::ProtocolError),
@@ -555,6 +520,23 @@ pub fn resolve_final_report(
         );
     }
     let total_stages = parsed.stages.len();
+    if let Some(partial_err) = parsed.trailing_partial_err {
+        if exit_status == ProcessExitStatus::Signaled && parsed.final_entry.is_none() {
+            return (
+                Vec::new(),
+                FinishReport::Failed(FailureReason::WorkerCrash),
+                Some(HandoffReport::protocol_error(
+                    format!("worker signaled with incomplete report: {partial_err}"),
+                    emitted_count,
+                )),
+            );
+        }
+        return (
+            Vec::new(),
+            FinishReport::Failed(FailureReason::ProtocolError),
+            Some(HandoffReport::protocol_error(partial_err, total_stages)),
+        );
+    }
     let remaining_stages = parsed.stages[emitted_count..].to_vec();
     let Some(final_entry) = parsed.final_entry else {
         if exit_status == ProcessExitStatus::Signaled {
