@@ -16,3 +16,18 @@ libc = "=0.2.192"
 name = "krino-host-fixture"
 path = "tests/fixtures/host_fixture.rs"
 test = false
+
+[[bin]]
+name = "krino-worker-compile"
+path = "tests/fixtures/worker_compile.rs"
+test = false
+
+[[bin]]
+name = "krino-worker-run"
+path = "tests/fixtures/worker_run.rs"
+test = false
+
+[[bin]]
+name = "krino-worker-check"
+path = "tests/fixtures/worker_check.rs"
+test = false

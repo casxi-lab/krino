@@ -670,11 +670,66 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
   on `HostJobRecord`, live-worker `stop_queued` termination before `shutdown`,
   30-second poll-slice deadline wakeup, `self-sigkill` `WorkerCrash` and
   `exit 137` / `exit 200` cross-mode classification, real worker propagation
-  of `LEAN_NUM_THREADS`, `--memory`, and `-DmaxHeartbeats`, and rejection of
-  unverified cgroup scope paths — plus all 3 Linux unit tests in
-  `host::linux::tests` covering externally reaped `ECHILD`, forged `.start`
-  unverified-scope teardown, and persistent `cgroup.kill` write-failure retry
-  and direct-`pidfd` fallback.
+  of `LEAN_NUM_THREADS`, `--memory`, and `-DmaxHeartbeats`, verified scope
+  `CgroupV2` recording while live, finalized-only `HostBackend::take_record`
+  release, and rejection of unverified cgroup scope paths — plus the Linux unit
+  tests in `host::linux::tests` covering externally reaped `ECHILD`, forged
+  `.start` unverified-scope teardown and reason differentiation (start-file
+  parse, path, and ceiling failures), `/proc`-attached unverified sweep and
+  downgrade, forced-kill timeout cleanup, synchronous stop scope attachment,
+  failed launcher `pidfd` cleanup, `PROBE_CHECK_SCRIPT` `memory.swap.max`
+  validation, and persistent `cgroup.kill` write-failure retry and
+  direct-`pidfd` fallback.
+
+- **Three-worker coordinator, sideband reporting, clean check environment, and
+  per-job scratch** (`crates/krino-job/src/coordinator.rs`,
+  `crates/krino-job/src/host/report.rs`,
+  `crates/krino-job/src/host/scratch.rs`,
+  `crates/krino-job/tests/coordinator_three_workers.rs`, and fixture binaries
+  `krino-worker-compile`, `krino-worker-run`, `krino-worker-check`):
+  - `CheckingCoordinator` wraps `JobLayer` with zero `std::path` or `std::fs`
+    imports and without exposing `&mut JobMachine`. It enforces the strict
+    `Elaborate -> Export -> Check -> Commit` stage order (rejecting
+    out-of-order stages, wrong roles, version mismatches, or incomplete
+    predecessors with zero child jobs, zero launches, and zero commits),
+    checks digest equality before `JobLayer::commit_gate`, and never parses
+    exported proof bytes.
+  - `PresentationKind` keeps compile (`"compile completed (host simulated)"`),
+    run (`"run completed (host simulated)"`), and check
+    (`"check completed (host simulated)"` / `"check rejected (host simulated)"`)
+    strictly distinct; host simulated executions never render `"Proof passed"`
+    or `"policy satisfied"`.
+  - Sideband structured reports are passed via per-job `KRINO_REPORT_FILE`
+    (never parsed from truncatable stdout/stderr), read safely with
+    `read_regular_file_bounded` (`symlink_metadata` + `O_NOFOLLOW`, `16 KiB`
+    ceiling, non-blocking on FIFOs/symlinks). Incremental `\n`-terminated
+    `stage` lines emit `BackendEvent::StageDone`; after teardown confirmation
+    or timeout and before `BackendEvent::Finished`, the final bounded read
+    maps `final` lines into `FinishReport` (including `final check_rejected`
+    mapping to `CheckerRejected` even on exit status `0`, and strict
+    `ProtocolError` on missing, malformed, oversized, unterminated,
+    non-regular, digest-mismatched, exit-contradicting, or invalid-export
+    reports). Digests in sideband reports are self-reported by test workers
+    for equality binding only; `krino-job` does not compute cryptographic
+    hashes over exported proof bytes.
+  - Check workers have a two-line clean-environment defense: pre-launch
+    `validate_clean_check_launch` rejects `--plugin`, `--load-dynlib`,
+    `.olean` arguments or working-directory entries, and `LEAN_PATH` /
+    `LD_PRELOAD` / `LD_LIBRARY_PATH` overrides with `InvalidRoleDeclaration`
+    and zero process spawns; at launch time `HostBackend` clears the inherited
+    environment (`env_clear()` in fallback mode and `env_clear()` plus
+    `/usr/bin/env -i` via `CLEAN_CHECK_WRAPPER_SCRIPT` in cgroup v2 mode) so
+    neither poisoned loader variables nor systemd bus variables
+    (`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `HOME`) leak into the
+    check worker, and `krino-worker-check` enforces a second self-check before
+    reading the export file.
+  - Each job receives a private `0o700` scratch directory exported via
+    `TMPDIR`, independent of the coordinator's `HandoffDir`. Scratch cleanup
+    runs only after confirmed teardown (`ScratchCleanup::Cleaned`);
+    unconfirmed teardowns retain scratch
+    (`ScratchCleanup::RetainedUnconfirmedTeardown`), and removal failures (such
+    as read-only subdirectories) are never silenced and are reported via
+    `ScratchCleanup::CleanupFailed` and `HostJobRecord::teardown_note`.
 
 Run the full test suite for `crates/` with:
 
@@ -687,18 +742,14 @@ cargo test --workspace --locked --manifest-path crates/Cargo.toml
 - `krino-job` currently provides the pure job state machine,
   backend-independent ports, deterministic controllable backend, typed
   worker-role/execution-right model, bounded output/diagnostics/control-channel
-  pipeline, and Linux host process backend with unprivileged cgroup v2 scope
-  enforcement and honest fallback.
-- `HostBackend` currently executes single-stage jobs (`stages == 1`);
-  submitting a job with `stages > 1` finishes as
-  `TerminalState::Failed(FailureReason::ProtocolError)` even when the worker
-  exits with status `0` because `HostBackend` does not emit structured
-  `StageDone` reports (multi-stage structured reporting is planned for a later
-  phase).
-- `HostBackend::records` retains completed job records (including each job's
-  bounded `stdout_snapshot` and `stderr_snapshot`) until the backend is
-  dropped; explicit per-job record release/eviction is planned for a later
-  phase.
+  pipeline, Linux host process backend with unprivileged cgroup v2 scope
+  enforcement and honest fallback, per-job sideband structured reporting
+  (including multi-stage `StageDone`), per-job private scratch lifecycle and
+  explicit finalized record release (`HostBackend::take_record`), and the
+  path-free three-worker `CheckingCoordinator`.
+- Digests carried in sideband host reports are self-reported test fingerprints
+  checked for equality only; cryptographic hashing and proof-format parsing
+  belong to `krino-check` rather than `krino-job`.
 - Device-side execution, hardware isolation, and integration with krepi's job
   and document services are planned; see [Scope](../../scope.md) and
   [Repository layout](../../layout.md).

@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use crate::host::report::HandoffReport;
 use crate::output::{OutputSummary, StreamSnapshot};
 use crate::port::{BudgetError, JobBudget};
 use crate::role::ExecutionMode;
@@ -198,6 +199,20 @@ pub enum TeardownScope {
     Unconfirmed,
 }
 
+/// Cleanup outcome for a host job's private temporary scratch directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScratchCleanup {
+    /// Job teardown has not completed yet.
+    #[default]
+    Pending,
+    /// Private scratch directory was deleted after confirmed teardown.
+    Cleaned,
+    /// Teardown was unconfirmed, so the scratch directory was retained.
+    RetainedUnconfirmedTeardown { path: String },
+    /// Scratch removal failed after confirmed teardown; reported honestly.
+    CleanupFailed { path: String, error: String },
+}
+
 /// Host-side execution record retained per submitted job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostJobRecord {
@@ -212,6 +227,9 @@ pub struct HostJobRecord {
     pub teardown_scope: TeardownScope,
     pub teardown_note: Option<String>,
     pub scope_path: Option<String>,
+    pub scratch_path: Option<String>,
+    pub scratch_cleanup: ScratchCleanup,
+    pub handoff_report: Option<HandoffReport>,
 }
 
 impl HostJobRecord {
@@ -232,6 +250,9 @@ impl HostJobRecord {
             teardown_scope: TeardownScope::Unconfirmed,
             teardown_note: None,
             scope_path: None,
+            scratch_path: None,
+            scratch_cleanup: ScratchCleanup::Pending,
+            handoff_report: None,
         }
     }
 }

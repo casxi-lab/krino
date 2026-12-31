@@ -19,13 +19,18 @@ use crate::channel::{
     drain_reader_to_channel,
 };
 use crate::host::budget::{
-    HostJobRecord, MemoryEnforcement, TeardownScope, UNENFORCED_MEMORY_PHRASE, WorkerBudgetEnv,
+    HostJobRecord, MemoryEnforcement, ScratchCleanup, TeardownScope, UNENFORCED_MEMORY_PHRASE,
+    WorkerBudgetEnv,
 };
 use crate::host::cgroup::{self, CgroupPolicy, DoneInfo, HostError, VerifiedScope};
+use crate::host::report::{self, HandoffReport, ProcessExitStatus};
+use crate::host::scratch;
 use crate::host::sys;
 use crate::output::{OutputLimits, OutputPipeline, StreamKind, StreamLimit};
-use crate::port::{BackendEvent, BackendJobRequest, JobBackend, JobBudget, JobClock};
-use crate::role::ExecutionMode;
+use crate::port::{
+    BackendEvent, BackendJobRequest, JobBackend, JobBudget, JobClock, SnapshotDigest,
+};
+use crate::role::{ExecutionMode, WorkerRole};
 use crate::types::{BudgetKind, FailureReason, FinishReport, JobId, SemanticError};
 
 static RUNTIME_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -49,11 +54,106 @@ const UNVERIFIED_SWEPT_NOTE: &str =
 const UNVERIFIED_DIRECT_NOTE: &str = "unverified cgroup scope path; direct launcher killed via pidfd, \
      unverified descendants may remain";
 
+const CHECK_SCAN_MAX_DEPTH: usize = 4;
+const CHECK_SCAN_MAX_ENTRIES: usize = 1024;
+
 fn internal_err_ev(job: JobId) -> BackendEvent {
     BackendEvent::Finished {
         job,
         report: FinishReport::Failed(FailureReason::InternalError),
     }
+}
+
+fn append_note(slot: &mut Option<String>, msg: String) {
+    match slot {
+        Some(existing) if !existing.is_empty() => {
+            existing.push_str("; ");
+            existing.push_str(&msg);
+        }
+        _ => *slot = Some(msg),
+    }
+}
+
+fn contains_olean_token(text: &str) -> bool {
+    text.to_ascii_lowercase().contains(".olean")
+}
+
+fn dir_contains_olean_bounded(
+    root: &Path,
+    max_depth: usize,
+    max_entries: usize,
+) -> Result<bool, String> {
+    let mut visited = 0usize;
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .map_err(|e| format!("unable to scan check working_dir '{}': {e}", dir.display()))?;
+        for entry in entries {
+            visited += 1;
+            if visited > max_entries {
+                return Err(format!(
+                    "check working_dir '{}' exceeded scan entry limit ({max_entries})",
+                    root.display()
+                ));
+            }
+            let entry =
+                entry.map_err(|e| format!("dir entry error in '{}': {e}", dir.display()))?;
+            let name = entry.file_name();
+            if contains_olean_token(&name.to_string_lossy()) {
+                return Ok(true);
+            }
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|e| format!("metadata error for '{}': {e}", path.display()))?;
+            if meta.is_dir() && depth < max_depth {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Validates that a check-worker launch specification carries no dynamic
+/// plugin flags, `.olean` paths, poisoned loader environment variables, or
+/// `.olean` files inside its working directory.
+pub(crate) fn validate_clean_check_launch(spec: &HostCommandSpec) -> Result<(), String> {
+    let prog = spec.program.to_string_lossy();
+    if contains_olean_token(&prog) || prog.contains('=') {
+        return Err(format!("forbidden check worker program '{prog}'"));
+    }
+    for arg in &spec.args {
+        if arg == "--plugin"
+            || arg.starts_with("--plugin=")
+            || arg == "--load-dynlib"
+            || arg.starts_with("--load-dynlib=")
+            || contains_olean_token(arg)
+        {
+            return Err(format!("forbidden check worker argument '{arg}'"));
+        }
+    }
+    for (k, v) in &spec.extra_env {
+        if k.is_empty() || k.starts_with('-') || k.contains('=') || k.contains('\0') {
+            return Err(format!("invalid check worker env key '{k}'"));
+        }
+        if k.eq_ignore_ascii_case("LEAN_PATH")
+            || k.eq_ignore_ascii_case("LD_PRELOAD")
+            || k.eq_ignore_ascii_case("LD_LIBRARY_PATH")
+        {
+            return Err(format!("forbidden check worker env key '{k}'"));
+        }
+        if v.contains('\0') || contains_olean_token(v) {
+            return Err(format!("forbidden check worker env value for '{k}'"));
+        }
+    }
+    if let Some(dir) = &spec.working_dir
+        && dir_contains_olean_bounded(dir, CHECK_SCAN_MAX_DEPTH, CHECK_SCAN_MAX_ENTRIES)?
+    {
+        return Err(format!(
+            "check working_dir '{}' contains .olean artifacts",
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 fn teardown_outcome(
@@ -81,6 +181,15 @@ pub struct HostCommandSpec {
     /// Whether [`HostBackend`] appends [`WorkerBudgetEnv::cli_args`] at the tail
     /// of `args` (set `false` when flags must precede positional args or `--`).
     pub forward_budget_args: bool,
+    /// When `true`, the worker must write a valid structured sideband report
+    /// to `KRINO_REPORT_FILE`; missing or malformed reports fail with
+    /// [`FailureReason::ProtocolError`].
+    pub require_structured_report: bool,
+    /// Coordinator-owned handoff directory under which worker-declared relative
+    /// export paths are validated.
+    pub handoff_root: Option<PathBuf>,
+    /// Maximum size in bytes allowed for a worker-declared export artifact.
+    pub max_export_bytes: u64,
 }
 
 impl HostCommandSpec {
@@ -91,6 +200,9 @@ impl HostCommandSpec {
             extra_env: Vec::new(),
             working_dir: None,
             forward_budget_args: true,
+            require_structured_report: false,
+            handoff_root: None,
+            max_export_bytes: report::DEFAULT_MAX_EXPORT_BYTES,
         }
     }
 
@@ -99,8 +211,39 @@ impl HostCommandSpec {
         self
     }
 
+    pub fn with_extra_env(
+        mut self,
+        extra_env: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        self.extra_env = extra_env
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        self
+    }
+
+    pub fn with_working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.working_dir = Some(dir.into());
+        self
+    }
+
     pub const fn with_forward_budget_args(mut self, forward: bool) -> Self {
         self.forward_budget_args = forward;
+        self
+    }
+
+    pub const fn with_require_structured_report(mut self, require: bool) -> Self {
+        self.require_structured_report = require;
+        self
+    }
+
+    pub fn with_handoff_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.handoff_root = Some(root.into());
+        self
+    }
+
+    pub const fn with_max_export_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_export_bytes = max_bytes;
         self
     }
 }
@@ -155,6 +298,14 @@ struct JobState {
     worker_pidfd: Option<sys::PidFd>,
     unit_name: Option<String>,
     state_prefix: Option<PathBuf>,
+    scratch_dir: Option<PathBuf>,
+    report_path: Option<PathBuf>,
+    require_structured_report: bool,
+    handoff_root: Option<PathBuf>,
+    max_export_bytes: u64,
+    expected_digest: SnapshotDigest,
+    parsed_report_lines: usize,
+    report_protocol_error: Option<String>,
     scope: Option<VerifiedScope>,
     known_scope_pids: Vec<u32>,
     owned_pgid: Option<u32>,
@@ -211,6 +362,9 @@ impl ActiveHostJob {
             if let Some(p) = self.state_file(s) {
                 let _ = fs::remove_file(p);
             }
+        }
+        if let Some(report) = &self.st.report_path {
+            let _ = fs::remove_file(report);
         }
     }
 
@@ -770,10 +924,69 @@ impl HostBackend {
         }
     }
 
+    fn process_exit_status(&self, job: &ActiveHostJob) -> Option<ProcessExitStatus> {
+        if self.uses_cgroup_v2 {
+            let done = job.st.saved_done.or_else(|| {
+                job.state_file(".done")
+                    .and_then(|p| cgroup::read_done_file(&p).ok().flatten())
+            })?;
+            Some(if done.killed_by_signal {
+                ProcessExitStatus::Signaled
+            } else {
+                ProcessExitStatus::Exited(done.exit_code)
+            })
+        } else {
+            match job.st.launcher_exit {
+                Some(ReapedExit::Known(sys::WaitExit::Exited(code))) => {
+                    Some(ProcessExitStatus::Exited(code))
+                }
+                Some(ReapedExit::Known(sys::WaitExit::Signaled(_))) => {
+                    Some(ProcessExitStatus::Signaled)
+                }
+                _ => None,
+            }
+        }
+    }
+
+    fn poll_job_stage_reports(&mut self, id: JobId) {
+        let new_stages = {
+            let Some(job) = self.active.get_mut(&id) else {
+                return;
+            };
+            if !job.st.started_emitted
+                || job.st.kill_req
+                || job.st.unverified_scope
+                || job.st.report_protocol_error.is_some()
+            {
+                return;
+            }
+            let Some(path) = job.st.report_path.as_deref() else {
+                return;
+            };
+            match report::poll_stage_reports(path, job.st.parsed_report_lines) {
+                Ok(stages) => {
+                    job.st.parsed_report_lines += stages.len();
+                    stages
+                }
+                Err(err) => {
+                    job.st.report_protocol_error = Some(err);
+                    return;
+                }
+            }
+        };
+        for (stage, outcome) in new_stages {
+            self.send_ev(BackendEvent::StageDone {
+                job: id,
+                stage,
+                outcome,
+            });
+        }
+    }
+
     fn finalize_job(
         &mut self,
         mut job: ActiveHostJob,
-        ev: Option<BackendEvent>,
+        mut ev: Option<BackendEvent>,
         confirmed_empty: bool,
         killed: bool,
         extra_note: Option<String>,
@@ -815,6 +1028,66 @@ impl HostBackend {
         if let Some(msg) = def {
             note.get_or_insert_with(|| msg.to_owned());
         }
+
+        let mut scratch_cleanup = ScratchCleanup::Pending;
+        if let Some(scratch_dir) = job.st.scratch_dir.as_deref() {
+            scratch_cleanup = scratch::cleanup_job_scratch(scratch_dir, ok);
+            match &scratch_cleanup {
+                ScratchCleanup::Pending | ScratchCleanup::Cleaned => {}
+                ScratchCleanup::RetainedUnconfirmedTeardown { path } => {
+                    append_note(
+                        &mut note,
+                        format!("scratch retained after unconfirmed teardown: {path}"),
+                    );
+                }
+                ScratchCleanup::CleanupFailed { path, error } => {
+                    append_note(
+                        &mut note,
+                        format!("scratch cleanup failed for '{path}': {error}"),
+                    );
+                }
+            }
+        }
+
+        let mut remaining_stages = Vec::new();
+        let mut handoff_report = None;
+        if let Some(BackendEvent::Finished { job: ev_job, .. }) = ev
+            && !killed
+            && !job.st.coop_req
+            && !job.st.unverified_scope
+            && !matches!(job.st.launcher_exit, Some(ReapedExit::MissingEchild))
+            && let Some(status) = self.process_exit_status(&job)
+        {
+            if let Some(prev_err) = job.st.report_protocol_error.take() {
+                handoff_report = Some(HandoffReport::protocol_error(
+                    prev_err,
+                    job.st.parsed_report_lines,
+                ));
+                ev = Some(BackendEvent::Finished {
+                    job: ev_job,
+                    report: FinishReport::Failed(FailureReason::ProtocolError),
+                });
+            } else if let Some(report_path) = job.st.report_path.as_deref() {
+                let (stages, final_report, hr) = report::resolve_final_report(
+                    report_path,
+                    job.st.require_structured_report,
+                    status,
+                    job.st.expected_digest,
+                    job.st.handoff_root.as_deref(),
+                    job.st.max_export_bytes,
+                    job.st.parsed_report_lines,
+                );
+                if job.st.started_emitted {
+                    remaining_stages = stages;
+                }
+                handoff_report = hr;
+                ev = Some(BackendEvent::Finished {
+                    job: ev_job,
+                    report: final_report,
+                });
+            }
+        }
+
         if let Some(rec) = self.records.get_mut(&id) {
             if killed {
                 rec.stop_timeline.mark_killed();
@@ -826,13 +1099,26 @@ impl HostBackend {
             }
             rec.teardown_scope = scope;
             if let Some(n) = note {
-                rec.teardown_note.get_or_insert(n);
+                rec.teardown_note = Some(n);
+            }
+            if job.st.scratch_dir.is_some() {
+                rec.scratch_cleanup = scratch_cleanup;
+            }
+            if handoff_report.is_some() {
+                rec.handoff_report = handoff_report;
             }
             (rec.stdout_snapshot, rec.stderr_snapshot) = (Some(out_s), Some(err_s));
             rec.output_summary = Some(summary.clone());
         }
         self.channel
             .send_control(ControlMessage::Summary { job: id, summary });
+        for (stage, outcome) in remaining_stages {
+            self.send_ev(BackendEvent::StageDone {
+                job: id,
+                stage,
+                outcome,
+            });
+        }
         if let Some(ev) = ev {
             self.send_ev(ev);
         }
@@ -854,6 +1140,7 @@ impl HostBackend {
                 if let Some(j) = self.active.get_mut(&id) {
                     j.drain_pipes(&mut self.channel, chunk, max, false);
                 }
+                self.poll_job_stage_reports(id);
                 self.monitor_memory(id);
             }
             let Some(j) = self.active.get_mut(&id) else {
@@ -1174,9 +1461,12 @@ impl HostBackend {
         req: &BackendJobRequest,
         spec: &HostCommandSpec,
         env: &WorkerBudgetEnv,
+        seq: u64,
+        scratch_dir: &Path,
+        report_path: &Path,
     ) -> (Command, Option<String>, Option<PathBuf>) {
+        let is_check = req.role.role() == WorkerRole::Check;
         let (mut cmd, unit, prefix) = if self.uses_cgroup_v2 {
-            let seq = SCOPE_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
             let unit = cgroup::scope_unit_name(std::process::id(), req.id, seq);
             let prefix = self.runtime_dir.join(format!("job-{}-{seq}", req.id.get()));
             let mut c = Command::new("systemd-run");
@@ -1187,18 +1477,54 @@ impl HostBackend {
             } else if req.budget.memory_soft_bytes.is_some() {
                 c.args(["-p", "MemoryAccounting=yes"]);
             }
-            let sh = [
-                "--",
-                "/bin/sh",
-                "-c",
-                cgroup::SCOPE_WRAPPER_SCRIPT,
-                "krino-scope",
-            ];
-            c.args(sh).arg(&prefix).arg(&spec.program).args(&spec.args);
+            if is_check {
+                c.env_clear();
+                c.env("PATH", "/usr/bin:/bin");
+                for bus_var in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "HOME"] {
+                    if let Some(val) = std::env::var_os(bus_var) {
+                        c.env(bus_var, val);
+                    }
+                }
+                let sh = [
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    cgroup::CLEAN_CHECK_WRAPPER_SCRIPT,
+                    "krino-scope",
+                ];
+                c.args(sh).arg(&prefix);
+                c.arg("PATH=/usr/bin:/bin");
+                for (k, v) in &spec.extra_env {
+                    c.arg(format!("{k}={v}"));
+                }
+                c.arg(format!("TMPDIR={}", scratch_dir.display()));
+                c.arg(format!(
+                    "{}={}",
+                    report::REPORT_FILE_ENV,
+                    report_path.display()
+                ));
+                for (k, v) in env.env_pairs() {
+                    c.arg(format!("{k}={v}"));
+                }
+                c.arg(&spec.program).args(&spec.args);
+            } else {
+                let sh = [
+                    "--",
+                    "/bin/sh",
+                    "-c",
+                    cgroup::SCOPE_WRAPPER_SCRIPT,
+                    "krino-scope",
+                ];
+                c.args(sh).arg(&prefix).arg(&spec.program).args(&spec.args);
+            }
             (c, Some(unit), Some(prefix))
         } else {
             let mut c = Command::new(&spec.program);
             c.args(&spec.args).process_group(0);
+            if is_check {
+                c.env_clear();
+                c.env("PATH", "/usr/bin:/bin");
+            }
             (c, None, None)
         };
         if spec.forward_budget_args {
@@ -1207,14 +1533,25 @@ impl HostBackend {
         if let Some(dir) = &spec.working_dir {
             cmd.current_dir(dir);
         }
-        cmd.envs(spec.extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-        cmd.envs(env.env_pairs());
+        if !is_check || !self.uses_cgroup_v2 {
+            cmd.envs(spec.extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            cmd.env("TMPDIR", scratch_dir);
+            cmd.env(report::REPORT_FILE_ENV, report_path);
+            cmd.envs(env.env_pairs());
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         (cmd, unit, prefix)
     }
-    fn cleanup_failed_pidfd_open(&mut self, id: JobId, mut child: Child, pid: u32) {
+
+    fn cleanup_failed_pidfd_open(
+        &mut self,
+        id: JobId,
+        mut child: Child,
+        pid: u32,
+        scratch_dir: Option<&Path>,
+    ) {
         if !self.uses_cgroup_v2 {
             let _ = sys::signal_owned_pgrp(pid, sys::SIGNAL_KILL);
         }
@@ -1230,6 +1567,9 @@ impl HostBackend {
             rec.stop_timeline.mark_killed();
             rec.teardown_scope = TeardownScope::Unconfirmed;
             rec.teardown_note = Some("failed to open launcher pidfd; child killed".to_owned());
+            if let Some(dir) = scratch_dir {
+                rec.scratch_cleanup = scratch::cleanup_job_scratch(dir, false);
+            }
         }
         self.emit_internal_error(id);
     }
@@ -1254,13 +1594,45 @@ impl JobBackend for HostBackend {
             .insert(request.id, HostJobRecord::new(request.id, enf, env));
 
         let spec = (self.resolver)(&request);
-        let (mut cmd, unit_name, state_prefix) = self.build_command(&request, &spec, &env);
+        if request.role.role() == WorkerRole::Check
+            && let Err(reason) = validate_clean_check_launch(&spec)
+        {
+            if let Some(rec) = self.records.get_mut(&request.id) {
+                rec.teardown_note = Some(format!("clean check launch rejected: {reason}"));
+            }
+            self.finished_jobs.insert(request.id);
+            self.send_ev(BackendEvent::Finished {
+                job: request.id,
+                report: FinishReport::Failed(FailureReason::InvalidRoleDeclaration),
+            });
+            return;
+        }
+
+        let seq = SCOPE_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let Ok(scratch_dir) =
+            scratch::create_private_job_scratch(&self.runtime_dir, request.id, seq)
+        else {
+            return self.emit_internal_error(request.id);
+        };
+        if let Some(rec) = self.records.get_mut(&request.id) {
+            rec.scratch_path = Some(scratch_dir.to_string_lossy().into_owned());
+        }
+        let report_path = self
+            .runtime_dir
+            .join(format!("job-{}-{seq}.report", request.id.get()));
+
+        let (mut cmd, unit_name, state_prefix) =
+            self.build_command(&request, &spec, &env, seq, &scratch_dir, &report_path);
         let Ok(mut child) = cmd.spawn() else {
+            let cleanup = scratch::cleanup_job_scratch(&scratch_dir, true);
+            if let Some(rec) = self.records.get_mut(&request.id) {
+                rec.scratch_cleanup = cleanup;
+            }
             return self.emit_internal_error(request.id);
         };
         let pid = child.id();
         let Ok(launcher_pidfd) = sys::PidFd::open(pid) else {
-            self.cleanup_failed_pidfd_open(request.id, child, pid);
+            self.cleanup_failed_pidfd_open(request.id, child, pid, Some(&scratch_dir));
             return;
         };
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
@@ -1275,6 +1647,12 @@ impl JobBackend for HostBackend {
         let mut job = ActiveHostJob::new(request.id, request.budget, pid, pipeline);
         (job.st.launcher_pidfd, job.st.unit_name, job.st.state_prefix) =
             (Some(launcher_pidfd), unit_name, state_prefix);
+        job.st.scratch_dir = Some(scratch_dir);
+        job.st.report_path = Some(report_path);
+        job.st.require_structured_report = spec.require_structured_report;
+        job.st.handoff_root = spec.handoff_root;
+        job.st.max_export_bytes = spec.max_export_bytes;
+        job.st.expected_digest = request.snapshot_digest;
         (job.st.stdout, job.st.stderr) = (stdout, stderr);
         if !self.uses_cgroup_v2 {
             (job.st.start_seen, job.st.started_emitted) = (true, true);
@@ -1785,7 +2163,7 @@ mod tests {
             .expect("sleep");
         let pid = child.id();
 
-        b.cleanup_failed_pidfd_open(id, child, pid);
+        b.cleanup_failed_pidfd_open(id, child, pid, None);
         assert!(b.finished_jobs.contains(&id));
         assert_eq!(b.pop_next_backend_event(), Some(internal_err_ev(id)));
         let rec = b.record(id).expect("record");

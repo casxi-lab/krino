@@ -35,6 +35,24 @@ oom=$(awk '$1==\"oom_kill\"{print $2}' \"/sys/fs/cgroup$cg/memory.events\" 2>/de
 printf 'rc=%s\\nsig=%s\\noom_kill=%s\\n' \"$rc\" \"$sig\" \"$oom\" > \"$sf.done.tmp\" && mv \"$sf.done.tmp\" \"$sf.done\"\n\
 exit \"$rc\"\n";
 
+/// Shell wrapper for strict clean-environment check workers inside
+/// `systemd-run --user --scope`. Strips the entire inherited environment
+/// (including systemd bus variables) via `/usr/bin/env -i` before exec'ing
+/// the check worker with only explicit whitelisted `KEY=VALUE` pairs.
+pub const CLEAN_CHECK_WRAPPER_SCRIPT: &str = "\
+cg=$(sed -n 's/^0:://p' /proc/self/cgroup)\n\
+sf=\"$1\"; shift\n\
+(echo 500 > /proc/self/oom_score_adj 2>/dev/null || true; exec /usr/bin/env -i \"$@\") &\n\
+wpid=$!\n\
+printf 'pid=%s\\ncgroup=%s\\n' \"$wpid\" \"$cg\" > \"$sf.start.tmp\" && mv \"$sf.start.tmp\" \"$sf.start\"\n\
+wait \"$wpid\"\n\
+rc=$?\n\
+sig=\"\"\n\
+if [ \"$rc\" -gt 128 ] && [ \"$rc\" -le 192 ]; then sig=$(kill -l \"$rc\" 2>/dev/null || true); fi\n\
+oom=$(awk '$1==\"oom_kill\"{print $2}' \"/sys/fs/cgroup$cg/memory.events\" 2>/dev/null || echo 0)\n\
+printf 'rc=%s\\nsig=%s\\noom_kill=%s\\n' \"$rc\" \"$sig\" \"$oom\" > \"$sf.done.tmp\" && mv \"$sf.done.tmp\" \"$sf.done\"\n\
+exit \"$rc\"\n";
+
 /// Shell check script run inside the unprivileged scope probe (or against an
 /// explicit `KRINO_PROBE_CGROUP_DIR` directory in unit tests) to verify
 /// delegated `memory`, writable `cgroup.kill`, numeric `memory.max`, and
@@ -140,6 +158,8 @@ pub fn probe_systemd_user_memory_delegation() -> Result<(), HostError> {
         .args(a)
         .args(b)
         .env_remove("KRINO_PROBE_CGROUP_DIR")
+        .env_remove("LD_PRELOAD")
+        .env_remove("LD_LIBRARY_PATH")
         .stdin(Stdio::null())
         .output()
         .map_err(|e| HostError::SystemdUnavailable(format!("systemd-run --user failed: {e}")))?;
