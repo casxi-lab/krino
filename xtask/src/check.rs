@@ -600,33 +600,41 @@ print("=== SYSTEMD USER ===")
 print("XDG_RUNTIME_DIR:", os.environ.get("XDG_RUNTIME_DIR"))
 print("DBUS_SESSION_BUS_ADDRESS:", os.environ.get("DBUS_SESSION_BUS_ADDRESS"))
 print("systemctl_user:", run_cmd(["systemctl", "--user", "is-system-running"]))
+user_slice_base = f"/sys/fs/cgroup/user.slice/user-{os.getuid()}.slice/user@{os.getuid()}.service"
+print("user_service_ls:", run_cmd(["ls", "-ld", user_slice_base]))
+print("user_service_controllers:", repr(read_text(os.path.join(user_slice_base, "cgroup.controllers"))))
+print("user_service_subtree:", repr(read_text(os.path.join(user_slice_base, "cgroup.subtree_control"))))
+print("app_slice_controllers:", repr(read_text(os.path.join(user_slice_base, "app.slice/cgroup.controllers"))))
 print("systemd_run_true:", run_cmd(["systemd-run", "--user", "--scope", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "-p", "KillMode=control-group", "true"]))
 sr_oom_wrapper = (
     "import os, subprocess, sys\n"
-    "rel = [l.split(':', 2)[2].lstrip('/') for l in open('/proc/self/cgroup') if l.startswith('0:')][0]\n"
+    "rel = [l.strip().split(':', 2)[2].lstrip('/') for l in open('/proc/self/cgroup') if l.startswith('0:')][0]\n"
     "cg_dir = os.path.join('/sys/fs/cgroup', rel)\n"
-    "print('SCOPE_CG', cg_dir, 'mem_max=', open(os.path.join(cg_dir, 'memory.max')).read().strip(), 'swap_max=', open(os.path.join(cg_dir, 'memory.swap.max')).read().strip() if os.path.exists(os.path.join(cg_dir, 'memory.swap.max')) else 'N/A', flush=True)\n"
+    "def r(n):\n"
+    "    p = os.path.join(cg_dir, n)\n"
+    "    return open(p).read().strip() if os.path.exists(p) else 'MISSING'\n"
+    "print('SCOPE_CG', cg_dir, 'controllers=', repr(r('cgroup.controllers')), 'mem_max=', repr(r('memory.max')), 'swap_max=', repr(r('memory.swap.max')), flush=True)\n"
     "p = subprocess.run([sys.executable, '-c', " + repr(alloc_128m_code) + "], capture_output=True, text=True)\n"
-    "print('CHILD_RC', p.returncode, 'OUT', p.stdout.strip(), 'ERR', p.stderr.strip(), flush=True)\n"
-    "print('MEMORY_EVENTS', repr(open(os.path.join(cg_dir, 'memory.events')).read().strip()), flush=True)\n"
+    "print('CHILD_RC', p.returncode, 'OUT', repr(p.stdout.strip()), 'ERR', repr(p.stderr.strip()), flush=True)\n"
+    "print('MEMORY_EVENTS', repr(r('memory.events')), flush=True)\n"
 )
 sr_oom = run_cmd([
     "systemd-run", "--user", "--scope",
-    "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0",
+    "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "-p", "Delegate=yes",
     sys.executable, "-c", sr_oom_wrapper,
 ])
 print("systemd_run_oom_128m:", sr_oom)
-# Also test systemd-run scope cgroup.kill on setsid grandchild if scope works
+# Also test systemd-run scope cgroup.kill on setsid grandchild
 sr_setsid_code = (
     "import os, subprocess, sys, time\n"
-    "cg = [l.split(':', 2)[2].lstrip('/') for l in open('/proc/self/cgroup') if l.startswith('0:')][0]\n"
+    "rel = [l.strip().split(':', 2)[2].lstrip('/') for l in open('/proc/self/cgroup') if l.startswith('0:')][0]\n"
     "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
-    "print('SCOPE_SETSID', cg, g.pid, flush=True)\n"
+    "print('SCOPE_SETSID', rel, g.pid, flush=True)\n"
     "time.sleep(30)\n"
 )
 try:
     p_sr = subprocess.Popen(
-        ["systemd-run", "--user", "--scope", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "-p", "KillMode=control-group", sys.executable, "-c", sr_setsid_code],
+        ["systemd-run", "--user", "--scope", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "-p", "Delegate=yes", "-p", "KillMode=control-group", sys.executable, "-c", sr_setsid_code],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     line = p_sr.stdout.readline().strip()
@@ -636,8 +644,17 @@ try:
         gpid_sr = int(gpid_s)
         scope_cg_dir = os.path.join("/sys/fs/cgroup", rel_cg)
         print("  scope_cg_dir ls:", run_cmd(["ls", "-ld", scope_cg_dir]))
+        print("  scope_cg_procs:", repr(read_text(os.path.join(scope_cg_dir, "cgroup.procs"))))
         print("  scope memory.max:", repr(read_text(os.path.join(scope_cg_dir, "memory.max"))))
         print("  scope memory.events before:", repr(read_text(os.path.join(scope_cg_dir, "memory.events"))))
+        # Also test creating a sub-cgroup inside delegated scope!
+        sub_cg = os.path.join(scope_cg_dir, "sub")
+        try:
+            os.mkdir(sub_cg)
+            print("  mkdir inside delegated scope: OK")
+            os.rmdir(sub_cg)
+        except Exception as e:
+            print("  mkdir inside delegated scope: ERR", repr(e))
         try:
             with open(os.path.join(scope_cg_dir, "cgroup.kill"), "w") as f:
                 f.write("1")
