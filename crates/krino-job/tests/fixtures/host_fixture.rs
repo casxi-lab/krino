@@ -114,6 +114,9 @@ fn parse_cli() -> Result<Cli, String> {
 }
 
 fn run_ok(cli: &Cli) -> ExitCode {
+    if let Some(path) = &cli.pid_file {
+        let _ = write_pid_atomically(path);
+    }
     let threads = env::var("LEAN_NUM_THREADS").unwrap_or_default();
     let payload = format!(
         "LEAN_NUM_THREADS={threads}\nARGS={}\n",
@@ -127,7 +130,14 @@ fn run_ok(cli: &Cli) -> ExitCode {
     ExitCode::from(cli.exit_code)
 }
 
-fn run_emit_bytes(target_bytes: usize, out_file: Option<&Path>) -> ExitCode {
+fn run_emit_bytes(
+    target_bytes: usize,
+    out_file: Option<&Path>,
+    pid_file: Option<&Path>,
+) -> ExitCode {
+    if let Some(path) = pid_file {
+        let _ = write_pid_atomically(path);
+    }
     let mut out = io::stdout().lock();
     let mut written = 0usize;
     let mut idx = 0usize;
@@ -417,14 +427,23 @@ fn run_kill_parent_then_spin(pid_file: Option<&Path>) -> ExitCode {
                 .find_map(|line| line.strip_prefix("PPid:"))
                 .map(|val| val.trim().to_owned())
         });
-    if let Some(ppid) = ppid
-        && let Ok(cmdline) = fs::read(format!("/proc/{ppid}/cmdline"))
-        && cmdline
+    let Some(ppid) = ppid else {
+        let _ = writeln!(io::stderr(), "unable to read parent pid");
+        std::process::exit(91);
+    };
+    let is_wrapper = fs::read(format!("/proc/{ppid}/cmdline")).is_ok_and(|cmdline| {
+        cmdline
             .windows(b"krino-scope".len())
             .any(|w| w == b"krino-scope")
-    {
-        let _ = Command::new("kill").args(["-9", &ppid]).status();
+    });
+    if !is_wrapper {
+        let _ = writeln!(
+            io::stderr(),
+            "refusing to signal parent {ppid}: cmdline lacks krino-scope"
+        );
+        std::process::exit(91);
     }
+    let _ = Command::new("kill").args(["-9", &ppid]).status();
     run_spin_until(None)
 }
 
@@ -438,7 +457,7 @@ fn main() -> ExitCode {
     };
     match cli.mode.as_str() {
         "ok" => run_ok(&cli),
-        "emit-bytes" => run_emit_bytes(cli.bytes, cli.out_file.as_deref()),
+        "emit-bytes" => run_emit_bytes(cli.bytes, cli.out_file.as_deref(), cli.pid_file.as_deref()),
         "spin" => run_spin(cli.stop_file.as_deref(), cli.silent),
         "flood" => run_flood(cli.stderr_too),
         "silent-stdout-stderr" => run_silent_stdout_stderr(),

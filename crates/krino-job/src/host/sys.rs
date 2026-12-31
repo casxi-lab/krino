@@ -231,7 +231,6 @@ fn read_proc_opt(path: String) -> io::Result<Option<String>> {
         Err(e) => Err(e),
     }
 }
-
 fn is_ppid_self(pid: u32) -> io::Result<bool> {
     Ok(read_proc_opt(format!("/proc/{pid}/status"))?.and_then(|s| {
         s.lines()
@@ -239,7 +238,6 @@ fn is_ppid_self(pid: u32) -> io::Result<bool> {
             .and_then(|v| v.trim().parse::<u32>().ok())
     }) == Some(std::process::id()))
 }
-
 fn reap_verified_child(pid: u32) -> io::Result<bool> {
     match try_wait_pid(pid) {
         Ok(Some(_)) => Ok(true),
@@ -248,7 +246,6 @@ fn reap_verified_child(pid: u32) -> io::Result<bool> {
         Err(e) => Err(e),
     }
 }
-
 pub fn reap_adopted_child_if_owned(pid: u32) -> io::Result<bool> {
     if pid == 0 || pid == std::process::id() {
         return Err(invalid("refusing to reap pid 0 or self"));

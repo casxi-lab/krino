@@ -419,16 +419,22 @@ for a later phase.
     alignment of the requested hard limit, never `"max"`) and
     `memory.swap.max == "0"` when a hard memory ceiling is requested. The scope
     wrapper is passed as `/bin/sh -c` argv (so `systemd-run --scope` does not
-    perform systemd `$` value expansion on wrapper commands, while `--unit` and
-    `-p` values are numeric or sanitized). Only after `verify_scope_path`
+    perform systemd `$` value expansion on wrapper commands under current
+    default systemd behavior, though future systemd versions could change that
+    default; `--unit` and `-p` values are numeric or sanitized). The wrapper
+    also exports `KRINO_START_FILE` solely for internal wrapper and
+    test-fixture coordination. Only after `verify_scope_path`
     succeeds does `HostBackend` open a `pidfd` for the reported worker PID and
-    confirm `scope.contains_pid(worker_pid)`. If `.start` is missing during
-    early teardown, `HostBackend` falls back to `/proc/<launcher_pid>/cgroup`
-    and applies the same `verify_scope_path` checks before touching
-    `cgroup.kill`. Unverified paths kill only the direct launcher child via its
-    verified `pidfd` without touching `cgroup.kill`, leave
-    `last_worker_stopped_ns` unset with `TeardownScope::Unconfirmed` and an
-    explicit `teardown_note`, and report `FailureReason::InternalError`.
+    confirm `scope.contains_pid(worker_pid)` (opening `pidfd` strictly before
+    checking membership to prevent PID reuse). If `.start` is missing or fails
+    verification, `HostBackend` attempts `/proc/<launcher_pid>/cgroup`
+    attachment and applies `verify_scope_path` before sweeping with
+    `cgroup.kill`; if `/proc` attachment succeeds on a ceiling-verification
+    failure, `memory_enforcement` is downgraded to `UnenforcedNoCgroup`, while
+    unattached scopes kill only the direct launcher child via its verified
+    `pidfd` without touching `cgroup.kill`, leave `last_worker_stopped_ns`
+    unset with `TeardownScope::Unconfirmed` and an explicit `teardown_note`,
+    and report `FailureReason::InternalError`.
   - When `memory_soft_bytes < memory_hard_bytes`, `HostBackend` polls
     `memory.current` and emits `BackendEvent::BudgetExceeded { job, kind: BudgetKind::Memory }`
     upon crossing the soft threshold, driving cooperative `SIGTERM` and
@@ -642,22 +648,33 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
 
 - **Host backend and budget-enforcement suite**
   (`crates/krino-job/tests/host_budget_portable.rs`,
-  `crates/krino-job/tests/host_backend_linux.rs`, and fixture binary
-  `crates/krino-job/tests/fixtures/host_fixture.rs`): verifies portable
-  `WorkerBudgetEnv`, `StopTimeline`, `MemoryEnforcement`, and `HostJobRecord`
-  invariants on all hosts; on Linux, executes shared backend contract tests
-  (completion, queued/buffered-start `stop_queued`, cooperative and
-  injected-clock forced cancel, deadline-aware `wait_next_event` time budgets,
-  `SessionPort` isolation, and `shutdown()` convergence) against both
-  `ControllableBackend` and `HostBackend`, verifies all four mandatory
-  unprivileged `systemd-run --user --scope` cgroup v2 enforcement fixtures
-  (infinite loop, cooperative stop, output flood with non-blocking sibling
-  `stdout`/`stderr` draining and drop-count cleanup, slow soft-threshold memory
-  growth, and sudden OOM classification including prior-cancel + OOM races),
-  verifies `setsid` escape cleanup in cgroup v2 mode and non-hanging honest
-  fallback reporting (`"host has no enforced memory budget"`), verifies real
-  worker propagation of `LEAN_NUM_THREADS`, `--memory`, and `-DmaxHeartbeats`,
-  and verifies rejection of unverified cgroup scope paths.
+  `crates/krino-job/tests/host_backend_linux.rs`, `host::linux::tests` unit
+  tests, and fixture binary `crates/krino-job/tests/fixtures/host_fixture.rs`):
+  verifies portable `WorkerBudgetEnv`, `StopTimeline`, `MemoryEnforcement`,
+  `TeardownScope`, and `HostJobRecord` invariants on all hosts; on Linux,
+  runs all 18 integration tests in `host_backend_linux` covering shared
+  backend contract tests (completion, queued/buffered-start `stop_queued`,
+  cooperative and injected-clock forced cancel, deadline-aware
+  `wait_next_event` time budgets, `SessionPort` isolation, and `shutdown()`
+  convergence) against both `ControllableBackend` and `HostBackend`, all five
+  mandatory unprivileged `systemd-run --user --scope` cgroup v2 enforcement
+  fixtures (infinite loop, cooperative stop, output flood with non-blocking
+  sibling `stdout`/`stderr` draining and drop-count cleanup, slow
+  soft-threshold memory growth, and sudden OOM classification including
+  prior-cancel + OOM races and child OOM while parent survives), `setsid`
+  escape and `setsid` closed-stdio cleanup in cgroup v2 vs honest fallback
+  reporting (`"host has no enforced memory budget"` and `TeardownScope`),
+  background closed-stdio sweeping on normal exit, wrapper crash without
+  `.done`, post-finalization `StopTimeline` immutability under late cancel and
+  output-budget exit races, verbatim and truncated `StreamSnapshot` retention
+  on `HostJobRecord`, live-worker `stop_queued` termination before `shutdown`,
+  30-second poll-slice deadline wakeup, `self-sigkill` `WorkerCrash` and
+  `exit 137` / `exit 200` cross-mode classification, real worker propagation
+  of `LEAN_NUM_THREADS`, `--memory`, and `-DmaxHeartbeats`, and rejection of
+  unverified cgroup scope paths — plus all 3 Linux unit tests in
+  `host::linux::tests` covering externally reaped `ECHILD`, forged `.start`
+  unverified-scope teardown, and persistent `cgroup.kill` write-failure retry
+  and direct-`pidfd` fallback.
 
 Run the full test suite for `crates/` with:
 
@@ -672,6 +689,16 @@ cargo test --workspace --locked --manifest-path crates/Cargo.toml
   worker-role/execution-right model, bounded output/diagnostics/control-channel
   pipeline, and Linux host process backend with unprivileged cgroup v2 scope
   enforcement and honest fallback.
+- `HostBackend` currently executes single-stage jobs (`stages == 1`);
+  submitting a job with `stages > 1` finishes as
+  `TerminalState::Failed(FailureReason::ProtocolError)` even when the worker
+  exits with status `0` because `HostBackend` does not emit structured
+  `StageDone` reports (multi-stage structured reporting is planned for a later
+  phase).
+- `HostBackend::records` retains completed job records (including each job's
+  bounded `stdout_snapshot` and `stderr_snapshot`) until the backend is
+  dropped; explicit per-job record release/eviction is planned for a later
+  phase.
 - Device-side execution, hardware isolation, and integration with krepi's job
   and document services are planned; see [Scope](../../scope.md) and
   [Repository layout](../../layout.md).

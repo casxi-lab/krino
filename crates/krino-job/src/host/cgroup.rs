@@ -100,18 +100,20 @@ fn read_cg_text(dir: &Path, name: &str) -> Result<String, HostError> {
 
 /// Probes unprivileged `systemd-run --user --scope` memory delegation and `cgroup.kill`.
 pub fn probe_systemd_user_memory_delegation() -> Result<(), HostError> {
-    const CMD: &str = r#"cg=$(sed -n "s/^0:://p" /proc/self/cgroup); grep -qw memory "/sys/fs/cgroup$cg/cgroup.controllers" && test -w "/sys/fs/cgroup$cg/cgroup.kill""#;
+    const CMD: &str = r#"cg=$(sed -n "s/^0:://p" /proc/self/cgroup); d="/sys/fs/cgroup$cg"; grep -qw memory "$d/cgroup.controllers" && test -w "$d/cgroup.kill" && grep -Eq '^[0-9]+$' "$d/memory.max" && [ "$(cat "$d/memory.swap.max")" = "0" ]"#;
+    let a = [
+        "--user",
+        "--scope",
+        "--quiet",
+        "-p",
+        "Delegate=yes",
+        "-p",
+        "MemoryMax=67108864",
+    ];
+    let b = ["-p", "MemorySwapMax=0", "--", "/bin/sh", "-c", CMD];
     let out = Command::new("systemd-run")
-        .args([
-            "--user",
-            "--scope",
-            "--quiet",
-            "-p",
-            "Delegate=yes",
-            "-p",
-            "MemoryMax=67108864",
-        ])
-        .args(["-p", "MemorySwapMax=0", "--", "/bin/sh", "-c", CMD])
+        .args(a)
+        .args(b)
         .stdin(Stdio::null())
         .output()
         .map_err(|e| HostError::SystemdUnavailable(format!("systemd-run --user failed: {e}")))?;
@@ -140,15 +142,12 @@ fn read_cgroup_file(path: &str) -> io::Result<String> {
 pub fn read_self_cgroup_path() -> io::Result<String> {
     read_cgroup_file("/proc/self/cgroup")
 }
-
 pub fn read_pid_cgroup_path(pid: u32) -> io::Result<String> {
     read_cgroup_file(&format!("/proc/{pid}/cgroup"))
 }
-
 pub fn scope_unit_name(owner_pid: u32, job_id: JobId, seq: u64) -> String {
     format!("krino-job-{owner_pid}-{}-{seq}.scope", job_id.get())
 }
-
 pub fn verify_scope_path_lexical(unit: &str, cg: &str, self_cg: &str) -> Result<(), HostError> {
     if unit.is_empty() || unit.contains('/') || unit.contains("..") {
         return Err(unverified(format!("invalid unit name '{unit}'")));
@@ -160,9 +159,7 @@ pub fn verify_scope_path_lexical(unit: &str, cg: &str, self_cg: &str) -> Result<
         return Err(unverified(format!("cgroup '{cg}' lacks '/{unit}'")));
     }
     if cg == self_cg {
-        return Err(unverified(format!(
-            "cgroup '{cg}' equals coordinator cgroup"
-        )));
+        return Err(unverified(format!("cgroup '{cg}' equals self cgroup")));
     }
     Ok(())
 }
@@ -254,21 +251,18 @@ impl VerifiedScope {
             scope_dir,
         }
     }
-
     pub fn unit_name(&self) -> &str {
         &self.unit_name
     }
     pub fn scope_dir(&self) -> &Path {
         &self.scope_dir
     }
-
     pub fn read_memory_current(&self) -> io::Result<u64> {
         fs::read_to_string(self.scope_dir.join("memory.current"))?
             .trim()
             .parse::<u64>()
             .map_err(|e| invalid_data(e.to_string()))
     }
-
     pub fn read_oom_kill_count(&self) -> io::Result<u64> {
         let raw = fs::read_to_string(self.scope_dir.join("memory.events"))?;
         match raw
@@ -279,13 +273,11 @@ impl VerifiedScope {
             None => Ok(0),
         }
     }
-
     pub fn read_pids(&self) -> io::Result<Vec<u32>> {
         Ok(read_optional_file(&self.scope_dir.join("cgroup.procs"))?
             .map(|r| r.lines().filter_map(|l| l.trim().parse().ok()).collect())
             .unwrap_or_default())
     }
-
     pub fn contains_pid(&self, pid: u32) -> io::Result<bool> {
         Ok(self.read_pids()?.contains(&pid))
     }

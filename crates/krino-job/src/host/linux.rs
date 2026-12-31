@@ -42,6 +42,12 @@ const FALLBACK_OPEN_PIPES_NOTE: &str = "fallback process group empty, but inheri
 const FALLBACK_CLOSED_STDIO_NOTE: &str = "fallback mode confirmed process group empty and pipes closed; \
      setsid descendants with closed stdio cannot be observed without cgroup v2";
 
+const FALLBACK_PGRP_NOTE: &str = "process group not confirmed empty";
+const UNVERIFIED_SWEPT_NOTE: &str =
+    "unverified scope metadata; attached via /proc and swept with cgroup.kill";
+const UNVERIFIED_DIRECT_NOTE: &str = "unverified cgroup scope path; direct launcher killed via pidfd, \
+     unverified descendants may remain";
+
 fn internal_err_ev(job: JobId) -> BackendEvent {
     BackendEvent::Finished {
         job,
@@ -58,11 +64,7 @@ fn teardown_outcome(
     match (cg, empty, closed) {
         (true, true, _) => (true, Ts::ProcessTreeConfirmed, None),
         (true, false, _) => (false, Ts::Unconfirmed, None),
-        (false, false, _) => (
-            false,
-            Ts::Unconfirmed,
-            Some("process group not confirmed empty"),
-        ),
+        (false, false, _) => (false, Ts::Unconfirmed, Some(FALLBACK_PGRP_NOTE)),
         (false, true, false) => (false, Ts::Unconfirmed, Some(FALLBACK_OPEN_PIPES_NOTE)),
         (false, true, true) => (true, Ts::ProcessGroupOnly, Some(FALLBACK_CLOSED_STDIO_NOTE)),
     }
@@ -191,7 +193,6 @@ impl ActiveHostJob {
             st: JobState::default(),
         }
     }
-
     fn state_file(&self, suffix: &str) -> Option<PathBuf> {
         self.st.state_prefix.as_ref().map(|p| {
             let mut os = p.as_os_str().to_os_string();
@@ -199,7 +200,6 @@ impl ActiveHostJob {
             PathBuf::from(os)
         })
     }
-
     fn cleanup_state_files(&self) {
         for s in [".start", ".start.tmp", ".done", ".done.tmp"] {
             if let Some(p) = self.state_file(s) {
@@ -207,11 +207,9 @@ impl ActiveHostJob {
             }
         }
     }
-
     fn require_mem(&self) -> bool {
         self.budget.memory_hard_bytes.is_some() || self.budget.memory_soft_bytes.is_some()
     }
-
     fn record_scope_pid(&mut self, pid: u32) {
         if pid > 1
             && pid != std::process::id()
@@ -221,7 +219,6 @@ impl ActiveHostJob {
             self.st.known_scope_pids.push(pid);
         }
     }
-
     fn refresh_scope_pids(&mut self) {
         if let Some(scope) = &self.st.scope
             && let Ok(pids) = scope.read_pids()
@@ -231,7 +228,6 @@ impl ActiveHostJob {
             }
         }
     }
-
     fn set_scope(&mut self, records: &mut BTreeMap<JobId, HostJobRecord>, sc: VerifiedScope) {
         if let Some(rec) = records.get_mut(&self.id) {
             rec.scope_path = Some(sc.scope_dir().to_string_lossy().into_owned());
@@ -239,7 +235,6 @@ impl ActiveHostJob {
         self.st.scope = Some(sc);
         self.refresh_scope_pids();
     }
-
     fn is_scope_empty(&self) -> bool {
         self.st.scope_closed
             || self
@@ -248,13 +243,11 @@ impl ActiveHostJob {
                 .as_ref()
                 .is_some_and(|s| s.is_procs_empty().unwrap_or(false))
     }
-
     fn is_pgrp_empty(&self) -> bool {
         self.st
             .owned_pgid
             .is_none_or(|pg| sys::is_pgrp_empty(pg).unwrap_or(false))
     }
-
     fn teardown_timed_out(&self, uses_cg: bool) -> bool {
         let limit = if uses_cg && self.st.scope.is_none() && self.st.launcher_exit.is_some() {
             START_WAIT_FOR_STOP
@@ -266,7 +259,6 @@ impl ActiveHostJob {
             .or(self.st.exit_observed_at)
             .is_some_and(|t| t.elapsed() >= limit)
     }
-
     fn mark_exit(&mut self, exit: ReapedExit) {
         self.st.launcher_exit = Some(exit);
         self.st.exit_observed_at.get_or_insert_with(Instant::now);
@@ -280,6 +272,22 @@ impl ActiveHostJob {
             Ok(Some(exit)) => self.mark_exit(ReapedExit::Known(exit)),
             Err(e) if sys::is_echild(&e) => self.mark_exit(ReapedExit::MissingEchild),
             Ok(None) | Err(_) => {}
+        }
+    }
+
+    fn kill_and_reap_launcher(&mut self, timeout: Duration) {
+        if self.st.launcher_exit.is_some() {
+            return;
+        }
+        if let Some(fd) = &self.st.launcher_pidfd {
+            let _ = fd.send_signal(sys::SIGNAL_KILL);
+        }
+        let dl = Instant::now() + timeout;
+        while self.st.launcher_exit.is_none() && Instant::now() < dl {
+            self.reap_launcher_now();
+            if self.st.launcher_exit.is_none() {
+                std::thread::sleep(SYNC_POLL_STEP);
+            }
         }
     }
 
@@ -315,27 +323,25 @@ impl ActiveHostJob {
         let Some(scope) = &self.st.scope else {
             return self.st.scope_closed;
         };
-        match scope.kill_scope() {
-            Ok(()) => true,
-            Err(err) => {
-                self.st.kill_retry_count = self.st.kill_retry_count.saturating_add(1);
-                if matches!(err, HostError::UnverifiedScopePath(_))
-                    || self.st.kill_retry_count >= MAX_KILL_SCOPE_RETRIES
-                {
-                    self.st.kill_fallback_direct = true;
-                    for fd in [&self.st.worker_pidfd, &self.st.launcher_pidfd]
-                        .into_iter()
-                        .flatten()
-                    {
-                        let _ = fd.send_signal(sys::SIGNAL_KILL);
-                    }
-                    self.st
-                        .teardown_note
-                        .get_or_insert_with(|| format!("cgroup.kill failed: {err}"));
-                }
-                false
+        let Err(err) = scope.kill_scope() else {
+            return true;
+        };
+        self.st.kill_retry_count = self.st.kill_retry_count.saturating_add(1);
+        if matches!(err, HostError::UnverifiedScopePath(_))
+            || self.st.kill_retry_count >= MAX_KILL_SCOPE_RETRIES
+        {
+            self.st.kill_fallback_direct = true;
+            for fd in [&self.st.worker_pidfd, &self.st.launcher_pidfd]
+                .into_iter()
+                .flatten()
+            {
+                let _ = fd.send_signal(sys::SIGNAL_KILL);
             }
+            self.st
+                .teardown_note
+                .get_or_insert_with(|| format!("cgroup.kill failed: {err}"));
         }
+        false
     }
 
     fn issue_kill(&mut self, uses_cg: bool) {
@@ -372,32 +378,24 @@ impl ActiveHostJob {
     }
 
     fn drain_pipes(&mut self, ch: &mut OutputChannel, chunk: usize, max: usize, quiet: bool) {
+        use DrainStopReason as R;
         let (id, pipe, stop) = (self.id, &mut self.pipeline, &self.st.stop_flag);
         let mut step = |mut r: &mut dyn Read, k| {
             let o = DrainOptions::new(k, DrainPolicy::DiscardAfterBudgetUntilEof, chunk)
                 .with_max_chunks_per_call(Some(max));
             drain_reader_to_channel(id, &mut r, pipe, ch, stop, o).reason
         };
-        let close = |r| {
-            matches!(
-                r,
-                Some(
-                    DrainStopReason::Eof
-                        | DrainStopReason::StopRequested
-                        | DrainStopReason::IoError(_)
-                )
-            )
-        };
+        let done = |r| matches!(r, Some(R::Eof | R::StopRequested | R::IoError(_)));
         for _ in 0..(if quiet { 64 } else { 1 }) {
             let ro = self.st.stdout.as_mut().map(|r| step(r, StreamKind::Stdout));
             let re = self.st.stderr.as_mut().map(|r| step(r, StreamKind::Stderr));
-            if close(ro) {
+            if done(ro) {
                 self.st.stdout = None;
             }
-            if close(re) {
+            if done(re) {
                 self.st.stderr = None;
             }
-            if ro != Some(DrainStopReason::Yielded) && re != Some(DrainStopReason::Yielded) {
+            if ro != Some(R::Yielded) && re != Some(R::Yielded) {
                 break;
             }
         }
@@ -519,9 +517,12 @@ impl HostBackend {
     pub const fn uses_cgroup_v2(&self) -> bool {
         self.uses_cgroup_v2
     }
-
     fn send_ev(&mut self, ev: BackendEvent) {
         self.channel.send_control(ControlMessage::Backend(ev));
+    }
+    fn emit_internal_error(&mut self, id: JobId) {
+        self.finished_jobs.insert(id);
+        self.send_ev(internal_err_ev(id));
     }
 
     fn memory_enforcement_for(&self, budget: &JobBudget) -> MemoryEnforcement {
@@ -558,11 +559,6 @@ impl HostBackend {
         }
     }
 
-    fn emit_internal_error(&mut self, id: JobId) {
-        self.finished_jobs.insert(id);
-        self.send_ev(internal_err_ev(id));
-    }
-
     fn attach_from_start(
         records: &mut BTreeMap<JobId, HostJobRecord>,
         self_cg: &str,
@@ -578,8 +574,12 @@ impl HostBackend {
         let hard = req_mem.then_some(job.budget.memory_hard_bytes).flatten();
         if let Ok(sc) = VerifiedScope::verify(unit.clone(), cg, self_cg, req_mem, hard) {
             job.record_scope_pid(info.worker_pid);
-            if open_fd && sc.contains_pid(info.worker_pid).unwrap_or(false) {
-                job.st.worker_pidfd = sys::PidFd::open(info.worker_pid).ok();
+            // Must open pidfd BEFORE checking cgroup membership to prevent PID reuse.
+            if open_fd
+                && let Ok(fd) = sys::PidFd::open(info.worker_pid)
+                && sc.contains_pid(info.worker_pid).unwrap_or(false)
+            {
+                job.st.worker_pidfd = Some(fd);
             }
             job.set_scope(records, sc);
             return true;
@@ -672,6 +672,7 @@ impl HostBackend {
         let Some(scope) = &job.st.scope else { return };
         if scope.read_oom_kill_count().is_ok_and(|n| n > 0) {
             job.st.saw_oom = true;
+            job.st.kill_req = true;
             job.st.kill_requested_at.get_or_insert_with(Instant::now);
             job.issue_kill(true);
         }
@@ -788,20 +789,34 @@ impl HostBackend {
             );
             if unv {
                 if let Some(mut job) = self.active.remove(&id) {
-                    if let Some(fd) = &job.st.launcher_pidfd {
-                        let _ = fd.send_signal(sys::SIGNAL_KILL);
-                    }
-                    let dl = Instant::now() + SYNC_STOP_TIMEOUT;
-                    while job.st.launcher_exit.is_none() && Instant::now() < dl {
-                        job.reap_launcher_now();
-                        if job.st.launcher_exit.is_none() {
-                            std::thread::sleep(SYNC_POLL_STEP);
+                    let (ok, note) = if Self::attach_from_proc(
+                        &mut self.records,
+                        &self.self_cgroup,
+                        &mut job,
+                        false,
+                    ) {
+                        if let Some(rec) = self.records.get_mut(&id) {
+                            let reason = format!(
+                                "{UNENFORCED_MEMORY_PHRASE}: cgroup ceiling verification failed"
+                            );
+                            rec.memory_enforcement =
+                                MemoryEnforcement::UnenforcedNoCgroup { reason };
                         }
-                    }
-                    let note = "unverified cgroup scope path; direct launcher killed via pidfd, \
-                                unverified descendants may remain"
-                        .to_owned();
-                    self.finalize_job(job, Some(internal_err_ev(id)), false, true, Some(note));
+                        (
+                            self.terminate_and_reap_sync(&mut job),
+                            UNVERIFIED_SWEPT_NOTE,
+                        )
+                    } else {
+                        job.kill_and_reap_launcher(SYNC_STOP_TIMEOUT);
+                        (false, UNVERIFIED_DIRECT_NOTE)
+                    };
+                    self.finalize_job(
+                        job,
+                        Some(internal_err_ev(id)),
+                        ok,
+                        true,
+                        Some(note.to_owned()),
+                    );
                 }
             } else if kill_req {
                 self.step_force_kill(id);
@@ -820,18 +835,26 @@ impl HostBackend {
             }
             j.issue_kill(uses_cg);
             if j.st.kill_fallback_direct {
-                return (j.st.launcher_exit.is_some() || j.teardown_timed_out(uses_cg))
-                    .then_some(false);
+                if j.st.launcher_exit.is_some() {
+                    return Some(false);
+                }
+                if j.teardown_timed_out(uses_cg) {
+                    j.kill_and_reap_launcher(Duration::from_millis(200));
+                    return Some(false);
+                }
+                return None;
             }
-            let done_ok = if uses_cg {
-                j.st.kill_issued && j.is_scope_empty() && j.st.launcher_exit.is_some()
-            } else {
-                j.st.launcher_exit.is_some() && j.is_pgrp_empty()
-            };
+            let done_ok = j.st.launcher_exit.is_some()
+                && if uses_cg {
+                    j.st.kill_issued && j.is_scope_empty()
+                } else {
+                    j.is_pgrp_empty()
+                };
             if done_ok {
                 return Some(true);
             }
             if j.teardown_timed_out(uses_cg) {
+                j.kill_and_reap_launcher(Duration::from_millis(200));
                 if uses_cg {
                     j.st.teardown_note
                         .get_or_insert_with(|| TEARDOWN_TIMEOUT_NOTE.to_owned());
@@ -976,9 +999,9 @@ impl HostBackend {
                 let _ = fd.send_signal(sys::SIGNAL_KILL);
             }
             while Instant::now() < dl {
-                job.reap_launcher_now();
                 let attached =
                     job.st.scope.is_none() && !job.st.scope_closed && self.attach_scope(job, false);
+                job.reap_launcher_now();
                 let live_sc =
                     job.st.scope.is_some() && !job.is_scope_empty() && !job.st.kill_fallback_direct;
                 if attached || live_sc {
@@ -1012,21 +1035,14 @@ impl HostBackend {
 
     fn collect_poll_entries(&self) -> Vec<sys::PollEntry<'_>> {
         let mut out = Vec::new();
+        let p = sys::PollEntry::new;
         for j in self.active.values() {
-            out.extend(j.st.stdout.as_ref().map(|f| sys::PollEntry::new(f.as_fd())));
-            out.extend(j.st.stderr.as_ref().map(|f| sys::PollEntry::new(f.as_fd())));
+            out.extend(j.st.stdout.as_ref().map(|f| p(f.as_fd())));
+            out.extend(j.st.stderr.as_ref().map(|f| p(f.as_fd())));
             if j.st.launcher_exit.is_none() {
-                out.extend(
-                    j.st.launcher_pidfd
-                        .as_ref()
-                        .map(|f| sys::PollEntry::new(f.as_fd())),
-                );
+                out.extend(j.st.launcher_pidfd.as_ref().map(|f| p(f.as_fd())));
                 if !j.st.kill_issued {
-                    out.extend(
-                        j.st.worker_pidfd
-                            .as_ref()
-                            .map(|f| sys::PollEntry::new(f.as_fd())),
-                    );
+                    out.extend(j.st.worker_pidfd.as_ref().map(|f| p(f.as_fd())));
                 }
             }
         }
@@ -1058,29 +1074,21 @@ impl HostBackend {
             let unit = cgroup::scope_unit_name(std::process::id(), req.id, seq);
             let prefix = self.runtime_dir.join(format!("job-{}-{seq}", req.id.get()));
             let mut c = Command::new("systemd-run");
-            c.args([
-                "--user",
-                "--scope",
-                "--quiet",
-                &format!("--unit={unit}"),
-                "-p",
-                "Delegate=yes",
-            ]);
+            let u = format!("--unit={unit}");
+            c.args(["--user", "--scope", "--quiet", &u, "-p", "Delegate=yes"]);
             if let Some(hard) = req.budget.memory_hard_bytes {
                 c.args(["-p", &format!("MemoryMax={hard}"), "-p", "MemorySwapMax=0"]);
             } else if req.budget.memory_soft_bytes.is_some() {
                 c.args(["-p", "MemoryAccounting=yes"]);
             }
-            c.args([
+            let sh = [
                 "--",
                 "/bin/sh",
                 "-c",
                 cgroup::SCOPE_WRAPPER_SCRIPT,
                 "krino-scope",
-            ])
-            .arg(&prefix)
-            .arg(&spec.program)
-            .args(&spec.args);
+            ];
+            c.args(sh).arg(&prefix).arg(&spec.program).args(&spec.args);
             (c, Some(unit), Some(prefix))
         } else {
             let mut c = Command::new(&spec.program);
@@ -1127,8 +1135,22 @@ impl JobBackend for HostBackend {
         };
         let pid = child.id();
         let Ok(launcher_pidfd) = sys::PidFd::open(pid) else {
+            if !self.uses_cgroup_v2 {
+                let _ = sys::signal_owned_pgrp(pid, sys::SIGNAL_KILL);
+            }
             let _ = child.kill();
-            let _ = child.wait();
+            let dl = Instant::now() + SYNC_STOP_TIMEOUT;
+            while child.try_wait().ok().flatten().is_none() && Instant::now() < dl {
+                std::thread::sleep(SYNC_POLL_STEP);
+            }
+            if !self.uses_cgroup_v2 {
+                let _ = sys::reap_owned_pgrp(pid);
+            }
+            if let Some(rec) = self.records.get_mut(&request.id) {
+                rec.stop_timeline.mark_killed();
+                rec.teardown_scope = TeardownScope::Unconfirmed;
+                rec.teardown_note = Some("failed to open launcher pidfd; child killed".to_owned());
+            }
             return self.emit_internal_error(request.id);
         };
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
@@ -1269,7 +1291,6 @@ mod tests {
     fn test_lim() -> OutputLimits {
         OutputLimits::new(StreamLimit::new(4096), 16, 256, 8, 256, 100)
     }
-
     fn test_backend(clock: &ManualClock) -> HostBackend {
         let cfg = HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, test_lim());
         HostBackend::new(clock.fork(), cfg, |_| {
@@ -1277,27 +1298,23 @@ mod tests {
         })
         .expect("backend")
     }
-
+    fn spawn_sleep() -> u32 {
+        Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep")
+            .id()
+    }
     fn reap_bounded(pid: u32) {
         let dl = Instant::now() + Duration::from_secs(5);
         while Instant::now() < dl && sys::try_wait_pid(pid).ok().flatten().is_none() {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
-
     fn sleep_job(id: JobId, unit: &str, pfx: Option<PathBuf>) -> (u32, ActiveHostJob) {
-        let pid = Command::new("/bin/sleep")
-            .arg("30")
-            .spawn()
-            .expect("sleep")
-            .id();
-        let b = JobBudget::new(1, 500);
-        let mut job = ActiveHostJob::new(
-            id,
-            b,
-            pid,
-            OutputPipeline::for_budget(test_lim(), &b).expect("pipe"),
-        );
+        let (pid, b) = (spawn_sleep(), JobBudget::new(1, 500));
+        let pipe = OutputPipeline::for_budget(test_lim(), &b).expect("pipe");
+        let mut job = ActiveHostJob::new(id, b, pid, pipe);
         (job.st.launcher_pidfd, job.st.unit_name, job.st.state_prefix) =
             (sys::PidFd::open(pid).ok(), Some(unit.to_owned()), pfx);
         (pid, job)
@@ -1360,15 +1377,24 @@ mod tests {
 
     #[test]
     fn cgroup_kill_failure_sets_direct_fallback_and_teardown_note() {
-        let (pid, mut job) = sleep_job(JobId::new(902).expect("id"), "expected-unit.scope", None);
-        let dir = std::env::temp_dir().join("mismatched-scope-dir");
-        job.st.scope = Some(VerifiedScope::for_test(
-            "expected-unit.scope".to_owned(),
-            dir,
-        ));
-        assert!(!job.try_kill_scope_with_retry());
-        assert!(job.st.kill_fallback_direct);
+        let clock = ManualClock::new(10);
+        let b = test_backend(&clock);
+        let unit = "expected-unit.scope";
+        let dir = b.runtime_dir.join(unit);
+        fs::create_dir_all(dir.join("cgroup.kill")).expect("cgroup.kill dir");
+        let (pid, mut job) = sleep_job(JobId::new(902).expect("id"), unit, None);
+        let wpid = spawn_sleep();
+        job.st.worker_pidfd = sys::PidFd::open(wpid).ok();
+        job.st.scope = Some(VerifiedScope::for_test(unit.to_owned(), dir));
+        for attempt in 1..MAX_KILL_SCOPE_RETRIES {
+            assert!(!job.try_kill_scope_with_retry() && !job.st.kill_fallback_direct);
+            assert_eq!(job.st.kill_retry_count, attempt);
+        }
+        assert!(!job.try_kill_scope_with_retry() && job.st.kill_fallback_direct);
         assert!(job.st.teardown_note.is_some());
-        reap_bounded(pid);
+        for p in [pid, wpid] {
+            reap_bounded(p);
+            assert!(sys::try_wait_pid(p).is_err_and(|e| sys::is_echild(&e)));
+        }
     }
 }

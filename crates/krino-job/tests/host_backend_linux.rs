@@ -325,14 +325,16 @@ fn run_shared_cancel_contract<B, FQueued, FStart, FReady, FCoop, FKill>(
     assert_all_terminal(&layer);
 }
 
-fn run_shared_time_budget_contract<B, FStart, FKill>(
+fn run_shared_time_budget_contract<B, FStart, FReady, FKill>(
     backend: B,
     clock: ManualClock,
     mut on_start: FStart,
+    mut is_ready: FReady,
     mut on_kill: FKill,
 ) where
     B: JobBackend,
     FStart: FnMut(&mut B, JobId),
+    FReady: FnMut(&mut B, JobId) -> bool,
     FKill: FnMut(&mut B, JobId),
 {
     let mut layer = JobLayer::new(backend, clock.clone());
@@ -347,7 +349,7 @@ fn run_shared_time_budget_contract<B, FStart, FKill>(
         .expect("timed job");
     on_start(layer.backend_mut(), job);
     drain_until(&mut layer, Duration::from_secs(10), |l| {
-        l.machine().phase(job) == Some(JobPhase::Running)
+        l.machine().phase(job) == Some(JobPhase::Running) && is_ready(l.backend_mut(), job)
     });
 
     clock.advance_ns(1_000);
@@ -483,6 +485,7 @@ fn shared_contracts_pass_on_controllable_and_host_backends() {
         ControllableBackend::new(),
         ManualClock::new(100),
         |b, id| b.push_event(BackendEvent::Started(id)),
+        |_, _| true,
         |b, id| b.push_event(BackendEvent::ForcedKill(id)),
     );
     run_shared_session_and_shutdown_contract(
@@ -548,7 +551,17 @@ fn shared_contracts_pass_on_controllable_and_host_backends() {
         HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
         |_| trap_term_cmd(&["--mode", "spin"]),
     );
-    run_shared_time_budget_contract(backend_time, clock_time, |_, _| {}, |_, _| {});
+    let mut time_ready = Vec::new();
+    run_shared_time_budget_contract(
+        backend_time,
+        clock_time,
+        |_, _| {},
+        |b, _| {
+            collect_channel_text(b, &mut time_ready);
+            String::from_utf8_lossy(&time_ready).contains("ready")
+        },
+        |_, _| {},
+    );
 
     let clock_sess = ManualClock::new(0);
     let backend_sess = require_cgroup_backend(
@@ -1553,18 +1566,44 @@ fn cgroup_scope_path_verification_rejects_unverified_paths() {
 //    stop_queued live-worker kill, deadline wakeup, child OOM, and signals
 // ---------------------------------------------------------------------------
 
+fn wait_until_pid_zombie_or_gone(pid_file: &Path, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let pid = loop {
+        if let Ok(raw) = fs::read_to_string(pid_file)
+            && let Ok(parsed) = raw.trim().parse::<u32>()
+        {
+            break parsed;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pid file '{}' not written within {} ms",
+            pid_file.display(),
+            timeout.as_millis()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    while is_pid_alive(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "pid {pid} still alive after {} ms",
+            timeout.as_millis()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn post_finalization_cancel_and_output_budget_race_preserve_stop_timeline() {
     // (a) Short job finalizes while Finished is buffered behind Started; late
     // cancel + grace expiry after advancing clock must NOT mutate StopTimeline.
-    let done_a = unique_temp_path("post-fin-a.done");
-    let _ = fs::remove_file(&done_a);
-    let done_a_str = done_a.to_string_lossy().into_owned();
+    let pid_a = unique_temp_path("post-fin-a.pid");
+    let _ = fs::remove_file(&pid_a);
+    let pid_a_str = pid_a.to_string_lossy().into_owned();
     let clock = ManualClock::new(10);
     let backend = HostBackend::new(
         clock.fork(),
         HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
-        move |_| fixture_cmd(&["--mode", "ok", "--out-file", &done_a_str]),
+        move |_| fixture_cmd(&["--mode", "ok", "--pid-file", &pid_a_str]),
     )
     .expect("fallback backend");
     let mut layer = JobLayer::new(backend, clock.clone());
@@ -1578,13 +1617,9 @@ fn post_finalization_cancel_and_output_budget_race_preserve_stop_timeline() {
         )
         .expect("submit short ok");
 
-    // Wait until worker finishes on OS, then consume only Started(job) so
-    // step_jobs finalizes the job while Finished stays buffered in channel.
-    let wait_a = Instant::now() + Duration::from_secs(5);
-    while !done_a.exists() && Instant::now() < wait_a {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::thread::sleep(Duration::from_millis(80));
+    // Wait until worker reaches zombie/gone on OS, then consume only Started(job)
+    // so step_jobs finalizes the job while Finished stays buffered in channel.
+    wait_until_pid_zombie_or_gone(&pid_a, Duration::from_secs(5));
     assert!(layer.wait_one_event());
     assert_eq!(layer.machine().phase(job), Some(JobPhase::Running));
     assert!(
@@ -1612,13 +1647,13 @@ fn post_finalization_cancel_and_output_budget_race_preserve_stop_timeline() {
     assert!(!rec.stop_timeline.killed);
     assert_eq!(rec.stop_timeline.acked_ns, None);
     assert!(layer.shutdown().is_empty());
-    let _ = fs::remove_file(&done_a);
+    let _ = fs::remove_file(&pid_a);
 
     // (b) Short job exceeds output budget right before exiting (BudgetExceeded
     // + Finished queued in same tick) with advancing clock.
-    let done_b = unique_temp_path("post-fin-b.done");
-    let _ = fs::remove_file(&done_b);
-    let done_b_str = done_b.to_string_lossy().into_owned();
+    let pid_b = unique_temp_path("post-fin-b.pid");
+    let _ = fs::remove_file(&pid_b);
+    let pid_b_str = pid_b.to_string_lossy().into_owned();
     let clock2 = ManualClock::new(10);
     let backend2 = HostBackend::new(
         clock2.fork(),
@@ -1629,8 +1664,8 @@ fn post_finalization_cancel_and_output_budget_race_preserve_stop_timeline() {
                 "emit-bytes",
                 "--bytes",
                 "8192",
-                "--out-file",
-                &done_b_str,
+                "--pid-file",
+                &pid_b_str,
             ])
         },
     )
@@ -1646,29 +1681,43 @@ fn post_finalization_cancel_and_output_budget_race_preserve_stop_timeline() {
         )
         .expect("submit short budget race");
 
-    let wait_b = Instant::now() + Duration::from_secs(5);
-    while !done_b.exists() && Instant::now() < wait_b {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    std::thread::sleep(Duration::from_millis(80));
+    wait_until_pid_zombie_or_gone(&pid_b, Duration::from_secs(5));
     assert!(layer2.wait_one_event()); // consumes Started(job2); step_jobs finalized job2
+    assert!(
+        layer2
+            .backend()
+            .record(job2)
+            .expect("record2")
+            .stop_timeline
+            .publishing_stopped_ns
+            .is_some()
+    );
     clock2.advance_ns(500);
-    let _ = layer2.wait_one_event(); // consumes BudgetExceeded(Output) -> request_cooperative_stop
+    assert!(layer2.wait_one_event()); // consumes BudgetExceeded(Output) -> request_cooperative_stop
     clock2.advance_ns(200);
     layer2.tick_clock(); // grace expiry -> force_kill on already-finalized job
     drain_until(&mut layer2, Duration::from_secs(5), |l| {
         l.terminal(job2).is_some()
     });
+    assert_eq!(
+        layer2.terminal(job2),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Output,
+            forced: false,
+        }))
+    );
     let rec2 = layer2.backend().record(job2).expect("short race record");
     assert!(rec2.stop_timeline.is_monotonic());
     assert!(!rec2.stop_timeline.killed);
+    assert_eq!(rec2.stop_timeline.acked_ns, None);
+    assert!(rec2.stop_timeline.acked_ns <= rec2.stop_timeline.publishing_stopped_ns);
     assert!(layer2.shutdown().is_empty());
-    let _ = fs::remove_file(&done_b);
+    let _ = fs::remove_file(&pid_b);
 }
 
 #[test]
 fn host_job_record_preserves_verbatim_and_truncated_stream_snapshots() {
-    // (a) Verbatim stdout preserved on HostJobRecord without relying on --out-file.
+    // (a) Verbatim stdout/stderr preserved on HostJobRecord without --out-file.
     let clock = ManualClock::new(0);
     let backend = require_cgroup_backend(
         &clock,
@@ -1691,22 +1740,37 @@ fn host_job_record_preserves_verbatim_and_truncated_stream_snapshots() {
         l.terminal(job).is_some()
     });
     let rec = layer.backend().record(job).expect("verbatim record");
-    let rendered = rec
+    let out_snap = rec
         .stdout_snapshot
         .as_ref()
-        .expect("stdout_snapshot must be populated")
-        .render_with_marker();
-    assert!(rendered.contains("LEAN_NUM_THREADS=2"), "got '{rendered}'");
-    assert!(rendered.contains("--memory 64"), "got '{rendered}'");
-    assert!(
-        rendered.contains("-DmaxHeartbeats=42000"),
-        "got '{rendered}'"
+        .expect("stdout_snapshot must be populated");
+    assert!(!out_snap.truncated);
+    assert_eq!(out_snap.dropped_bytes, 0);
+    assert_eq!(
+        out_snap.render_with_marker(),
+        "LEAN_NUM_THREADS=2\nARGS=--memory 64 -DmaxHeartbeats=42000\n"
     );
-    assert!(rec.stderr_snapshot.is_some());
+    let err_snap = rec
+        .stderr_snapshot
+        .as_ref()
+        .expect("stderr_snapshot must be populated");
+    assert!(!err_snap.truncated);
+    assert_eq!(err_snap.dropped_bytes, 0);
+    assert_eq!(err_snap.render_with_marker(), "");
     assert!(layer.shutdown().is_empty());
 
     // (b) Output exceeding StreamLimit::max_bytes within job output budget
-    // preserves head and tail with truncated == true.
+    // preserves exact head prefix and tail suffix with truncated == true.
+    let mut expected_full = String::new();
+    let mut idx = 0usize;
+    while expected_full.len() < 4096 {
+        let line = format!("line-{idx:05}-abcdefghijklmnopqrstuvwxyz\n");
+        let take = (4096 - expected_full.len()).min(line.len());
+        expected_full.push_str(&line[..take]);
+        idx += 1;
+    }
+    let expected_last_line = expected_full.lines().last().expect("last line");
+
     let clock2 = ManualClock::new(0);
     let tight_limits = OutputLimits::new(StreamLimit::new(512), 64, 512, 32, 512, 100);
     let backend2 = require_cgroup_backend(
@@ -1736,8 +1800,16 @@ fn host_job_record_preserves_verbatim_and_truncated_stream_snapshots() {
         .expect("stdout_snapshot must be populated");
     assert!(snap.truncated);
     assert!(snap.stream_clipped);
-    assert!(!snap.head.is_empty());
-    assert!(!snap.tail.is_empty());
+    assert!(
+        snap.head.starts_with("line-00000"),
+        "expected head to start with line-00000, got {:?}",
+        snap.head
+    );
+    assert!(
+        snap.tail.ends_with(expected_last_line),
+        "expected tail to end with {expected_last_line:?}, got {:?}",
+        snap.tail
+    );
     assert!(snap.render_with_marker().contains("[dropped "));
     assert!(layer2.shutdown().is_empty());
 }
@@ -1822,12 +1894,24 @@ fn wait_next_event_deadline_wakes_before_long_poll_slice() {
         )
         .expect("submit deadline wakeup");
 
+    // Use non-blocking poll_backend() + short sleep during setup so the 30 s
+    // poll_slice_ms is exercised strictly by the single deadline wait below.
     let mut ready_buf = Vec::new();
-    drain_until(&mut layer, Duration::from_secs(10), |l| {
-        collect_channel_text(l.backend_mut(), &mut ready_buf);
-        l.machine().phase(job) == Some(JobPhase::Running)
+    let prep_dl = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = layer.poll_backend();
+        collect_channel_text(layer.backend_mut(), &mut ready_buf);
+        if layer.machine().phase(job) == Some(JobPhase::Running)
             && String::from_utf8_lossy(&ready_buf).contains("ready")
-    });
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < prep_dl,
+            "deadline wakeup fixture did not become ready within 10 s"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     let adv_clock = clock.clone();
     let advancer = std::thread::spawn(move || {
