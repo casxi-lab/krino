@@ -287,25 +287,37 @@ or unbounded buffering:
   - Each text stream (`StreamKind::Stdout`, `StreamKind::Stderr`,
     `StreamKind::CheckerLog`) uses a `StreamLimit` (`max_bytes`, `head_bytes <=
     max_bytes`, `tail_bytes = max_bytes - head_bytes`, and optional
-    `max_line_bytes`). While retained bytes stay within `max_bytes` (and no line
-    exceeds `max_line_bytes`), content is preserved verbatim with zero marker;
-    exceeding `max_bytes` freezes `head` on a UTF-8 codepoint boundary, retains
-    the tail in a fixed-capacity ring buffer (`O(max_bytes)` memory), tracks
-    exact `dropped_bytes` and `dropped_lines`, and inserts a middle drop marker
-    when rendered. Exceeding per-stream retention limits never terminates a job.
-  - The optional job-level raw byte ceiling (`OutputLimits::max_total_output_bytes`)
-    accounts total raw output bytes across streams, diagnostics, and goals.
-    Crossing it returns a one-shot `OutputBudgetCrossing::NewlyExceeded` so an
-    outer runner emits `BackendEvent::BudgetExceeded { job, kind: BudgetKind::Output }`
-    once, driving cooperative stop and injected-clock grace escalation to
+    `max_line_bytes`). Both `max_bytes` and `max_line_bytes` bound decoded
+    UTF-8 bytes (each invalid UTF-8 sequence decodes to the 3-byte `U+FFFD`
+    replacement character). While retained bytes stay within `max_bytes` (and no
+    line exceeds `max_line_bytes`), content is preserved verbatim with zero
+    marker; exceeding `max_bytes` freezes `head` on a UTF-8 codepoint boundary,
+    retains the tail in a fixed-capacity ring buffer (`O(max_bytes)` memory),
+    tracks `stream_dropped_bytes`, `line_dropped_bytes`, `dropped_lines`, and
+    `truncated_lines`, and renders distinct stream-drop vs line-limit markers.
+    Exceeding per-stream retention limits never terminates a job.
+  - `JobBudget::max_output_bytes` is the authoritative job-level raw output
+    ceiling, derived into `OutputLimits::max_total_output_bytes` via
+    `OutputLimits::with_job_budget` or `OutputPipeline::for_budget` (and passed
+    by the planned host backend). Total raw input bytes (`total_bytes` and
+    `total_raw_bytes`) are counted across streams, diagnostics, and goals.
+    Crossing the ceiling returns a one-shot
+    `OutputBudgetCrossing::NewlyExceeded` so an outer runner emits
+    `BackendEvent::BudgetExceeded { job, kind: BudgetKind::Output }` once,
+    driving cooperative stop and injected-clock grace escalation to
     `TerminalState::ResourceExhausted` (or preserving a prior user cancel with
     `budget_note: Some(BudgetKind::Output)`).
-- **UTF-8 and invalid-UTF-8 streaming safety.** `BoundedStreamBuffer` handles
-  multi-byte UTF-8 codepoints split across arbitrary chunk boundaries (holding
-  at most 3 incomplete trailing bytes until the next chunk or `finish()`) and
-  replaces invalid byte sequences with `U+FFFD` without panicking, keeping both
-  `head` and `tail` strictly valid UTF-8 on codepoint boundaries while recording
-  exact raw `total_bytes`.
+- **UTF-8, invalid-UTF-8 byte units, and exact conservation.**
+  `BoundedStreamBuffer` handles multi-byte UTF-8 codepoints split across
+  arbitrary chunk boundaries (holding at most 3 incomplete trailing bytes until
+  the next chunk or `finish()`) and replaces invalid byte sequences with
+  `U+FFFD` without panicking, keeping both `head` and `tail` strictly valid
+  UTF-8 on codepoint boundaries. `StreamSnapshot` tracks raw `total_bytes`,
+  post-decoding `decoded_bytes`, post-budget count-only `discarded_raw_bytes`,
+  and `dropped_bytes = stream_dropped_bytes + line_dropped_bytes`, maintaining
+  the exact conservation identity
+  `head.len() + tail.len() + dropped_bytes == decoded_bytes + discarded_raw_bytes`
+  across valid UTF-8, invalid UTF-8, and post-budget raw discards.
 - **Diagnostics, goals, and logical-clock progress coalescing.**
   - `DiagnosticLog` always maintains exact `SeverityCounts` (`error`, `warning`,
     `info`) across every diagnostic, truncates oversized messages at UTF-8
@@ -316,8 +328,9 @@ or unbounded buffering:
     `total_goals`, `dropped_goals`, and `dropped_bytes`.
   - `ProgressTracker` coalesces updates arriving within
     `progress_min_interval_ns` using injected logical nanosecond timestamps
-    (zero wall clock), retaining only the latest update in `O(1)` memory and
-    counting `coalesced` updates.
+    (zero wall clock), retaining only the latest monotonic update in `O(1)`
+    memory (ignoring out-of-order stale timestamps for `latest`) and counting
+    `coalesced` updates.
 - **Checker log independence from structured verdicts.** Captured stream text is
   explicitly marked non-terminal (`non_terminal_output == true`), preserving raw
   bytes such as ANSI escape sequences verbatim without interpreting them as
@@ -325,14 +338,26 @@ or unbounded buffering:
   independently to `FinishReport::CompletedOk` or
   `FinishReport::SemanticError(SemanticError::CheckerRejected)`, unaffected by
   `checker_log` truncation.
-- **Reserved control channel and non-blocking flood drain.** `OutputChannel`
-  isolates a bounded data queue (`try_send_data` drops excess chunks
-  non-blockingly and counts `dropped_data_chunks` and `dropped_data_bytes`) from
-  a reserved control lane (`send_control` never drops `BackendEvent` or final
-  `OutputSummary` messages, and `recv_next` always prioritizes control ahead of
-  data). `drain_reader_bounded` and `drain_reader_to_channel` read streams in
-  fixed-size chunks, honoring `stop_flag` before every read and stopping
-  immediately on `OutputBudgetExceeded`.
+- **Reserved control channel and bounded stream draining.** `OutputChannel`
+  isolates a dual-bounded data queue (`max_pending_data_chunks` and
+  `max_pending_data_bytes`; `try_send_data` is non-blocking and drops excess or
+  oversized chunks while counting `dropped_data_chunks` and
+  `dropped_data_bytes`) from a reserved control lane (`send_control` never drops
+  `BackendEvent` or final `OutputSummary` messages, and `recv_next` always
+  prioritizes control ahead of data). Each leaf job produces a strictly bounded
+  finite number of control messages (`Started` <= 1, `StageDone` <= `stages`,
+  `BudgetExceeded` <= 3, `GraceExpired` <= 1, terminal <= 1, and `Summary` <= 1
+  — `O(stages + 7)` messages per job, independent of raw output volume).
+  `drain_reader_bounded` and `drain_reader_to_channel` read streams in
+  fixed-size chunks via `DrainOptions`, checking `stop_flag` between `read()`
+  calls, returning `DrainStopReason::WouldBlock` cleanly for non-blocking
+  descriptors, and supporting both `DrainPolicy::StopOnBudget` (stop immediately
+  on budget crossing) and `DrainPolicy::DiscardAfterBudgetUntilEof` (continue
+  draining in `O(1)` count-only `discard_raw_bytes` mode without enqueueing data
+  chunks so cooperatively stopping workers never deadlock on a full OS pipe).
+  Waking a silent blocking `std::io::Read` (via OS `poll`, non-blocking file
+  descriptors, or closing the write end on teardown) is the responsibility of
+  the planned host backend.
 
 ## Verification
 
@@ -412,18 +437,21 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
 - **Bounded output, diagnostics, and control-channel suite**
   (`crates/krino-job/tests/bounded_output.rs`): verifies `StreamLimit` and
   `OutputLimits` validation, exact-at-limit and `+1` behavior across `Stdout`,
-  `Stderr`, `CheckerLog`, and `max_line_bytes`, head+tail retention and drop
-  markers (including zero, head-only, and tail-only capacities), UTF-8
-  multi-byte boundary and cross-chunk split safety plus invalid-UTF-8 resilience,
+  `Stderr`, `CheckerLog`, and `max_line_bytes`, head+tail retention and distinct
+  stream-drop vs line-limit markers (including zero, head-only, tail-only, and
+  combined stream+line clipping), UTF-8 multi-byte boundary and cross-chunk
+  split safety plus invalid-UTF-8 exact/+1 and conservation invariants,
   5,000-diagnostic floods with exact `SeverityCounts` and deterministic
   source-position retention, oversized single-diagnostic truncation, goal
-  snapshot count/byte limits, `ManualClock` progress coalescing, checker
-  free-text/ANSI independence from structured `CheckerVerdict` and
-  `CheckCommitted`/`CheckerRejected` outcomes, end-to-end `JobLayer` dual-limit
-  retention vs `BudgetKind::Output` escalation (forced, cooperative, and
-  prior-cancel races), reserved control-lane priority under slow-consumer data
-  floods, and `drain_reader_bounded`/`drain_reader_to_channel` over 16 MiB
-  synthetic flood readers with `OutputBudgetExceeded`, `StopRequested`,
+  snapshot count/byte limits, monotonic `ManualClock` progress coalescing
+  (including stale out-of-order timestamps), checker free-text/ANSI independence
+  from structured `CheckerVerdict` and `CheckCommitted`/`CheckerRejected`
+  outcomes, end-to-end `JobLayer` dual-limit retention vs `BudgetKind::Output`
+  escalation via `OutputPipeline::for_budget` (forced, cooperative, and
+  prior-cancel races), dual-bounded (chunk + byte) `OutputChannel` flood drops
+  and reserved control-lane priority, and `drain_reader_bounded` /
+  `drain_reader_to_channel` over 16 MiB synthetic flood readers covering
+  `StopOnBudget`, `DiscardAfterBudgetUntilEof`, `WouldBlock`, `StopRequested`,
   `Interrupted` retry, and I/O error handling.
 
 Run the full test suite for `crates/` with:

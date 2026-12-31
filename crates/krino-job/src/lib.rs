@@ -61,8 +61,8 @@ pub mod transition;
 pub mod types;
 
 pub use channel::{
-    ChannelMessage, ControlMessage, DataChunk, DrainReport, DrainStopReason, OutputChannel,
-    drain_reader_bounded, drain_reader_to_channel,
+    ChannelMessage, ControlMessage, DataChunk, DrainOptions, DrainPolicy, DrainReport,
+    DrainStopReason, OutputChannel, drain_reader_bounded, drain_reader_to_channel,
 };
 pub use composite::{CheckPipeline, CheckStage, depth, is_descendant_of};
 pub use controllable::{ControllableBackend, ManualClock};
