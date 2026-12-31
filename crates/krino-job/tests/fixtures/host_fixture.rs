@@ -19,6 +19,8 @@ const SAFETY_MAX_RUN: Duration = Duration::from_secs(60);
 struct Cli {
     mode: String,
     stderr_too: bool,
+    silent: bool,
+    bytes: usize,
     pid_file: Option<PathBuf>,
     stop_file: Option<PathBuf>,
     out_file: Option<PathBuf>,
@@ -31,6 +33,8 @@ fn parse_cli() -> Result<Cli, String> {
     let mut args = env::args().skip(1);
     let mut mode: Option<String> = None;
     let mut stderr_too = false;
+    let mut silent = false;
+    let mut bytes: usize = 0;
     let mut pid_file: Option<PathBuf> = None;
     let mut stop_file: Option<PathBuf> = None;
     let mut out_file: Option<PathBuf> = None;
@@ -47,6 +51,15 @@ fn parse_cli() -> Result<Cli, String> {
                 );
             }
             "--stderr-too" => stderr_too = true,
+            "--silent" => silent = true,
+            "--bytes" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "missing value for --bytes".to_owned())?;
+                bytes = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --bytes '{val}'"))?;
+            }
             "--pid-file" => {
                 let path = args
                     .next()
@@ -89,6 +102,8 @@ fn parse_cli() -> Result<Cli, String> {
     Ok(Cli {
         mode,
         stderr_too,
+        silent,
+        bytes,
         pid_file,
         stop_file,
         out_file,
@@ -110,6 +125,34 @@ fn run_ok(cli: &Cli) -> ExitCode {
         let _ = fs::write(path, payload.as_bytes());
     }
     ExitCode::from(cli.exit_code)
+}
+
+fn run_emit_bytes(target_bytes: usize, out_file: Option<&Path>) -> ExitCode {
+    let mut out = io::stdout().lock();
+    let mut written = 0usize;
+    let mut idx = 0usize;
+    while written < target_bytes {
+        let line = format!("line-{idx:05}-abcdefghijklmnopqrstuvwxyz\n");
+        let take = (target_bytes - written).min(line.len());
+        if out.write_all(&line.as_bytes()[..take]).is_err() {
+            break;
+        }
+        written += take;
+        idx += 1;
+    }
+    let _ = out.flush();
+    if let Some(path) = out_file {
+        let _ = fs::write(path, b"done\n");
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_spin(stop_file: Option<&Path>, silent: bool) -> ExitCode {
+    if !silent {
+        let _ = writeln!(io::stdout(), "ready");
+        let _ = io::stdout().flush();
+    }
+    run_spin_until(stop_file)
 }
 
 fn run_spin_until(stop_file: Option<&Path>) -> ExitCode {
@@ -327,6 +370,29 @@ fn run_setsid_closed_stdio(pid_file: Option<&Path>, stop_file: Option<&Path>) ->
     ExitCode::from(3)
 }
 
+fn run_child_oom_parent_lives() -> ExitCode {
+    let Ok(self_exe) = env::current_exe() else {
+        let _ = writeln!(io::stderr(), "cannot locate current executable");
+        return ExitCode::from(2);
+    };
+    if let Ok(mut child) = Command::new(&self_exe)
+        .args(["--mode", "sudden-oom"])
+        .stdin(Stdio::null())
+        .spawn()
+    {
+        let _ = child.wait();
+    }
+    run_spin_until(None)
+}
+
+fn run_self_sigkill() -> ExitCode {
+    let pid = std::process::id();
+    if pid == std::process::id() {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).status();
+    }
+    run_spin_until(None)
+}
+
 fn run_kill_parent_then_spin(pid_file: Option<&Path>) -> ExitCode {
     let Some(path) = pid_file else {
         let _ = writeln!(io::stderr(), "kill-parent-then-spin requires --pid-file");
@@ -336,8 +402,14 @@ fn run_kill_parent_then_spin(pid_file: Option<&Path>) -> ExitCode {
         let _ = writeln!(io::stderr(), "failed to write pid file: {err}");
         return ExitCode::from(2);
     }
-    // Allow the scope wrapper to publish `.start` before terminating it.
-    thread::sleep(Duration::from_millis(50));
+    // Wait until the scope wrapper publishes `.start` (via KRINO_START_FILE).
+    if let Some(sf) = env::var_os("KRINO_START_FILE") {
+        let start_path = PathBuf::from(sf);
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !start_path.exists() && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
     let ppid = fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|raw| {
@@ -345,7 +417,12 @@ fn run_kill_parent_then_spin(pid_file: Option<&Path>) -> ExitCode {
                 .find_map(|line| line.strip_prefix("PPid:"))
                 .map(|val| val.trim().to_owned())
         });
-    if let Some(ppid) = ppid {
+    if let Some(ppid) = ppid
+        && let Ok(cmdline) = fs::read(format!("/proc/{ppid}/cmdline"))
+        && cmdline
+            .windows(b"krino-scope".len())
+            .any(|w| w == b"krino-scope")
+    {
         let _ = Command::new("kill").args(["-9", &ppid]).status();
     }
     run_spin_until(None)
@@ -361,11 +438,14 @@ fn main() -> ExitCode {
     };
     match cli.mode.as_str() {
         "ok" => run_ok(&cli),
-        "spin" => run_spin_until(cli.stop_file.as_deref()),
+        "emit-bytes" => run_emit_bytes(cli.bytes, cli.out_file.as_deref()),
+        "spin" => run_spin(cli.stop_file.as_deref(), cli.silent),
         "flood" => run_flood(cli.stderr_too),
         "silent-stdout-stderr" => run_silent_stdout_stderr(),
         "slow-mem" => run_slow_mem(cli.step_ms),
         "sudden-oom" => run_sudden_oom(),
+        "child-oom-parent-lives" => run_child_oom_parent_lives(),
+        "self-sigkill" => run_self_sigkill(),
         "setsid-escape" => run_setsid_escape(cli.pid_file.as_deref(), cli.stop_file.as_deref()),
         "setsid-closed-stdio" => {
             run_setsid_closed_stdio(cli.pid_file.as_deref(), cli.stop_file.as_deref())

@@ -72,7 +72,7 @@ pub use composite::{CheckPipeline, CheckStage, depth, is_descendant_of};
 pub use controllable::{ControllableBackend, ManualClock};
 #[cfg(target_os = "linux")]
 pub use host::{CgroupPolicy, HostBackend, HostBackendConfig, HostCommandSpec, HostError};
-pub use host::{HostJobRecord, MemoryEnforcement, StopTimeline, WorkerBudgetEnv};
+pub use host::{HostJobRecord, MemoryEnforcement, StopTimeline, TeardownScope, WorkerBudgetEnv};
 pub use layer::{JobLayer, JobMetadata, LayerSubmitError};
 pub use machine::JobMachine;
 pub use output::{

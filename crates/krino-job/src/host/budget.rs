@@ -1,40 +1,35 @@
-//! Portable host job budget derivation, memory enforcement reporting, and stop
-//! timeline accounting.
+//! Portable host budget derivation, memory enforcement reporting, and stop timeline.
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
 
-use crate::output::OutputSummary;
+use crate::output::{OutputSummary, StreamSnapshot};
 use crate::port::{BudgetError, JobBudget};
 use crate::role::ExecutionMode;
 use crate::types::JobId;
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
-/// Exact phrase required whenever the host backend runs without enforced cgroup
-/// memory limits.
+/// Exact phrase required whenever the host backend runs without enforced cgroup memory limits.
 pub const UNENFORCED_MEMORY_PHRASE: &str = "host has no enforced memory budget";
 
 /// Monotonic four-point stop timeline recorded per host job.
+///
+/// `publishing_stopped_ns`, `last_worker_stopped_ns`, and `reusable_ns` are
+/// stamped at teardown completion from the injected `JobClock` (so they may
+/// share a timestamp under a manual clock while preserving monotonicity).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct StopTimeline {
-    /// Timestamp (ns) when cancellation or budget stop was acknowledged.
     pub acked_ns: Option<u64>,
-    /// Timestamp (ns) when output publishing stopped.
     pub publishing_stopped_ns: Option<u64>,
-    /// Timestamp (ns) when the last worker process was confirmed stopped.
     pub last_worker_stopped_ns: Option<u64>,
-    /// Timestamp (ns) when backend resources became reusable.
     pub reusable_ns: Option<u64>,
-    /// Whether stopping required forced termination or a kernel OOM kill.
     pub killed: bool,
-    /// Whether the worker process was reused (always `false` when `killed`).
     pub worker_reused: bool,
 }
 
 impl StopTimeline {
-    /// Creates an empty timeline with `killed = false` and `worker_reused = false`.
     pub const fn new() -> Self {
         Self {
             acked_ns: None,
@@ -46,35 +41,32 @@ impl StopTimeline {
         }
     }
 
-    /// Returns `true` when recorded timestamps satisfy
-    /// `acked <= publishing_stopped <= last_worker_stopped <= reusable`
-    /// and a killed worker is never reused (`!killed || !worker_reused`).
+    /// Returns `true` when recorded timestamps are non-decreasing and `killed => !worker_reused`.
     pub const fn is_monotonic(&self) -> bool {
         if self.killed && self.worker_reused {
             return false;
         }
-        let points = [
+        let pts = [
             self.acked_ns,
             self.publishing_stopped_ns,
             self.last_worker_stopped_ns,
             self.reusable_ns,
         ];
-        let (mut prev, mut idx) = (None, 0usize);
-        while idx < points.len() {
-            if let Some(ts) = points[idx] {
-                if let Some(earlier) = prev
-                    && ts < earlier
+        let (mut prev, mut i) = (None, 0usize);
+        while i < pts.len() {
+            if let Some(ts) = pts[i] {
+                if let Some(p) = prev
+                    && ts < p
                 {
                     return false;
                 }
                 prev = Some(ts);
             }
-            idx += 1;
+            i += 1;
         }
         true
     }
 
-    /// Returns `true` when all four timeline timestamps are present.
     pub const fn is_complete(&self) -> bool {
         self.acked_ns.is_some()
             && self.publishing_stopped_ns.is_some()
@@ -82,24 +74,20 @@ impl StopTimeline {
             && self.reusable_ns.is_some()
     }
 
-    /// Records the acknowledgement timestamp if not already set.
     pub fn record_acked(&mut self, ts_ns: u64) {
         self.acked_ns.get_or_insert(ts_ns);
     }
 
-    /// Records when output publishing stopped, preserving monotonicity.
     pub fn record_publishing_stopped(&mut self, ts_ns: u64) {
-        let floor = self.acked_ns.unwrap_or(0);
-        self.publishing_stopped_ns.get_or_insert(ts_ns.max(floor));
+        self.publishing_stopped_ns
+            .get_or_insert(ts_ns.max(self.acked_ns.unwrap_or(0)));
     }
 
-    /// Records when the last worker process stopped, preserving monotonicity.
     pub fn record_last_worker_stopped(&mut self, ts_ns: u64) {
         let floor = self.publishing_stopped_ns.or(self.acked_ns).unwrap_or(0);
         self.last_worker_stopped_ns.get_or_insert(ts_ns.max(floor));
     }
 
-    /// Records when backend resources became reusable, preserving monotonicity.
     pub fn record_reusable(&mut self, ts_ns: u64) {
         let floor = self
             .last_worker_stopped_ns
@@ -109,7 +97,6 @@ impl StopTimeline {
         self.reusable_ns.get_or_insert(ts_ns.max(floor));
     }
 
-    /// Marks the job as killed and enforces `worker_reused = false`.
     pub fn mark_killed(&mut self) {
         self.killed = true;
         self.worker_reused = false;
@@ -119,17 +106,16 @@ impl StopTimeline {
 /// Memory enforcement mode recorded on a [`HostJobRecord`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MemoryEnforcement {
-    /// Linux cgroup v2 scope enforcing `memory.max` with `memory.swap.max = 0`.
     CgroupV2 {
         soft_bytes: Option<u64>,
         hard_bytes: u64,
     },
-    /// Host fallback mode without enforced cgroup memory ceilings.
-    UnenforcedNoCgroup { reason: String },
+    UnenforcedNoCgroup {
+        reason: String,
+    },
 }
 
 impl MemoryEnforcement {
-    /// Returns `true` when OS-enforced cgroup v2 memory limits are active.
     pub const fn is_enforced(&self) -> bool {
         matches!(self, Self::CgroupV2 { .. })
     }
@@ -141,21 +127,20 @@ impl fmt::Display for MemoryEnforcement {
             Self::CgroupV2 {
                 soft_bytes: Some(s),
                 hard_bytes: h,
-            } => write!(f, "cgroup v2 memory limit (soft={s}, hard={h})"),
+            } => {
+                write!(f, "cgroup v2 memory limit (soft={s}, hard={h})")
+            }
             Self::CgroupV2 {
                 soft_bytes: None,
                 hard_bytes: h,
-            } => write!(f, "cgroup v2 memory limit (hard={h})"),
-            Self::UnenforcedNoCgroup { reason } => {
-                let r = reason.trim();
-                if r.contains(UNENFORCED_MEMORY_PHRASE) {
-                    f.write_str(r)
-                } else if r.is_empty() {
-                    f.write_str(UNENFORCED_MEMORY_PHRASE)
-                } else {
-                    write!(f, "{UNENFORCED_MEMORY_PHRASE}: {r}")
-                }
+            } => {
+                write!(f, "cgroup v2 memory limit (hard={h})")
             }
+            Self::UnenforcedNoCgroup { reason } => match reason.trim() {
+                r if r.contains(UNENFORCED_MEMORY_PHRASE) => f.write_str(r),
+                "" => f.write_str(UNENFORCED_MEMORY_PHRASE),
+                r => write!(f, "{UNENFORCED_MEMORY_PHRASE}: {r}"),
+            },
         }
     }
 }
@@ -163,11 +148,8 @@ impl fmt::Display for MemoryEnforcement {
 /// Worker environment and CLI parameters derived strictly from [`JobBudget`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct WorkerBudgetEnv {
-    /// Value for `LEAN_NUM_THREADS` (strictly `>= 1`).
     pub lean_num_threads: u32,
-    /// Optional `--memory <MiB>` hint derived from hard or soft memory limits.
     pub memory_mib: Option<u64>,
-    /// Optional `-DmaxHeartbeats=<N>` forwarded verbatim from [`JobBudget`].
     pub max_heartbeats: Option<u64>,
 }
 
@@ -175,23 +157,18 @@ impl WorkerBudgetEnv {
     /// Derives worker parameters solely from `budget` without reading host CPUs.
     pub fn from_budget(budget: &JobBudget) -> Result<Self, BudgetError> {
         budget.validate()?;
-        let memory_mib = budget
-            .memory_hard_bytes
-            .or(budget.memory_soft_bytes)
-            .map(|b| (b / BYTES_PER_MIB).max(1));
+        let mem = budget.memory_hard_bytes.or(budget.memory_soft_bytes);
         Ok(Self {
             lean_num_threads: budget.parallelism,
-            memory_mib,
+            memory_mib: mem.map(|b| (b / BYTES_PER_MIB).max(1)),
             max_heartbeats: budget.max_heartbeats,
         })
     }
 
-    /// Returns environment variable pairs injected into every spawned worker.
     pub fn env_pairs(&self) -> Vec<(&'static str, String)> {
         vec![("LEAN_NUM_THREADS", self.lean_num_threads.to_string())]
     }
 
-    /// Returns optional CLI arguments for memory and heartbeat limits.
     pub fn cli_args(&self) -> Vec<String> {
         let mut args = Vec::new();
         if let Some(mib) = self.memory_mib {
@@ -203,14 +180,22 @@ impl WorkerBudgetEnv {
         args
     }
 
-    /// Verifies that mandatory environment parameters (`LEAN_NUM_THREADS >= 1`)
-    /// are ready before spawning a worker.
     pub const fn assert_env_ready(&self) -> Result<(), BudgetError> {
         if self.lean_num_threads == 0 {
-            return Err(BudgetError::ZeroParallelism);
+            Err(BudgetError::ZeroParallelism)
+        } else {
+            Ok(())
         }
-        Ok(())
     }
+}
+
+/// Level of descendant teardown confirmation achieved for a host job.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TeardownScope {
+    ProcessTreeConfirmed,
+    ProcessGroupOnly,
+    #[default]
+    Unconfirmed,
 }
 
 /// Host-side execution record retained per submitted job.
@@ -222,14 +207,14 @@ pub struct HostJobRecord {
     pub stop_timeline: StopTimeline,
     pub derived_env: WorkerBudgetEnv,
     pub output_summary: Option<OutputSummary>,
-    /// Optional note explaining why teardown could not confirm full process emptiness.
+    pub stdout_snapshot: Option<StreamSnapshot>,
+    pub stderr_snapshot: Option<StreamSnapshot>,
+    pub teardown_scope: TeardownScope,
     pub teardown_note: Option<String>,
-    /// Verified cgroup v2 scope directory path on Linux, when applicable.
     pub scope_path: Option<String>,
 }
 
 impl HostJobRecord {
-    /// Creates an initial record tagged as [`ExecutionMode::HostSimulated`].
     pub fn new(
         job_id: JobId,
         memory_enforcement: MemoryEnforcement,
@@ -242,6 +227,9 @@ impl HostJobRecord {
             stop_timeline: StopTimeline::new(),
             derived_env,
             output_summary: None,
+            stdout_snapshot: None,
+            stderr_snapshot: None,
+            teardown_scope: TeardownScope::Unconfirmed,
             teardown_note: None,
             scope_path: None,
         }

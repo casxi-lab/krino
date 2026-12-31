@@ -4,13 +4,10 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
-use std::error::Error;
-use std::fmt;
-use std::fs;
-use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::{error::Error, fmt, fs, io};
 
 use crate::host::sys;
 use crate::port::BudgetError;
@@ -18,13 +15,15 @@ use crate::types::JobId;
 
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
-/// Shell wrapper executed inside `systemd-run --user --scope` that publishes
-/// the worker PID and cgroup path atomically, waits for exit, detects POSIX
-/// signal termination (`129..=192`), and records `memory.events` `oom_kill`
-/// before the scope closes.
+/// Shell wrapper executed via `/bin/sh -c` argv inside `systemd-run --user --scope`
+/// (bypassing systemd `$` value expansion). Publishes worker PID and cgroup path
+/// atomically, waits for exit, detects POSIX signal exit codes (`129..=192`), and
+/// records `memory.events` `oom_kill` before the scope closes.
 pub const SCOPE_WRAPPER_SCRIPT: &str = "\
 cg=$(sed -n 's/^0:://p' /proc/self/cgroup)\n\
 sf=\"$1\"; shift\n\
+KRINO_START_FILE=\"$sf.start\"\n\
+export KRINO_START_FILE\n\
 (echo 500 > /proc/self/oom_score_adj 2>/dev/null || true; exec \"$@\") &\n\
 wpid=$!\n\
 printf 'pid=%s\\ncgroup=%s\\n' \"$wpid\" \"$cg\" > \"$sf.start.tmp\" && mv \"$sf.start.tmp\" \"$sf.start\"\n\
@@ -36,8 +35,7 @@ oom=$(awk '$1==\"oom_kill\"{print $2}' \"/sys/fs/cgroup$cg/memory.events\" 2>/de
 printf 'rc=%s\\nsig=%s\\noom_kill=%s\\n' \"$rc\" \"$sig\" \"$oom\" > \"$sf.done.tmp\" && mv \"$sf.done.tmp\" \"$sf.done\"\n\
 exit \"$rc\"\n";
 
-/// Policy selecting unprivileged `systemd-run --user --scope` cgroup v2
-/// enforcement versus process-group fallback mode.
+/// Policy selecting cgroup v2 enforcement versus process-group fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CgroupPolicy {
     RequireSystemdUserScope,
@@ -58,13 +56,13 @@ pub enum HostError {
 impl fmt::Display for HostError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Budget(err) => write!(f, "{err}"),
+            Self::Budget(e) => write!(f, "{e}"),
             Self::SystemdUnavailable(d) => write!(f, "systemd --user unavailable: {d}"),
             Self::MemoryDelegationMissing(d) => {
                 write!(f, "cgroup v2 memory delegation missing: {d}")
             }
             Self::UnverifiedScopePath(d) => write!(f, "unverified cgroup scope path: {d}"),
-            Self::Io(err) => write!(f, "host I/O error: {err}"),
+            Self::Io(e) => write!(f, "host I/O error: {e}"),
         }
     }
 }
@@ -72,37 +70,38 @@ impl fmt::Display for HostError {
 impl Error for HostError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Budget(err) => Some(err),
-            Self::Io(err) => Some(err),
+            Self::Budget(e) => Some(e),
+            Self::Io(e) => Some(e),
             _ => None,
         }
     }
 }
 
 impl From<BudgetError> for HostError {
-    fn from(err: BudgetError) -> Self {
-        Self::Budget(err)
+    fn from(e: BudgetError) -> Self {
+        Self::Budget(e)
     }
 }
-
 impl From<io::Error> for HostError {
-    fn from(err: io::Error) -> Self {
-        Self::Io(err)
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
     }
 }
 
 fn unverified(msg: impl Into<String>) -> HostError {
     HostError::UnverifiedScopePath(msg.into())
 }
-
 fn invalid_data(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+fn read_cg_text(dir: &Path, name: &str) -> Result<String, HostError> {
+    fs::read_to_string(dir.join(name)).map_err(|e| unverified(format!("{name}: {e}")))
 }
 
-/// Probes whether unprivileged `systemd-run --user --scope` provides delegated
-/// cgroup v2 memory control and writable `cgroup.kill`.
-pub fn probe_systemd_user_memory_delegation() -> Result<(), String> {
-    let output = Command::new("systemd-run")
+/// Probes unprivileged `systemd-run --user --scope` memory delegation and `cgroup.kill`.
+pub fn probe_systemd_user_memory_delegation() -> Result<(), HostError> {
+    const CMD: &str = r#"cg=$(sed -n "s/^0:://p" /proc/self/cgroup); grep -qw memory "/sys/fs/cgroup$cg/cgroup.controllers" && test -w "/sys/fs/cgroup$cg/cgroup.kill""#;
+    let out = Command::new("systemd-run")
         .args([
             "--user",
             "--scope",
@@ -111,34 +110,26 @@ pub fn probe_systemd_user_memory_delegation() -> Result<(), String> {
             "Delegate=yes",
             "-p",
             "MemoryMax=67108864",
-            "-p",
-            "MemorySwapMax=0",
-            "--",
-            "/bin/sh",
-            "-c",
-            r#"cg=$(sed -n "s/^0:://p" /proc/self/cgroup); grep -qw memory "/sys/fs/cgroup$cg/cgroup.controllers" && test -w "/sys/fs/cgroup$cg/cgroup.kill""#,
         ])
+        .args(["-p", "MemorySwapMax=0", "--", "/bin/sh", "-c", CMD])
         .stdin(Stdio::null())
         .output()
-        .map_err(|err| format!("failed to invoke systemd-run --user: {err}"))?;
-    if output.status.success() {
+        .map_err(|e| HostError::SystemdUnavailable(format!("systemd-run --user failed: {e}")))?;
+    if out.status.success() {
         return Ok(());
     }
-    let detail = String::from_utf8_lossy(&output.stderr);
-    let detail = detail.trim();
-    Err(if detail.is_empty() {
-        format!("systemd-run --user probe exited with {}", output.status)
+    let d = String::from_utf8_lossy(&out.stderr);
+    let d = d.trim();
+    let msg = if d.is_empty() {
+        format!("systemd-run --user probe exited with {}", out.status)
     } else {
-        format!(
-            "systemd-run --user probe exited with {}: {detail}",
-            output.status
-        )
-    })
+        format!("systemd-run --user probe exited with {}: {d}", out.status)
+    };
+    Err(HostError::MemoryDelegationMissing(msg))
 }
 
-/// Reads the unified cgroup v2 path (`0::...`) of the current process.
-pub fn read_self_cgroup_path() -> io::Result<String> {
-    fs::read_to_string("/proc/self/cgroup")?
+fn read_cgroup_file(path: &str) -> io::Result<String> {
+    fs::read_to_string(path)?
         .lines()
         .find_map(|l| l.strip_prefix("0::").map(str::trim))
         .filter(|p| !p.is_empty())
@@ -146,69 +137,86 @@ pub fn read_self_cgroup_path() -> io::Result<String> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing 0:: cgroup v2 entry"))
 }
 
-/// Formats the unique transient systemd user scope unit name for a job.
+pub fn read_self_cgroup_path() -> io::Result<String> {
+    read_cgroup_file("/proc/self/cgroup")
+}
+
+pub fn read_pid_cgroup_path(pid: u32) -> io::Result<String> {
+    read_cgroup_file(&format!("/proc/{pid}/cgroup"))
+}
+
 pub fn scope_unit_name(owner_pid: u32, job_id: JobId, seq: u64) -> String {
     format!("krino-job-{owner_pid}-{}-{seq}.scope", job_id.get())
 }
 
-/// Validates a reported cgroup path lexically against `unit_name` and `self_cg`.
-pub fn verify_scope_path_lexical(
-    unit_name: &str,
-    reported_cg: &str,
-    self_cg: &str,
-) -> Result<(), HostError> {
-    if unit_name.is_empty() || unit_name.contains('/') || unit_name.contains("..") {
-        return Err(unverified(format!("invalid unit name '{unit_name}'")));
+pub fn verify_scope_path_lexical(unit: &str, cg: &str, self_cg: &str) -> Result<(), HostError> {
+    if unit.is_empty() || unit.contains('/') || unit.contains("..") {
+        return Err(unverified(format!("invalid unit name '{unit}'")));
     }
-    if !reported_cg.starts_with('/') || reported_cg.contains("..") || reported_cg.contains('\0') {
-        return Err(unverified(format!("malformed cgroup path '{reported_cg}'")));
+    if !cg.starts_with('/') || cg.contains("..") || cg.contains('\0') {
+        return Err(unverified(format!("malformed cgroup path '{cg}'")));
     }
-    if !reported_cg.ends_with(&format!("/{unit_name}")) {
+    if !cg.ends_with(&format!("/{unit}")) {
+        return Err(unverified(format!("cgroup '{cg}' lacks '/{unit}'")));
+    }
+    if cg == self_cg {
         return Err(unverified(format!(
-            "cgroup '{reported_cg}' lacks '/{unit_name}' suffix"
-        )));
-    }
-    if reported_cg == self_cg {
-        return Err(unverified(format!(
-            "cgroup '{reported_cg}' equals coordinator cgroup"
+            "cgroup '{cg}' equals coordinator cgroup"
         )));
     }
     Ok(())
 }
 
 /// Validates `reported_cg` against `unit_name`, `self_cg`, UID ownership,
-/// `cgroup.procs` / `cgroup.kill`, and optional `memory` controller delegation.
+/// `cgroup.procs` / `cgroup.kill`, optional `memory` delegation, and optional
+/// `memory.max` / `memory.swap.max` ceilings.
 pub fn verify_scope_path(
     unit_name: &str,
     reported_cg: &str,
     self_cg: &str,
     require_memory: bool,
+    expected_hard_memory: Option<u64>,
 ) -> Result<PathBuf, HostError> {
     verify_scope_path_lexical(unit_name, reported_cg, self_cg)?;
-    let scope_dir = PathBuf::from(CGROUP_ROOT).join(reported_cg.trim_start_matches('/'));
-    if scope_dir.file_name().and_then(|n| n.to_str()) != Some(unit_name) {
+    let dir = PathBuf::from(CGROUP_ROOT).join(reported_cg.trim_start_matches('/'));
+    if dir.file_name().and_then(|n| n.to_str()) != Some(unit_name) {
         return Err(unverified("scope directory basename mismatch"));
     }
-    let meta = fs::symlink_metadata(&scope_dir)
-        .map_err(|e| unverified(format!("scope dir inaccessible: {e}")))?;
+    let meta = fs::symlink_metadata(&dir).map_err(|e| unverified(format!("scope dir: {e}")))?;
     if !meta.is_dir() || meta.uid() != sys::current_uid() {
         return Err(unverified("scope dir ownership or type mismatch"));
     }
     for name in ["cgroup.procs", "cgroup.kill"] {
-        let m = fs::symlink_metadata(scope_dir.join(name))
+        let m = fs::symlink_metadata(dir.join(name))
             .map_err(|e| unverified(format!("missing {name}: {e}")))?;
         if !m.is_file() {
             return Err(unverified(format!("{name} is not a regular file")));
         }
     }
-    if require_memory {
-        let ctrls = fs::read_to_string(scope_dir.join("cgroup.controllers"))
-            .map_err(|e| unverified(format!("cannot read cgroup.controllers: {e}")))?;
+    if require_memory || expected_hard_memory.is_some() {
+        let ctrls = read_cg_text(&dir, "cgroup.controllers")?;
         if !ctrls.split_whitespace().any(|c| c == "memory") {
             return Err(unverified("memory controller missing in scope"));
         }
     }
-    Ok(scope_dir)
+    if let Some(hard) = expected_hard_memory {
+        let max_s = read_cg_text(&dir, "memory.max")?;
+        let max_b = max_s
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| unverified(format!("non-numeric memory.max '{}'", max_s.trim())))?;
+        if max_b > hard.saturating_add(65_536) {
+            return Err(unverified(format!("memory.max {max_b} > {hard}")));
+        }
+        let swap_s = read_cg_text(&dir, "memory.swap.max")?;
+        if swap_s.trim() != "0" {
+            return Err(unverified(format!(
+                "memory.swap.max '{}' != 0",
+                swap_s.trim()
+            )));
+        }
+    }
+    Ok(dir)
 }
 
 /// Verified handle to a job-owned Linux cgroup v2 scope directory.
@@ -219,29 +227,41 @@ pub struct VerifiedScope {
 }
 
 impl VerifiedScope {
-    /// Verifies `reported_cg` and constructs a [`VerifiedScope`].
     pub fn verify(
         unit_name: String,
         reported_cg: &str,
         self_cg: &str,
         require_memory: bool,
+        expected_hard: Option<u64>,
     ) -> Result<Self, HostError> {
-        let scope_dir = verify_scope_path(&unit_name, reported_cg, self_cg, require_memory)?;
+        let dir = verify_scope_path(
+            &unit_name,
+            reported_cg,
+            self_cg,
+            require_memory,
+            expected_hard,
+        )?;
         Ok(Self {
             unit_name,
-            scope_dir,
+            scope_dir: dir,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_test(unit_name: String, scope_dir: PathBuf) -> Self {
+        Self {
+            unit_name,
+            scope_dir,
+        }
     }
 
     pub fn unit_name(&self) -> &str {
         &self.unit_name
     }
-
     pub fn scope_dir(&self) -> &Path {
         &self.scope_dir
     }
 
-    /// Reads current memory usage in bytes from `memory.current`.
     pub fn read_memory_current(&self) -> io::Result<u64> {
         fs::read_to_string(self.scope_dir.join("memory.current"))?
             .trim()
@@ -249,44 +269,41 @@ impl VerifiedScope {
             .map_err(|e| invalid_data(e.to_string()))
     }
 
-    /// Reads the `oom_kill` count from `memory.events`.
     pub fn read_oom_kill_count(&self) -> io::Result<u64> {
         let raw = fs::read_to_string(self.scope_dir.join("memory.events"))?;
-        for line in raw.lines() {
-            let mut parts = line.split_whitespace();
-            if parts.next() == Some("oom_kill")
-                && let Some(val) = parts.next()
-            {
-                return val.parse::<u64>().map_err(|e| invalid_data(e.to_string()));
-            }
+        match raw
+            .lines()
+            .find_map(|l| l.strip_prefix("oom_kill ").map(str::trim))
+        {
+            Some(v) => v.parse::<u64>().map_err(|e| invalid_data(e.to_string())),
+            None => Ok(0),
         }
-        Ok(0)
     }
 
-    /// Reads all process IDs currently listed in `cgroup.procs`.
     pub fn read_pids(&self) -> io::Result<Vec<u32>> {
-        match fs::read_to_string(self.scope_dir.join("cgroup.procs")) {
-            Ok(raw) => Ok(raw
-                .lines()
-                .filter_map(|l| l.trim().parse::<u32>().ok())
-                .collect()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e),
-        }
+        Ok(read_optional_file(&self.scope_dir.join("cgroup.procs"))?
+            .map(|r| r.lines().filter_map(|l| l.trim().parse().ok()).collect())
+            .unwrap_or_default())
     }
 
-    /// Returns `true` if `pid` appears in `cgroup.procs`.
     pub fn contains_pid(&self, pid: u32) -> io::Result<bool> {
         Ok(self.read_pids()?.contains(&pid))
     }
 
-    /// Returns `true` when `cgroup.procs` is empty or reaped (`ENOENT`).
+    /// Returns `true` when `cgroup.procs` is empty and `cgroup.events` reports `populated 0`.
     pub fn is_procs_empty(&self) -> io::Result<bool> {
-        match fs::read_to_string(self.scope_dir.join("cgroup.procs")) {
-            Ok(raw) => Ok(raw.lines().all(|l| l.trim().is_empty())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(e),
+        let Some(procs) = read_optional_file(&self.scope_dir.join("cgroup.procs"))? else {
+            return Ok(true);
+        };
+        if procs.lines().any(|l| !l.trim().is_empty()) {
+            return Ok(false);
         }
+        Ok(read_optional_file(&self.scope_dir.join("cgroup.events"))?
+            .and_then(|r| {
+                r.lines()
+                    .find_map(|l| l.strip_prefix("populated ").map(str::to_owned))
+            })
+            .is_none_or(|v| v.trim() == "0"))
     }
 
     /// Re-verifies basename and UID ownership, then writes `"1"` to `cgroup.kill`.
@@ -308,14 +325,12 @@ impl VerifiedScope {
     }
 }
 
-/// Startup metadata written atomically to `<prefix>.start`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartInfo {
     pub worker_pid: u32,
     pub cgroup_path: String,
 }
 
-/// Completion metadata written atomically to `<prefix>.done`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DoneInfo {
     pub exit_code: i32,
@@ -331,20 +346,19 @@ fn read_optional_file(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
-/// Reads `<prefix>.start`, returning `Ok(None)` if not yet written.
 pub fn read_start_file(path: &Path) -> io::Result<Option<StartInfo>> {
     let Some(raw) = read_optional_file(path)? else {
         return Ok(None);
     };
-    let (mut worker_pid, mut cgroup_path) = (None, None);
-    for line in raw.lines() {
-        if let Some(v) = line.strip_prefix("pid=") {
-            worker_pid = v.trim().parse::<u32>().ok();
-        } else if let Some(v) = line.strip_prefix("cgroup=") {
-            cgroup_path = Some(v.trim().to_owned());
-        }
-    }
-    match (worker_pid, cgroup_path) {
+    let pid = raw
+        .lines()
+        .find_map(|l| l.strip_prefix("pid="))
+        .and_then(|v| v.trim().parse().ok());
+    let cg = raw
+        .lines()
+        .find_map(|l| l.strip_prefix("cgroup="))
+        .map(|v| v.trim().to_owned());
+    match (pid, cg) {
         (Some(worker_pid), Some(cgroup_path)) if !cgroup_path.is_empty() => Ok(Some(StartInfo {
             worker_pid,
             cgroup_path,
@@ -353,28 +367,27 @@ pub fn read_start_file(path: &Path) -> io::Result<Option<StartInfo>> {
     }
 }
 
-/// Reads `<prefix>.done`, returning `Ok(None)` if not yet written.
 pub fn read_done_file(path: &Path) -> io::Result<Option<DoneInfo>> {
     let Some(raw) = read_optional_file(path)? else {
         return Ok(None);
     };
-    let (mut exit_code, mut killed_by_signal, mut oom_kill) = (None, false, 0u64);
-    for line in raw.lines() {
-        if let Some(v) = line.strip_prefix("rc=") {
-            exit_code = v.trim().parse::<i32>().ok();
-        } else if let Some(v) = line.strip_prefix("sig=") {
-            killed_by_signal = !v.trim().is_empty();
-        } else if let Some(v) = line.strip_prefix("oom_kill=") {
-            oom_kill = v.trim().parse::<u64>().unwrap_or(0);
-        }
-    }
-    exit_code
-        .map(|exit_code| {
-            Some(DoneInfo {
-                exit_code,
-                killed_by_signal,
-                oom_kill,
-            })
-        })
-        .ok_or_else(|| invalid_data("malformed done file"))
+    let rc = raw
+        .lines()
+        .find_map(|l| l.strip_prefix("rc="))
+        .and_then(|v| v.trim().parse().ok());
+    let sig = raw
+        .lines()
+        .find_map(|l| l.strip_prefix("sig="))
+        .is_some_and(|v| !v.trim().is_empty());
+    let oom = raw
+        .lines()
+        .find_map(|l| l.strip_prefix("oom_kill="))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let exit_code = rc.ok_or_else(|| invalid_data("malformed done file"))?;
+    Ok(Some(DoneInfo {
+        exit_code,
+        killed_by_signal: sig,
+        oom_kill: oom,
+    }))
 }

@@ -5,7 +5,7 @@
 
 use krino_job::{
     BudgetError, ExecutionMode, HostJobRecord, JobBudget, JobId, MemoryEnforcement, StopTimeline,
-    WorkerBudgetEnv,
+    TeardownScope, WorkerBudgetEnv,
 };
 
 #[test]
@@ -150,5 +150,9 @@ fn memory_enforcement_display_and_host_job_record_are_honest() {
     assert_eq!(record.execution_mode, ExecutionMode::HostSimulated);
     assert_eq!(record.derived_env, env);
     assert_eq!(record.output_summary, None);
+    assert_eq!(record.stdout_snapshot, None);
+    assert_eq!(record.stderr_snapshot, None);
+    assert_eq!(record.teardown_scope, TeardownScope::Unconfirmed);
+    assert_eq!(TeardownScope::default(), TeardownScope::Unconfirmed);
     assert!(record.stop_timeline.is_monotonic());
 }
