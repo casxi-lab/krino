@@ -732,9 +732,7 @@ impl HostBackend {
                 let empty = j.flags.scope_closed || j.is_scope_empty();
                 (j.flags.kill_issued && empty && j.launcher_exit.is_some()).then_some(true)
             } else {
-                if j.launcher_exit.is_none() {
-                    return None;
-                }
+                j.launcher_exit?;
                 let pgrp_empty = j
                     .owned_pgid
                     .is_none_or(|pg| sys::is_pgrp_empty(pg).unwrap_or(false));
@@ -923,12 +921,11 @@ impl HostBackend {
             }
             while Instant::now() < deadline {
                 job.reap_launcher_now();
-                if job.scope.is_none() && self.attach_scope(job, false) {
-                    let _ = job.try_kill_scope_with_retry();
-                } else if job.scope.is_some()
-                    && !job.is_scope_empty()
-                    && !job.flags.kill_fallback_direct
-                {
+                let should_kill = (job.scope.is_none() && self.attach_scope(job, false))
+                    || (job.scope.is_some()
+                        && !job.is_scope_empty()
+                        && !job.flags.kill_fallback_direct);
+                if should_kill {
                     let _ = job.try_kill_scope_with_retry();
                 }
                 if job.is_scope_empty() && job.launcher_exit.is_some() {
