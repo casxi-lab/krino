@@ -8,11 +8,21 @@
 //! reserved queue that never drops messages and is prioritized ahead of queued
 //! data chunks.
 //!
-//! [`drain_reader_bounded`] and [`drain_reader_to_channel`] check `stop_flag`
-//! between `read()` calls and handle non-blocking `io::ErrorKind::WouldBlock`
-//! cleanly; waking a silent blocking [`Read`] (for example via OS `poll`,
-//! non-blocking file descriptors, or closing the write end on teardown) is the
+//! [`drain_reader_bounded`] and [`drain_reader_to_channel`] hold mutable
+//! references to [`OutputPipeline`] (and [`OutputChannel`]) for the duration of
+//! a single call. Sharing one [`OutputPipeline`] across multiple sibling
+//! streams (`stdout` and `stderr`) therefore requires non-blocking descriptors
+//! (`WouldBlock`) and/or [`DrainOptions::max_chunks_per_call`] (`Yielded`) so
+//! continuous floods never starve sibling streams, clock ticks, or control
+//! delivery. Waking a silent blocking [`Read`] (via OS `poll`, non-blocking
+//! file descriptors, or closing the write end on teardown) is the
 //! responsibility of the planned host backend.
+//!
+//! `stop_flag` represents a hard read abort and should only be set after worker
+//! process exit or forced kill (`DrainStopReason::StopRequested` does not
+//! guarantee EOF, so drop counts exclude unread bytes). During cooperative stop
+//! after output budget exhaustion, callers should keep draining in
+//! [`DrainPolicy::DiscardAfterBudgetUntilEof`] mode in bounded chunks.
 
 #![forbid(unsafe_code)]
 
@@ -72,6 +82,10 @@ pub enum ChannelMessage {
 
 /// Split data/control channel preventing output floods from blocking producers
 /// or displacing lifecycle and summary control messages.
+///
+/// Callers pairing [`OutputChannel`] with [`drain_reader_to_channel`] should
+/// size `chunk_size <= max_pending_data_bytes` so individual chunks fit within
+/// the byte bound under normal backpressure.
 #[derive(Clone, Debug)]
 pub struct OutputChannel {
     max_pending_data_chunks: usize,
@@ -86,8 +100,8 @@ pub struct OutputChannel {
 impl OutputChannel {
     /// Creates a split channel with a bounded data queue limited by both
     /// `max_pending_data_chunks` and `max_pending_data_bytes` (0 in either
-    /// bound drops all data chunks non-blockingly) and an isolated reserved
-    /// control queue.
+    /// bound drops all data chunks — including empty chunks — non-blockingly)
+    /// and an isolated reserved control queue.
     pub fn new(max_pending_data_chunks: usize, max_pending_data_bytes: usize) -> Self {
         Self {
             max_pending_data_chunks,
@@ -102,18 +116,24 @@ impl OutputChannel {
 
     /// Attempts to enqueue a data chunk without blocking.
     ///
-    /// When the bounded data queue would exceed `max_pending_data_chunks` or
-    /// `max_pending_data_bytes`, the chunk is dropped immediately, drop
-    /// counters are updated, and `false` is returned. The reserved control lane
-    /// is never touched.
-    pub fn try_send_data(&mut self, chunk: DataChunk) -> bool {
+    /// Rejects and drops the chunk immediately when either bound is zero or
+    /// would be exceeded, updating drop counters and returning `false` without
+    /// touching the reserved control lane. Excess spare `Vec` capacity on
+    /// accepted chunks is shrunk before queueing so callers cannot smuggle
+    /// large unused allocations past `max_pending_data_bytes`.
+    pub fn try_send_data(&mut self, mut chunk: DataChunk) -> bool {
         let chunk_len = chunk.bytes.len();
-        if self.data.len() >= self.max_pending_data_chunks
+        if self.max_pending_data_chunks == 0
+            || self.max_pending_data_bytes == 0
+            || self.data.len() >= self.max_pending_data_chunks
             || self.pending_data_bytes.saturating_add(chunk_len) > self.max_pending_data_bytes
         {
             self.dropped_data_chunks = self.dropped_data_chunks.saturating_add(1);
             self.dropped_data_bytes = self.dropped_data_bytes.saturating_add(chunk_len as u64);
             return false;
+        }
+        if chunk.bytes.capacity() > chunk_len {
+            chunk.bytes.shrink_to_fit();
         }
         self.pending_data_bytes = self.pending_data_bytes.saturating_add(chunk_len);
         self.data.push_back(chunk);
@@ -122,11 +142,14 @@ impl OutputChannel {
 
     /// Enqueues a message onto the reserved control lane.
     ///
-    /// Control messages are never dropped or displaced by data traffic. Each
-    /// leaf job emits a strictly bounded finite set of control messages
-    /// (`Started` <= 1, `StageDone` <= `stages`, `BudgetExceeded` <= 3,
-    /// `GraceExpired` <= 1, terminal <= 1, and `Summary` <= 1 — `O(stages + 7)`
-    /// messages per job, independent of raw output volume).
+    /// Control messages are never dropped or displaced by data traffic. Under
+    /// backend protocol compliance — where repeated `LateMessage` notifications
+    /// are coalesced or counted rather than forwarded individually onto the
+    /// reserved control lane — each leaf job emits a strictly bounded finite
+    /// set of control messages (`Started` <= 1, `StageDone` <= `stages`,
+    /// `BudgetExceeded` <= 3, `GraceExpired` <= 1, terminal <= 1, and
+    /// `Summary` <= 1 — `O(stages + 7)` messages per job, independent of raw
+    /// output volume).
     pub fn send_control(&mut self, msg: ControlMessage) {
         self.control.push_back(msg);
     }
@@ -150,6 +173,27 @@ impl OutputChannel {
             return Some(ChannelMessage::Control(control));
         }
         self.try_recv_data().map(ChannelMessage::Data)
+    }
+
+    /// Purges all queued data chunks belonging to `job`, decrementing
+    /// [`Self::pending_data_bytes`] and returning the number of removed chunks.
+    ///
+    /// Consumers should call this upon receiving a job's terminal control
+    /// message so stale buffered output chunks do not outlive the job or hold
+    /// data-lane capacity.
+    pub fn discard_pending_data_for_job(&mut self, job: JobId) -> usize {
+        let before = self.data.len();
+        let mut freed_bytes = 0usize;
+        self.data.retain(|chunk| {
+            if chunk.job == job {
+                freed_bytes = freed_bytes.saturating_add(chunk.bytes.len());
+                false
+            } else {
+                true
+            }
+        });
+        self.pending_data_bytes = self.pending_data_bytes.saturating_sub(freed_bytes);
+        before - self.data.len()
     }
 
     /// Returns the configured maximum number of pending data chunks.
@@ -195,11 +239,15 @@ pub enum DrainPolicy {
     /// Return immediately with [`DrainStopReason::OutputBudgetExceeded`] once
     /// the budget ceiling is crossed (suited for synthetic infinite readers).
     StopOnBudget,
-    /// After signaling the one-shot budget crossing, keep draining the reader
-    /// in `O(1)` count-only discard mode via [`OutputPipeline::discard_raw_bytes`]
-    /// without enqueueing to [`OutputChannel`]'s data lane until `Eof`,
-    /// `WouldBlock`, `IoError`, or `stop_flag`, so a cooperatively stopping
-    /// worker never deadlocks on a full OS pipe.
+    /// On the first crossing of the job-level output budget, enqueue
+    /// `BudgetExceeded(Output)` and yield immediately with
+    /// [`DrainStopReason::Yielded`] (`budget_newly_exceeded: true`) so the
+    /// coordinator receives the control message without waiting for EOF.
+    /// Subsequent drain calls continue reading in `O(1)` count-only discard
+    /// mode via [`OutputPipeline::discard_raw_bytes`] without enqueueing to
+    /// [`OutputChannel`]'s data lane until `Eof`, `WouldBlock`, `Yielded`,
+    /// `IoError`, or `stop_flag`, preventing a cooperatively stopping worker
+    /// from deadlocking on a full OS pipe.
     DiscardAfterBudgetUntilEof,
 }
 
@@ -211,17 +259,32 @@ pub struct DrainOptions {
     /// Behavior once the job-level output byte budget is exceeded.
     pub policy: DrainPolicy,
     /// Fixed chunk size in bytes per `read()` call (clamped to at least 1).
+    /// Callers pairing with [`OutputChannel`] should keep
+    /// `chunk_size <= max_pending_data_bytes`.
     pub chunk_size: usize,
+    /// Optional upper bound on chunks processed per drain call before returning
+    /// [`DrainStopReason::Yielded`] so callers can service control messages,
+    /// advance clocks, and interleave sibling streams (`stdout`/`stderr`).
+    pub max_chunks_per_call: Option<usize>,
 }
 
 impl DrainOptions {
-    /// Creates drain options for `stream`, `policy`, and `chunk_size`.
+    /// Creates drain options for `stream`, `policy`, and `chunk_size` with
+    /// `max_chunks_per_call: None`.
     pub const fn new(stream: StreamKind, policy: DrainPolicy, chunk_size: usize) -> Self {
         Self {
             stream,
             policy,
             chunk_size,
+            max_chunks_per_call: None,
         }
+    }
+
+    /// Sets the optional maximum number of chunks read before yielding control
+    /// back to the caller with [`DrainStopReason::Yielded`].
+    pub const fn with_max_chunks_per_call(mut self, max_chunks: Option<usize>) -> Self {
+        self.max_chunks_per_call = max_chunks;
+        self
     }
 }
 
@@ -230,18 +293,26 @@ impl DrainOptions {
 pub enum DrainStopReason {
     /// Reader reached end-of-file.
     Eof,
-    /// Stop flag was set before reading the next chunk.
+    /// Hard-abort stop flag was observed before reading the next chunk
+    /// (unread bytes remain outside drop counts).
     StopRequested,
     /// Output pipeline crossed its job-level `max_total_output_bytes` ceiling
     /// under [`DrainPolicy::StopOnBudget`].
     OutputBudgetExceeded,
     /// Non-blocking reader returned [`io::ErrorKind::WouldBlock`].
     WouldBlock,
+    /// Call yielded back to the caller — either because
+    /// [`DrainOptions::max_chunks_per_call`] was reached or because
+    /// [`DrainPolicy::DiscardAfterBudgetUntilEof`] just crossed the job-level
+    /// output budget and returned immediately so the coordinator can consume
+    /// `BudgetExceeded(Output)` before continuing discard draining.
+    Yielded,
     /// Reader returned an unrecoverable I/O error.
     IoError(io::ErrorKind),
 }
 
 /// Summary returned by [`drain_reader_bounded`] and [`drain_reader_to_channel`].
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DrainReport {
     /// Why draining terminated.
@@ -256,15 +327,19 @@ pub struct DrainReport {
     /// Whether the job-level output byte budget was exceeded before or during
     /// this drain call.
     pub output_budget_exceeded: bool,
+    /// `true` iff this call first crossed `max_total_output_bytes`.
+    pub budget_newly_exceeded: bool,
 }
 
 /// Drains `reader` in fixed-size chunks into `pipeline` without buffering the
 /// full stream in memory.
 ///
-/// Checks `stop_flag` before every `read()` call and handles
-/// [`io::ErrorKind::WouldBlock`] cleanly. Waking a silent blocking [`Read`]
-/// (via OS `poll`, non-blocking descriptors, or closing the write end on
-/// teardown) is handled by the planned host backend.
+/// Holds `&mut OutputPipeline` for the duration of the call; sharing one
+/// pipeline across multiple streams requires non-blocking descriptors
+/// (`WouldBlock`) and/or [`DrainOptions::max_chunks_per_call`] (`Yielded`).
+/// `stop_flag` is a hard read abort intended only after worker exit or forced
+/// kill; during cooperative stop, keep draining in bounded chunks under
+/// [`DrainPolicy::DiscardAfterBudgetUntilEof`].
 pub fn drain_reader_bounded<R: Read>(
     reader: &mut R,
     pipeline: &mut OutputPipeline,
@@ -280,10 +355,11 @@ pub fn drain_reader_bounded<R: Read>(
 /// [`OutputChannel::try_send_data`]. The first crossing of `pipeline`'s
 /// job-level output byte budget enqueues
 /// `ControlMessage::Backend(BackendEvent::BudgetExceeded { job, kind: BudgetKind::Output })`
-/// on the reserved control lane. Subsequent behavior follows `options.policy`
-/// ([`DrainPolicy::StopOnBudget`] stops immediately;
-/// [`DrainPolicy::DiscardAfterBudgetUntilEof`] continues count-only discarding
-/// without enqueueing to the data lane).
+/// on the reserved control lane and returns immediately — with
+/// [`DrainStopReason::OutputBudgetExceeded`] under [`DrainPolicy::StopOnBudget`]
+/// or [`DrainStopReason::Yielded`] (`budget_newly_exceeded: true`) under
+/// [`DrainPolicy::DiscardAfterBudgetUntilEof`] — so the coordinator can act on
+/// the control event without waiting for EOF.
 pub fn drain_reader_to_channel<R: Read>(
     job: JobId,
     reader: &mut R,
@@ -331,6 +407,17 @@ fn drain_reader_impl<R: Read, F: FnMut(&[u8], OutputBudgetCrossing)>(
                 chunks_read,
                 discarded_after_budget_bytes,
                 output_budget_exceeded: budget_exceeded,
+                budget_newly_exceeded: false,
+            };
+        }
+        if options.max_chunks_per_call == Some(0) {
+            return DrainReport {
+                reason: DrainStopReason::Yielded,
+                bytes_read,
+                chunks_read,
+                discarded_after_budget_bytes,
+                output_budget_exceeded: budget_exceeded,
+                budget_newly_exceeded: false,
             };
         }
         if budget_exceeded && options.policy == DrainPolicy::StopOnBudget {
@@ -340,6 +427,7 @@ fn drain_reader_impl<R: Read, F: FnMut(&[u8], OutputBudgetCrossing)>(
                 chunks_read,
                 discarded_after_budget_bytes,
                 output_budget_exceeded: true,
+                budget_newly_exceeded: false,
             };
         }
         match reader.read(&mut buf) {
@@ -350,6 +438,7 @@ fn drain_reader_impl<R: Read, F: FnMut(&[u8], OutputBudgetCrossing)>(
                     chunks_read,
                     discarded_after_budget_bytes,
                     output_budget_exceeded: budget_exceeded,
+                    budget_newly_exceeded: false,
                 };
             }
             Ok(n) => {
@@ -357,12 +446,26 @@ fn drain_reader_impl<R: Read, F: FnMut(&[u8], OutputBudgetCrossing)>(
                 chunks_read = chunks_read.saturating_add(1);
                 let chunk = &buf[..n];
                 if budget_exceeded {
-                    pipeline.discard_raw_bytes(options.stream, chunk);
+                    let _ = pipeline.discard_raw_bytes(options.stream, chunk);
                     discarded_after_budget_bytes =
                         discarded_after_budget_bytes.saturating_add(n as u64);
                 } else {
                     let crossing = pipeline.push_bytes(options.stream, chunk);
                     on_chunk(chunk, crossing);
+                    if crossing.is_newly_exceeded() {
+                        let reason = match options.policy {
+                            DrainPolicy::StopOnBudget => DrainStopReason::OutputBudgetExceeded,
+                            DrainPolicy::DiscardAfterBudgetUntilEof => DrainStopReason::Yielded,
+                        };
+                        return DrainReport {
+                            reason,
+                            bytes_read,
+                            chunks_read,
+                            discarded_after_budget_bytes,
+                            output_budget_exceeded: true,
+                            budget_newly_exceeded: true,
+                        };
+                    }
                     if crossing.is_exceeded() {
                         budget_exceeded = true;
                         if options.policy == DrainPolicy::StopOnBudget {
@@ -372,9 +475,22 @@ fn drain_reader_impl<R: Read, F: FnMut(&[u8], OutputBudgetCrossing)>(
                                 chunks_read,
                                 discarded_after_budget_bytes,
                                 output_budget_exceeded: true,
+                                budget_newly_exceeded: false,
                             };
                         }
                     }
+                }
+                if let Some(max_chunks) = options.max_chunks_per_call
+                    && chunks_read >= max_chunks as u64
+                {
+                    return DrainReport {
+                        reason: DrainStopReason::Yielded,
+                        bytes_read,
+                        chunks_read,
+                        discarded_after_budget_bytes,
+                        output_budget_exceeded: budget_exceeded,
+                        budget_newly_exceeded: false,
+                    };
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -385,6 +501,7 @@ fn drain_reader_impl<R: Read, F: FnMut(&[u8], OutputBudgetCrossing)>(
                     chunks_read,
                     discarded_after_budget_bytes,
                     output_budget_exceeded: budget_exceeded,
+                    budget_newly_exceeded: false,
                 };
             }
             Err(err) => {
@@ -394,6 +511,7 @@ fn drain_reader_impl<R: Read, F: FnMut(&[u8], OutputBudgetCrossing)>(
                     chunks_read,
                     discarded_after_budget_bytes,
                     output_budget_exceeded: budget_exceeded,
+                    budget_newly_exceeded: false,
                 };
             }
         }

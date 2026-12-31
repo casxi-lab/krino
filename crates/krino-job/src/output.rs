@@ -152,14 +152,17 @@ pub struct OutputLimits {
     pub max_goal_bytes: usize,
     /// Minimum logical nanosecond interval between emitted progress updates.
     pub progress_min_interval_ns: u64,
+    /// Maximum retained UTF-8 bytes for a [`ProgressUpdate::phase`] status label.
+    pub max_progress_phase_bytes: usize,
     /// Optional job-level ceiling on total raw output bytes before signaling
     /// output budget exhaustion.
     pub max_total_output_bytes: Option<u64>,
 }
 
 impl OutputLimits {
-    /// Creates an [`OutputLimits`] using `stream_limit` for all three streams
-    /// and no job-level raw output exhaustion ceiling.
+    /// Creates an [`OutputLimits`] using `stream_limit` for all three streams,
+    /// a `256`-byte default [`ProgressUpdate::phase`] cap, and no job-level raw
+    /// output exhaustion ceiling.
     pub const fn new(
         stream_limit: StreamLimit,
         max_diagnostics: usize,
@@ -177,6 +180,7 @@ impl OutputLimits {
             max_goals,
             max_goal_bytes,
             progress_min_interval_ns,
+            max_progress_phase_bytes: 256,
             max_total_output_bytes: None,
         }
     }
@@ -223,14 +227,21 @@ impl OutputLimits {
         self
     }
 
+    /// Sets the maximum retained UTF-8 byte length for [`ProgressUpdate::phase`].
+    pub const fn with_max_progress_phase_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_progress_phase_bytes = max_bytes;
+        self
+    }
+
     /// Sets the optional job-level ceiling on total raw output bytes.
     pub const fn with_max_total_output_bytes(mut self, max_bytes: Option<u64>) -> Self {
         self.max_total_output_bytes = max_bytes;
         self
     }
 
-    /// Derives the authoritative job-level raw output ceiling from
-    /// [`JobBudget::max_output_bytes`].
+    /// Unconditionally adopts [`JobBudget::max_output_bytes`] as the
+    /// authoritative job-level raw output ceiling (including clearing a prior
+    /// `Some(...)` ceiling when `budget.max_output_bytes` is `None`).
     pub const fn with_job_budget(mut self, budget: &JobBudget) -> Self {
         self.max_total_output_bytes = budget.max_output_bytes;
         self
@@ -271,15 +282,28 @@ const fn validate_stream_limit(
     Ok(())
 }
 
-/// Summary of bytes and items dropped from a single truncated stream.
+/// Summary of bytes and lines dropped or discarded from a single truncated stream.
+///
+/// `dropped_bytes` equals `stream_dropped_bytes + line_dropped_bytes + discarded_raw_bytes`,
+/// where head/tail retention drops and `line_dropped_bytes` count decoded UTF-8
+/// bytes (each invalid sequence decodes to 3-byte `U+FFFD`) and
+/// `discarded_raw_bytes` counts raw input bytes discarded in post-budget mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TruncationRecord {
     /// Stream that experienced truncation.
     pub stream: StreamKind,
-    /// Total bytes dropped from this stream.
+    /// Total bytes dropped or discarded across stream clipping, line caps, and post-budget discard.
     pub dropped_bytes: u64,
-    /// Total newline-delimited lines dropped from this stream.
+    /// Total newline-delimited lines dropped by head/tail stream clipping.
     pub dropped_items: u64,
+    /// Decoded UTF-8 bytes dropped by per-line `max_line_bytes` clipping.
+    pub line_dropped_bytes: u64,
+    /// Number of lines clipped by `max_line_bytes`.
+    pub truncated_lines: u64,
+    /// Raw input bytes discarded in count-only post-budget discard mode.
+    pub discarded_raw_bytes: u64,
+    /// Newline-delimited lines discarded in count-only post-budget discard mode.
+    pub discarded_lines: u64,
 }
 
 /// Immutable snapshot of a [`BoundedStreamBuffer`].
@@ -288,9 +312,9 @@ pub struct TruncationRecord {
 /// (where each invalid UTF-8 sequence decodes to 3-byte `U+FFFD`), while
 /// `total_bytes` tracks raw input bytes before decoding. Across all inputs
 /// (including invalid UTF-8 and post-budget raw discards), the exact
-/// conservation identity holds:
+/// conservation identities hold:
 /// `head.len() as u64 + tail.len() as u64 + dropped_bytes == decoded_bytes + discarded_raw_bytes`,
-/// and `dropped_bytes == stream_dropped_bytes + line_dropped_bytes`.
+/// and `dropped_bytes == stream_dropped_bytes + line_dropped_bytes + discarded_raw_bytes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamSnapshot {
     /// Stream represented by this snapshot.
@@ -305,66 +329,72 @@ pub struct StreamSnapshot {
     pub decoded_bytes: u64,
     /// Total raw bytes discarded in count-only post-budget discard mode.
     pub discarded_raw_bytes: u64,
-    /// Total bytes dropped (`stream_dropped_bytes + line_dropped_bytes`).
+    /// Total bytes dropped (`stream_dropped_bytes + line_dropped_bytes + discarded_raw_bytes`).
     pub dropped_bytes: u64,
-    /// Bytes dropped due to head/tail stream clipping or post-budget raw discard.
+    /// Decoded UTF-8 bytes dropped strictly by head/tail stream clipping.
     pub stream_dropped_bytes: u64,
-    /// Bytes dropped due to per-line `max_line_bytes` clipping.
+    /// Decoded UTF-8 bytes dropped strictly by per-line `max_line_bytes` clipping.
     pub line_dropped_bytes: u64,
-    /// Total newline-delimited lines dropped by stream clipping or post-budget discard.
+    /// Total newline-delimited lines dropped strictly by head/tail stream clipping.
     pub dropped_lines: u64,
+    /// Total newline-delimited lines discarded in count-only post-budget discard mode.
+    pub discarded_lines: u64,
     /// Total lines that exceeded `max_line_bytes`.
     pub truncated_lines: u64,
-    /// Whether head/tail stream clipping or post-budget raw discard occurred.
+    /// Whether head/tail stream clipping occurred.
     pub stream_clipped: bool,
     /// Whether at least one line exceeded `max_line_bytes`.
     pub line_truncated: bool,
-    /// Whether any byte was dropped from this stream.
+    /// Whether any byte was dropped or discarded from this stream.
     pub truncated: bool,
     /// Plain non-terminal output marker (never interpreted as control signals).
     pub non_terminal_output: bool,
 }
 
 impl StreamSnapshot {
-    /// Renders retained content verbatim when not truncated, inserts a middle
-    /// drop marker when stream-clipped, and appends a line-limit marker when
-    /// per-line truncation occurred.
+    /// Renders retained content verbatim when not truncated, places the
+    /// head/tail drop marker between `head` and `tail` when stream-clipped,
+    /// appends a stream-wide line-limit summary footer when per-line clipping
+    /// occurred (summarizing clipped bytes/lines across the stream without
+    /// pinpointing inline columns), and appends a post-budget discard footer
+    /// strictly after `tail` when raw bytes were discarded after exceeding the
+    /// job-level output budget.
     pub fn render_with_marker(&self) -> String {
         if !self.truncated {
             return self.head.clone();
         }
-        let line_marker = || {
-            format!(
-                "... [line limit dropped {} bytes across {} lines] ...",
-                self.line_dropped_bytes, self.truncated_lines
-            )
-        };
+        let mut out = String::new();
         if self.stream_clipped {
+            if !self.head.is_empty() {
+                out.push_str(&self.head);
+            }
             let stream_marker = format!(
                 "... [dropped {} bytes, {} lines] ...",
                 self.stream_dropped_bytes, self.dropped_lines
             );
-            let mut rendered = match (self.head.is_empty(), self.tail.is_empty()) {
-                (false, false) => format!("{}\n{stream_marker}\n{}", self.head, self.tail),
-                (false, true) => format!("{}\n{stream_marker}", self.head),
-                (true, false) => format!("{stream_marker}\n{}", self.tail),
-                (true, true) => stream_marker,
-            };
-            if self.line_truncated {
-                rendered.push('\n');
-                rendered.push_str(&line_marker());
-            }
-            rendered
-        } else if self.line_truncated {
-            let marker = line_marker();
-            if self.head.is_empty() {
-                marker
-            } else {
-                format!("{}\n{marker}", self.head)
+            push_marker_line(&mut out, &stream_marker);
+            if !self.tail.is_empty() {
+                out.push('\n');
+                out.push_str(&self.tail);
             }
         } else {
-            self.head.clone()
+            out.push_str(&self.head);
         }
+        if self.line_truncated {
+            let line_marker = format!(
+                "... [line limit dropped {} bytes across {} lines] ...",
+                self.line_dropped_bytes, self.truncated_lines
+            );
+            push_marker_line(&mut out, &line_marker);
+        }
+        if self.discarded_raw_bytes > 0 {
+            let discard_marker = format!(
+                "... [output budget exceeded: discarded {} raw bytes, {} lines] ...",
+                self.discarded_raw_bytes, self.discarded_lines
+            );
+            push_marker_line(&mut out, &discard_marker);
+        }
+        out
     }
 }
 
@@ -387,6 +417,7 @@ pub struct BoundedStreamBuffer {
     current_line_clipped: bool,
     stream_clipped: bool,
     line_truncated: bool,
+    discard_mode: bool,
     truncated: bool,
     total_bytes: u64,
     decoded_bytes: u64,
@@ -395,6 +426,7 @@ pub struct BoundedStreamBuffer {
     stream_dropped_bytes: u64,
     line_dropped_bytes: u64,
     dropped_lines: u64,
+    discarded_lines: u64,
     truncated_lines: u64,
 }
 
@@ -419,6 +451,7 @@ impl BoundedStreamBuffer {
             current_line_clipped: false,
             stream_clipped: false,
             line_truncated: false,
+            discard_mode: false,
             truncated: false,
             total_bytes: 0,
             decoded_bytes: 0,
@@ -427,12 +460,21 @@ impl BoundedStreamBuffer {
             stream_dropped_bytes: 0,
             line_dropped_bytes: 0,
             dropped_lines: 0,
+            discarded_lines: 0,
             truncated_lines: 0,
         })
     }
 
     /// Appends raw bytes from an arbitrary chunk boundary into the buffer.
+    ///
+    /// Once [`Self::discard_raw_bytes`] has latched discard mode, subsequent
+    /// `push_bytes` calls automatically route to [`Self::discard_raw_bytes`] so
+    /// retained bytes can never grow past `max_bytes`.
     pub fn push_bytes(&mut self, mut slice: &[u8]) {
+        if self.discard_mode {
+            self.discard_raw_bytes(slice);
+            return;
+        }
         self.total_bytes = self.total_bytes.saturating_add(slice.len() as u64);
 
         while self.pending_len > 0 && !slice.is_empty() {
@@ -507,23 +549,27 @@ impl BoundedStreamBuffer {
 
     /// Accounts raw bytes in count-only post-budget discard mode (`O(1)` memory)
     /// without retaining into `head`/`tail` or performing UTF-8 decoding.
+    ///
+    /// Latches discard mode so subsequent [`Self::push_bytes`] calls also
+    /// discard without growing retained buffers.
     pub fn discard_raw_bytes(&mut self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
+        self.discard_mode = true;
         if self.pending_len > 0 {
             let pending = self.pending_len as u64;
             self.pending_len = 0;
             self.discarded_raw_bytes = self.discarded_raw_bytes.saturating_add(pending);
-            self.add_stream_dropped(pending);
+            self.dropped_bytes = self.dropped_bytes.saturating_add(pending);
+            self.truncated = true;
+        }
+        if bytes.is_empty() {
+            return;
         }
         let len = bytes.len() as u64;
         self.total_bytes = self.total_bytes.saturating_add(len);
         self.discarded_raw_bytes = self.discarded_raw_bytes.saturating_add(len);
-        self.add_stream_dropped(len);
+        self.dropped_bytes = self.dropped_bytes.saturating_add(len);
         let newlines = bytes.iter().filter(|&&b| b == b'\n').count() as u64;
-        self.dropped_lines = self.dropped_lines.saturating_add(newlines);
-        self.stream_clipped = true;
+        self.discarded_lines = self.discarded_lines.saturating_add(newlines);
         self.truncated = true;
     }
 
@@ -561,24 +607,29 @@ impl BoundedStreamBuffer {
         self.discarded_raw_bytes
     }
 
-    /// Returns total bytes dropped (`stream_dropped_bytes + line_dropped_bytes`).
+    /// Returns total bytes dropped (`stream_dropped_bytes + line_dropped_bytes + discarded_raw_bytes`).
     pub const fn dropped_bytes(&self) -> u64 {
         self.dropped_bytes
     }
 
-    /// Returns bytes dropped by head/tail stream clipping or post-budget discard.
+    /// Returns decoded UTF-8 bytes dropped strictly by head/tail stream clipping.
     pub const fn stream_dropped_bytes(&self) -> u64 {
         self.stream_dropped_bytes
     }
 
-    /// Returns bytes dropped by per-line `max_line_bytes` clipping.
+    /// Returns decoded UTF-8 bytes dropped strictly by per-line `max_line_bytes` clipping.
     pub const fn line_dropped_bytes(&self) -> u64 {
         self.line_dropped_bytes
     }
 
-    /// Returns total newline-delimited lines dropped from this stream.
+    /// Returns total newline-delimited lines dropped strictly by head/tail stream clipping.
     pub const fn dropped_lines(&self) -> u64 {
         self.dropped_lines
+    }
+
+    /// Returns total newline-delimited lines discarded in count-only post-budget discard mode.
+    pub const fn discarded_lines(&self) -> u64 {
+        self.discarded_lines
     }
 
     /// Returns the number of lines clipped by `max_line_bytes`.
@@ -586,7 +637,7 @@ impl BoundedStreamBuffer {
         self.truncated_lines
     }
 
-    /// Returns `true` if head/tail stream clipping or post-budget raw discard occurred.
+    /// Returns `true` if head/tail stream clipping occurred.
     pub const fn stream_clipped(&self) -> bool {
         self.stream_clipped
     }
@@ -596,7 +647,7 @@ impl BoundedStreamBuffer {
         self.line_truncated
     }
 
-    /// Returns `true` if any byte has been dropped from this stream.
+    /// Returns `true` if any byte has been dropped or discarded from this stream.
     pub const fn truncated(&self) -> bool {
         self.truncated
     }
@@ -634,6 +685,7 @@ impl BoundedStreamBuffer {
             stream_dropped_bytes: self.stream_dropped_bytes,
             line_dropped_bytes: self.line_dropped_bytes,
             dropped_lines: self.dropped_lines,
+            discarded_lines: self.discarded_lines,
             truncated_lines: self.truncated_lines,
             stream_clipped: self.stream_clipped,
             line_truncated: self.line_truncated,
@@ -648,13 +700,17 @@ impl BoundedStreamBuffer {
         self.snapshot().render_with_marker()
     }
 
-    /// Returns a [`TruncationRecord`] when bytes were dropped, or `None`.
+    /// Returns a [`TruncationRecord`] when bytes were dropped or discarded, or `None`.
     pub const fn truncation_record(&self) -> Option<TruncationRecord> {
         if self.truncated {
             Some(TruncationRecord {
                 stream: self.stream,
                 dropped_bytes: self.dropped_bytes,
                 dropped_items: self.dropped_lines,
+                line_dropped_bytes: self.line_dropped_bytes,
+                truncated_lines: self.truncated_lines,
+                discarded_raw_bytes: self.discarded_raw_bytes,
+                discarded_lines: self.discarded_lines,
             })
         } else {
             None
@@ -1104,67 +1160,107 @@ impl ProgressUpdate {
     }
 }
 
-/// Rate-coalescing tracker retaining only the latest [`ProgressUpdate`] in `O(1)` memory.
+/// Rate-coalescing tracker retaining a single latest [`ProgressUpdate`] in
+/// `O(max_progress_phase_bytes)` memory.
+///
+/// Progress phase labels are bounded status labels truncated at UTF-8 codepoint
+/// boundaries and excluded from job raw output byte budgets.
 #[derive(Clone, Debug)]
 pub struct ProgressTracker {
     min_interval_ns: u64,
+    max_phase_bytes: usize,
     last_emitted_ns: Option<u64>,
+    max_seen_ns: Option<u64>,
     latest: Option<ProgressUpdate>,
+    has_unemitted_latest: bool,
     coalesced: u64,
     emitted: u64,
 }
 
 impl ProgressTracker {
-    /// Creates a tracker that emits updates separated by at least `min_interval_ns`.
-    pub const fn new(min_interval_ns: u64) -> Self {
+    /// Creates a tracker that emits updates separated by at least
+    /// `min_interval_ns` and truncates [`ProgressUpdate::phase`] labels to at
+    /// most `max_phase_bytes` UTF-8 bytes.
+    pub const fn new(min_interval_ns: u64, max_phase_bytes: usize) -> Self {
         Self {
             min_interval_ns,
+            max_phase_bytes,
             last_emitted_ns: None,
+            max_seen_ns: None,
             latest: None,
+            has_unemitted_latest: false,
             coalesced: 0,
             emitted: 0,
         }
     }
 
     /// Records a progress update, returning `Some(update)` when it should be
-    /// emitted immediately or `None` when coalesced within `min_interval_ns`.
-    /// Out-of-order stale timestamps never overwrite a newer retained `latest`.
-    pub fn record(&mut self, update: ProgressUpdate) -> Option<ProgressUpdate> {
+    /// emitted immediately or `None` when coalesced.
+    ///
+    /// Truncates `update.phase` at a UTF-8 codepoint boundary to at most
+    /// `max_phase_bytes`. Updates whose `timestamp_ns` is strictly earlier than
+    /// the monotonic high-water mark (preserved even across [`Self::take_latest`])
+    /// are counted as coalesced and ignored without regressing `latest`.
+    pub fn record(&mut self, mut update: ProgressUpdate) -> Option<ProgressUpdate> {
+        let kept = floor_char_boundary(&update.phase, self.max_phase_bytes);
+        update.phase.truncate(kept);
+
+        if self
+            .max_seen_ns
+            .is_some_and(|max_ns| update.timestamp_ns < max_ns)
+        {
+            self.coalesced = self.coalesced.saturating_add(1);
+            return None;
+        }
+        self.max_seen_ns = Some(update.timestamp_ns);
+
         let should_emit = match self.last_emitted_ns {
             None => true,
             Some(last) => update.timestamp_ns >= last.saturating_add(self.min_interval_ns),
         };
-        let should_update_latest = self
-            .latest
-            .as_ref()
-            .is_none_or(|cur| update.timestamp_ns >= cur.timestamp_ns);
         if should_emit {
             self.last_emitted_ns = Some(update.timestamp_ns);
             self.emitted = self.emitted.saturating_add(1);
-            if should_update_latest {
-                self.latest = Some(update.clone());
-            }
+            self.latest = Some(update.clone());
+            self.has_unemitted_latest = false;
             Some(update)
         } else {
             self.coalesced = self.coalesced.saturating_add(1);
-            if should_update_latest {
-                self.latest = Some(update);
-            }
+            self.latest = Some(update);
+            self.has_unemitted_latest = true;
             None
         }
     }
 
-    /// Returns a reference to the latest observed progress update, if any.
+    /// Returns a reference to the latest retained progress update, if any.
+    ///
+    /// Note that this may return the most recently emitted update as well as a
+    /// coalesced update; inspect [`Self::has_unemitted_latest`] to distinguish
+    /// whether a coalesced update is awaiting final delivery.
     pub fn latest(&self) -> Option<&ProgressUpdate> {
         self.latest.as_ref()
     }
 
-    /// Takes and clears the latest observed progress update, if any.
+    /// Takes and clears the latest retained progress update, if any, while
+    /// preserving the monotonic high-water timestamp so older updates cannot
+    /// regress `latest`.
+    ///
+    /// May return the most recently emitted update; check
+    /// [`Self::has_unemitted_latest`] beforehand if only unemitted updates are
+    /// desired.
     pub fn take_latest(&mut self) -> Option<ProgressUpdate> {
+        self.has_unemitted_latest = false;
         self.latest.take()
     }
 
-    /// Returns the number of updates coalesced within `min_interval_ns`.
+    /// Returns `true` iff `latest` holds a coalesced update that has not yet
+    /// been emitted or taken.
+    pub const fn has_unemitted_latest(&self) -> bool {
+        self.has_unemitted_latest
+    }
+
+    /// Returns the number of updates coalesced within `min_interval_ns` or
+    /// dropped as out-of-order stale timestamps.
     pub const fn coalesced(&self) -> u64 {
         self.coalesced
     }
@@ -1177,6 +1273,11 @@ impl ProgressTracker {
     /// Returns the configured minimum logical emission interval in nanoseconds.
     pub const fn min_interval_ns(&self) -> u64 {
         self.min_interval_ns
+    }
+
+    /// Returns the configured maximum UTF-8 byte length for phase labels.
+    pub const fn max_phase_bytes(&self) -> usize {
+        self.max_phase_bytes
     }
 }
 
@@ -1195,6 +1296,7 @@ pub enum OutputBudgetStatus {
 }
 
 /// One-shot crossing indicator returned by [`OutputPipeline`] writes.
+#[must_use]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OutputBudgetCrossing {
     /// Total raw output bytes remain within budget.
@@ -1272,6 +1374,10 @@ pub struct OutputSummary {
     pub coalesced_progress: u64,
     /// Total raw output bytes observed across all streams and structured payloads.
     pub total_raw_bytes: u64,
+    /// Number of data chunks dropped on the bounded [`crate::OutputChannel`] data lane.
+    pub dropped_channel_chunks: u64,
+    /// Number of data bytes dropped on the bounded [`crate::OutputChannel`] data lane.
+    pub dropped_channel_bytes: u64,
     /// Whether the job-level raw output byte budget was exceeded.
     pub output_budget_exceeded: bool,
     /// Marker confirming captured text output is non-terminal and never alters
@@ -1280,6 +1386,14 @@ pub struct OutputSummary {
 }
 
 impl OutputSummary {
+    /// Attaches [`crate::OutputChannel`] data-lane drop totals so channel
+    /// backpressure rides inside the reserved `ControlMessage::Summary`.
+    pub const fn with_channel_drops(mut self, chunks: u64, bytes: u64) -> Self {
+        self.dropped_channel_chunks = chunks;
+        self.dropped_channel_bytes = bytes;
+        self
+    }
+
     /// Returns `true` if any stream, diagnostic, or goal experienced truncation or dropping.
     pub fn has_truncation(&self) -> bool {
         !self.truncations.is_empty()
@@ -1306,7 +1420,11 @@ pub struct OutputPipeline {
 }
 
 impl OutputPipeline {
-    /// Creates a validated bounded output pipeline for a single job.
+    /// Creates a validated bounded output pipeline for standalone or
+    /// unbudgeted callers using `limits` verbatim.
+    ///
+    /// Job runners enforcing a [`JobBudget`] should prefer [`Self::for_budget`]
+    /// so `JobBudget::max_output_bytes` remains the single source of truth.
     pub fn new(limits: OutputLimits) -> Result<Self, OutputLimitError> {
         limits.validate()?;
         Ok(Self {
@@ -1315,15 +1433,19 @@ impl OutputPipeline {
             checker_log: BoundedStreamBuffer::new(StreamKind::CheckerLog, limits.checker_log)?,
             diagnostics: DiagnosticLog::new(limits.max_diagnostics, limits.max_diagnostic_bytes),
             goals: GoalSnapshotLog::new(limits.max_goals, limits.max_goal_bytes),
-            progress: ProgressTracker::new(limits.progress_min_interval_ns),
+            progress: ProgressTracker::new(
+                limits.progress_min_interval_ns,
+                limits.max_progress_phase_bytes,
+            ),
             limits,
             total_raw_bytes: 0,
             budget_exceeded: false,
         })
     }
 
-    /// Creates a validated bounded output pipeline whose authoritative
-    /// job-level raw output ceiling is derived from [`JobBudget::max_output_bytes`].
+    /// Creates a validated bounded output pipeline that unconditionally adopts
+    /// [`JobBudget::max_output_bytes`] (including clearing any prior `Some(...)`
+    /// ceiling in `limits` when `budget.max_output_bytes` is `None`).
     pub fn for_budget(limits: OutputLimits, budget: &JobBudget) -> Result<Self, OutputLimitError> {
         Self::new(limits.with_job_budget(budget))
     }
@@ -1339,14 +1461,15 @@ impl OutputPipeline {
     }
 
     /// Discards raw bytes for `stream` in count-only post-budget mode (`O(1)`
-    /// memory) and updates raw byte accounting without retaining text.
-    pub fn discard_raw_bytes(&mut self, stream: StreamKind, bytes: &[u8]) {
+    /// memory) and returns the resulting [`OutputBudgetCrossing`] after
+    /// accounting the raw byte count.
+    pub fn discard_raw_bytes(&mut self, stream: StreamKind, bytes: &[u8]) -> OutputBudgetCrossing {
         match stream {
             StreamKind::Stdout => self.stdout.discard_raw_bytes(bytes),
             StreamKind::Stderr => self.stderr.discard_raw_bytes(bytes),
             StreamKind::CheckerLog => self.checker_log.discard_raw_bytes(bytes),
         }
-        let _ = self.account_raw_bytes(bytes.len() as u64);
+        self.account_raw_bytes(bytes.len() as u64)
     }
 
     /// Pushes raw bytes into [`StreamKind::Stdout`].
@@ -1473,6 +1596,8 @@ impl OutputPipeline {
             dropped_goal_bytes: self.goals.dropped_bytes(),
             coalesced_progress: self.progress.coalesced(),
             total_raw_bytes: self.total_raw_bytes,
+            dropped_channel_chunks: 0,
+            dropped_channel_bytes: 0,
             output_budget_exceeded: self.budget_exceeded,
             non_terminal_output: true,
         }
@@ -1500,6 +1625,13 @@ impl OutputPipeline {
             OutputBudgetCrossing::WithinBudget
         }
     }
+}
+
+fn push_marker_line(out: &mut String, line: &str) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(line);
 }
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {

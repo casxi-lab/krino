@@ -4,7 +4,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::{self, Read};
+use std::io::{self, Cursor, Read};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -13,12 +13,24 @@ use krino_job::{
     ChannelMessage, CheckRoleConfig, CheckerVerdict, CompileRoleConfig, CompletedOutcome,
     CompletionKind, ControlMessage, ControllableBackend, DataChunk, DiagnosticLog,
     DiagnosticSeverity, DrainOptions, DrainPolicy, DrainStopReason, EventOutcome, ExhaustionDetail,
-    FinishReport, GoalSnapshotLog, JobClock, JobId, JobLayer, JobSpec, ManualClock,
+    FinishReport, GoalSnapshotLog, JobBudget, JobClock, JobId, JobLayer, JobSpec, ManualClock,
     OutputBudgetCrossing, OutputBudgetStatus, OutputChannel, OutputLimitError, OutputLimits,
     OutputPipeline, ProgressTracker, ProgressUpdate, SemanticError, SeverityCounts, SnapshotDigest,
     SourcePosition, StreamKind, StreamLimit, StreamSnapshot, TerminalState, TruncationRecord,
     Versions, WorkerRole, WorkerRoleConfig, drain_reader_bounded, drain_reader_to_channel,
 };
+
+fn base_limits(stream_limit: StreamLimit) -> OutputLimits {
+    OutputLimits::new(stream_limit, 32, 128, 16, 128, 100)
+}
+
+fn sample_budget(grace_period_ns: u64, max_output_bytes: Option<u64>) -> JobBudget {
+    JobBudget::new(1, grace_period_ns).with_max_output_bytes(max_output_bytes)
+}
+
+fn sample_digest(tag: u8) -> SnapshotDigest {
+    SnapshotDigest::new([tag; 32])
+}
 
 fn assert_stream_conservation(snap: &StreamSnapshot) {
     assert_eq!(
@@ -28,21 +40,24 @@ fn assert_stream_conservation(snap: &StreamSnapshot) {
     );
     assert_eq!(
         snap.dropped_bytes,
-        snap.stream_dropped_bytes + snap.line_dropped_bytes,
+        snap.stream_dropped_bytes + snap.line_dropped_bytes + snap.discarded_raw_bytes,
         "drop split violated: {snap:?}"
     );
 }
 
-fn base_limits(stream_limit: StreamLimit) -> OutputLimits {
-    OutputLimits::new(stream_limit, 32, 128, 16, 128, 100)
-}
-
-fn sample_budget(grace_period_ns: u64, max_output_bytes: Option<u64>) -> krino_job::JobBudget {
-    krino_job::JobBudget::new(1, grace_period_ns).with_max_output_bytes(max_output_bytes)
-}
-
-fn sample_digest(tag: u8) -> SnapshotDigest {
-    SnapshotDigest::new([tag; 32])
+fn forward_control_to_layer(
+    channel: &mut OutputChannel,
+    layer: &mut JobLayer<ControllableBackend, ManualClock>,
+) -> usize {
+    let mut forwarded = 0;
+    while let Some(msg) = channel.try_recv_control() {
+        if let ControlMessage::Backend(event) = msg {
+            layer.backend_mut().push_event(event);
+            forwarded += 1;
+        }
+    }
+    layer.poll_backend();
+    forwarded
 }
 
 struct RepeatingReader {
@@ -194,11 +209,15 @@ fn exact_at_limit_and_plus_one_for_all_streams_and_line_cap() {
                 stream,
                 dropped_bytes: 1,
                 dropped_items: 0,
+                line_dropped_bytes: 0,
+                truncated_lines: 0,
+                discarded_raw_bytes: 0,
+                discarded_lines: 0,
             })
         );
     }
 
-    // Per-line cap exact-at-limit vs +1 byte.
+    // Per-line cap exact-at-limit vs +1 byte (zero extra blank line before footer).
     let line_limit = StreamLimit::new(64).with_max_line_bytes(Some(5));
     let mut exact_line = BoundedStreamBuffer::new(StreamKind::Stdout, line_limit).expect("valid");
     exact_line.push_bytes(b"hello\nworld\n");
@@ -224,11 +243,11 @@ fn exact_at_limit_and_plus_one_for_all_streams_and_line_cap() {
     assert_eq!(over_line.tail(), "");
     assert_eq!(
         over_line.render_with_marker(),
-        "hello\nworld\n\n... [line limit dropped 1 bytes across 1 lines] ..."
+        "hello\nworld\n... [line limit dropped 1 bytes across 1 lines] ..."
     );
     assert_stream_conservation(&over_line.snapshot());
 
-    // Combined stream head/tail clipping AND per-line clipping render distinct markers.
+    // Combined stream head/tail clipping AND per-line clipping render distinct markers cleanly.
     let both_limit = StreamLimit::new(8)
         .with_head_bytes(4)
         .with_max_line_bytes(Some(3));
@@ -248,13 +267,13 @@ fn exact_at_limit_and_plus_one_for_all_streams_and_line_cap() {
     assert_stream_conservation(&both_snap);
     assert_eq!(
         both_snap.render_with_marker(),
-        "123\n\n... [dropped 4 bytes, 1 lines] ...\nxyz\n\n... [line limit dropped 5 bytes across 2 lines] ..."
+        "123\n... [dropped 4 bytes, 1 lines] ...\nxyz\n... [line limit dropped 5 bytes across 2 lines] ..."
     );
 }
 
 #[test]
-fn head_tail_retention_dropped_lines_and_edge_capacities() {
-    // Head + tail with multiple dropped lines in the middle.
+fn head_tail_retention_dropped_lines_discard_latch_and_marker_placement() {
+    // Head + tail with multiple dropped lines in the middle (no extra blank line).
     let limit = StreamLimit::new(12).with_head_bytes(6);
     let mut buf = BoundedStreamBuffer::new(StreamKind::Stdout, limit).expect("valid");
     let input = "line1\nline2\nline3\nline4\n";
@@ -266,15 +285,76 @@ fn head_tail_retention_dropped_lines_and_edge_capacities() {
     assert_eq!(snap.head, "line1\n");
     assert_eq!(snap.tail, "line4\n");
     assert_eq!(snap.dropped_bytes, 12);
+    assert_eq!(snap.stream_dropped_bytes, 12);
     assert_eq!(snap.dropped_lines, 2);
-    assert_eq!(
-        snap.head.len() as u64 + snap.tail.len() as u64 + snap.dropped_bytes,
-        snap.total_bytes
-    );
+    assert_eq!(snap.discarded_lines, 0);
+    assert_stream_conservation(&snap);
     assert_eq!(
         snap.render_with_marker(),
-        "line1\n\n... [dropped 12 bytes, 2 lines] ...\nline4\n"
+        "line1\n... [dropped 12 bytes, 2 lines] ...\nline4\n"
     );
+
+    // Head+tail clipped THEN post-budget discarded: discard marker appears strictly AFTER tail,
+    // and subsequent push_bytes calls route to discard mode without growing head or tail.
+    buf.discard_raw_bytes(b"overflow1\noverflow2\n");
+    buf.push_bytes(b"late_push\n");
+    let after_discard = buf.snapshot();
+    assert_eq!(after_discard.head, "line1\n");
+    assert_eq!(after_discard.tail, "line4\n");
+    assert!(after_discard.head.len() + after_discard.tail.len() <= 12);
+    assert_eq!(after_discard.stream_dropped_bytes, 12);
+    assert_eq!(after_discard.dropped_lines, 2);
+    assert_eq!(after_discard.discarded_raw_bytes, 30);
+    assert_eq!(after_discard.discarded_lines, 3);
+    assert_eq!(after_discard.dropped_bytes, 42);
+    assert_stream_conservation(&after_discard);
+    assert_eq!(
+        after_discard.render_with_marker(),
+        "line1\n... [dropped 12 bytes, 2 lines] ...\nline4\n... [output budget exceeded: discarded 30 raw bytes, 3 lines] ..."
+    );
+
+    // Direct push_bytes after discard_raw_bytes on an unclipped buffer also latches discard mode
+    // so retained bytes never exceed max_bytes.
+    let mut latched =
+        BoundedStreamBuffer::new(StreamKind::Stderr, StreamLimit::new(8)).expect("valid");
+    latched.push_bytes(b"hi");
+    latched.discard_raw_bytes(b"discard\n");
+    latched.push_bytes(b"0123456789abcdef\n");
+    let latched_snap = latched.snapshot();
+    assert!(!latched_snap.stream_clipped);
+    assert_eq!(latched_snap.head, "hi");
+    assert_eq!(latched_snap.tail, "");
+    assert_eq!(latched_snap.discarded_raw_bytes, 25);
+    assert_eq!(latched_snap.discarded_lines, 2);
+    assert_stream_conservation(&latched_snap);
+    assert_eq!(
+        latched_snap.render_with_marker(),
+        "hi\n... [output budget exceeded: discarded 25 raw bytes, 2 lines] ..."
+    );
+
+    // OutputPipeline::discard_raw_bytes returns NewlyExceeded when it first crosses budget.
+    let mut direct_pipe =
+        OutputPipeline::new(base_limits(StreamLimit::new(16)).with_max_total_output_bytes(Some(5)))
+            .expect("valid");
+    assert_eq!(
+        direct_pipe.discard_raw_bytes(StreamKind::Stdout, b"12345"),
+        OutputBudgetCrossing::WithinBudget
+    );
+    assert_eq!(
+        direct_pipe.discard_raw_bytes(StreamKind::Stdout, b"6\n"),
+        OutputBudgetCrossing::NewlyExceeded {
+            total_bytes: 7,
+            limit_bytes: 5,
+        }
+    );
+    assert_eq!(
+        direct_pipe.discard_raw_bytes(StreamKind::Stdout, b"7"),
+        OutputBudgetCrossing::AlreadyExceeded {
+            total_bytes: 8,
+            limit_bytes: 5,
+        }
+    );
+    assert_eq!(direct_pipe.stdout().discarded_lines(), 1);
 
     // Zero-byte retention limit drops every byte and tracks lines cleanly.
     let mut zero =
@@ -355,10 +435,7 @@ fn utf8_boundaries_chunk_splits_and_invalid_utf8_never_panic() {
                 assert!(s1.head.len() <= max_bytes);
                 assert!(s1.tail.is_empty());
             }
-            assert_eq!(
-                s1.head.len() as u64 + s1.tail.len() as u64 + s1.dropped_bytes,
-                12
-            );
+            assert_stream_conservation(&s1);
         }
     }
 
@@ -370,6 +447,7 @@ fn utf8_boundaries_chunk_splits_and_invalid_utf8_never_panic() {
     assert!(line_buf.truncated());
     assert_eq!(line_buf.head(), "ab\nok\n");
     assert_eq!(line_buf.dropped_bytes(), 4); // '€' (3) + 'z' (1)
+    assert_stream_conservation(&line_buf.snapshot());
 
     // Invalid UTF-8 bytes (0xFF, lone continuation 0x80, overlong 0xC0 0xAF,
     // truncated prefix 0xE2 0x82 followed by ASCII and at EOF).
@@ -398,6 +476,7 @@ fn utf8_boundaries_chunk_splits_and_invalid_utf8_never_panic() {
         assert_eq!(whole.head(), String::from_utf8_lossy(sample));
         assert_eq!(whole.total_bytes(), sample.len() as u64);
         assert_eq!(split.total_bytes(), sample.len() as u64);
+        assert_stream_conservation(&whole.snapshot());
     }
 
     // Tiny buffer with invalid UTF-8 never panics and stays valid UTF-8.
@@ -443,21 +522,49 @@ fn utf8_boundaries_chunk_splits_and_invalid_utf8_never_panic() {
     assert_eq!(over_snap.head, "\u{FFFD}");
     assert_eq!(over_snap.tail, "\u{FFFD}");
     assert_stream_conservation(&over_snap);
+
+    // Multi-byte UTF-8 prefix split right across the budget-crossing boundary into discard mode.
+    let mut split_pipe =
+        OutputPipeline::new(base_limits(StreamLimit::new(32)).with_max_total_output_bytes(Some(3)))
+            .expect("valid");
+    // 4 raw bytes ("ok" + first 2 bytes of '€') crosses budget of 3 while leaving 2 pending bytes.
+    assert_eq!(
+        split_pipe.push_stdout(b"ok\xe2\x82"),
+        OutputBudgetCrossing::NewlyExceeded {
+            total_bytes: 4,
+            limit_bytes: 3,
+        }
+    );
+    assert_eq!(
+        split_pipe.discard_raw_bytes(StreamKind::Stdout, b"\xacmore\n"),
+        OutputBudgetCrossing::AlreadyExceeded {
+            total_bytes: 10,
+            limit_bytes: 3,
+        }
+    );
+    let split_snap = split_pipe.stdout().snapshot();
+    assert_eq!(split_snap.head, "ok");
+    assert_eq!(split_snap.tail, "");
+    assert_eq!(split_snap.total_bytes, 10);
+    assert_eq!(split_snap.decoded_bytes, 2);
+    assert_eq!(split_snap.discarded_raw_bytes, 8); // 2 pending + 6 discarded
+    assert_eq!(split_snap.discarded_lines, 1);
+    assert_stream_conservation(&split_snap);
 }
 
 #[test]
 fn diagnostics_exact_limits_5000_flood_ordering_and_oversized_entry() {
-    // Exact-at-limit vs +1.
-    let mut exact = DiagnosticLog::new(3, 16);
+    // Exact-at-limit vs +1 on max_diagnostics AND max_diagnostic_bytes.
+    let mut exact = DiagnosticLog::new(3, 5);
     exact.push(
         DiagnosticSeverity::Error,
         Some(SourcePosition::new(1, 1)),
-        "err1",
+        "exact", // 5 bytes == max_diagnostic_bytes
     );
     exact.push(
         DiagnosticSeverity::Warning,
         Some(SourcePosition::new(2, 1)),
-        "warn1",
+        "warn1!", // 6 bytes == max_diagnostic_bytes + 1 -> drops 1 byte
     );
     exact.push(
         DiagnosticSeverity::Info,
@@ -467,7 +574,13 @@ fn diagnostics_exact_limits_5000_flood_ordering_and_oversized_entry() {
     assert_eq!(exact.len(), 3);
     assert!(!exact.is_empty());
     assert_eq!(exact.dropped_diagnostics(), 0);
-    assert_eq!(exact.dropped_bytes(), 0);
+    assert_eq!(exact.dropped_bytes(), 1);
+    let exact_items: Vec<_> = exact.iter().collect();
+    assert_eq!(exact_items[0].message, "exact");
+    assert!(!exact_items[0].truncated);
+    assert_eq!(exact_items[1].message, "warn1");
+    assert_eq!(exact_items[1].original_bytes, 6);
+    assert!(exact_items[1].truncated);
 
     exact.push(
         DiagnosticSeverity::Error,
@@ -476,7 +589,7 @@ fn diagnostics_exact_limits_5000_flood_ordering_and_oversized_entry() {
     );
     assert_eq!(exact.len(), 3);
     assert_eq!(exact.dropped_diagnostics(), 1);
-    assert_eq!(exact.dropped_bytes(), 4);
+    assert_eq!(exact.dropped_bytes(), 5);
     assert_eq!(
         exact.severity_counts(),
         SeverityCounts {
@@ -551,104 +664,111 @@ fn diagnostics_exact_limits_5000_flood_ordering_and_oversized_entry() {
 
 #[test]
 fn goal_snapshots_exact_limits_plus_one_and_utf8_truncation() {
-    let mut log = GoalSnapshotLog::new(2, 6);
+    // Exact-at-limit vs +1 byte on max_goal_bytes (ASCII) and multi-byte UTF-8 boundary.
+    let mut log = GoalSnapshotLog::new(3, 6);
     log.push(0, "goal0!"); // exact 6 bytes
-    log.push(1, "abcd€x"); // 8 bytes; byte 6 lands inside '€' -> floor boundary at 4 ("abcd")
-    assert_eq!(log.len(), 2);
+    log.push(1, "goal0!+"); // 7 bytes == max_goal_bytes + 1 -> drops 1 byte
+    log.push(2, "abcd€x"); // 8 bytes; byte 6 lands inside '€' -> floor boundary at 4 ("abcd")
+    assert_eq!(log.len(), 3);
     assert!(!log.is_empty());
-    assert_eq!(log.total_goals(), 2);
+    assert_eq!(log.total_goals(), 3);
     assert_eq!(log.dropped_goals(), 0);
-    assert_eq!(log.dropped_bytes(), 4);
+    assert_eq!(log.dropped_bytes(), 5); // 1 + 4
     assert_eq!(log.goals()[0].text, "goal0!");
     assert!(!log.goals()[0].truncated);
-    assert_eq!(log.goals()[1].text, "abcd");
-    assert_eq!(log.goals()[1].original_bytes, 8);
+    assert_eq!(log.goals()[1].text, "goal0!");
+    assert_eq!(log.goals()[1].original_bytes, 7);
     assert!(log.goals()[1].truncated);
+    assert_eq!(log.goals()[2].text, "abcd");
+    assert_eq!(log.goals()[2].original_bytes, 8);
+    assert!(log.goals()[2].truncated);
 
     // +1 goal beyond max_goals is dropped, but total_goals remains exact.
-    log.push(2, "third");
-    assert_eq!(log.len(), 2);
-    assert_eq!(log.total_goals(), 3);
+    log.push(3, "fourth");
+    assert_eq!(log.len(), 3);
+    assert_eq!(log.total_goals(), 4);
     assert_eq!(log.dropped_goals(), 1);
-    assert_eq!(log.dropped_bytes(), 9);
+    assert_eq!(log.dropped_bytes(), 11); // 5 + 6
 }
 
 #[test]
-fn progress_tracker_coalesces_with_manual_clock() {
+fn progress_tracker_coalesces_bounds_phase_and_keeps_monotonic_watermark() {
     let mut clock = ManualClock::new(1_000);
-    let mut tracker = ProgressTracker::new(500);
+    let mut tracker = ProgressTracker::new(500, 6);
     assert_eq!(tracker.min_interval_ns(), 500);
+    assert_eq!(tracker.max_phase_bytes(), 6);
+    assert!(!tracker.has_unemitted_latest());
 
-    let first = ProgressUpdate::new("elaborate", 1, Some(10), clock.now_ns());
-    assert_eq!(tracker.record(first.clone()), Some(first));
+    // First update emits immediately; phase truncated at UTF-8 boundary ("abcd€z" -> "abcd").
+    let first = tracker
+        .record(ProgressUpdate::new("abcd€z", 1, Some(10), clock.now_ns()))
+        .expect("first update emits");
+    assert_eq!(first.phase, "abcd");
     assert_eq!(tracker.emitted(), 1);
     assert_eq!(tracker.coalesced(), 0);
+    assert!(!tracker.has_unemitted_latest());
 
-    // Burst within 500ns coalesces to latest in O(1) memory.
+    // Burst within 500ns coalesces to latest in O(max_phase_bytes) memory.
     clock.advance_ns(100);
     assert_eq!(
-        tracker.record(ProgressUpdate::new(
-            "elaborate",
-            2,
-            Some(10),
-            clock.now_ns()
-        )),
+        tracker.record(ProgressUpdate::new("elab", 2, Some(10), clock.now_ns())),
         None
     );
+    assert!(tracker.has_unemitted_latest());
     clock.advance_ns(200);
     assert_eq!(
-        tracker.record(ProgressUpdate::new(
-            "elaborate",
-            3,
-            Some(10),
-            clock.now_ns()
-        )),
+        tracker.record(ProgressUpdate::new("elab", 3, Some(10), clock.now_ns())),
         None
     );
     clock.advance_ns(199); // t = 1_499 < 1_500
     assert_eq!(
-        tracker.record(ProgressUpdate::new(
-            "elaborate",
-            4,
-            Some(10),
-            clock.now_ns()
-        )),
+        tracker.record(ProgressUpdate::new("elab", 4, Some(10), clock.now_ns())),
         None
     );
     assert_eq!(tracker.coalesced(), 3);
     assert_eq!(tracker.latest().map(|u| u.completed), Some(4));
 
-    // Reaching exact interval boundary emits immediately.
+    // Reaching exact interval boundary emits immediately and clears has_unemitted_latest.
     clock.advance_ns(1); // t = 1_500
     let emitted = tracker
-        .record(ProgressUpdate::new(
-            "elaborate",
-            5,
-            Some(10),
-            clock.now_ns(),
-        ))
+        .record(ProgressUpdate::new("elab", 5, Some(10), clock.now_ns()))
         .expect("emits at interval boundary");
     assert_eq!(emitted.completed, 5);
     assert_eq!(tracker.emitted(), 2);
     assert_eq!(tracker.coalesced(), 3);
+    assert!(!tracker.has_unemitted_latest());
 
-    // Trailing coalesced update is still retrievable via take_latest(), and
-    // out-of-order stale timestamps do not clobber a newer retained latest.
+    // Trailing coalesced update is retrievable via take_latest(), and an older timestamp
+    // arriving AFTER take_latest() does NOT regress latest because max_seen_ns is preserved.
     clock.advance_ns(50); // t = 1_550
     assert_eq!(
         tracker.record(ProgressUpdate::new("check", 10, Some(10), clock.now_ns())),
         None
     );
-    assert_eq!(
-        tracker.record(ProgressUpdate::new("stale", 2, Some(10), 1_510)),
-        None
-    );
-    assert_eq!(tracker.coalesced(), 5);
+    assert!(tracker.has_unemitted_latest());
     let final_update = tracker.take_latest().expect("latest progress retained");
     assert_eq!(final_update.phase, "check");
     assert_eq!(final_update.completed, 10);
     assert_eq!(final_update.timestamp_ns, 1_550);
+    assert!(!tracker.has_unemitted_latest());
     assert_eq!(tracker.latest(), None);
+
+    // Stale t = 1_510 < max_seen_ns(1_550) after take_latest() leaves latest() == None.
+    assert_eq!(
+        tracker.record(ProgressUpdate::new("stale", 2, Some(10), 1_510)),
+        None
+    );
+    assert_eq!(tracker.latest(), None);
+    assert!(!tracker.has_unemitted_latest());
+    assert_eq!(tracker.coalesced(), 5);
+
+    // Newer timestamp t = 1_600 still works cleanly after take_latest().
+    assert_eq!(
+        tracker.record(ProgressUpdate::new("done", 10, Some(10), 1_600)),
+        None
+    );
+    assert!(tracker.has_unemitted_latest());
+    assert_eq!(tracker.latest().map(|u| u.timestamp_ns), Some(1_600));
 }
 
 #[test]
@@ -744,32 +864,49 @@ fn checker_log_truncation_and_ansi_never_alter_structured_verdict() {
 }
 
 #[test]
-fn dual_limit_end_to_end_retention_vs_output_budget_escalation() {
+fn dual_limit_end_to_end_wired_through_for_budget_drain_channel_and_job_layer() {
     let clock = ManualClock::new(100);
     let mut layer = JobLayer::new(ControllableBackend::new(), clock.clone());
     let session = layer.open_session().expect("open session");
     let versions = Versions::new(1, 0, 0);
     let role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
+    let stop_none = AtomicBool::new(false);
 
-    // 1. Per-stream retention truncation with no job output budget -> succeeds cleanly.
+    // 1. Per-stream retention truncation with for_budget overriding a prior Some(...) to None -> succeeds.
+    let unbudgeted = sample_budget(500, None);
     let job_retained = layer
         .submit_single(
             JobSpec::single(session, versions),
             role,
-            sample_budget(500, None),
+            unbudgeted,
             sample_digest(0x10),
         )
         .expect("submit");
-    let mut pipe_retained = OutputPipeline::new(base_limits(StreamLimit::new(12))).expect("valid");
-    assert_eq!(
-        pipe_retained.push_stdout(b"0123456789abcdefghijklmnopqrstuvwxyz"),
-        OutputBudgetCrossing::WithinBudget
+    let mut pipe_retained = OutputPipeline::for_budget(
+        base_limits(StreamLimit::new(12)).with_max_total_output_bytes(Some(4)),
+        &unbudgeted,
+    )
+    .expect("valid");
+    assert_eq!(pipe_retained.limits().max_total_output_bytes, None);
+    let mut chan_retained = OutputChannel::new(8, 1024);
+    let mut r_retained = Cursor::new(b"0123456789abcdefghijklmnopqrstuvwxyz".to_vec());
+    let rep_retained = drain_reader_to_channel(
+        job_retained,
+        &mut r_retained,
+        &mut pipe_retained,
+        &mut chan_retained,
+        &stop_none,
+        DrainOptions::new(StreamKind::Stdout, DrainPolicy::StopOnBudget, 16),
     );
+    assert_eq!(rep_retained.reason, DrainStopReason::Eof);
+    assert!(!rep_retained.output_budget_exceeded);
+    assert!(!rep_retained.budget_newly_exceeded);
     let summary_retained = pipe_retained.finish_summary();
     assert!(!summary_retained.output_budget_exceeded);
     assert_eq!(summary_retained.truncations.len(), 1);
     assert_eq!(summary_retained.truncations[0].stream, StreamKind::Stdout);
     assert_eq!(summary_retained.truncations[0].dropped_bytes, 24);
+    assert_eq!(forward_control_to_layer(&mut chan_retained, &mut layer), 0);
 
     layer
         .backend_mut()
@@ -786,7 +923,7 @@ fn dual_limit_end_to_end_retention_vs_output_budget_escalation() {
         )))
     );
 
-    // 2. Job-level max_output_bytes exact-at-limit (derived via OutputPipeline::for_budget) -> succeeds cleanly.
+    // 2. Job-level max_output_bytes exact-at-limit via for_budget(None -> Some(32)) + drain_reader_to_channel -> succeeds.
     let exact_budget = sample_budget(500, Some(32));
     let job_exact = layer
         .submit_single(
@@ -800,15 +937,30 @@ fn dual_limit_end_to_end_retention_vs_output_budget_escalation() {
         OutputPipeline::for_budget(base_limits(StreamLimit::new(12)), &exact_budget)
             .expect("valid");
     assert_eq!(pipe_exact.limits().max_total_output_bytes, Some(32));
-    assert_eq!(
-        pipe_exact.push_stdout(&[b'x'; 20]),
-        OutputBudgetCrossing::WithinBudget
+    let mut chan_exact = OutputChannel::new(8, 1024);
+    let mut r_out = Cursor::new(vec![b'x'; 20]);
+    let mut r_err = Cursor::new(vec![b'y'; 12]);
+    let rep_out = drain_reader_to_channel(
+        job_exact,
+        &mut r_out,
+        &mut pipe_exact,
+        &mut chan_exact,
+        &stop_none,
+        DrainOptions::new(StreamKind::Stdout, DrainPolicy::StopOnBudget, 16),
     );
-    assert_eq!(
-        pipe_exact.push_stderr(&[b'y'; 12]),
-        OutputBudgetCrossing::WithinBudget
+    let rep_err = drain_reader_to_channel(
+        job_exact,
+        &mut r_err,
+        &mut pipe_exact,
+        &mut chan_exact,
+        &stop_none,
+        DrainOptions::new(StreamKind::Stderr, DrainPolicy::StopOnBudget, 16),
     );
+    assert_eq!(rep_out.reason, DrainStopReason::Eof);
+    assert_eq!(rep_err.reason, DrainStopReason::Eof);
     assert_eq!(pipe_exact.budget_status(), OutputBudgetStatus::WithinBudget);
+    assert_eq!(forward_control_to_layer(&mut chan_exact, &mut layer), 0);
+
     layer
         .backend_mut()
         .push_event(BackendEvent::Started(job_exact));
@@ -824,12 +976,13 @@ fn dual_limit_end_to_end_retention_vs_output_budget_escalation() {
         )))
     );
 
-    // 3. Job-level max_output_bytes + 1 -> cooperative stop -> grace expiry -> ForceKill -> ResourceExhausted(Output, forced: true).
+    // 3. Job-level max_output_bytes + 1 wired end-to-end -> cooperative stop -> grace expiry -> ForceKill -> ResourceExhausted(Output, forced: true).
+    let forced_budget = sample_budget(500, Some(32));
     let job_forced = layer
         .submit_single(
             JobSpec::single(session, versions),
             role,
-            sample_budget(500, Some(32)),
+            forced_budget,
             sample_digest(0x12),
         )
         .expect("submit");
@@ -838,43 +991,30 @@ fn dual_limit_end_to_end_retention_vs_output_budget_escalation() {
         .push_event(BackendEvent::Started(job_forced));
     layer.poll_backend();
 
-    let mut pipe_forced = OutputPipeline::new(
-        base_limits(StreamLimit::new(12)).with_max_total_output_bytes(Some(32)),
-    )
-    .expect("valid");
-    assert_eq!(
-        pipe_forced.push_stdout(&[b'a'; 32]),
-        OutputBudgetCrossing::WithinBudget
+    let mut pipe_forced =
+        OutputPipeline::for_budget(base_limits(StreamLimit::new(12)), &forced_budget)
+            .expect("valid");
+    let mut chan_forced = OutputChannel::new(8, 1024);
+    let mut r_forced = Cursor::new(vec![b'a'; 33]);
+    let rep_forced = drain_reader_to_channel(
+        job_forced,
+        &mut r_forced,
+        &mut pipe_forced,
+        &mut chan_forced,
+        &stop_none,
+        DrainOptions::new(StreamKind::Stdout, DrainPolicy::StopOnBudget, 32),
     );
+    assert_eq!(rep_forced.reason, DrainStopReason::OutputBudgetExceeded);
+    assert!(rep_forced.budget_newly_exceeded);
+    assert!(rep_forced.output_budget_exceeded);
     assert_eq!(
-        pipe_forced.push_stdout(b"b"),
-        OutputBudgetCrossing::NewlyExceeded {
+        pipe_forced.budget_status(),
+        OutputBudgetStatus::Exceeded {
             total_bytes: 33,
             limit_bytes: 32,
         }
     );
-    assert_eq!(
-        pipe_forced.push_stdout(b"c"),
-        OutputBudgetCrossing::AlreadyExceeded {
-            total_bytes: 34,
-            limit_bytes: 32,
-        }
-    );
-    assert_eq!(
-        pipe_forced.budget_status(),
-        OutputBudgetStatus::Exceeded {
-            total_bytes: 34,
-            limit_bytes: 32,
-        }
-    );
-
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::BudgetExceeded {
-            job: job_forced,
-            kind: BudgetKind::Output,
-        });
-    layer.poll_backend();
+    assert_eq!(forward_control_to_layer(&mut chan_forced, &mut layer), 1);
     assert!(layer.backend().cooperative_stops().contains(&job_forced));
     assert!(!layer.backend().force_kills().contains(&job_forced));
 
@@ -898,24 +1038,40 @@ fn dual_limit_end_to_end_retention_vs_output_budget_escalation() {
         }))
     );
 
-    // 4. Job-level max_output_bytes + 1 with cooperative stop -> ResourceExhausted(Output, forced: false).
+    // 4. Cooperative stop after output budget crossing via channel -> ResourceExhausted(Output, forced: false).
+    let coop_budget = sample_budget(500, Some(16));
     let job_coop = layer
         .submit_single(
             JobSpec::single(session, versions),
             role,
-            sample_budget(500, Some(16)),
+            coop_budget,
             sample_digest(0x13),
         )
         .expect("submit");
     layer
         .backend_mut()
         .push_event(BackendEvent::Started(job_coop));
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::BudgetExceeded {
-            job: job_coop,
-            kind: BudgetKind::Output,
-        });
+    layer.poll_backend();
+
+    let mut pipe_coop =
+        OutputPipeline::for_budget(base_limits(StreamLimit::new(12)), &coop_budget).expect("valid");
+    let mut chan_coop = OutputChannel::new(8, 1024);
+    let mut r_coop = Cursor::new(vec![b'b'; 20]);
+    let rep_coop = drain_reader_to_channel(
+        job_coop,
+        &mut r_coop,
+        &mut pipe_coop,
+        &mut chan_coop,
+        &stop_none,
+        DrainOptions::new(
+            StreamKind::Stdout,
+            DrainPolicy::DiscardAfterBudgetUntilEof,
+            16,
+        ),
+    );
+    assert_eq!(rep_coop.reason, DrainStopReason::Yielded);
+    assert!(rep_coop.budget_newly_exceeded);
+    assert_eq!(forward_control_to_layer(&mut chan_coop, &mut layer), 1);
     layer.backend_mut().push_event(BackendEvent::Finished {
         job: job_coop,
         report: FinishReport::BudgetStop(BudgetKind::Output),
@@ -929,97 +1085,214 @@ fn dual_limit_end_to_end_retention_vs_output_budget_escalation() {
         }))
     );
 
-    // 5. Prior user cancel + Output budget exceeded -> Cancelled with budget_note: Some(Output).
-    let job_cancel_coop = layer
-        .submit_single(
-            JobSpec::single(session, versions),
-            role,
-            sample_budget(500, Some(16)),
-            sample_digest(0x14),
-        )
-        .expect("submit");
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::Started(job_cancel_coop));
-    layer.poll_backend();
-    assert_eq!(
-        layer.cancel(job_cancel_coop, CancelReason::UserStop),
-        CancelAck::Requested
-    );
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::BudgetExceeded {
-            job: job_cancel_coop,
-            kind: BudgetKind::Output,
-        });
-    layer.backend_mut().push_event(BackendEvent::Finished {
-        job: job_cancel_coop,
-        report: FinishReport::Cancelled,
-    });
-    layer.poll_backend();
-    assert_eq!(
-        layer.terminal(job_cancel_coop),
-        Some(TerminalState::Cancelled(CancelDetail {
-            reason: CancelReason::UserStop,
-            forced: false,
-            budget_note: Some(BudgetKind::Output),
-        }))
-    );
+    // 5. Prior user cancel + Output budget exceeded via channel -> Cancelled { budget_note: Some(Output) }.
+    for &(forced_kill, tag) in &[(false, 0x14u8), (true, 0x15u8)] {
+        let cancel_budget = sample_budget(200, Some(16));
+        let job_cancel = layer
+            .submit_single(
+                JobSpec::single(session, versions),
+                role,
+                cancel_budget,
+                sample_digest(tag),
+            )
+            .expect("submit");
+        layer
+            .backend_mut()
+            .push_event(BackendEvent::Started(job_cancel));
+        layer.poll_backend();
+        assert_eq!(
+            layer.cancel(job_cancel, CancelReason::UserStop),
+            CancelAck::Requested
+        );
 
-    // Same race with grace expiry -> ForcedKill -> Cancelled { forced: true, budget_note: Some(Output) }.
-    let job_cancel_forced = layer
-        .submit_single(
-            JobSpec::single(session, versions),
-            role,
-            sample_budget(200, Some(16)),
-            sample_digest(0x15),
-        )
-        .expect("submit");
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::Started(job_cancel_forced));
-    layer.poll_backend();
-    assert_eq!(
-        layer.cancel(job_cancel_forced, CancelReason::UserStop),
-        CancelAck::Requested
-    );
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::BudgetExceeded {
-            job: job_cancel_forced,
-            kind: BudgetKind::Output,
-        });
-    layer.poll_backend();
-    clock.advance_ns(200);
-    layer.tick_clock();
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::ForcedKill(job_cancel_forced));
-    layer.poll_backend();
-    assert_eq!(
-        layer.terminal(job_cancel_forced),
-        Some(TerminalState::Cancelled(CancelDetail {
-            reason: CancelReason::UserStop,
-            forced: true,
-            budget_note: Some(BudgetKind::Output),
-        }))
-    );
+        let mut pipe_cancel =
+            OutputPipeline::for_budget(base_limits(StreamLimit::new(12)), &cancel_budget)
+                .expect("valid");
+        let mut chan_cancel = OutputChannel::new(8, 1024);
+        let mut r_cancel = Cursor::new(vec![b'c'; 24]);
+        let rep_cancel = drain_reader_to_channel(
+            job_cancel,
+            &mut r_cancel,
+            &mut pipe_cancel,
+            &mut chan_cancel,
+            &stop_none,
+            DrainOptions::new(StreamKind::Stdout, DrainPolicy::StopOnBudget, 16),
+        );
+        assert_eq!(rep_cancel.reason, DrainStopReason::OutputBudgetExceeded);
+        assert_eq!(forward_control_to_layer(&mut chan_cancel, &mut layer), 1);
+
+        if forced_kill {
+            clock.advance_ns(200);
+            layer.tick_clock();
+            layer
+                .backend_mut()
+                .push_event(BackendEvent::ForcedKill(job_cancel));
+        } else {
+            layer.backend_mut().push_event(BackendEvent::Finished {
+                job: job_cancel,
+                report: FinishReport::Cancelled,
+            });
+        }
+        layer.poll_backend();
+        assert_eq!(
+            layer.terminal(job_cancel),
+            Some(TerminalState::Cancelled(CancelDetail {
+                reason: CancelReason::UserStop,
+                forced: forced_kill,
+                budget_note: Some(BudgetKind::Output),
+            }))
+        );
+    }
 }
 
 #[test]
-fn output_channel_flood_drops_data_non_blockingly_and_preserves_control_priority() {
+fn infinite_flood_yields_on_budget_crossing_and_escalates_to_forced_kill() {
+    let clock = ManualClock::new(1_000);
+    let mut layer = JobLayer::new(ControllableBackend::new(), clock.clone());
+    let session = layer.open_session().expect("open session");
+    let budget = sample_budget(300, Some(16_384));
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+            budget,
+            sample_digest(0x77),
+        )
+        .expect("submit");
+    layer.backend_mut().push_event(BackendEvent::Started(job));
+    layer.poll_backend();
+
+    let mut infinite = io::repeat(b'x');
+    let mut pipe =
+        OutputPipeline::for_budget(base_limits(StreamLimit::new(256)), &budget).expect("valid");
+    let mut channel = OutputChannel::new(4, 16_384);
+    let stop_flag = AtomicBool::new(false);
+    let opts = DrainOptions::new(
+        StreamKind::Stdout,
+        DrainPolicy::DiscardAfterBudgetUntilEof,
+        4096,
+    )
+    .with_max_chunks_per_call(Some(4));
+
+    // Zero chunk budget yields immediately without issuing any read().
+    let zero_rep = drain_reader_to_channel(
+        job,
+        &mut infinite,
+        &mut pipe,
+        &mut channel,
+        &stop_flag,
+        opts.with_max_chunks_per_call(Some(0)),
+    );
+    assert_eq!(zero_rep.reason, DrainStopReason::Yielded);
+    assert_eq!(zero_rep.bytes_read, 0);
+    assert!(!zero_rep.budget_newly_exceeded);
+
+    // Call 1: reads 4 chunks (16,384 bytes == exact budget) and yields due to max_chunks_per_call.
+    let r1 = drain_reader_to_channel(
+        job,
+        &mut infinite,
+        &mut pipe,
+        &mut channel,
+        &stop_flag,
+        opts,
+    );
+    assert_eq!(r1.reason, DrainStopReason::Yielded);
+    assert_eq!(r1.chunks_read, 4);
+    assert_eq!(r1.bytes_read, 16_384);
+    assert!(!r1.output_budget_exceeded);
+    assert!(!r1.budget_newly_exceeded);
+
+    // Call 2: chunk 5 crosses budget -> enqueues BudgetExceeded(Output) and yields IMMEDIATELY!
+    let r2 = drain_reader_to_channel(
+        job,
+        &mut infinite,
+        &mut pipe,
+        &mut channel,
+        &stop_flag,
+        opts,
+    );
+    assert_eq!(r2.reason, DrainStopReason::Yielded);
+    assert_eq!(r2.chunks_read, 1);
+    assert_eq!(r2.bytes_read, 4096);
+    assert!(r2.output_budget_exceeded);
+    assert!(r2.budget_newly_exceeded);
+    assert_eq!(r2.discarded_after_budget_bytes, 0);
+
+    // Coordinator receives BudgetExceeded(Output) immediately despite infinite flood.
+    assert_eq!(forward_control_to_layer(&mut channel, &mut layer), 1);
+    assert!(layer.backend().cooperative_stops().contains(&job));
+    assert!(!layer.backend().force_kills().contains(&job));
+
+    // During cooperative grace window, caller continues bounded discard draining without
+    // enqueueing extra data chunks or duplicate BudgetExceeded events while clock advances.
+    let data_before_discard = channel.pending_data_chunks();
+    let r3 = drain_reader_to_channel(
+        job,
+        &mut infinite,
+        &mut pipe,
+        &mut channel,
+        &stop_flag,
+        opts,
+    );
+    assert_eq!(r3.reason, DrainStopReason::Yielded);
+    assert_eq!(r3.chunks_read, 4);
+    assert_eq!(r3.discarded_after_budget_bytes, 16_384);
+    assert!(r3.output_budget_exceeded);
+    assert!(!r3.budget_newly_exceeded);
+    assert_eq!(channel.pending_data_chunks(), data_before_discard);
+    assert_eq!(channel.pending_control_messages(), 0);
+
+    // Grace expires -> ForceKill -> stop_flag set -> drain halts with StopRequested -> terminal!
+    clock.advance_ns(300);
+    layer.tick_clock();
+    assert!(layer.backend().force_kills().contains(&job));
+    stop_flag.store(true, Ordering::Release);
+
+    let r4 = drain_reader_to_channel(
+        job,
+        &mut infinite,
+        &mut pipe,
+        &mut channel,
+        &stop_flag,
+        opts,
+    );
+    assert_eq!(r4.reason, DrainStopReason::StopRequested);
+    assert_eq!(r4.bytes_read, 0);
+
+    let purged = channel.discard_pending_data_for_job(job);
+    assert_eq!(purged, data_before_discard);
+    assert_eq!(channel.pending_data_bytes(), 0);
+
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::ForcedKill(job));
+    layer.poll_backend();
+    assert_eq!(
+        layer.terminal(job),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Output,
+            forced: true,
+        }))
+    );
+    assert_stream_conservation(&pipe.stdout().snapshot());
+}
+
+#[test]
+fn output_channel_flood_bounds_bytes_capacity_purges_jobs_and_carries_summary_drops() {
     let job = JobId::new(7).expect("non-zero job id");
+    let other_job = JobId::new(8).expect("non-zero job id");
     let mut channel = OutputChannel::new(4, 4 * 64);
     assert_eq!(channel.max_pending_data_chunks(), 4);
     assert_eq!(channel.max_pending_data_bytes(), 256);
 
-    // Flood 2,000 data chunks under a slow consumer.
+    // Flood 2,000 distinct data chunks under a slow consumer.
     let mut accepted = 0u64;
     for i in 0u64..2_000 {
+        let byte_tag = (i % 251) as u8;
         let ok = channel.try_send_data(DataChunk {
             job,
             stream: StreamKind::Stdout,
-            bytes: vec![b'x'; 64],
+            bytes: vec![byte_tag; 64],
         });
         if ok {
             accepted += 1;
@@ -1048,7 +1321,10 @@ fn output_channel_flood_drops_data_non_blockingly_and_preserves_control_priority
 
     let summary = OutputPipeline::new(base_limits(StreamLimit::new(32)))
         .expect("valid")
-        .finish_summary();
+        .finish_summary()
+        .with_channel_drops(channel.dropped_data_chunks(), channel.dropped_data_bytes());
+    assert_eq!(summary.dropped_channel_chunks, 1_996);
+    assert_eq!(summary.dropped_channel_bytes, 1_996 * 64);
     let summary_msg = ControlMessage::Summary {
         job,
         summary: summary.clone(),
@@ -1085,14 +1361,22 @@ fn output_channel_flood_drops_data_non_blockingly_and_preserves_control_priority
     );
     assert_eq!(channel.try_recv_control(), None);
 
-    // Remaining 4 buffered data chunks drain afterward and release pending_data_bytes.
-    for _ in 0..4 {
-        assert!(matches!(channel.recv_next(), Some(ChannelMessage::Data(_))));
+    // Verify exact FIFO payloads, job IDs, and stream kinds of all 4 buffered data chunks.
+    for expected_tag in 0u8..4 {
+        let msg = channel.recv_next();
+        assert_eq!(
+            msg,
+            Some(ChannelMessage::Data(DataChunk {
+                job,
+                stream: StreamKind::Stdout,
+                bytes: vec![expected_tag; 64],
+            }))
+        );
     }
     assert_eq!(channel.pending_data_bytes(), 0);
     assert_eq!(channel.recv_next(), None);
 
-    // Byte bound rejects an oversized single chunk and cumulative byte overflow.
+    // Byte bound rejects oversized single chunk, cumulative overflow, and shrinks spare Vec capacity.
     let mut byte_bounded = OutputChannel::new(8, 10);
     assert!(!byte_bounded.try_send_data(DataChunk {
         job,
@@ -1104,45 +1388,69 @@ fn output_channel_flood_drops_data_non_blockingly_and_preserves_control_priority
     assert_eq!(byte_bounded.dropped_data_chunks(), 1);
     assert_eq!(byte_bounded.dropped_data_bytes(), 11);
 
+    let mut oversized_cap = Vec::with_capacity(4096);
+    oversized_cap.extend_from_slice(b"abcd");
     assert!(byte_bounded.try_send_data(DataChunk {
-        job,
-        stream: StreamKind::Stdout,
-        bytes: vec![b'a'; 6],
-    }));
-    assert!(!byte_bounded.try_send_data(DataChunk {
-        job,
-        stream: StreamKind::Stdout,
-        bytes: vec![b'b'; 5],
-    }));
-    assert_eq!(byte_bounded.pending_data_bytes(), 6);
-    assert!(byte_bounded.try_recv_data().is_some());
-    assert_eq!(byte_bounded.pending_data_bytes(), 0);
-    assert!(byte_bounded.try_send_data(DataChunk {
-        job,
-        stream: StreamKind::Stdout,
-        bytes: vec![b'c'; 10],
-    }));
-    assert_eq!(byte_bounded.pending_data_bytes(), 10);
-
-    // Zero data queue capacity drops all data non-blockingly while keeping control intact.
-    let mut zero_cap = OutputChannel::new(0, 0);
-    assert!(!zero_cap.try_send_data(DataChunk {
         job,
         stream: StreamKind::Stderr,
-        bytes: b"drop".to_vec(),
+        bytes: oversized_cap,
     }));
-    assert_eq!(zero_cap.dropped_data_chunks(), 1);
-    assert_eq!(zero_cap.dropped_data_bytes(), 4);
-    zero_cap.send_control(ControlMessage::Backend(BackendEvent::Started(job)));
+    let dequeued = byte_bounded.try_recv_data().expect("accepted chunk");
+    assert_eq!(dequeued.job, job);
+    assert_eq!(dequeued.stream, StreamKind::Stderr);
+    assert_eq!(dequeued.bytes, b"abcd");
+    assert!(dequeued.bytes.capacity() < 4096);
+    assert_eq!(byte_bounded.pending_data_bytes(), 0);
+
+    // discard_pending_data_for_job purges only target job's chunks and frees pending_data_bytes.
+    assert!(byte_bounded.try_send_data(DataChunk {
+        job,
+        stream: StreamKind::Stdout,
+        bytes: b"aaa".to_vec(),
+    }));
+    assert!(byte_bounded.try_send_data(DataChunk {
+        job: other_job,
+        stream: StreamKind::CheckerLog,
+        bytes: b"bb".to_vec(),
+    }));
+    assert!(byte_bounded.try_send_data(DataChunk {
+        job,
+        stream: StreamKind::Stderr,
+        bytes: b"cccc".to_vec(),
+    }));
+    assert_eq!(byte_bounded.pending_data_bytes(), 9);
+    assert_eq!(byte_bounded.discard_pending_data_for_job(job), 2);
+    assert_eq!(byte_bounded.pending_data_chunks(), 1);
+    assert_eq!(byte_bounded.pending_data_bytes(), 2);
     assert_eq!(
-        zero_cap.try_recv_control(),
+        byte_bounded.try_recv_data(),
+        Some(DataChunk {
+            job: other_job,
+            stream: StreamKind::CheckerLog,
+            bytes: b"bb".to_vec(),
+        })
+    );
+    assert_eq!(byte_bounded.pending_data_bytes(), 0);
+
+    // Zero in either bound — including (4, 0) with empty chunks — drops non-blockingly.
+    let mut zero_bytes = OutputChannel::new(4, 0);
+    assert!(!zero_bytes.try_send_data(DataChunk {
+        job,
+        stream: StreamKind::Stdout,
+        bytes: Vec::new(),
+    }));
+    assert_eq!(zero_bytes.dropped_data_chunks(), 1);
+    assert_eq!(zero_bytes.dropped_data_bytes(), 0);
+    zero_bytes.send_control(ControlMessage::Backend(BackendEvent::Started(job)));
+    assert_eq!(
+        zero_bytes.try_recv_control(),
         Some(ControlMessage::Backend(BackendEvent::Started(job)))
     );
-    assert_eq!(zero_cap.try_recv_data(), None);
+    assert_eq!(zero_bytes.try_recv_data(), None);
 }
 
 #[test]
-fn drain_reader_bounded_handles_16_mib_flood_budget_stop_flag_and_io_errors() {
+fn drain_reader_bounded_handles_16_mib_flood_all_streams_discard_wouldblock_and_errors() {
     const SIXTEEN_MIB: usize = 16 * 1024 * 1024;
     let pattern = b"0123456789abcde\n"; // 16 bytes per line
 
@@ -1158,6 +1466,7 @@ fn drain_reader_bounded_handles_16_mib_flood_budget_stop_flag_and_io_errors() {
     );
     assert_eq!(report.reason, DrainStopReason::Eof);
     assert!(!report.output_budget_exceeded);
+    assert!(!report.budget_newly_exceeded);
     assert_eq!(report.discarded_after_budget_bytes, 0);
     assert_eq!(report.bytes_read, SIXTEEN_MIB as u64);
     assert_eq!(pipe.total_raw_bytes(), SIXTEEN_MIB as u64);
@@ -1182,6 +1491,7 @@ fn drain_reader_bounded_handles_16_mib_flood_budget_stop_flag_and_io_errors() {
     );
     assert_eq!(budget_report.reason, DrainStopReason::OutputBudgetExceeded);
     assert!(budget_report.output_budget_exceeded);
+    assert!(budget_report.budget_newly_exceeded);
     assert_eq!(budget_report.discarded_after_budget_bytes, 0);
     assert_eq!(budget_report.bytes_read, 36_864);
     assert_eq!(budget_report.chunks_read, 9);
@@ -1194,7 +1504,7 @@ fn drain_reader_bounded_handles_16_mib_flood_budget_stop_flag_and_io_errors() {
         }
     );
 
-    // 3. Cooperative stop flag terminates drain promptly.
+    // 3. Cooperative stop flag terminates drain promptly on stderr (leaving stdout untouched).
     let stop = Arc::new(AtomicBool::new(false));
     let mut stop_reader =
         RepeatingReader::new(pattern, SIXTEEN_MIB).with_stop_after_reads(3, Arc::clone(&stop));
@@ -1208,79 +1518,99 @@ fn drain_reader_bounded_handles_16_mib_flood_budget_stop_flag_and_io_errors() {
     assert_eq!(stop_report.reason, DrainStopReason::StopRequested);
     assert_eq!(stop_report.chunks_read, 3);
     assert_eq!(stop_report.bytes_read, 3 * 4096);
+    assert_eq!(stop_pipe.stdout().total_bytes(), 0);
+    assert_eq!(stop_pipe.stderr().total_bytes(), 3 * 4096);
 
-    // 4. drain_reader_to_channel under StopOnBudget emits exactly one BudgetExceeded on reserved control lane.
+    // 4. Draining & discarding on Stderr and CheckerLog leaves Stdout untouched and populates finish_summary().truncations.
     let job = JobId::new(42).expect("non-zero");
-    let mut chan_reader = RepeatingReader::new(pattern, SIXTEEN_MIB);
-    let mut chan_pipe = OutputPipeline::new(
-        base_limits(StreamLimit::new(256)).with_max_total_output_bytes(Some(16_384)),
+    let mut multi_pipe = OutputPipeline::new(
+        base_limits(StreamLimit::new(32)).with_max_total_output_bytes(Some(16)),
     )
     .expect("valid");
-    let mut channel = OutputChannel::new(2, 16_384);
-    let chan_report = drain_reader_to_channel(
+    let mut multi_chan = OutputChannel::new(8, 1024);
+    let mut err_src = Cursor::new(b"err-line1\nerr-line2\n".to_vec()); // 20 bytes > 16
+    let err_rep = drain_reader_to_channel(
         job,
-        &mut chan_reader,
-        &mut chan_pipe,
-        &mut channel,
+        &mut err_src,
+        &mut multi_pipe,
+        &mut multi_chan,
         &stop_flag,
-        DrainOptions::new(StreamKind::Stdout, DrainPolicy::StopOnBudget, 4096),
+        DrainOptions::new(
+            StreamKind::Stderr,
+            DrainPolicy::DiscardAfterBudgetUntilEof,
+            20,
+        ),
     );
-    assert_eq!(chan_report.reason, DrainStopReason::OutputBudgetExceeded);
-    assert!(chan_report.output_budget_exceeded);
-    assert_eq!(chan_report.chunks_read, 5);
-    assert_eq!(channel.pending_data_chunks(), 2);
-    assert_eq!(channel.dropped_data_chunks(), 3);
+    assert_eq!(err_rep.reason, DrainStopReason::Yielded);
+    assert!(err_rep.budget_newly_exceeded);
+
+    let mut chk_src = Cursor::new(b"chk-1\nchk-2\nchk-3\n".to_vec()); // 18 bytes discarded
+    let chk_rep = drain_reader_to_channel(
+        job,
+        &mut chk_src,
+        &mut multi_pipe,
+        &mut multi_chan,
+        &stop_flag,
+        DrainOptions::new(
+            StreamKind::CheckerLog,
+            DrainPolicy::DiscardAfterBudgetUntilEof,
+            18,
+        ),
+    );
+    assert_eq!(chk_rep.reason, DrainStopReason::Eof);
+    assert!(chk_rep.output_budget_exceeded);
+    assert!(!chk_rep.budget_newly_exceeded);
+    assert_eq!(chk_rep.discarded_after_budget_bytes, 18);
+    assert_eq!(multi_pipe.stdout().total_bytes(), 0);
+    assert_eq!(multi_pipe.stderr().total_bytes(), 20);
+    assert_eq!(multi_pipe.checker_log().total_bytes(), 18);
+    assert_eq!(multi_pipe.checker_log().discarded_lines(), 3);
+    assert!(multi_pipe.checker_log().truncated());
+    assert_eq!(multi_pipe.total_raw_bytes(), 38);
+    let multi_summary = multi_pipe.finish_summary();
+    assert!(multi_summary.output_budget_exceeded);
     assert_eq!(
-        channel.recv_next(),
-        Some(ChannelMessage::Control(ControlMessage::Backend(
-            BackendEvent::BudgetExceeded {
-                job,
-                kind: BudgetKind::Output,
-            }
-        )))
+        multi_summary.truncations,
+        vec![TruncationRecord {
+            stream: StreamKind::CheckerLog,
+            dropped_bytes: 18,
+            dropped_items: 0,
+            line_dropped_bytes: 0,
+            truncated_lines: 0,
+            discarded_raw_bytes: 18,
+            discarded_lines: 3,
+        }]
     );
-    assert_eq!(channel.try_recv_control(), None);
 
-    // Subsequent drain under StopOnBudget on an already-exceeded pipeline stops immediately with zero extra events.
-    let repeat_report = drain_reader_to_channel(
-        job,
-        &mut chan_reader,
-        &mut chan_pipe,
-        &mut channel,
-        &stop_flag,
-        DrainOptions::new(StreamKind::Stderr, DrainPolicy::StopOnBudget, 4096),
-    );
-    assert_eq!(repeat_report.reason, DrainStopReason::OutputBudgetExceeded);
-    assert!(repeat_report.output_budget_exceeded);
-    assert_eq!(repeat_report.bytes_read, 0);
-    assert_eq!(channel.try_recv_control(), None);
-
-    // 5. DiscardAfterBudgetUntilEof drains remaining bytes in count-only mode
-    // without enqueueing to OutputChannel's data lane or duplicating BudgetExceeded.
-    let mut discard_reader = RepeatingReader::new(pattern, 40_960); // 10 chunks of 4096
+    // 5. DiscardAfterBudgetUntilEof yields on crossing, then drains remaining bytes in discard mode
+    // without enqueueing data chunks or duplicating BudgetExceeded, and honors stop_flag mid-discard.
+    let mid_stop = Arc::new(AtomicBool::new(false));
+    let mut discard_reader =
+        RepeatingReader::new(pattern, 40_960).with_stop_after_reads(8, Arc::clone(&mid_stop));
     let mut discard_pipe = OutputPipeline::new(
         base_limits(StreamLimit::new(256)).with_max_total_output_bytes(Some(16_384)),
     )
     .expect("valid");
     let mut discard_chan = OutputChannel::new(16, 128_000);
-    let discard_report = drain_reader_to_channel(
+    let discard_opts = DrainOptions::new(
+        StreamKind::Stdout,
+        DrainPolicy::DiscardAfterBudgetUntilEof,
+        4096,
+    );
+    let d1 = drain_reader_to_channel(
         job,
         &mut discard_reader,
         &mut discard_pipe,
         &mut discard_chan,
-        &stop_flag,
-        DrainOptions::new(
-            StreamKind::Stdout,
-            DrainPolicy::DiscardAfterBudgetUntilEof,
-            4096,
-        ),
+        &mid_stop,
+        discard_opts,
     );
-    assert_eq!(discard_report.reason, DrainStopReason::Eof);
-    assert!(discard_report.output_budget_exceeded);
-    assert_eq!(discard_report.bytes_read, 40_960);
-    assert_eq!(discard_report.chunks_read, 10);
-    assert_eq!(discard_report.discarded_after_budget_bytes, 20_480); // chunks 6..=10
-    assert_eq!(discard_chan.pending_data_chunks(), 5); // only pre-discard chunks 1..=5 enqueued
+    assert_eq!(d1.reason, DrainStopReason::Yielded);
+    assert!(d1.budget_newly_exceeded);
+    assert!(d1.output_budget_exceeded);
+    assert_eq!(d1.chunks_read, 5);
+    assert_eq!(d1.discarded_after_budget_bytes, 0);
+    assert_eq!(discard_chan.pending_data_chunks(), 5);
     assert_eq!(discard_chan.pending_control_messages(), 1);
     assert_eq!(
         discard_chan.try_recv_control(),
@@ -1289,13 +1619,31 @@ fn drain_reader_bounded_handles_16_mib_flood_budget_stop_flag_and_io_errors() {
             kind: BudgetKind::Output,
         }))
     );
+
+    // Second call enters discard mode directly and stops mid-discard when mid_stop flips after read 8.
+    let d2 = drain_reader_to_channel(
+        job,
+        &mut discard_reader,
+        &mut discard_pipe,
+        &mut discard_chan,
+        &mid_stop,
+        discard_opts,
+    );
+    assert_eq!(d2.reason, DrainStopReason::StopRequested);
+    assert!(d2.output_budget_exceeded);
+    assert!(!d2.budget_newly_exceeded);
+    assert_eq!(d2.chunks_read, 3); // reads 6, 7, 8
+    assert_eq!(d2.discarded_after_budget_bytes, 3 * 4096);
+    assert_eq!(discard_chan.pending_data_chunks(), 5); // zero extra data chunks enqueued
+    assert_eq!(discard_chan.pending_control_messages(), 0); // zero duplicate BudgetExceeded
     let discard_snap = discard_pipe.stdout().snapshot();
-    assert_eq!(discard_snap.total_bytes, 40_960);
-    assert_eq!(discard_snap.discarded_raw_bytes, 20_480);
+    assert_eq!(discard_snap.total_bytes, 8 * 4096);
+    assert_eq!(discard_snap.discarded_raw_bytes, 3 * 4096);
+    assert_eq!(discard_snap.discarded_lines, (3 * 4096 / 16) as u64);
     assert_stream_conservation(&discard_snap);
 
     // 6. Non-blocking WouldBlock returns DrainStopReason::WouldBlock (and resumes
-    // cleanly in count-only discard mode on the next poll wakeup).
+    // cleanly in count-only discard mode on subsequent poll wakeups).
     let mut wb_reader = ScriptedErrorReader::new(vec![
         Ok(b"123456".to_vec()),
         Err(io::Error::new(io::ErrorKind::WouldBlock, "try later")),
@@ -1312,6 +1660,7 @@ fn drain_reader_bounded_handles_16_mib_flood_budget_stop_flag_and_io_errors() {
         DrainPolicy::DiscardAfterBudgetUntilEof,
         64,
     );
+    // Call 1 crosses budget on "123456" and yields immediately so coordinator gets BudgetExceeded.
     let r1 = drain_reader_to_channel(
         job,
         &mut wb_reader,
@@ -1320,13 +1669,14 @@ fn drain_reader_bounded_handles_16_mib_flood_budget_stop_flag_and_io_errors() {
         &stop_flag,
         wb_opts,
     );
-    assert_eq!(r1.reason, DrainStopReason::WouldBlock);
+    assert_eq!(r1.reason, DrainStopReason::Yielded);
+    assert!(r1.budget_newly_exceeded);
     assert!(r1.output_budget_exceeded);
     assert_eq!(r1.bytes_read, 6);
-    assert_eq!(r1.discarded_after_budget_bytes, 0);
     assert_eq!(wb_chan.pending_control_messages(), 1);
     assert_eq!(wb_chan.pending_data_chunks(), 1);
 
+    // Call 2 hits WouldBlock immediately before reading more.
     let r2 = drain_reader_to_channel(
         job,
         &mut wb_reader,
@@ -1337,11 +1687,10 @@ fn drain_reader_bounded_handles_16_mib_flood_budget_stop_flag_and_io_errors() {
     );
     assert_eq!(r2.reason, DrainStopReason::WouldBlock);
     assert!(r2.output_budget_exceeded);
-    assert_eq!(r2.bytes_read, 5);
-    assert_eq!(r2.discarded_after_budget_bytes, 5);
-    assert_eq!(wb_chan.pending_control_messages(), 1);
-    assert_eq!(wb_chan.pending_data_chunks(), 1);
+    assert!(!r2.budget_newly_exceeded);
+    assert_eq!(r2.bytes_read, 0);
 
+    // Call 3 discards "7890\n" then hits WouldBlock.
     let r3 = drain_reader_to_channel(
         job,
         &mut wb_reader,
@@ -1350,11 +1699,30 @@ fn drain_reader_bounded_handles_16_mib_flood_budget_stop_flag_and_io_errors() {
         &stop_flag,
         wb_opts,
     );
-    assert_eq!(r3.reason, DrainStopReason::Eof);
+    assert_eq!(r3.reason, DrainStopReason::WouldBlock);
     assert!(r3.output_budget_exceeded);
+    assert!(!r3.budget_newly_exceeded);
     assert_eq!(r3.bytes_read, 5);
     assert_eq!(r3.discarded_after_budget_bytes, 5);
-    assert_stream_conservation(&wb_pipe.stdout().snapshot());
+    assert_eq!(wb_chan.pending_control_messages(), 1);
+    assert_eq!(wb_chan.pending_data_chunks(), 1);
+
+    // Call 4 discards "tail\n" then reaches Eof.
+    let r4 = drain_reader_to_channel(
+        job,
+        &mut wb_reader,
+        &mut wb_pipe,
+        &mut wb_chan,
+        &stop_flag,
+        wb_opts,
+    );
+    assert_eq!(r4.reason, DrainStopReason::Eof);
+    assert!(r4.output_budget_exceeded);
+    assert_eq!(r4.bytes_read, 5);
+    assert_eq!(r4.discarded_after_budget_bytes, 5);
+    let wb_snap = wb_pipe.stdout().snapshot();
+    assert_eq!(wb_snap.discarded_lines, 2);
+    assert_stream_conservation(&wb_snap);
 
     // 7. Interrupted reads retry; other I/O errors return DrainStopReason::IoError.
     let mut err_reader = ScriptedErrorReader::new(vec![
@@ -1383,8 +1751,10 @@ fn pipeline_summary_combines_streams_diagnostics_goals_progress_and_budget() {
         .with_diagnostics(2, 10)
         .with_goals(1, 8)
         .with_progress_min_interval_ns(250)
+        .with_max_progress_phase_bytes(4)
         .with_max_total_output_bytes(Some(40));
     assert_eq!(limits.stream_limit(StreamKind::Stdout), StreamLimit::new(8));
+    assert_eq!(limits.max_progress_phase_bytes, 4);
 
     let mut pipe = OutputPipeline::new(limits).expect("valid limits");
     assert_eq!(pipe.limits(), limits);
@@ -1436,31 +1806,39 @@ fn pipeline_summary_combines_streams_diagnostics_goals_progress_and_budget() {
         }
     );
 
+    // Progress phase label is truncated to 4 bytes and excluded from raw output byte budget.
+    let emitted = pipe
+        .record_progress(ProgressUpdate::new("elaborate", 1, Some(2), 100))
+        .expect("emits first");
+    assert_eq!(emitted.phase, "elab");
     assert!(
-        pipe.record_progress(ProgressUpdate::new("elab", 1, Some(2), 100))
-            .is_some()
-    );
-    assert!(
-        pipe.record_progress(ProgressUpdate::new("elab", 2, Some(2), 200))
+        pipe.record_progress(ProgressUpdate::new("elaborate", 2, Some(2), 200))
             .is_none()
     );
+    assert_eq!(pipe.total_raw_bytes(), 51);
     assert_eq!(pipe.stream(StreamKind::Stderr).head(), "ok");
     assert_eq!(pipe.stderr().head(), "ok");
     assert_eq!(pipe.diagnostics().len(), 2);
     assert_eq!(pipe.goals().len(), 1);
     assert_eq!(pipe.progress().coalesced(), 1);
 
-    let summary = pipe.finish_summary();
+    let summary = pipe.finish_summary().with_channel_drops(3, 192);
     assert!(summary.has_truncation());
     assert!(summary.non_terminal_output);
     assert!(summary.output_budget_exceeded);
     assert_eq!(summary.total_raw_bytes, 51);
+    assert_eq!(summary.dropped_channel_chunks, 3);
+    assert_eq!(summary.dropped_channel_bytes, 192);
     assert_eq!(
         summary.truncations,
         vec![TruncationRecord {
             stream: StreamKind::Stdout,
             dropped_bytes: 2,
             dropped_items: 0,
+            line_dropped_bytes: 0,
+            truncated_lines: 0,
+            discarded_raw_bytes: 0,
+            discarded_lines: 0,
         }]
     );
     assert_eq!(
