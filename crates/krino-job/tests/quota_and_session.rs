@@ -2040,6 +2040,7 @@ fn portable_consistent_settlement_lost_to_restart_and_graceful_shutdowns() {
 
 #[test]
 fn portable_elab_shutdown_restarting_close_and_begin_incarnation_failures() {
+    #[derive(Debug)]
     struct FaultInjectTransport {
         inner: InMemoryElabTransport,
         fail_begin_on_call: Option<usize>,
