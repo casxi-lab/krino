@@ -645,7 +645,7 @@ struct RaceDpState {
 impl RaceDpState {
     fn key(&self) -> RaceKey {
         let mut slots = [SlotKey::EMPTY; SINGLE_RACE_JOBS];
-        for j in 0..self.num_jobs {
+        for (j, slot) in slots.iter_mut().enumerate().take(self.num_jobs) {
             let (phase, cancel_accepted) = if let Some(id) = self.ids[j] {
                 (
                     Some(self.tracked.phase(id)),
@@ -654,7 +654,7 @@ impl RaceDpState {
             } else {
                 (None, false)
             };
-            slots[j] = SlotKey {
+            *slot = SlotKey {
                 phase,
                 ver: self.vers[j],
                 started: self.started[j],
