@@ -11,6 +11,11 @@
 //!   cancellations, and worker reports arrive as pure input events.
 //! - Arbitrary-depth parent-child job trees and an atomic check-conclusion
 //!   commit gate ([`JobMachine::commit_gate`]).
+//! - Backend-independent execution, clock, and session ports ([`JobBackend`],
+//!   [`JobClock`], [`SessionPort`]), deterministic testing doubles
+//!   ([`ControllableBackend`], [`ManualClock`]), typed worker roles with
+//!   two-tier compile execution rights ([`role`]), and the [`JobLayer`]
+//!   coordinator.
 //!
 //! The host process runner, budget enforcement adapter, and bounded output
 //! pipeline are planned in subsequent changes.
@@ -41,12 +46,27 @@
 #![deny(unsafe_code)]
 
 pub mod composite;
+pub mod controllable;
+pub mod layer;
 pub mod machine;
+pub mod port;
+pub mod role;
 pub mod transition;
 pub mod types;
 
 pub use composite::{CheckPipeline, CheckStage, depth, is_descendant_of};
+pub use controllable::{ControllableBackend, ManualClock};
+pub use layer::{JobLayer, JobMetadata, LayerSubmitError};
 pub use machine::JobMachine;
+pub use port::{
+    BackendEvent, BackendJobRequest, BudgetError, JobBackend, JobBudget, JobClock, SessionPort,
+    SnapshotDigest,
+};
+pub use role::{
+    CheckRoleConfig, CompileRoleConfig, ExecRight, ExecutionMode, RawRoleDeclaration,
+    RoleDeclarationError, RoleManifest, RunRoleConfig, WorkerRole, WorkerRoleConfig,
+    parse_role_declaration, validate_role_declaration,
+};
 pub use transition::{
     CancelTransition, CompositeChildInput, CompositeTransition, SingleStageProgress,
     SingleTransition,
