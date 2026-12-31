@@ -254,7 +254,7 @@ and the `JobLayer` coordinator ([layer.rs](../../../crates/krino-job/src/layer.r
   private (always `true`) and omits any execution-right field or setter so
   granting execution rights to a check worker is unrepresentable in the Rust
   type system (checked by `compile_fail` doctests with expected error codes
-  `E0560` and `E0599`; stable rustdoc verifies compilation failure). External
+  `E0609` and `E0599`; stable rustdoc verifies compilation failure). External
   textual or DTO role declarations requesting or requiring execution rights for
   `check` are rejected by `parse_role_declaration`, `validate_role_declaration`,
   and `JobLayer::submit_declared` with
@@ -264,9 +264,12 @@ and the `JobLayer` coordinator ([layer.rs](../../../crates/krino-job/src/layer.r
   checking parent (`has_commit_gate == true`) to include at least one direct
   leaf `WorkerRole::Check` child (enforced before filling the final child slot
   with `LayerSubmitError::MissingCheckChild` and re-verified as defense in
-  depth at `JobLayer::commit_gate`), while full three-stage
-  `Elaborate -> Export -> Check` sequencing is enforced via `CheckPipeline`
-  (and the multi-process coordinator planned next).
+  depth when `commit_gate` runs in `AwaitingCommitGate`), and direct `Check`
+  children must match their checking parent's `Versions`
+  (`LayerSubmitError::VersionMismatch`). `JobLayer` does not yet enforce child
+  stage ordering (and `CheckPipeline` requires `&mut JobMachine`, which
+  `JobLayer` does not expose); full three-stage `Elaborate -> Export -> Check`
+  ordering is enforced by the planned multi-process coordinator.
 - **Host honesty boundary.** On host, execution-right and role checks only
   declare, validate, and report typed errors. They do not block host execution,
   do not claim OS or hardware isolation, and never certify an independently
@@ -345,7 +348,7 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
   post-`shutdown()` rejection (`LayerShutdown`), deadline-aware
   `wait_next_event`, unknown/composite backend-event safety, and compile-time
   unrepresentability of invalid check-role configs and forged manifests
-  (expected error codes `E0560`, `E0599`, and `E0451` in `compile_fail`
+  (expected error codes `E0609`, `E0599`, and `E0451` in `compile_fail`
   doctests; stable rustdoc verifies compilation failure).
 
 Run the full test suite for `crates/` with:

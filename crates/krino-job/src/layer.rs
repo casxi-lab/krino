@@ -71,6 +71,16 @@ pub enum LayerSubmitError {
     /// Exhausting a checking parent's child slots without any direct leaf
     /// [`WorkerRole::Check`] child.
     MissingCheckChild(JobId),
+    /// Direct [`WorkerRole::Check`] child bound different versions than its
+    /// checking parent.
+    VersionMismatch {
+        /// Checking parent job identifier.
+        parent: JobId,
+        /// Versions bound to the checking parent.
+        parent_versions: Versions,
+        /// Versions supplied for the child job.
+        child_versions: Versions,
+    },
     /// Submission attempted after [`JobLayer::shutdown`] was called.
     LayerShutdown,
 }
@@ -88,6 +98,14 @@ impl fmt::Display for LayerSubmitError {
                     "checking parent job {parent} requires at least one leaf check child"
                 )
             }
+            Self::VersionMismatch {
+                parent,
+                parent_versions,
+                child_versions,
+            } => write!(
+                f,
+                "check child versions {child_versions:?} do not match checking parent {parent} versions {parent_versions:?}"
+            ),
             Self::LayerShutdown => f.write_str("job layer has been shut down"),
         }
     }
@@ -99,7 +117,10 @@ impl Error for LayerSubmitError {
             Self::Machine(err) => Some(err),
             Self::Budget(err) => Some(err),
             Self::Role(err) => Some(err),
-            Self::WrongJobKind { .. } | Self::MissingCheckChild(_) | Self::LayerShutdown => None,
+            Self::WrongJobKind { .. }
+            | Self::MissingCheckChild(_)
+            | Self::VersionMismatch { .. }
+            | Self::LayerShutdown => None,
         }
     }
 }
@@ -125,7 +146,6 @@ impl From<RoleDeclarationError> for LayerSubmitError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CheckingParentState {
     expected_children: usize,
-    spawned_children: usize,
     check_children: Vec<JobId>,
 }
 
@@ -181,14 +201,24 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         };
         budget.validate()?;
         self.ensure_checking_parent_allows_child(spec.parent, role.role() == WorkerRole::Check)?;
+        if let Some(parent_id) = spec.parent
+            && self.checking_parents.contains_key(&parent_id)
+            && role.role() == WorkerRole::Check
+            && let Some(parent_versions) = self.machine.versions(parent_id)
+            && parent_versions != spec.versions
+        {
+            return Err(LayerSubmitError::VersionMismatch {
+                parent: parent_id,
+                parent_versions,
+                child_versions: spec.versions,
+            });
+        }
         let (id, _) = self.machine.submit(spec)?;
         if let Some(parent_id) = spec.parent
+            && role.role() == WorkerRole::Check
             && let Some(state) = self.checking_parents.get_mut(&parent_id)
         {
-            state.spawned_children += 1;
-            if role.role() == WorkerRole::Check {
-                state.check_children.push(id);
-            }
+            state.check_children.push(id);
         }
         let manifest = RoleManifest::from_config(&role, self.backend.execution_mode());
         let submitted_at_ns = self.record_metadata(id, manifest, budget, snapshot_digest);
@@ -265,17 +295,11 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         budget.validate()?;
         self.ensure_checking_parent_allows_child(spec.parent, false)?;
         let (id, effects) = self.machine.submit(spec)?;
-        if let Some(parent_id) = spec.parent
-            && let Some(state) = self.checking_parents.get_mut(&parent_id)
-        {
-            state.spawned_children += 1;
-        }
         if has_commit_gate {
             self.checking_parents.insert(
                 id,
                 CheckingParentState {
                     expected_children,
-                    spawned_children: 0,
                     check_children: Vec::new(),
                 },
             );
@@ -297,7 +321,9 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
 
     /// Executes the atomic check-conclusion commit gate on `id`.
     pub fn commit_gate(&mut self, id: JobId) -> EventOutcome {
-        if let Some(state) = self.checking_parents.get(&id) {
+        if self.machine.phase(id) == Some(JobPhase::AwaitingCommitGate)
+            && let Some(state) = self.checking_parents.get(&id)
+        {
             let has_succeeded_check = state.check_children.iter().any(|&child| {
                 self.machine
                     .terminal(child)
@@ -368,8 +394,10 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         }
     }
 
-    /// Cancels all non-terminal jobs, shuts down the backend, and drains events.
-    pub fn shutdown(&mut self) {
+    /// Cancels all non-terminal jobs, shuts down the backend, drains events,
+    /// and returns the sorted identifiers of any jobs that remain non-terminal
+    /// (empty when the backend honors the shutdown convergence contract).
+    pub fn shutdown(&mut self) -> Vec<JobId> {
         self.shutdown = true;
         for id in self.machine.job_ids() {
             if !self.machine.is_terminal(id) {
@@ -379,6 +407,11 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         }
         self.backend.shutdown();
         self.poll_backend();
+        self.machine
+            .job_ids()
+            .into_iter()
+            .filter(|&id| !self.machine.is_terminal(id))
+            .collect()
     }
 
     /// Returns a shared reference to the underlying [`JobMachine`].
@@ -453,11 +486,14 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
     ) -> Result<(), LayerSubmitError> {
         if let Some(parent_id) = parent
             && let Some(state) = self.checking_parents.get(&parent_id)
-            && state.spawned_children + 1 == state.expected_children
-            && state.check_children.is_empty()
-            && !is_leaf_check
         {
-            return Err(LayerSubmitError::MissingCheckChild(parent_id));
+            let spawned = self.machine.children(parent_id).map_or(0, <[JobId]>::len);
+            if spawned + 1 == state.expected_children
+                && state.check_children.is_empty()
+                && !is_leaf_check
+            {
+                return Err(LayerSubmitError::MissingCheckChild(parent_id));
+            }
         }
         Ok(())
     }

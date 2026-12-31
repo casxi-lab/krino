@@ -92,7 +92,7 @@ pub fn assert_basic_completion_and_host_simulated<B, F>(
     assert_eq!(layer.take_terminal(job), Some(expected));
     assert_eq!(layer.take_terminal(job), None);
 
-    layer.shutdown();
+    assert!(layer.shutdown().is_empty());
     assert!(layer.is_shutdown());
     assert_all_jobs_terminal(&layer);
 }
@@ -197,7 +197,7 @@ where
         }))
     );
 
-    layer.shutdown();
+    assert!(layer.shutdown().is_empty());
     assert!(layer.is_shutdown());
     assert_all_jobs_terminal(&layer);
     layer
@@ -284,7 +284,7 @@ where
         }))
     );
 
-    layer.shutdown();
+    assert!(layer.shutdown().is_empty());
     assert!(layer.is_shutdown());
     assert_all_jobs_terminal(&layer);
     (layer, job)
@@ -408,7 +408,7 @@ where
         )))
     );
 
-    layer.shutdown();
+    assert!(layer.shutdown().is_empty());
     assert!(layer.is_shutdown());
     assert_all_jobs_terminal(&layer);
     (
@@ -678,6 +678,7 @@ fn checking_parent_compile_child_needs_exec_right_static_and_dynamic() {
     );
     assert!(layer.committed_conclusions().is_empty());
     assert_eq!(layer.commit_gate(parent_static), EventOutcome::Drop);
+    assert_eq!(layer.machine().late_dropped(parent_static), Some(1));
     assert_eq!(
         layer.submit_single(
             JobSpec::single(session, versions).with_parent(parent_static),
@@ -1746,7 +1747,7 @@ fn composite_parent_time_budget_grace_escalation_and_shutdown() {
         Some(JobPhase::AwaitingCommitGate)
     );
 
-    layer.shutdown();
+    assert!(layer.shutdown().is_empty());
     assert!(layer.is_shutdown());
     assert!(layer.backend().is_shutdown());
     assert_all_jobs_terminal(&layer);
@@ -1814,7 +1815,7 @@ fn shutdown_rejects_further_submissions_and_terminates_active_jobs() {
         .push_event(BackendEvent::Started(running));
     assert_eq!(layer.poll_backend(), 1);
 
-    layer.shutdown();
+    assert!(layer.shutdown().is_empty());
     assert!(layer.is_shutdown());
     assert!(layer.backend().is_shutdown());
     assert_all_jobs_terminal(&layer);
@@ -2006,4 +2007,191 @@ fn unknown_and_composite_targeted_backend_events_are_safe() {
     assert_eq!(layer.machine().phase(parent), Some(JobPhase::Running));
     assert_eq!(layer.terminal(parent), None);
     assert!(layer.backend().force_kills().is_empty());
+}
+
+#[test]
+fn checking_parent_version_binding_mismatch_and_composite_slot_one() {
+    let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+    let session = layer.open_session().expect("session");
+    let other_session = layer.open_session().expect("other session");
+    let v1 = Versions::new(1, 0, 0);
+    let v2 = Versions::new(2, 0, 0);
+    let check_role = WorkerRoleConfig::Check(CheckRoleConfig::new());
+    let compile_role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
+
+    // 1. Stale-version Check child under a checking parent is rejected with VersionMismatch.
+    let parent_ver = layer
+        .submit_composite(
+            JobSpec::check_parent(session, v2, 1),
+            WorkerRole::Check,
+            default_budget(),
+            sample_digest(0xe1),
+        )
+        .expect("checking parent v2");
+    assert_eq!(
+        layer.submit_single(
+            JobSpec::single(session, v1).with_parent(parent_ver),
+            check_role,
+            default_budget(),
+            sample_digest(0xe2),
+        ),
+        Err(LayerSubmitError::VersionMismatch {
+            parent: parent_ver,
+            parent_versions: v2,
+            child_versions: v1,
+        })
+    );
+    assert_eq!(layer.machine().children(parent_ver), Some([].as_slice()));
+    assert!(layer.backend().submitted().is_empty());
+    assert!(layer.committed_conclusions().is_empty());
+
+    // 2. Session-mismatched child rejected by JobMachine leaves parent child count intact.
+    assert_eq!(
+        layer.submit_single(
+            JobSpec::single(other_session, v2).with_parent(parent_ver),
+            check_role,
+            default_budget(),
+            sample_digest(0xe3),
+        ),
+        Err(LayerSubmitError::Machine(SubmitError::SessionMismatch {
+            parent_session: session,
+            child_session: other_session,
+        }))
+    );
+    assert_eq!(layer.machine().children(parent_ver), Some([].as_slice()));
+    assert!(layer.backend().submitted().is_empty());
+
+    let valid_check = layer
+        .submit_single(
+            JobSpec::single(session, v2).with_parent(parent_ver),
+            check_role,
+            default_budget(),
+            sample_digest(0xe4),
+        )
+        .expect("valid check child after rejected attempts");
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(valid_check));
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: valid_check,
+        report: FinishReport::CompletedOk,
+    });
+    assert_eq!(layer.poll_backend(), 2);
+    assert_eq!(layer.commit_gate(parent_ver), EventOutcome::Applied);
+    assert_eq!(layer.committed_conclusions(), &[parent_ver]);
+
+    // 3. 2-child checking parent with a composite child in slot 1 rejects Compile in slot 2
+    //    and accepts a leaf Check child in slot 2.
+    let parent_comp = layer
+        .submit_composite(
+            JobSpec::check_parent(session, v1, 2),
+            WorkerRole::Check,
+            default_budget(),
+            sample_digest(0xe5),
+        )
+        .expect("2-child checking parent");
+    let sub_comp = layer
+        .submit_composite(
+            JobSpec::composite(session, v1, 1).with_parent(parent_comp),
+            WorkerRole::Compile,
+            default_budget(),
+            sample_digest(0xe6),
+        )
+        .expect("composite child in slot 1");
+
+    assert_eq!(
+        layer.submit_single(
+            JobSpec::single(session, v1).with_parent(parent_comp),
+            compile_role,
+            default_budget(),
+            sample_digest(0xe7),
+        ),
+        Err(LayerSubmitError::MissingCheckChild(parent_comp))
+    );
+    assert_eq!(
+        layer.machine().children(parent_comp),
+        Some([sub_comp].as_slice())
+    );
+
+    let sub_leaf = layer
+        .submit_single(
+            JobSpec::single(session, v1).with_parent(sub_comp),
+            compile_role,
+            default_budget(),
+            sample_digest(0xe8),
+        )
+        .expect("leaf under sub_comp");
+    let final_check = layer
+        .submit_single(
+            JobSpec::single(session, v1).with_parent(parent_comp),
+            check_role,
+            default_budget(),
+            sample_digest(0xe9),
+        )
+        .expect("leaf check in slot 2");
+
+    for id in [sub_leaf, final_check] {
+        layer.backend_mut().push_event(BackendEvent::Started(id));
+        layer.backend_mut().push_event(BackendEvent::Finished {
+            job: id,
+            report: FinishReport::CompletedOk,
+        });
+    }
+    assert_eq!(layer.poll_backend(), 4);
+    assert_eq!(layer.commit_gate(parent_comp), EventOutcome::Applied);
+    assert_eq!(layer.committed_conclusions(), &[parent_ver, parent_comp]);
+}
+
+#[test]
+fn unexpected_running_forced_kill_and_non_converging_shutdown_return() {
+    #[derive(Default)]
+    struct NonConvergingBackend {
+        events: std::collections::VecDeque<BackendEvent>,
+    }
+
+    impl JobBackend for NonConvergingBackend {
+        fn execution_mode(&self) -> ExecutionMode {
+            ExecutionMode::HostSimulated
+        }
+        fn submit(&mut self, _request: krino_job::BackendJobRequest) {}
+        fn request_cooperative_stop(&mut self, _id: JobId) {}
+        fn force_kill(&mut self, _id: JobId) {}
+        fn stop_queued(&mut self, _id: JobId) {}
+        fn try_next_event(&mut self) -> Option<BackendEvent> {
+            self.events.pop_front()
+        }
+        fn wait_next_event(&mut self, _deadline_ns: Option<u64>) -> Option<BackendEvent> {
+            self.events.pop_front()
+        }
+        fn shutdown(&mut self) {}
+    }
+
+    let mut layer = JobLayer::new(NonConvergingBackend::default(), ManualClock::new(0));
+    let session = layer.open_session().expect("session");
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+            default_budget(),
+            sample_digest(0xf1),
+        )
+        .expect("submit running job");
+
+    layer
+        .backend_mut()
+        .events
+        .push_back(BackendEvent::Started(job));
+    layer
+        .backend_mut()
+        .events
+        .push_back(BackendEvent::ForcedKill(job));
+    assert_eq!(layer.poll_backend(), 2);
+    // Unexpected ForcedKill while Running is dropped; job remains Running.
+    assert_eq!(layer.machine().phase(job), Some(JobPhase::Running));
+    assert_eq!(layer.terminal(job), None);
+
+    // Non-converging backend leaves `job` non-terminal after shutdown(), which shutdown() reports.
+    let remaining = layer.shutdown();
+    assert!(layer.is_shutdown());
+    assert_eq!(remaining, vec![job]);
 }

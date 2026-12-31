@@ -201,7 +201,10 @@ pub enum BackendEvent {
     },
     /// Backend observed the cooperative grace window expiring.
     GraceExpired(JobId),
-    /// Backend completed a forced termination of the worker.
+    /// Backend completed a forced termination of the worker. Backends emit
+    /// `ForcedKill` only in response to [`JobBackend::force_kill`] or
+    /// [`JobBackend::shutdown`]; unexpected worker exits while running must be
+    /// reported as `BackendEvent::Finished { report: FinishReport::Failed(FailureReason::WorkerCrash), .. }`.
     ForcedKill(JobId),
     /// Kernel directly terminated the worker for exceeding hard memory limits.
     KernelOomKilled(JobId),

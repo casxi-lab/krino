@@ -127,13 +127,12 @@ impl RunRoleConfig {
 /// assert_eq!(compile.exec_right, ExecRight::Workspace);
 /// ```
 ///
-/// Specifying an execution-right field on `CheckRoleConfig` fails to compile
-/// (expected error code `E0560`):
+/// Accessing or assigning an execution-right field on `CheckRoleConfig` fails
+/// to compile (expected error code `E0609`):
 ///
-/// ```compile_fail,E0560
-/// let _ = krino_job::CheckRoleConfig {
-///     exec_right: krino_job::ExecRight::Workspace,
-/// };
+/// ```compile_fail,E0609
+/// let mut cfg = krino_job::CheckRoleConfig::new();
+/// cfg.exec_right = krino_job::ExecRight::Workspace;
 /// ```
 ///
 /// Calling an execution-right setter on `CheckRoleConfig` fails to compile
@@ -166,7 +165,8 @@ impl CheckRoleConfig {
     /// Returns whether the check worker requires a clean verification
     /// environment (always `true`).
     pub const fn strict_clean_env(&self) -> bool {
-        self.strict_clean_env
+        let Self { strict_clean_env } = *self;
+        strict_clean_env
     }
 }
 
