@@ -496,4 +496,261 @@ mod tests {
             Status::Failed("forced failure".to_string())
         );
     }
+
+    #[test]
+    fn probe_host_process_and_memory_limits() {
+        let script = r#"
+import ctypes, mmap, os, resource, signal, subprocess, sys, tempfile, threading, time
+
+def run_cmd(args):
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=10)
+        return f"rc={r.returncode} out={r.stdout.strip()!r} err={r.stderr.strip()!r}"
+    except Exception as e:
+        return f"exc={e!r}"
+
+def read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read().strip()
+    except Exception as e:
+        return f"err={e!r}"
+
+print("=== BASIC ===")
+print("uname:", os.uname())
+print("uid/gid:", os.getuid(), os.geteuid(), os.getgid(), os.getegid())
+print("sudo_n_true:", run_cmd(["sudo", "-n", "true"]))
+for line in read_text("/proc/self/status").splitlines():
+    if line.startswith(("Uid:", "Gid:", "CapEff:", "CapBnd:", "Seccomp:", "NoNewPrivs:")):
+        print("status:", line)
+print("limits:\n" + read_text("/proc/self/limits"))
+
+alloc_128m_code = (
+    "buf = bytearray(128 * 1024 * 1024)\n"
+    "for i in range(0, len(buf), 4096): buf[i] = 1\n"
+    "print('ALLOC_128M_OK', len(buf))\n"
+)
+
+print("=== CGROUP ===")
+print("filesystems:", [l for l in read_text("/proc/filesystems").splitlines() if "cgroup" in l])
+print("mounts:", [l for l in read_text("/proc/mounts").splitlines() if "cgroup" in l])
+self_cg = read_text("/proc/self/cgroup")
+print("self_cgroup:", self_cg)
+print("root_controllers:", read_text("/sys/fs/cgroup/cgroup.controllers"))
+print("root_subtree:", read_text("/sys/fs/cgroup/cgroup.subtree_control"))
+rel = ""
+for line in self_cg.splitlines():
+    parts = line.split(":", 2)
+    if len(parts) == 3 and parts[0] == "0":
+        rel = parts[2].lstrip("/")
+cg_dir = os.path.join("/sys/fs/cgroup", rel) if rel else "/sys/fs/cgroup"
+print("cg_dir:", cg_dir, "ls:", run_cmd(["ls", "-ld", cg_dir]))
+for name in ("cgroup.controllers", "cgroup.subtree_control", "cgroup.procs", "cgroup.kill", "memory.max", "memory.swap.max", "memory.current", "memory.events", "pids.max"):
+    p = os.path.join(cg_dir, name)
+    print(f"  {name}: exists={os.path.exists(p)} val={read_text(p)!r}")
+
+probe_cg = os.path.join(cg_dir, f"krino-probe-{os.getpid()}")
+try:
+    os.mkdir(probe_cg)
+    print("mkdir_self_cg: OK", probe_cg)
+    for name in ("cgroup.controllers", "cgroup.procs", "cgroup.kill", "memory.max", "memory.swap.max"):
+        p = os.path.join(probe_cg, name)
+        print(f"  child {name}: exists={os.path.exists(p)} val={read_text(p)!r}")
+    try:
+        with open(os.path.join(probe_cg, "memory.max"), "w") as f:
+            f.write(str(64 * 1024 * 1024))
+        print("  write memory.max: OK")
+        try:
+            with open(os.path.join(probe_cg, "memory.swap.max"), "w") as f:
+                f.write("0")
+            print("  write memory.swap.max: OK")
+        except Exception as e:
+            print("  write memory.swap.max: ERR", repr(e))
+        # Test 1: child allocating 128 MiB under 64 MiB memory.max
+        def enter_cg():
+            with open(os.path.join(probe_cg, "cgroup.procs"), "w") as f:
+                f.write(str(os.getpid()))
+        p_oom = subprocess.Popen([sys.executable, "-c", alloc_128m_code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, preexec_fn=enter_cg)
+        out_oom, err_oom = p_oom.communicate(timeout=15)
+        print("  cg_oom_test:", f"rc={p_oom.returncode} out={out_oom.strip()!r} err={err_oom.strip()!r}")
+        print("  cg_memory_events:", repr(read_text(os.path.join(probe_cg, "memory.events"))))
+        # Test 2: cgroup.kill against setsid grandchild
+        setsid_code = (
+            "import subprocess, sys, time\n"
+            "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+            "print(g.pid, flush=True)\n"
+            "time.sleep(30)\n"
+        )
+        p_kill = subprocess.Popen([sys.executable, "-c", setsid_code], stdout=subprocess.PIPE, text=True, preexec_fn=enter_cg)
+        gpid_cg = int(p_kill.stdout.readline().strip())
+        with open(os.path.join(probe_cg, "cgroup.kill"), "w") as f:
+            f.write("1")
+        p_kill.wait(timeout=5)
+        time.sleep(0.1)
+        print("  cg_kill_setsid:", f"child_rc={p_kill.returncode} grandchild_alive={os.path.exists(f'/proc/{gpid_cg}')} procs={read_text(os.path.join(probe_cg, 'cgroup.procs'))!r}")
+        if os.path.exists(f"/proc/{gpid_cg}"):
+            os.kill(gpid_cg, signal.SIGKILL)
+    except Exception as e:
+        print("  child cgroup limit/kill test: ERR", repr(e))
+    os.rmdir(probe_cg)
+except Exception as e:
+    print("mkdir_self_cg: ERR", repr(e))
+
+print("=== SYSTEMD USER ===")
+print("XDG_RUNTIME_DIR:", os.environ.get("XDG_RUNTIME_DIR"))
+print("DBUS_SESSION_BUS_ADDRESS:", os.environ.get("DBUS_SESSION_BUS_ADDRESS"))
+print("systemctl_user:", run_cmd(["systemctl", "--user", "is-system-running"]))
+print("systemd_run_true:", run_cmd(["systemd-run", "--user", "--scope", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "-p", "KillMode=control-group", "true"]))
+sr_oom_wrapper = (
+    "import os, subprocess, sys\n"
+    "rel = [l.split(':', 2)[2].lstrip('/') for l in open('/proc/self/cgroup') if l.startswith('0:')][0]\n"
+    "cg_dir = os.path.join('/sys/fs/cgroup', rel)\n"
+    "print('SCOPE_CG', cg_dir, 'mem_max=', open(os.path.join(cg_dir, 'memory.max')).read().strip(), 'swap_max=', open(os.path.join(cg_dir, 'memory.swap.max')).read().strip() if os.path.exists(os.path.join(cg_dir, 'memory.swap.max')) else 'N/A', flush=True)\n"
+    "p = subprocess.run([sys.executable, '-c', " + repr(alloc_128m_code) + "], capture_output=True, text=True)\n"
+    "print('CHILD_RC', p.returncode, 'OUT', p.stdout.strip(), 'ERR', p.stderr.strip(), flush=True)\n"
+    "print('MEMORY_EVENTS', repr(open(os.path.join(cg_dir, 'memory.events')).read().strip()), flush=True)\n"
+)
+sr_oom = run_cmd([
+    "systemd-run", "--user", "--scope",
+    "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0",
+    sys.executable, "-c", sr_oom_wrapper,
+])
+print("systemd_run_oom_128m:", sr_oom)
+# Also test systemd-run scope cgroup.kill on setsid grandchild if scope works
+sr_setsid_code = (
+    "import os, subprocess, sys, time\n"
+    "cg = [l.split(':', 2)[2].lstrip('/') for l in open('/proc/self/cgroup') if l.startswith('0:')][0]\n"
+    "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+    "print('SCOPE_SETSID', cg, g.pid, flush=True)\n"
+    "time.sleep(30)\n"
+)
+try:
+    p_sr = subprocess.Popen(
+        ["systemd-run", "--user", "--scope", "-p", "MemoryMax=64M", "-p", "MemorySwapMax=0", "-p", "KillMode=control-group", sys.executable, "-c", sr_setsid_code],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    line = p_sr.stdout.readline().strip()
+    print("systemd_run_setsid_line:", repr(line))
+    if line.startswith("SCOPE_SETSID "):
+        _, rel_cg, gpid_s = line.split(" ", 2)
+        gpid_sr = int(gpid_s)
+        scope_cg_dir = os.path.join("/sys/fs/cgroup", rel_cg)
+        print("  scope_cg_dir ls:", run_cmd(["ls", "-ld", scope_cg_dir]))
+        print("  scope memory.max:", repr(read_text(os.path.join(scope_cg_dir, "memory.max"))))
+        print("  scope memory.events before:", repr(read_text(os.path.join(scope_cg_dir, "memory.events"))))
+        try:
+            with open(os.path.join(scope_cg_dir, "cgroup.kill"), "w") as f:
+                f.write("1")
+            p_sr.wait(timeout=5)
+            time.sleep(0.1)
+            print("  scope cgroup.kill:", f"rc={p_sr.returncode} grandchild_alive={os.path.exists(f'/proc/{gpid_sr}')}")
+        except Exception as e:
+            print("  scope cgroup.kill ERR:", repr(e))
+            p_sr.kill()
+            p_sr.wait(timeout=5)
+        if os.path.exists(f"/proc/{gpid_sr}"):
+            os.kill(gpid_sr, signal.SIGKILL)
+    else:
+        out_sr, err_sr = p_sr.communicate(timeout=5)
+        print("  systemd_run_setsid_fail:", f"rc={p_sr.returncode} out={out_sr!r} err={err_sr!r}")
+except Exception as e:
+    print("systemd_run_setsid_exc:", repr(e))
+
+print("=== USER/PID NS ===")
+print("unprivileged_userns_clone:", read_text("/proc/sys/kernel/unprivileged_userns_clone"))
+print("apparmor_restrict_userns:", read_text("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"))
+print("unshare_user_pid:", run_cmd(["unshare", "--user", "--pid", "--fork", "true"]))
+
+print("=== SUBREAPER & PIDFD & SETSID ===")
+libc = ctypes.CDLL(None, use_errno=True)
+PR_SET_CHILD_SUBREAPER = 36
+rc = libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
+print("prctl_subreaper:", rc, "errno:", ctypes.get_errno())
+# aarch64 linux SYS_pidfd_open = 434
+pidfd = libc.syscall(434, os.getpid(), 0)
+print("pidfd_open_self:", pidfd, "errno:", ctypes.get_errno())
+if pidfd >= 0:
+    os.close(pidfd)
+
+# Spawn child in its own process group that spawns a setsid grandchild, then test cleanup
+child_code = (
+    "import os, subprocess, sys, time\n"
+    "g = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], start_new_session=True)\n"
+    "print(g.pid, flush=True)\n"
+    "time.sleep(30)\n"
+)
+child = subprocess.Popen([sys.executable, "-c", child_code], stdout=subprocess.PIPE, text=True, start_new_session=True)
+gpid = int(child.stdout.readline().strip())
+print("spawned child:", child.pid, "setsid_grandchild:", gpid)
+os.killpg(child.pid, signal.SIGKILL)
+child.wait(timeout=5)
+time.sleep(0.1)
+alive_after_killpg = os.path.exists(f"/proc/{gpid}")
+ppid_after_killpg = [l for l in read_text(f"/proc/{gpid}/status").splitlines() if l.startswith("PPid:")]
+print("grandchild_alive_after_killpg:", alive_after_killpg, "ppid:", ppid_after_killpg, "my_pid:", os.getpid())
+if alive_after_killpg:
+    os.kill(gpid, signal.SIGKILL)
+    try:
+        reaped = os.waitpid(gpid, 0)
+        print("subreaper_reaped_grandchild:", reaped)
+    except Exception as e:
+        print("subreaper_reap_err:", repr(e))
+
+print("=== RLIMIT_DATA ===")
+rlimit_code = """
+import mmap, os, resource, tempfile, threading
+lim = 32 * 1024 * 1024
+resource.setrlimit(resource.RLIMIT_DATA, (lim, lim))
+print("setrlimit_data_ok", resource.getrlimit(resource.RLIMIT_DATA))
+# 1. Read-only file mmap larger than limit (48 MiB)
+with tempfile.TemporaryFile() as f:
+    f.truncate(48 * 1024 * 1024)
+    try:
+        m = mmap.mmap(f.fileno(), 48 * 1024 * 1024, access=mmap.ACCESS_READ)
+        print("ro_file_mmap_48m: OK")
+        m.close()
+    except Exception as e:
+        print("ro_file_mmap_48m: ERR", repr(e))
+# 2. Spawn 4 threads
+errs = []
+def worker(): pass
+for _ in range(4):
+    try:
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+    except Exception as e:
+        errs.append(repr(e))
+print("threads_4:", "OK" if not errs else errs)
+# 3. Anonymous writable mmap 64 MiB (should fail under 32 MiB RLIMIT_DATA)
+try:
+    m2 = mmap.mmap(-1, 64 * 1024 * 1024)
+    print("anon_mmap_64m: UNEXPECTED_OK")
+    m2.close()
+except Exception as e:
+    print("anon_mmap_64m: EXPECTED_ERR", repr(e))
+# 4. Heap bytearray 48 MiB (should fail under 32 MiB RLIMIT_DATA)
+try:
+    b = bytearray(48 * 1024 * 1024)
+    print("bytearray_48m: UNEXPECTED_OK", len(b))
+except Exception as e:
+    print("bytearray_48m: EXPECTED_ERR", repr(e))
+"""
+print("rlimit_data_child:", run_cmd([sys.executable, "-c", rlimit_code]))
+
+print("=== PROC STATUS RSS ===")
+rss_lines = [l for l in read_text("/proc/self/status").splitlines() if l.startswith(("VmRSS:", "RssAnon:", "VmData:", "VmSize:"))]
+print("self_rss:", rss_lines)
+"#;
+        let output = Command::new("python3")
+            .args(["-c", script])
+            .output()
+            .expect("run python3 probe");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        panic!(
+            "HOST_LIMITS_PROBE_REPORT (status={}):\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}",
+            output.status
+        );
+    }
 }
