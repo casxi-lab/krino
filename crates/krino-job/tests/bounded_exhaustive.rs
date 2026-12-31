@@ -32,18 +32,22 @@ const COMPOSITE_MAX_DEPTH: usize = 2;
 /// Maximum children per composite parent explored in the composite family.
 const COMPOSITE_MAX_CHILDREN: usize = 3;
 
-const EXPECTED_SINGLE_DP_UNIQUE_STATES: usize = 752;
-const EXPECTED_SINGLE_DP_LEAF_STATES: usize = 66;
-const EXPECTED_SINGLE_DP_CHECKED_EDGES: usize = 2_250;
-const EXPECTED_SINGLE_DP_ORDERS: u128 = 10_422;
-const EXPECTED_SINGLE_DP_TERMINALS: [u128; 4] = [478, 239, 6_820, 2_885];
+const EXPECTED_SINGLE_DP_UNIQUE_STATES: usize = 792;
+const EXPECTED_SINGLE_DP_LEAF_STATES: usize = 75;
+const EXPECTED_SINGLE_DP_CHECKED_EDGES: usize = 2_836;
+const EXPECTED_SINGLE_DP_ORDERS: u128 = 22_622;
+const EXPECTED_SINGLE_DP_TERMINALS: [u128; 4] = [478, 239, 15_924, 5_981];
 
-const EXPECTED_TWO_JOB_DP_UNIQUE_STATES: usize = 257_408;
-const EXPECTED_TWO_JOB_DP_LEAF_STATES: usize = 3_303;
-const EXPECTED_TWO_JOB_DP_CHECKED_EDGES: usize = 1_448_256;
-const EXPECTED_TWO_JOB_DP_ORDERS: u128 = 14_722_508_708;
-const EXPECTED_TWO_JOB_DP_TERMINALS: [u128; 4] =
-    [977_223_168, 488_611_584, 20_190_327_115, 7_788_855_549];
+const EXPECTED_TWO_JOB_DP_UNIQUE_STATES: usize = 287_744;
+const EXPECTED_TWO_JOB_DP_LEAF_STATES: usize = 4_275;
+const EXPECTED_TWO_JOB_DP_CHECKED_EDGES: usize = 1_958_336;
+const EXPECTED_TWO_JOB_DP_ORDERS: u128 = 112_478_641_092;
+const EXPECTED_TWO_JOB_DP_TERMINALS: [u128; 4] = [
+    2_604_737_664,
+    1_302_368_832,
+    164_875_560_867,
+    56_174_614_821,
+];
 
 const EXPECTED_COMPOSITE_PIPELINE_ORDERS: usize = 125;
 const EXPECTED_COMPOSITE_PIPELINE_COMMITS: usize = 3;
@@ -198,10 +202,22 @@ impl TrackedMachine {
                     .terminal()
                     .is_some_and(TerminalState::is_check_committed)
             );
+        } else {
+            assert_eq!(outcome, EventOutcome::Drop);
+            assert!(effects.is_empty());
+            assert_eq!(post_phase, pre_phase);
+            assert_eq!(post_late, pre_late);
         }
 
         self.check_post_invariants(&effects, Some(id));
         (outcome, effects)
+    }
+
+    fn probe_premature_commit_gate(&self, id: JobId) {
+        if !self.is_terminal(id) && self.phase(id) != JobPhase::AwaitingCommitGate {
+            let mut probe = self.clone();
+            probe.commit_gate(id);
+        }
     }
 
     fn dispatch_tree_effects(&mut self, effects: &[Effect]) -> Vec<Effect> {
@@ -260,10 +276,6 @@ impl TrackedMachine {
 
     fn submit_effects(&self, id: JobId) -> u64 {
         self.machine.submit_effects(id).expect("submit_effects")
-    }
-
-    fn versions(&self, id: JobId) -> Versions {
-        self.machine.versions(id).expect("versions")
     }
 
     fn inner(&self) -> &JobMachine {
@@ -761,6 +773,33 @@ fn explore_race_dp(state: &RaceDpState, stats: &mut RaceDpStats) -> DpSummary {
 
         if state.started[j] && state.ends[j] {
             has_move = true;
+            for report in [
+                FinishReport::CompletedOk,
+                FinishReport::SemanticError(SemanticError::ElaborationError),
+                FinishReport::Failed(FailureReason::WorkerCrash),
+            ] {
+                stats.checked_edges += 1;
+                let mut next = state.clone();
+                next.tracked.apply_event(id, SingleEvent::Finished(report));
+                next.oracles[j].on_finished(report);
+                next.ends[j] = false;
+                assert_eq!(next.tracked.phase(id), next.oracles[j].expected_phase());
+                summary.add_assign(explore_race_dp(&next, stats));
+            }
+
+            stats.checked_edges += 1;
+            let mut next_oom = state.clone();
+            next_oom
+                .tracked
+                .apply_event(id, SingleEvent::KernelOomKilled);
+            next_oom.oracles[j].on_oom();
+            next_oom.ends[j] = false;
+            assert_eq!(
+                next_oom.tracked.phase(id),
+                next_oom.oracles[j].expected_phase()
+            );
+            summary.add_assign(explore_race_dp(&next_oom, stats));
+
             if state.graces[j] {
                 stats.checked_edges += 1;
                 let mut next = state.clone();
@@ -769,48 +808,19 @@ fn explore_race_dp(state: &RaceDpState, stats: &mut RaceDpStats) -> DpSummary {
                 next.ends[j] = false;
                 assert_eq!(next.tracked.phase(id), next.oracles[j].expected_phase());
                 summary.add_assign(explore_race_dp(&next, stats));
-            } else {
-                for report in [
-                    FinishReport::CompletedOk,
-                    FinishReport::SemanticError(SemanticError::ElaborationError),
-                    FinishReport::Failed(FailureReason::WorkerCrash),
-                ] {
-                    stats.checked_edges += 1;
-                    let mut next = state.clone();
-                    next.tracked.apply_event(id, SingleEvent::Finished(report));
-                    next.oracles[j].on_finished(report);
-                    next.ends[j] = false;
-                    assert_eq!(next.tracked.phase(id), next.oracles[j].expected_phase());
-                    summary.add_assign(explore_race_dp(&next, stats));
-                }
-
+            } else if matches!(phase, JobPhase::Stopping { .. } | JobPhase::Terminal(_)) {
                 stats.checked_edges += 1;
-                let mut next_oom = state.clone();
-                next_oom
+                let mut next_grace = state.clone();
+                next_grace
                     .tracked
-                    .apply_event(id, SingleEvent::KernelOomKilled);
-                next_oom.oracles[j].on_oom();
-                next_oom.ends[j] = false;
+                    .apply_event(id, SingleEvent::GraceExpired);
+                next_grace.oracles[j].on_grace_expired();
+                next_grace.graces[j] = true;
                 assert_eq!(
-                    next_oom.tracked.phase(id),
-                    next_oom.oracles[j].expected_phase()
+                    next_grace.tracked.phase(id),
+                    next_grace.oracles[j].expected_phase()
                 );
-                summary.add_assign(explore_race_dp(&next_oom, stats));
-
-                if matches!(phase, JobPhase::Stopping { .. } | JobPhase::Terminal(_)) {
-                    stats.checked_edges += 1;
-                    let mut next_grace = state.clone();
-                    next_grace
-                        .tracked
-                        .apply_event(id, SingleEvent::GraceExpired);
-                    next_grace.oracles[j].on_grace_expired();
-                    next_grace.graces[j] = true;
-                    assert_eq!(
-                        next_grace.tracked.phase(id),
-                        next_grace.oracles[j].expected_phase()
-                    );
-                    summary.add_assign(explore_race_dp(&next_grace, stats));
-                }
+                summary.add_assign(explore_race_dp(&next_grace, stats));
             }
         }
     }
@@ -822,10 +832,14 @@ fn explore_race_dp(state: &RaceDpState, stats: &mut RaceDpStats) -> DpSummary {
         let mut next = state.clone();
         next.cur_ver += 1;
         let newer = Versions::new(u64::from(next.cur_ver), 0, 0);
-        for j in 0..next.submitted {
-            let id = next.ids[j].expect("submitted job id");
-            if next.tracked.versions(id).is_superseded_by(newer) {
-                next.oracles[j].on_cancel(CancelReason::Superseded);
+        for (&ver, oracle) in next
+            .vers
+            .iter()
+            .zip(next.oracles.iter_mut())
+            .take(next.submitted)
+        {
+            if ver < next.cur_ver {
+                oracle.on_cancel(CancelReason::Superseded);
             }
         }
         next.tracked.advance_versions(next.session, newer);
@@ -928,7 +942,7 @@ fn single_job_nine_event_exhaustive_dp() {
 #[test]
 fn two_job_nine_event_exhaustive_dp() {
     let (unique_states, leaf_states, checked_edges, summary) =
-        run_race_dp(SINGLE_RACE_JOBS, 300_000);
+        run_race_dp(SINGLE_RACE_JOBS, 320_000);
     assert_eq!(unique_states, EXPECTED_TWO_JOB_DP_UNIQUE_STATES);
     assert_eq!(leaf_states, EXPECTED_TWO_JOB_DP_LEAF_STATES);
     assert_eq!(checked_edges, EXPECTED_TWO_JOB_DP_CHECKED_EDGES);
@@ -980,6 +994,7 @@ fn pipeline_stage_reports(stage_index: usize) -> &'static [FinishReport] {
 }
 
 fn explore_pipeline(state: PipelineState, explored: &mut usize, commits: &mut usize) {
+    state.tracked.probe_premature_commit_gate(state.parent);
     let mut leaf = true;
     let p_phase = state.tracked.phase(state.parent);
 
@@ -1159,6 +1174,7 @@ struct MultiChildState {
 }
 
 fn explore_multi_child(state: MultiChildState, explored: &mut usize) {
+    state.tracked.probe_premature_commit_gate(state.parent);
     let mut leaf = true;
 
     for (index, &child) in state.children.iter().enumerate() {
@@ -1363,6 +1379,7 @@ fn explore_composite_budget(
     explored: &mut usize,
     terminals: &mut [usize; 4],
 ) {
+    state.tracked.probe_premature_commit_gate(state.parent);
     let mut leaf = true;
     let p_phase = state.tracked.phase(state.parent);
 
@@ -1568,6 +1585,7 @@ struct DepthTwoState {
 }
 
 fn explore_depth_two(state: DepthTwoState, explored: &mut usize) {
+    state.tracked.probe_premature_commit_gate(state.root);
     let mut leaf = true;
 
     for (index, &leaf_id) in state.leaves.iter().enumerate() {
@@ -1684,6 +1702,7 @@ struct DepthThreeState {
 fn explore_depth_three(state: DepthThreeState, explored: &mut usize) {
     let mut is_leaf = true;
     let [root, mid1, mid2, leaf_id] = state.chain;
+    state.tracked.probe_premature_commit_gate(root);
     let lp = state.tracked.phase(leaf_id);
 
     if lp == JobPhase::Queued {

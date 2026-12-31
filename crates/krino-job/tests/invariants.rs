@@ -9,7 +9,7 @@ use krino_job::{
     BudgetKind, CancelAck, CancelCount, CancelDetail, CancelReason, CheckPipeline, CheckStage,
     CompletedOutcome, CompletionKind, Effect, EventOutcome, ExhaustionDetail, FailureReason,
     FinishReport, GraceTrigger, JobMachine, JobPhase, JobSpec, SemanticError, SingleEvent,
-    SubmitError, TerminalState, Versions, depth, is_descendant_of,
+    StopCause, SubmitError, TerminalState, Versions, depth, is_descendant_of,
 };
 
 fn assert_no_check_submission(effects: &[Effect]) {
@@ -153,11 +153,12 @@ fn invariant_four_check_conclusion_committed_at_most_once_on_completed_only() {
     let mut pipeline = CheckPipeline::submit(&mut machine, session, Versions::new(1, 0, 0))
         .expect("check pipeline");
 
-    // Premature commit gate before stages finish must drop with zero effects.
+    // Premature commit gate while Queued must drop with zero effects and unchanged late_dropped.
     let (early_outcome, early_effects) = pipeline.commit_gate(&mut machine);
     assert_eq!(early_outcome, EventOutcome::Drop);
     assert!(early_effects.is_empty());
     assert_eq!(machine.submit_effects(pipeline.parent()), Some(0));
+    assert_eq!(machine.late_dropped(pipeline.parent()), Some(0));
 
     for expected_stage in CheckStage::ALL {
         let (stage, child, spawn_effects) = pipeline
@@ -166,11 +167,36 @@ fn invariant_four_check_conclusion_committed_at_most_once_on_completed_only() {
             .expect("stage");
         assert_eq!(stage, expected_stage);
         assert_no_check_submission(&spawn_effects);
+
+        // Premature commit gate after spawning stage (parent Running, child Queued).
+        let (out_after_spawn, eff_after_spawn) = pipeline.commit_gate(&mut machine);
+        assert_eq!(out_after_spawn, EventOutcome::Drop);
+        assert!(eff_after_spawn.is_empty());
+        assert_eq!(machine.submit_effects(pipeline.parent()), Some(0));
+        assert_eq!(machine.late_dropped(pipeline.parent()), Some(0));
+
         let (_, start_effects) = machine.apply_event(child, SingleEvent::Started);
         assert_no_check_submission(&start_effects);
+
+        // Premature commit gate while stage child is Running.
+        let (out_while_running, eff_while_running) = pipeline.commit_gate(&mut machine);
+        assert_eq!(out_while_running, EventOutcome::Drop);
+        assert!(eff_while_running.is_empty());
+        assert_eq!(machine.submit_effects(pipeline.parent()), Some(0));
+        assert_eq!(machine.late_dropped(pipeline.parent()), Some(0));
+
         let (_, finish_effects) =
             machine.apply_event(child, SingleEvent::Finished(FinishReport::CompletedOk));
         assert_no_check_submission(&finish_effects);
+
+        // Premature commit gate between stages (after stages 1 and 2, still Running).
+        if expected_stage != CheckStage::Check {
+            let (out_between, eff_between) = pipeline.commit_gate(&mut machine);
+            assert_eq!(out_between, EventOutcome::Drop);
+            assert!(eff_between.is_empty());
+            assert_eq!(machine.submit_effects(pipeline.parent()), Some(0));
+            assert_eq!(machine.late_dropped(pipeline.parent()), Some(0));
+        }
     }
     assert_eq!(
         machine.phase(pipeline.parent()),
@@ -199,6 +225,38 @@ fn invariant_four_check_conclusion_committed_at_most_once_on_completed_only() {
     assert_no_check_submission(&repeat_effects);
     assert_eq!(machine.submit_effects(pipeline.parent()), Some(1));
     assert_eq!(machine.late_dropped(pipeline.parent()), Some(1));
+
+    // Premature commit gate on checking parents in Stopping(Cancel) and Stopping(Budget).
+    let (p_cancel, _) = machine
+        .submit(JobSpec::check_parent(session, Versions::new(1, 0, 0), 1))
+        .expect("p_cancel");
+    let (c_cancel, _) = machine
+        .submit(JobSpec::single(session, Versions::new(1, 0, 0)).with_parent(p_cancel))
+        .expect("c_cancel");
+    machine.apply_event(c_cancel, SingleEvent::Started);
+    assert_eq!(
+        machine.cancel(p_cancel, CancelReason::UserStop).0,
+        CancelAck::Requested
+    );
+    let (out_sc, eff_sc) = machine.commit_gate(p_cancel);
+    assert_eq!(out_sc, EventOutcome::Drop);
+    assert!(eff_sc.is_empty());
+    assert_eq!(machine.submit_effects(p_cancel), Some(0));
+    assert_eq!(machine.late_dropped(p_cancel), Some(0));
+
+    let (p_budget, _) = machine
+        .submit(JobSpec::check_parent(session, Versions::new(1, 0, 0), 1))
+        .expect("p_budget");
+    let (c_budget, _) = machine
+        .submit(JobSpec::single(session, Versions::new(1, 0, 0)).with_parent(p_budget))
+        .expect("c_budget");
+    machine.apply_event(c_budget, SingleEvent::Started);
+    machine.apply_event(p_budget, SingleEvent::BudgetExceeded(BudgetKind::Time));
+    let (out_sb, eff_sb) = machine.commit_gate(p_budget);
+    assert_eq!(out_sb, EventOutcome::Drop);
+    assert!(eff_sb.is_empty());
+    assert_eq!(machine.submit_effects(p_budget), Some(0));
+    assert_eq!(machine.late_dropped(p_budget), Some(0));
 }
 
 #[test]
@@ -592,6 +650,344 @@ fn multi_stage_protocol_and_non_succeeded_stage_adjudication() {
             budget_note: None,
         }))
     );
+
+    // 9. Missing stage 2 on Finished(CompletedOk) yields Failed(ProtocolError) even when
+    // stage 1 reported SemanticError.
+    let (j9, _) = m.submit(JobSpec::multi_stage(s, v, 2)).expect("j9");
+    m.apply_event(j9, SingleEvent::Started);
+    m.apply_event(
+        j9,
+        SingleEvent::StageDone {
+            stage: 1,
+            outcome: CompletedOutcome::SemanticError(SemanticError::ElaborationError),
+        },
+    );
+    m.apply_event(j9, SingleEvent::Finished(FinishReport::CompletedOk));
+    assert_eq!(
+        m.terminal(j9),
+        Some(TerminalState::Failed(FailureReason::ProtocolError))
+    );
+
+    // 10. Early Finished(SemanticError) preserves the first non-succeeded stage outcome
+    // without requiring remaining stages.
+    let (j10, _) = m.submit(JobSpec::multi_stage(s, v, 2)).expect("j10");
+    m.apply_event(j10, SingleEvent::Started);
+    m.apply_event(
+        j10,
+        SingleEvent::StageDone {
+            stage: 1,
+            outcome: CompletedOutcome::SemanticError(SemanticError::ElaborationError),
+        },
+    );
+    m.apply_event(
+        j10,
+        SingleEvent::Finished(FinishReport::SemanticError(SemanticError::CheckerRejected)),
+    );
+    assert_eq!(
+        m.terminal(j10),
+        Some(TerminalState::Completed(CompletedOutcome::SemanticError(
+            SemanticError::ElaborationError
+        )))
+    );
+}
+
+#[test]
+fn phase_event_table_covers_dropped_and_direct_kill_cells() {
+    let mut machine = JobMachine::new();
+    let session = machine.open_session().expect("session");
+    let v = Versions::new(1, 0, 0);
+
+    // 1. Queued + StageDone / GraceExpired / ForcedKill / LateMessage -> Drop, unchanged phase.
+    let (j_q, _) = machine.submit(JobSpec::single(session, v)).expect("j_q");
+    for event in [
+        SingleEvent::StageDone {
+            stage: 1,
+            outcome: CompletedOutcome::Succeeded(CompletionKind::Standard),
+        },
+        SingleEvent::GraceExpired,
+        SingleEvent::ForcedKill,
+        SingleEvent::LateMessage,
+    ] {
+        let (outcome, effects) = machine.apply_event(j_q, event);
+        assert_eq!(outcome, EventOutcome::Drop);
+        assert!(effects.is_empty());
+        assert_eq!(machine.late_dropped(j_q), Some(0));
+        assert_eq!(machine.phase(j_q), Some(JobPhase::Queued));
+    }
+
+    // 2. Queued + KernelOomKilled -> Applied, ResourceExhausted(Memory, forced=true).
+    let (j_q_oom, _) = machine
+        .submit(JobSpec::single(session, v))
+        .expect("j_q_oom");
+    let (oom_out, oom_effects) = machine.apply_event(j_q_oom, SingleEvent::KernelOomKilled);
+    assert_eq!(oom_out, EventOutcome::Applied);
+    assert!(oom_effects.is_empty());
+    assert_eq!(
+        machine.terminal(j_q_oom),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Memory,
+            forced: true,
+        }))
+    );
+
+    // 3. Running + Started / GraceExpired / ForcedKill / LateMessage -> Drop, unchanged phase.
+    let (j_r, _) = machine.submit(JobSpec::single(session, v)).expect("j_r");
+    machine.apply_event(j_r, SingleEvent::Started);
+    for event in [
+        SingleEvent::Started,
+        SingleEvent::GraceExpired,
+        SingleEvent::ForcedKill,
+        SingleEvent::LateMessage,
+    ] {
+        let (outcome, effects) = machine.apply_event(j_r, event);
+        assert_eq!(outcome, EventOutcome::Drop);
+        assert!(effects.is_empty());
+        assert_eq!(machine.late_dropped(j_r), Some(0));
+        assert_eq!(machine.phase(j_r), Some(JobPhase::Running));
+    }
+
+    // 4. Stopping(Cancel, grace_expired=false) + ForcedKill -> Applied, Cancelled(forced=true).
+    let (j_sc, _) = machine.submit(JobSpec::single(session, v)).expect("j_sc");
+    machine.apply_event(j_sc, SingleEvent::Started);
+    machine.cancel(j_sc, CancelReason::UserStop);
+    let (kill_sc_out, kill_sc_eff) = machine.apply_event(j_sc, SingleEvent::ForcedKill);
+    assert_eq!(kill_sc_out, EventOutcome::Applied);
+    assert!(kill_sc_eff.is_empty());
+    assert_eq!(
+        machine.terminal(j_sc),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: true,
+            budget_note: None,
+        }))
+    );
+
+    // 5. Stopping(Budget(Time), grace_expired=false) + ForcedKill -> Applied, ResourceExhausted(Time, forced=true).
+    let (j_sb, _) = machine.submit(JobSpec::single(session, v)).expect("j_sb");
+    machine.apply_event(j_sb, SingleEvent::Started);
+    machine.apply_event(j_sb, SingleEvent::BudgetExceeded(BudgetKind::Time));
+    let (kill_sb_out, kill_sb_eff) = machine.apply_event(j_sb, SingleEvent::ForcedKill);
+    assert_eq!(kill_sb_out, EventOutcome::Applied);
+    assert!(kill_sb_eff.is_empty());
+    assert_eq!(
+        machine.terminal(j_sb),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Time,
+            forced: true,
+        }))
+    );
+
+    // 6. Stopping(Cancel | Budget, grace_expired=true) + duplicate GraceExpired -> Drop, grace_expired stays true.
+    let (j_dup_c, _) = machine
+        .submit(JobSpec::single(session, v))
+        .expect("j_dup_c");
+    machine.apply_event(j_dup_c, SingleEvent::Started);
+    machine.cancel(j_dup_c, CancelReason::UserStop);
+    assert_eq!(
+        machine.apply_event(j_dup_c, SingleEvent::GraceExpired).0,
+        EventOutcome::Applied
+    );
+    let (dup_c_out, dup_c_eff) = machine.apply_event(j_dup_c, SingleEvent::GraceExpired);
+    assert_eq!(dup_c_out, EventOutcome::Drop);
+    assert!(dup_c_eff.is_empty());
+    assert_eq!(machine.late_dropped(j_dup_c), Some(0));
+    assert_eq!(
+        machine.phase(j_dup_c),
+        Some(JobPhase::Stopping {
+            cause: StopCause::Cancel {
+                reason: CancelReason::UserStop,
+                budget_note: None,
+            },
+            grace_expired: true,
+        })
+    );
+
+    let (j_dup_b, _) = machine
+        .submit(JobSpec::single(session, v))
+        .expect("j_dup_b");
+    machine.apply_event(j_dup_b, SingleEvent::Started);
+    machine.apply_event(j_dup_b, SingleEvent::BudgetExceeded(BudgetKind::Output));
+    assert_eq!(
+        machine.apply_event(j_dup_b, SingleEvent::GraceExpired).0,
+        EventOutcome::Applied
+    );
+    let (dup_b_out, dup_b_eff) = machine.apply_event(j_dup_b, SingleEvent::GraceExpired);
+    assert_eq!(dup_b_out, EventOutcome::Drop);
+    assert!(dup_b_eff.is_empty());
+    assert_eq!(machine.late_dropped(j_dup_b), Some(0));
+    assert_eq!(
+        machine.phase(j_dup_b),
+        Some(JobPhase::Stopping {
+            cause: StopCause::Budget(BudgetKind::Output),
+            grace_expired: true,
+        })
+    );
+}
+
+#[test]
+fn worker_and_tree_effects_cover_start_stop_force_kill_and_child_halted_grace() {
+    let mut machine = JobMachine::new();
+    let session = machine.open_session().expect("session");
+    let v = Versions::new(1, 0, 0);
+
+    // 1. submit(Single) emits StartWorker; Queued + Cancel / BudgetExceeded emit StopWorker.
+    let (j_cancel, start_eff1) = machine
+        .submit(JobSpec::single(session, v))
+        .expect("j_cancel");
+    assert_eq!(start_eff1, vec![Effect::StartWorker(j_cancel)]);
+    let (ack_q, stop_eff1) = machine.cancel(j_cancel, CancelReason::UserStop);
+    assert_eq!(ack_q, CancelAck::Cancelled);
+    assert_eq!(stop_eff1, vec![Effect::StopWorker(j_cancel)]);
+
+    let (j_budget, start_eff2) = machine
+        .submit(JobSpec::single(session, v))
+        .expect("j_budget");
+    assert_eq!(start_eff2, vec![Effect::StartWorker(j_budget)]);
+    let (out_q, stop_eff2) =
+        machine.apply_event(j_budget, SingleEvent::BudgetExceeded(BudgetKind::Time));
+    assert_eq!(out_q, EventOutcome::Applied);
+    assert_eq!(stop_eff2, vec![Effect::StopWorker(j_budget)]);
+
+    // 2. Stopping(ChildHalted, grace_expired=true) + Cancel(UserStop) preserves grace_expired=true
+    // and emits zero StartGracePeriod effects.
+    let (p_halt, _) = machine
+        .submit(JobSpec::composite(session, v, 2))
+        .expect("p_halt");
+    let (h1, _) = machine
+        .submit(JobSpec::single(session, v).with_parent(p_halt))
+        .expect("h1");
+    let (h2, _) = machine
+        .submit(JobSpec::single(session, v).with_parent(p_halt))
+        .expect("h2");
+    machine.apply_event(h1, SingleEvent::Started);
+    machine.apply_event(h2, SingleEvent::Started);
+    let (_, halt_eff) = machine.apply_event(
+        h1,
+        SingleEvent::Finished(FinishReport::Failed(FailureReason::WorkerCrash)),
+    );
+    machine.dispatch_tree_effects(&halt_eff);
+
+    let (grace_out, grace_eff) = machine.apply_event(p_halt, SingleEvent::GraceExpired);
+    assert_eq!(grace_out, EventOutcome::Applied);
+    assert_eq!(
+        grace_eff,
+        vec![Effect::ForceKillChild {
+            parent: p_halt,
+            child: h2,
+        }]
+    );
+    assert_eq!(
+        machine.phase(p_halt),
+        Some(JobPhase::Stopping {
+            cause: StopCause::ChildHalted,
+            grace_expired: true,
+        })
+    );
+
+    let (cancel_ack, cancel_eff) = machine.cancel(p_halt, CancelReason::UserStop);
+    assert_eq!(cancel_ack, CancelAck::Requested);
+    assert_eq!(
+        machine.phase(p_halt),
+        Some(JobPhase::Stopping {
+            cause: StopCause::Cancel {
+                reason: CancelReason::UserStop,
+                budget_note: None,
+            },
+            grace_expired: true,
+        })
+    );
+    assert!(
+        !cancel_eff
+            .iter()
+            .any(|e| matches!(e, Effect::StartGracePeriod { .. }))
+    );
+
+    // 3. Direct dispatch_tree_effects / dispatch_cancel_effects with ForceKillChild on Queued,
+    // Running, and AwaitingCommitGate children.
+    let (p_fk, _) = machine
+        .submit(JobSpec::composite(session, v, 3))
+        .expect("p_fk");
+    let (c_queued, _) = machine
+        .submit(JobSpec::single(session, v).with_parent(p_fk))
+        .expect("c_queued");
+    let (c_running, _) = machine
+        .submit(JobSpec::single(session, v).with_parent(p_fk))
+        .expect("c_running");
+    let (c_gate_parent, _) = machine
+        .submit(JobSpec::check_parent(session, v, 1).with_parent(p_fk))
+        .expect("c_gate_parent");
+    let (c_gate_leaf, _) = machine
+        .submit(JobSpec::single(session, v).with_parent(c_gate_parent))
+        .expect("c_gate_leaf");
+
+    machine.apply_event(c_running, SingleEvent::Started);
+    machine.apply_event(c_gate_leaf, SingleEvent::Started);
+    machine.apply_event(
+        c_gate_leaf,
+        SingleEvent::Finished(FinishReport::CompletedOk),
+    );
+    assert_eq!(
+        machine.phase(c_gate_parent),
+        Some(JobPhase::AwaitingCommitGate)
+    );
+
+    // 3a. Queued child via dispatch_tree_effects.
+    let fwd_queued = machine.dispatch_tree_effects(&[Effect::ForceKillChild {
+        parent: p_fk,
+        child: c_queued,
+    }]);
+    assert_eq!(fwd_queued, vec![Effect::StopWorker(c_queued)]);
+    assert_eq!(
+        machine.terminal(c_queued),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::ParentCancelled,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+
+    // 3b. Running child via dispatch_cancel_effects alias.
+    let fwd_running = machine.dispatch_cancel_effects(&[Effect::ForceKillChild {
+        parent: p_fk,
+        child: c_running,
+    }]);
+    assert_eq!(
+        fwd_running,
+        vec![
+            Effect::RequestCooperativeStop(c_running),
+            Effect::StartGracePeriod {
+                job: c_running,
+                trigger: GraceTrigger::Cancel,
+            },
+            Effect::ForceKill(c_running),
+        ]
+    );
+    assert_eq!(
+        machine.phase(c_running),
+        Some(JobPhase::Stopping {
+            cause: StopCause::Cancel {
+                reason: CancelReason::ParentCancelled,
+                budget_note: None,
+            },
+            grace_expired: true,
+        })
+    );
+
+    // 3c. AwaitingCommitGate child composite via dispatch_tree_effects.
+    let fwd_gate = machine.dispatch_tree_effects(&[Effect::ForceKillChild {
+        parent: p_fk,
+        child: c_gate_parent,
+    }]);
+    assert!(fwd_gate.is_empty());
+    assert_eq!(
+        machine.terminal(c_gate_parent),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::ParentCancelled,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+    assert_eq!(machine.submit_effects(c_gate_parent), Some(0));
 }
 
 #[test]

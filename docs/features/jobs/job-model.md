@@ -78,37 +78,46 @@ Key single-job and race rules:
   expects sequential 1-based `StageDone { stage, outcome }` events from `1`
   through `stages` before `Finished(CompletedOk)`. Any out-of-order, duplicate,
   or overflow `StageDone` immediately transitions the job to
-  `Terminal(Failed(ProtocolError))`; arriving at `Finished(CompletedOk)` with
-  missing stages also yields `Terminal(Failed(ProtocolError))`. If any
-  completed stage reported a non-succeeded outcome (`SemanticError` or
-  `NeedsExecRight`), the first such outcome is preserved and prevents
-  `Finished(CompletedOk)` from reporting `Succeeded`.
+  `Terminal(Failed(ProtocolError))` with empty effects (an outer runner must
+  stop any still-running worker whenever a job enters a terminal state;
+  explicit kill-effect integration with the host runner is planned alongside
+  the host runner). On `Finished(CompletedOk)`, missing stages yield
+  `Terminal(Failed(ProtocolError))` before any non-succeeded stage outcome is
+  surfaced; otherwise any prior non-succeeded stage outcome (`SemanticError` or
+  `NeedsExecRight`) is preserved across `Finished(CompletedOk)`,
+  `Finished(SemanticError)`, and `Finished(NeedsExecRight)`, while early
+  `Finished(SemanticError)` or `Finished(NeedsExecRight)` does not require
+  remaining stages.
 - **Execution-right short-circuit.** Both pre-start static rejection (directly
   from `Queued`) and dynamic discovery (from `Running`) produce
-  `Completed(NeedsExecRight)` unless cancellation was accepted first.
+  `Completed(NeedsExecRight)` unless cancellation or resource-budget exhaustion
+  was accepted first.
 - **Absorbing terminal state and single delivery.** Once in `Terminal`, every
   further event returns `EventOutcome::Drop` with no effects and increments
   `late_dropped`. A cancel request on a terminal job returns
   `CancelAck::AlreadyTerminal`. `take_terminal` returns the terminal payload at
   most once (`Option<TerminalState>`).
 - **Session cancellation.** `cancel_session(session)` cancels only non-terminal
-  jobs in that session (`Queued` transitions immediately to
-  `Terminal(Cancelled(SessionClosed))`; `Running` and `Stopping(Budget)` move
-  to `Stopping(Cancel(SessionClosed))`; jobs already in `Stopping(Cancel)` or
-  `Terminal` and jobs in other sessions are unchanged).
+  jobs in that session (`Queued` and `AwaitingCommitGate` transition
+  immediately to `Terminal(Cancelled(SessionClosed))` and are counted in
+  `queued`; `Running`, `Stopping(Budget)`, and `Stopping(ChildHalted)` move to
+  `Stopping(Cancel(SessionClosed))` and are counted in `requested`; jobs
+  already in `Stopping(Cancel)` or `Terminal` and jobs in other sessions are
+  unchanged).
 
 ### Phase × Event summary
 
-`ForcedKill` is only valid in `Stopping` after a `ForceKill` effect; unexpected
-external termination of a `Running` worker enters as
-`Finished(Failed(WorkerCrash))` or `KernelOomKilled`. `LateMessage` always
-returns `EventOutcome::Drop` (incrementing `late_dropped` only in `Terminal`).
+`ForcedKill` is accepted in any `Stopping` phase (outer runners normally
+deliver it only after receiving `Effect::ForceKill`); unexpected external
+termination of a `Running` worker enters as `Finished(Failed(WorkerCrash))` or
+`KernelOomKilled`. `LateMessage` always returns `EventOutcome::Drop`
+(incrementing `late_dropped` only in `Terminal`).
 
 | Phase | `Started` | `StageDone` | `BudgetExceeded(k)` | `GraceExpired` | `ForcedKill` | `KernelOomKilled` | `Finished(r)` | `Cancel(reason)` | `CommitGate` |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Single `Queued` | `Running` | `Drop` | `Terminal(ResourceExhausted(k, false))` | `Drop` | `Drop` | `Terminal(ResourceExhausted(Memory, true))` | `Terminal(report)` | `Terminal(Cancelled)` (`Cancelled`) | `Drop` |
 | Single `Running` | `Drop` | Sequential `1..=N` stays `Running`; violation -> `Failed(ProtocolError)` | `Stopping(Budget(k))` + `StartGracePeriod(Budget(k))` | `Drop` | `Drop` | `Terminal(ResourceExhausted(Memory, true))` | `Terminal(report)` | `Stopping(Cancel)` + `StartGracePeriod(Cancel)` (`Requested`) | `Drop` |
-| Single `Stopping(Cancel)` | `Drop` | `Drop` | Keeps `Stopping(Cancel)`, `budget_note.or(Some(k))` | `grace_expired = true` + `ForceKill` (once) | `Terminal(Cancelled(forced=true))` | `Terminal(Cancelled(forced=true, note.or(Memory)))` | `Terminal(Cancelled(forced=false))` | `AlreadyRequested` | `Drop` |
+| Single `Stopping(Cancel)` | `Drop` | `Drop` | Keeps `Stopping(Cancel)`, `budget_note.or(Some(k))` | `grace_expired = true` + `ForceKill` (once) | `Terminal(Cancelled(forced=true))` | `Terminal(Cancelled(forced=true, note.or(Memory)))` | `Terminal(Cancelled(forced=false, note.or(k) if BudgetStop(k)))` | `AlreadyRequested` | `Drop` |
 | Single `Stopping(Budget(k))` | `Drop` | `Drop` | `Drop` (preserves first `k`) | `grace_expired = true` + `ForceKill` (once) | `Terminal(ResourceExhausted(k, true))` | `Terminal(ResourceExhausted(k, true))` | `Terminal(ResourceExhausted(k, false))` | Upgrades to `Stopping(Cancel, Some(k))` (`Requested`) | `Drop` |
 | Composite `Queued` / `Running` | `Queued -> Running`; else `Drop` | `Drop` | Empty children -> `ResourceExhausted(k)`; else `Stopping(Budget(k))` + `CancelChild` + `StartGracePeriod(Budget(k))` | `Drop` | `Drop` | `Drop` | `Drop` | Empty -> `Cancelled`; else `Stopping(Cancel)` + `CancelChild` + `StartGracePeriod(Cancel)` | `Drop` |
 | Composite `Stopping(Budget \| Cancel \| ChildHalted)` | `Drop` | `Drop` | `Cancel`: updates `budget_note`; `ChildHalted` / `Budget`: `Drop` (preserves cause) | `grace_expired = true` + `ForceKillChild` (once) | `Drop` | `Drop` | `Drop` | `Cancel`: `AlreadyRequested`; `Budget` / `ChildHalted`: upgrades to `Stopping(Cancel)` | `Drop` |
@@ -118,9 +127,13 @@ returns `EventOutcome::Drop` (incrementing `late_dropped` only in `Terminal`).
 ## Parent-child composition
 
 Composite parents coordinate arbitrary-depth trees of child jobs (verified
-exhaustively up to depth 2 and explicitly on depth-3 chains). When a parent in
-`Stopping(Budget)`, `Stopping(Cancel)`, or `Stopping(ChildHalted)` receives
-`GraceExpired`, it emits `Effect::ForceKillChild` for every non-terminal child;
+exhaustively up to depth 2 and explicitly on depth-3 chains). Entering
+`Stopping(ChildHalted)` emits `Effect::CancelChild` for every active sibling
+(each cancelled sibling starts its own grace window) without starting a
+parent-level grace timer, while the parent still escalates `ForceKillChild` if
+a caller delivers `GraceExpired`. When a parent in `Stopping(Budget)`,
+`Stopping(Cancel)`, or `Stopping(ChildHalted)` receives `GraceExpired`, it
+emits `Effect::ForceKillChild` for every non-terminal child;
 `dispatch_tree_effects` escalates those effects recursively down composite
 subtrees to leaf `Effect::ForceKill` effects. A parent in
 `Stopping(ChildHalted)` preserves its first halting child cause and drops
@@ -179,16 +192,20 @@ Every transition and bounded exhaustive test enforces five invariants:
 Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
 
 - **Invariant and race suite** (`crates/krino-job/tests/invariants.rs`): tests
-  all five invariants individually, single-job cancel grace escalation,
-  `BudgetExceeded -> Cancel -> ForcedKill` and
+  all five invariants individually (including premature `commit_gate` calls in
+  `Queued`, `Running`, `Stopping(Cancel)`, and `Stopping(Budget)`), single-job
+  cancel grace escalation, `BudgetExceeded -> Cancel -> ForcedKill` and
   `BudgetExceeded -> Finished(CompletedOk)` races across all three budget
   kinds, `KernelOomKilled` and `budget_note` preservation, unrequested worker
   cancellation (`WorkerCancelled`), multi-stage protocol and non-succeeded
-  stage adjudication, `CheckPipeline` sequential stage enforcement, composite
-  parent budget/grace escalation and `AwaitingCommitGate` races, static and
-  dynamic `NeedsExecRight` with checking-parent short-circuiting, multi-child
-  first-cause tie-breaking, depth-3 transitive parent-child chains, version
-  superseding across all three components, and session cancellation.
+  stage adjudication, dropped and direct-kill phase-event table cells,
+  `StartWorker`/`StopWorker`/`ForceKillChild` effect dispatch and
+  `Stopping(ChildHalted, grace_expired=true)` cancellation, `CheckPipeline`
+  sequential stage enforcement, composite parent budget/grace escalation and
+  `AwaitingCommitGate` races, static and dynamic `NeedsExecRight` with
+  checking-parent short-circuiting, multi-child first-cause tie-breaking,
+  depth-3 transitive parent-child chains, version superseding across all three
+  components, and session cancellation.
 - **Canonical reference sequences**
   (`crates/krino-job/tests/reference_sequences.rs`): 22 standalone tests
   replaying all 22 canonical single-job, multi-stage, budget, kernel OOM,
@@ -196,22 +213,25 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
   exact terminal states, effect lists, and submission counts.
 - **Bounded exhaustive interleaving**
   (`crates/krino-job/tests/bounded_exhaustive.rs`): wraps `JobMachine` in an
-  independent per-transition five-invariant verifier (`TrackedMachine`), checks
-  exact phases and terminal states against independent test oracles, verifies
-  leaf absorption and single `take_terminal` on every job, and asserts exact
-  deterministic counts under the named bounds:
+  independent per-transition five-invariant verifier (`TrackedMachine`) that
+  also probes premature `commit_gate` at every non-`AwaitingCommitGate`
+  composite state, checks exact phases and terminal states against independent
+  test oracles, verifies leaf absorption and single `take_terminal` on every
+  job, and asserts exact deterministic counts under the named bounds:
   - `SINGLE_RACE_JOBS = 2`, `SINGLE_MAX_CANCELS_PER_JOB = 1`,
     `SINGLE_MAX_VERSION_CHANGES = 1`: full non-sampled 9-event interleaving DAG
     over `Started`, `Finished(CompletedOk | SemanticError | WorkerCrash)`,
     `Cancel(UserStop)`, `Supersede`, `BudgetExceeded(Time | Memory | Output)`,
-    `GraceExpired`, `ForcedKill`, `KernelOomKilled`, and `LateMessage` explored
-    via state-deduplicated memoized dynamic programming (executing and checking
-    every distinct state and outgoing transition directly on `JobMachine`):
-    - 1-job DAG: 752 unique reachable states, 66 unique leaves, 2,250 checked
-      transitions, and **10,422** exact DP-counted orders (all four terminal
+    `GraceExpired`, `ForcedKill`, `KernelOomKilled`, and `LateMessage`
+    (including `Finished` and `KernelOomKilled` racing after `GraceExpired`)
+    explored via state-deduplicated memoized dynamic programming (executing and
+    checking every distinct state and outgoing transition directly on
+    `JobMachine`):
+    - 1-job DAG: 792 unique reachable states, 75 unique leaves, 2,836 checked
+      transitions, and **22,622** exact DP-counted orders (all four terminal
       buckets non-zero).
-    - 2-job DAG: 257,408 unique reachable states, 3,303 unique leaves,
-      1,448,256 checked transitions, and **14,722,508,708** exact DP-counted
+    - 2-job DAG: 287,744 unique reachable states, 4,275 unique leaves,
+      1,958,336 checked transitions, and **112,478,641,092** exact DP-counted
       orders (all four terminal buckets non-zero).
   - `COMPOSITE_MAX_DEPTH = 2`, `COMPOSITE_MAX_CHILDREN = 3` (plus an explicit
     depth-3 chain): explicit DFS exploration covering `ChildStarted`,

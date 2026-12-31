@@ -689,33 +689,100 @@ fn user_cancel_then_kernel_oom_killed_stays_cancelled_with_forced_memory_note() 
     assert_eq!(machine.total_submit_effects(), 0);
 }
 
-const CANONICAL_SEQUENCE_NAMES: [&str; 22] = [
-    "single_request_completes_and_late_cancel_is_already_terminal",
-    "multi_stage_job_finishes_only_after_all_stages_and_final_report",
-    "cancel_while_queued_terminates_immediately_and_drops_later_reports",
-    "cancel_while_running_wins_over_subsequent_completed_report",
-    "cancel_while_running_with_cooperative_cancelled_report",
-    "completion_accepted_first_makes_later_cancel_already_terminal",
-    "duplicate_cancel_while_stopping_is_idempotent",
-    "time_budget_exceeded_with_cooperative_stop_yields_resource_exhausted",
-    "memory_budget_exceeded_then_grace_expired_then_forced_kill",
-    "output_budget_exceeded_then_grace_expired_then_forced_kill",
-    "user_cancel_then_time_budget_then_forced_kill_stays_cancelled_with_forced",
-    "user_cancel_then_worker_crash_stays_cancelled",
-    "worker_crash_without_cancel_yields_failed",
-    "semantic_error_is_typed_completed_outcome_never_failed",
-    "supersede_while_queued_terminates_immediately_as_cancelled_superseded",
-    "supersede_while_running_discards_late_completion_as_cancelled_superseded",
-    "terminal_absorbs_late_messages_and_yields_payload_at_most_once",
-    "check_parent_commit_gate_before_cancel_submits_once_and_completes",
-    "check_parent_cancel_before_commit_gate_submits_zero_and_drops_gate",
-    "stopping_a_session_by_id_only_touches_non_terminal_jobs",
-    "kernel_oom_killed_without_cancel_yields_memory_resource_exhausted",
-    "user_cancel_then_kernel_oom_killed_stays_cancelled_with_forced_memory_note",
+const CANONICAL_SEQUENCES: [(&str, fn()); 22] = [
+    (
+        "single_request_completes_and_late_cancel_is_already_terminal",
+        single_request_completes_and_late_cancel_is_already_terminal,
+    ),
+    (
+        "multi_stage_job_finishes_only_after_all_stages_and_final_report",
+        multi_stage_job_finishes_only_after_all_stages_and_final_report,
+    ),
+    (
+        "cancel_while_queued_terminates_immediately_and_drops_later_reports",
+        cancel_while_queued_terminates_immediately_and_drops_later_reports,
+    ),
+    (
+        "cancel_while_running_wins_over_subsequent_completed_report",
+        cancel_while_running_wins_over_subsequent_completed_report,
+    ),
+    (
+        "cancel_while_running_with_cooperative_cancelled_report",
+        cancel_while_running_with_cooperative_cancelled_report,
+    ),
+    (
+        "completion_accepted_first_makes_later_cancel_already_terminal",
+        completion_accepted_first_makes_later_cancel_already_terminal,
+    ),
+    (
+        "duplicate_cancel_while_stopping_is_idempotent",
+        duplicate_cancel_while_stopping_is_idempotent,
+    ),
+    (
+        "time_budget_exceeded_with_cooperative_stop_yields_resource_exhausted",
+        time_budget_exceeded_with_cooperative_stop_yields_resource_exhausted,
+    ),
+    (
+        "memory_budget_exceeded_then_grace_expired_then_forced_kill",
+        memory_budget_exceeded_then_grace_expired_then_forced_kill,
+    ),
+    (
+        "output_budget_exceeded_then_grace_expired_then_forced_kill",
+        output_budget_exceeded_then_grace_expired_then_forced_kill,
+    ),
+    (
+        "user_cancel_then_time_budget_then_forced_kill_stays_cancelled_with_forced",
+        user_cancel_then_time_budget_then_forced_kill_stays_cancelled_with_forced,
+    ),
+    (
+        "user_cancel_then_worker_crash_stays_cancelled",
+        user_cancel_then_worker_crash_stays_cancelled,
+    ),
+    (
+        "worker_crash_without_cancel_yields_failed",
+        worker_crash_without_cancel_yields_failed,
+    ),
+    (
+        "semantic_error_is_typed_completed_outcome_never_failed",
+        semantic_error_is_typed_completed_outcome_never_failed,
+    ),
+    (
+        "supersede_while_queued_terminates_immediately_as_cancelled_superseded",
+        supersede_while_queued_terminates_immediately_as_cancelled_superseded,
+    ),
+    (
+        "supersede_while_running_discards_late_completion_as_cancelled_superseded",
+        supersede_while_running_discards_late_completion_as_cancelled_superseded,
+    ),
+    (
+        "terminal_absorbs_late_messages_and_yields_payload_at_most_once",
+        terminal_absorbs_late_messages_and_yields_payload_at_most_once,
+    ),
+    (
+        "check_parent_commit_gate_before_cancel_submits_once_and_completes",
+        check_parent_commit_gate_before_cancel_submits_once_and_completes,
+    ),
+    (
+        "check_parent_cancel_before_commit_gate_submits_zero_and_drops_gate",
+        check_parent_cancel_before_commit_gate_submits_zero_and_drops_gate,
+    ),
+    (
+        "stopping_a_session_by_id_only_touches_non_terminal_jobs",
+        stopping_a_session_by_id_only_touches_non_terminal_jobs,
+    ),
+    (
+        "kernel_oom_killed_without_cancel_yields_memory_resource_exhausted",
+        kernel_oom_killed_without_cancel_yields_memory_resource_exhausted,
+    ),
+    (
+        "user_cancel_then_kernel_oom_killed_stays_cancelled_with_forced_memory_note",
+        user_cancel_then_kernel_oom_killed_stays_cancelled_with_forced_memory_note,
+    ),
 ];
 
 #[test]
 fn canonical_reference_sequence_count_is_twenty_two() {
-    let unique: BTreeSet<&str> = CANONICAL_SEQUENCE_NAMES.iter().copied().collect();
+    let unique: BTreeSet<&str> = CANONICAL_SEQUENCES.iter().map(|&(name, _)| name).collect();
     assert_eq!(unique.len(), 22);
+    assert_eq!(unique.len(), CANONICAL_SEQUENCES.len());
 }

@@ -455,9 +455,11 @@ pub enum CancelAck {
 /// Counts of jobs affected by a session-wide cancellation or version advance.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct CancelCount {
-    /// Jobs that transitioned immediately to `Terminal(Cancelled)`.
+    /// Jobs (such as `Queued` or `AwaitingCommitGate`) that transitioned
+    /// immediately to `Terminal(Cancelled)`.
     pub queued: usize,
-    /// Running or budget-stopping jobs that transitioned to `Stopping(Cancel)`.
+    /// Jobs (such as `Running`, `Stopping(Budget)`, or `Stopping(ChildHalted)`)
+    /// that transitioned to `Stopping(Cancel)`.
     pub requested: usize,
 }
 
