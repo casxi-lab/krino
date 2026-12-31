@@ -719,18 +719,22 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     `Check`: `stage` allows only `ok` and `final` allows
     `check_accepted`/`check_rejected`). Incremental `\n`-terminated `stage`
     lines emit `BackendEvent::StageDone` while verifying previously emitted
-    stage lines are never truncated or rewritten; after teardown confirmation
-    or timeout and before `BackendEvent::Finished`, the final bounded read maps
-    `final` lines into `FinishReport` (mapping `final check_rejected` to
-    `CheckerRejected` even on exit status `0`, enforcing deterministic
-    precedence where observed protocol violations — forbidden or malformed
-    complete lines, shrink/rewrite, or oversized/non-regular files — always
-    yield `ProtocolError` while a worker signaled before writing a `final` line
-    with only valid `stage` lines or an unterminated trailing fragment is
-    classified as `WorkerCrash`, rejecting `check_accepted` and exported
-    artifacts as `ProtocolError` whenever teardown is unconfirmed, and
-    enforcing `ProtocolError` on missing, malformed, oversized, unterminated,
-    non-regular, non-printable/control, role-forbidden, digest-mismatched,
+    stage lines are never truncated, rewritten, or deleted (a report file that
+    disappears after emitting stage lines is treated as shrink and mapped to
+    `ProtocolError` in both `poll_stage_reports` and `resolve_final_report`,
+    even when `require_structured` is `false` or the worker exited by signal);
+    after teardown confirmation or timeout and before `BackendEvent::Finished`,
+    the final bounded read maps `final` lines into `FinishReport` (mapping
+    `final check_rejected` to `CheckerRejected` even on exit status `0`,
+    enforcing deterministic precedence where observed protocol violations —
+    forbidden or malformed complete lines, shrink/rewrite/disappearance after
+    emitted stages, or oversized/non-regular files — always yield
+    `ProtocolError` while a worker signaled before writing a `final` line with
+    only valid `stage` lines or an unterminated trailing fragment is classified
+    as `WorkerCrash`, rejecting `check_accepted` and exported artifacts as
+    `ProtocolError` whenever teardown is unconfirmed, and enforcing
+    `ProtocolError` on missing, malformed, oversized, unterminated, non-regular,
+    non-printable/control, role-forbidden, digest-mismatched,
     exit-contradicting, or invalid-export reports). Digests in sideband reports
     and export fixture first-line markers (`test-digest=<64hex>`) are test-only
     fingerprints for equality binding; `krino-job` does not compute
@@ -762,6 +766,58 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     `HostBackend::runtime_dir_cleanup_error()` rather than silently ignored,
     while `Drop` performs best-effort cleanup.
 
+- **Parallel live-job quota and interactive elaboration sessions**
+  ([quota.rs](../../../crates/krino-job/src/quota.rs),
+  [session.rs](../../../crates/krino-job/src/session.rs),
+  [session_io.rs](../../../crates/krino-job/src/host/session_io.rs),
+  `crates/krino-job/tests/quota_and_session.rs`, and the test-only mock fixture
+  binary `krino-worker-elab-session`):
+  - `QuotaBackend<B: JobBackend>` is a pure-core decorator configured via
+    `QuotaConfig::new(max_live >= 1)` (`QuotaError::ZeroQuota` on `0`). It
+    caps simultaneously live inner jobs at `max_live`, keeping overflow
+    submissions queued with real `JobId`s inside `JobLayer` so queued jobs
+    honor cancellation, version superseding, and submission-based
+    `JobBudget::time_limit_ns` deadlines with zero inner process spawns, and
+    backfills waiting jobs as soon as live jobs emit terminal events or are
+    stopped while queued. Under `QuotaBackend`, an interactive elaboration
+    session worker is a real leaf job and occupies one live quota slot; with
+    `max_live == 1`, other jobs submitted while an interactive session is active
+    stay `Queued` (bounded starvation until the session closes or
+    `max_live >= 2`) while still honoring cancel, superseding, and time limits.
+  - `InteractiveElabSession<T: ElabTransport>` is a path-free pure-core
+    controller over `JobLayer` that owns one long-lived compile worker job on a
+    dedicated internal `SessionId` separate from `user_session`. Source-only
+    `advance_versions` supersedes normal jobs on `user_session` while keeping
+    the interactive worker incarnation alive, cancelling only stale in-flight
+    requests and dropping late stale responses (`StaleResponseDropped`).
+    Environment or settings version changes recycle the worker incarnation
+    after consuming its exact single terminal state and emit
+    `ElabSessionNotice::IncrementalStateLost`. Per-request cancellations use
+    the injected `JobClock` without terminating the worker; a request that
+    ignores cancellation past `request_cancel_grace_ns` triggers worker
+    cancellation, forced kill, and bounded automatic restart up to
+    `max_restarts` (`SessionCloseReason::RestartLimitExceeded` when exhausted),
+    whereas user `close` (`UserStopped`) and fatal worker exits or protocol
+    errors (`FatalWorkerExit`) never restart.
+  - `HostElabTransport` implements `ElabTransport` over a private `0o700`
+    session root with per-incarnation `inc-<job_id>/` directories, atomic
+    `.tmp`-to-final writes, bounded non-blocking regular-file reads via
+    `read_regular_file_bounded` (`MAX_ELAB_RESPONSE_BYTES = 64 KiB`, rejecting
+    FIFOs, symlinks, and oversized files as `ProtocolError` without blocking),
+    and immediate deletion of consumed response files. The accompanying
+    `krino-worker-elab-session` binary is a test-only mock interactive
+    elaboration worker (not `lean --server`).
+  - `crates/krino-job/tests/quota_and_session.rs` verifies `QuotaBackend`
+    (quota-2 lower and upper concurrency bounds on both `ControllableBackend`
+    and Linux `HostBackend` with simultaneously alive OS PIDs and 6 distinct
+    `0o700` cleaned `TMPDIR`s, queued cancel/supersede/time-limit/shutdown with
+    zero spawns, and `max_live == 1` vs `max_live == 2` interactive session
+    quota policy) and `InteractiveElabSession` + `HostElabTransport` (multi-request
+    PID reuse, per-request cancel, source-only vs env/settings version policy,
+    late stale-response dropping, hung-request forced kill and fresh-PID
+    restart up to `max_restarts`, user close, fatal crash, and FIFO/symlink/size
+    safety).
+
 Run the full test suite for `crates/` with:
 
 ```sh
@@ -776,8 +832,10 @@ cargo test --workspace --locked --manifest-path crates/Cargo.toml
   pipeline, Linux host process backend with unprivileged cgroup v2 scope
   enforcement and honest fallback, per-job sideband structured reporting
   (including multi-stage `StageDone`), per-job private scratch lifecycle and
-  explicit finalized record release (`HostBackend::take_record`), and the
-  path-free three-worker `CheckingCoordinator`.
+  explicit finalized record release (`HostBackend::take_record`), the path-free
+  three-worker `CheckingCoordinator`, the `QuotaBackend` parallel live-job
+  decorator, and `InteractiveElabSession` with `HostElabTransport` (tested
+  against the mock `krino-worker-elab-session` fixture, not `lean --server`).
 - Digests carried in sideband host reports are self-reported test fingerprints
   checked for equality only; cryptographic hashing and proof-format parsing
   belong to `krino-check` rather than `krino-job`.

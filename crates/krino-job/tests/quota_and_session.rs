@@ -1,0 +1,1894 @@
+//! Integration tests for [`QuotaBackend`], [`InteractiveElabSession`],
+//! [`HostElabTransport`], and the mock `krino-worker-elab-session` worker.
+//!
+//! Includes portable deterministic tests on [`ControllableBackend`] and
+//! [`ManualClock`] as well as Linux `HostBackend` tests under unprivileged
+//! cgroup v2 (`CgroupPolicy::RequireSystemdUserScope`).
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+#[cfg(unix)]
+use std::process::Command;
+
+use krino_job::{
+    BackendEvent, BudgetKind, CancelAck, CancelDetail, CancelReason, CompileRoleConfig,
+    CompletedOutcome, CompletionKind, ControllableBackend, ElabRequest, ElabRequestId,
+    ElabRequestOutcome, ElabResponse, ElabResponseKind, ElabSessionConfig, ElabSessionError,
+    ElabSessionNotice, ElabTransport, ExhaustionDetail, FailureReason, FinishReport,
+    HostElabTransport, InMemoryElabTransport, InteractiveElabSession, JobBudget, JobId, JobLayer,
+    JobSpec, MAX_ELAB_RESPONSE_BYTES, ManualClock, QuotaBackend, QuotaConfig, QuotaError,
+    RestartReason, RunRoleConfig, SessionCloseReason, SessionPort, SnapshotDigest, TerminalState,
+    Versions, WorkerRoleConfig,
+};
+
+fn sample_digest(tag: u8) -> SnapshotDigest {
+    SnapshotDigest::new([tag; 32])
+}
+
+#[test]
+fn quota_config_rejects_zero() {
+    assert_eq!(QuotaConfig::new(0), Err(QuotaError::ZeroQuota));
+    assert_eq!(QuotaConfig::new(2).expect("valid quota").max_live(), 2);
+}
+
+#[test]
+fn portable_quota_parallel_two_enforces_lower_and_upper_bounds() {
+    let clock = ManualClock::new(0);
+    let backend = QuotaBackend::new(
+        ControllableBackend::new(),
+        QuotaConfig::new(2).expect("quota 2"),
+    );
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let role = WorkerRoleConfig::Run(RunRoleConfig::new());
+    let budget = JobBudget::new(1, 500);
+
+    let mut jobs = Vec::new();
+    for i in 0..6u8 {
+        let id = layer
+            .submit_single(
+                JobSpec::single(session, Versions::new(1, 0, 0)),
+                role,
+                budget,
+                sample_digest(i),
+            )
+            .expect("submit");
+        jobs.push(id);
+    }
+
+    assert_eq!(layer.backend().live_count(), 2);
+    assert_eq!(layer.backend().queued_count(), 4);
+    assert_eq!(layer.backend().max_observed_live(), 2);
+    assert_eq!(layer.backend().inner().submitted().len(), 2);
+    assert!(layer.backend().is_live(jobs[0]));
+    assert!(layer.backend().is_live(jobs[1]));
+    for &id in &jobs[2..] {
+        assert!(layer.backend().is_queued(id));
+    }
+
+    // Complete jobs one by one and confirm backfilling maintains live == 2 until drained.
+    for (idx, &job) in jobs.iter().enumerate() {
+        assert!(layer.backend().is_live(job));
+        assert!(layer.backend().live_count() <= 2);
+        layer
+            .backend_mut()
+            .inner_mut()
+            .push_event(BackendEvent::Started(job));
+        layer
+            .backend_mut()
+            .inner_mut()
+            .push_event(BackendEvent::Finished {
+                job,
+                report: FinishReport::CompletedOk,
+            });
+        layer.poll_backend();
+        assert_eq!(
+            layer.terminal(job),
+            Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+                CompletionKind::Standard
+            )))
+        );
+        let remaining = jobs.len() - idx - 1;
+        assert_eq!(layer.backend().live_count(), remaining.min(2));
+        assert_eq!(layer.backend().queued_count(), remaining.saturating_sub(2));
+        assert!(layer.backend().live_count() <= 2);
+    }
+
+    assert_eq!(layer.backend().max_observed_live(), 2);
+    assert_eq!(layer.backend().live_count(), 0);
+    assert_eq!(layer.backend().queued_count(), 0);
+    assert_eq!(layer.backend().inner().submitted().len(), 6);
+    assert!(layer.shutdown().is_empty());
+}
+
+#[test]
+fn portable_quota_cancel_supersede_time_limit_and_shutdown_spawn_zero_queued_jobs() {
+    let clock = ManualClock::new(100);
+    let backend = QuotaBackend::new(
+        ControllableBackend::new(),
+        QuotaConfig::new(1).expect("quota 1"),
+    );
+    let mut layer = JobLayer::new(backend, clock.clone());
+    let blocker_session = layer.open_session().expect("blocker session");
+    let work_session = layer.open_session().expect("work session");
+    let role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
+
+    let blocker = layer
+        .submit_single(
+            JobSpec::single(blocker_session, Versions::new(1, 1, 1)),
+            role,
+            JobBudget::new(1, 200),
+            sample_digest(0x01),
+        )
+        .expect("blocker");
+    layer
+        .backend_mut()
+        .inner_mut()
+        .push_event(BackendEvent::Started(blocker));
+    layer.poll_backend();
+
+    let q1 = layer
+        .submit_single(
+            JobSpec::single(work_session, Versions::new(1, 1, 1)),
+            role,
+            JobBudget::new(1, 200),
+            sample_digest(0x02),
+        )
+        .expect("q1");
+    let q2 = layer
+        .submit_single(
+            JobSpec::single(work_session, Versions::new(1, 1, 1)),
+            role,
+            JobBudget::new(1, 200),
+            sample_digest(0x03),
+        )
+        .expect("q2");
+    let q3 = layer
+        .submit_single(
+            JobSpec::single(work_session, Versions::new(2, 1, 1)),
+            role,
+            JobBudget::new(1, 200).with_time_limit_ns(Some(500)),
+            sample_digest(0x04),
+        )
+        .expect("q3");
+
+    assert_eq!(layer.backend().live_count(), 1);
+    assert_eq!(layer.backend().queued_count(), 3);
+    assert_eq!(layer.backend().inner().submitted().len(), 1);
+
+    // 1. Cancel q1 while queued -> zero inner spawns.
+    assert_eq!(
+        layer.cancel(q1, CancelReason::UserStop),
+        CancelAck::Cancelled
+    );
+    assert_eq!(
+        layer.terminal(q1),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+    assert!(!layer.backend().is_queued(q1));
+    assert_eq!(layer.backend().queued_count(), 2);
+
+    // 2. Supersede q2 via version advance -> zero inner spawns.
+    let superseded = layer.advance_versions(work_session, Versions::new(2, 1, 1));
+    assert_eq!(superseded.queued, 1);
+    assert_eq!(superseded.requested, 0);
+    assert_eq!(
+        layer.terminal(q2),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::Superseded,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+    assert!(!layer.backend().is_queued(q2));
+    assert_eq!(layer.backend().queued_count(), 1);
+
+    // 3. Submission-based time limit expires q3 while queued -> zero inner spawns.
+    clock.advance_ns(500);
+    layer.tick_clock();
+    assert_eq!(
+        layer.terminal(q3),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Time,
+            forced: false,
+        }))
+    );
+    assert!(!layer.backend().is_queued(q3));
+    assert_eq!(layer.backend().queued_count(), 0);
+    assert_eq!(layer.backend().inner().submitted().len(), 1);
+
+    // 4. Queued jobs during shutdown converge cleanly with zero inner spawns.
+    let q4 = layer
+        .submit_single(
+            JobSpec::single(work_session, Versions::new(2, 1, 1)),
+            role,
+            JobBudget::new(1, 200),
+            sample_digest(0x05),
+        )
+        .expect("q4");
+    assert!(layer.backend().is_queued(q4));
+    assert!(layer.shutdown().is_empty());
+    assert!(layer.terminal(blocker).is_some());
+    assert!(layer.terminal(q4).is_some());
+    assert_eq!(layer.backend().inner().submitted().len(), 1);
+}
+
+#[test]
+fn portable_interactive_session_full_lifecycle_version_policy_hang_and_crash() {
+    let clock = ManualClock::new(1_000);
+    let mut layer = JobLayer::new(ControllableBackend::new(), clock.clone());
+    let user_session = layer.open_session().expect("user session");
+    let config = ElabSessionConfig::new(JobBudget::new(1, 500), 200, 1, sample_digest(0x10));
+
+    let mut session = InteractiveElabSession::open(
+        &mut layer,
+        user_session,
+        Versions::new(1, 1, 1),
+        config,
+        InMemoryElabTransport::new(),
+    )
+    .expect("open session");
+    assert_ne!(session.user_session(), session.worker_session());
+    let w1 = session.current_worker_job().expect("worker 1");
+    layer.backend_mut().push_event(BackendEvent::Started(w1));
+    layer.poll_backend();
+
+    // 1. Multiple requests reuse the same worker with zero job terminals.
+    for seq in 1..=3u64 {
+        let req_id = session
+            .submit_request(&mut layer, format!("elaborate:{seq}"))
+            .expect("submit req");
+        session.transport_mut().push_response(ElabResponse {
+            id: req_id,
+            source_version: 1,
+            kind: ElabResponseKind::Ok {
+                payload: format!("ok:{seq}"),
+                worker_pid: Some(4242),
+                incremental_seq: seq,
+            },
+        });
+        session.poll(&mut layer).expect("poll");
+        assert_eq!(
+            session.take_request_outcome(req_id),
+            Some(ElabRequestOutcome::Completed {
+                source_version: 1,
+                payload: format!("ok:{seq}"),
+                worker_pid: Some(4242),
+                incremental_seq: seq,
+            })
+        );
+    }
+    assert!(session.terminated_workers().is_empty());
+
+    // 2. Per-request cancel resolves Cancelled while keeping worker alive.
+    let slow_id = session.submit_request(&mut layer, "slow").expect("slow");
+    session
+        .cancel_request(&mut layer, slow_id)
+        .expect("cancel slow");
+    assert!(session.transport().sent_cancels().contains(&slow_id));
+    session.transport_mut().push_response(ElabResponse {
+        id: slow_id,
+        source_version: 1,
+        kind: ElabResponseKind::Cancelled,
+    });
+    session.poll(&mut layer).expect("poll cancel");
+    assert_eq!(
+        session.take_request_outcome(slow_id),
+        Some(ElabRequestOutcome::Cancelled)
+    );
+    assert_eq!(session.current_worker_job(), Some(w1));
+    assert!(session.terminated_workers().is_empty());
+
+    // 3. Source-only version advance supersedes user_session job and stale request,
+    //    drops late stale response, and keeps worker w1 alive.
+    let normal_job = layer
+        .submit_single(
+            JobSpec::single(user_session, Versions::new(1, 1, 1)),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 500),
+            sample_digest(0x20),
+        )
+        .expect("normal job");
+    let stale_req = session
+        .submit_request(&mut layer, "delay-stale-after-cancel")
+        .expect("stale req");
+    let counts = session
+        .advance_versions(&mut layer, Versions::new(2, 1, 1))
+        .expect("source advance");
+    assert_eq!(counts.queued, 1);
+    assert_eq!(
+        layer.terminal(normal_job),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::Superseded,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+    assert_eq!(session.current_worker_job(), Some(w1));
+    session.transport_mut().push_response(ElabResponse {
+        id: stale_req,
+        source_version: 1,
+        kind: ElabResponseKind::Ok {
+            payload: "stale".to_owned(),
+            worker_pid: Some(4242),
+            incremental_seq: 4,
+        },
+    });
+    session.poll(&mut layer).expect("poll stale");
+    assert_eq!(
+        session.take_request_outcome(stale_req),
+        Some(ElabRequestOutcome::Superseded)
+    );
+    assert_eq!(
+        session.drain_notices(),
+        vec![ElabSessionNotice::StaleResponseDropped {
+            request: stale_req,
+            response_source_version: 1,
+            current_source_version: 2,
+        }]
+    );
+
+    // 4. Env change recycles worker after exact single terminal.
+    session
+        .advance_versions(&mut layer, Versions::new(2, 2, 1))
+        .expect("env advance");
+    assert_eq!(session.current_worker_job(), None);
+    assert_eq!(
+        session.submit_request(&mut layer, "blocked"),
+        Err(ElabSessionError::Restarting)
+    );
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: w1,
+        report: FinishReport::CompletedOk,
+    });
+    layer.poll_backend();
+    session.poll(&mut layer).expect("poll env restart");
+    let w2 = session.current_worker_job().expect("worker 2");
+    assert_ne!(w2, w1);
+    assert_eq!(layer.take_terminal(w1), None);
+    assert_eq!(session.terminated_workers().len(), 1);
+    assert_eq!(session.terminated_workers()[0].0, w1);
+    assert_eq!(
+        session.drain_notices(),
+        vec![ElabSessionNotice::IncrementalStateLost {
+            old_job: w1,
+            new_job: Some(w2),
+            reason: RestartReason::EnvOrSettingsChanged,
+            restart_count: 0,
+        }]
+    );
+
+    // 5. Settings change also recycles worker after exact single terminal.
+    layer.backend_mut().push_event(BackendEvent::Started(w2));
+    layer.poll_backend();
+    session
+        .advance_versions(&mut layer, Versions::new(2, 2, 2))
+        .expect("settings advance");
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: w2,
+        report: FinishReport::CompletedOk,
+    });
+    layer.poll_backend();
+    session.poll(&mut layer).expect("poll settings restart");
+    let w3 = session.current_worker_job().expect("worker 3");
+    assert_ne!(w3, w2);
+    assert_eq!(
+        session.drain_notices(),
+        vec![ElabSessionNotice::IncrementalStateLost {
+            old_job: w2,
+            new_job: Some(w3),
+            reason: RestartReason::EnvOrSettingsChanged,
+            restart_count: 0,
+        }]
+    );
+
+    // 6. Hung request force-kill -> automatic restart (1 of max_restarts=1).
+    layer.backend_mut().push_event(BackendEvent::Started(w3));
+    layer.poll_backend();
+    let hang1 = session.submit_request(&mut layer, "hang").expect("hang1");
+    session
+        .cancel_request(&mut layer, hang1)
+        .expect("cancel hang1");
+    clock.advance_ns(200);
+    session.poll(&mut layer).expect("poll hang1 deadline");
+    assert_eq!(
+        session.take_request_outcome(hang1),
+        Some(ElabRequestOutcome::Cancelled)
+    );
+    clock.advance_ns(500);
+    layer.tick_clock();
+    assert!(layer.backend().force_kills().contains(&w3));
+    layer.backend_mut().push_event(BackendEvent::ForcedKill(w3));
+    layer.poll_backend();
+    session.poll(&mut layer).expect("poll hang1 restart");
+    let w4 = session.current_worker_job().expect("worker 4");
+    assert_eq!(session.hang_restart_count(), 1);
+    assert!(session.terminated_workers()[2].1.is_forced());
+    assert_eq!(
+        session.drain_notices(),
+        vec![ElabSessionNotice::IncrementalStateLost {
+            old_job: w3,
+            new_job: Some(w4),
+            reason: RestartReason::HungRequestForceKilled,
+            restart_count: 1,
+        }]
+    );
+
+    // 7. Second hung request hits max_restarts cap -> closes without spawning w5.
+    layer.backend_mut().push_event(BackendEvent::Started(w4));
+    layer.poll_backend();
+    let hang2 = session.submit_request(&mut layer, "hang").expect("hang2");
+    session
+        .cancel_request(&mut layer, hang2)
+        .expect("cancel hang2");
+    clock.advance_ns(200);
+    session.poll(&mut layer).expect("poll hang2 deadline");
+    clock.advance_ns(500);
+    layer.tick_clock();
+    layer.backend_mut().push_event(BackendEvent::ForcedKill(w4));
+    layer.poll_backend();
+    session.poll(&mut layer).expect("poll hang2 close");
+    assert!(session.is_closed());
+    assert_eq!(
+        session.close_reason(),
+        Some(SessionCloseReason::RestartLimitExceeded)
+    );
+    assert_eq!(session.current_worker_job(), None);
+    assert_eq!(
+        session.drain_notices(),
+        vec![
+            ElabSessionNotice::IncrementalStateLost {
+                old_job: w4,
+                new_job: None,
+                reason: RestartReason::HungRequestForceKilled,
+                restart_count: 1,
+            },
+            ElabSessionNotice::SessionClosed {
+                reason: SessionCloseReason::RestartLimitExceeded,
+            },
+        ]
+    );
+    assert_eq!(
+        session.submit_request(&mut layer, "after-close"),
+        Err(ElabSessionError::Closed(
+            SessionCloseReason::RestartLimitExceeded
+        ))
+    );
+
+    // 8. Fatal worker crash closes immediately with zero restarts.
+    let mut crash_session = InteractiveElabSession::open(
+        &mut layer,
+        user_session,
+        Versions::new(1, 1, 1),
+        config,
+        InMemoryElabTransport::new(),
+    )
+    .expect("open crash session");
+    let wc = crash_session.current_worker_job().expect("wc");
+    layer.backend_mut().push_event(BackendEvent::Started(wc));
+    layer.poll_backend();
+    let in_flight = crash_session
+        .submit_request(&mut layer, "crash")
+        .expect("crash req");
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: wc,
+        report: FinishReport::Failed(FailureReason::WorkerCrash),
+    });
+    layer.poll_backend();
+    crash_session.poll(&mut layer).expect("poll crash");
+    assert!(crash_session.is_closed());
+    assert_eq!(
+        crash_session.close_reason(),
+        Some(SessionCloseReason::FatalWorkerExit(TerminalState::Failed(
+            FailureReason::WorkerCrash
+        )))
+    );
+    assert!(matches!(
+        crash_session.take_request_outcome(in_flight),
+        Some(ElabRequestOutcome::Failed(_))
+    ));
+    assert_eq!(crash_session.terminated_workers().len(), 1);
+
+    // 9. User close stops cleanly with zero restarts.
+    let mut close_session = InteractiveElabSession::open(
+        &mut layer,
+        user_session,
+        Versions::new(1, 1, 1),
+        config,
+        InMemoryElabTransport::new(),
+    )
+    .expect("open close session");
+    let wu = close_session.current_worker_job().expect("wu");
+    layer.backend_mut().push_event(BackendEvent::Started(wu));
+    layer.poll_backend();
+    close_session.close(&mut layer);
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: wu,
+        report: FinishReport::CompletedOk,
+    });
+    layer.poll_backend();
+    close_session.poll(&mut layer).expect("poll close");
+    assert_eq!(
+        close_session.close_reason(),
+        Some(SessionCloseReason::UserStopped)
+    );
+    assert_eq!(close_session.terminated_workers().len(), 1);
+    assert_eq!(
+        close_session.terminated_workers()[0].1,
+        TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: false,
+            budget_note: None,
+        })
+    );
+    assert!(layer.shutdown().is_empty());
+}
+
+#[test]
+fn host_elab_transport_rejects_bad_payload_symlink_oversized_and_fifo_without_blocking() {
+    let mut transport = HostElabTransport::new("safety").expect("transport");
+    let job = JobId::new(7).expect("job id");
+    transport.begin_incarnation(job).expect("begin");
+    let inc_dir = transport.active_dir().expect("active dir").to_path_buf();
+
+    // Newline / CR / NUL payloads rejected cleanly.
+    for bad in ["line1\nline2", "has\rcr", "has\0nul"] {
+        let req = ElabRequest {
+            id: ElabRequestId::new(1).expect("id"),
+            source_version: 1,
+            payload: bad.to_owned(),
+        };
+        assert!(transport.send_request(&req).is_err());
+    }
+
+    // Oversized (>64 KiB) response file rejected and deleted immediately.
+    let big_path = inc_dir.join("resp-998.txt");
+    let big_len = usize::try_from(MAX_ELAB_RESPONSE_BYTES).expect("fits usize") + 1;
+    fs::write(&big_path, vec![b'x'; big_len]).expect("write oversized");
+    let res = transport.poll_responses().expect("poll oversized");
+    assert_eq!(res.len(), 1);
+    assert!(matches!(res[0].kind, ElabResponseKind::ProtocolError(_)));
+    assert!(!big_path.exists());
+
+    #[cfg(unix)]
+    {
+        // Symlink response rejected without following and deleted immediately.
+        let target = transport.root().join("target.txt");
+        fs::write(&target, b"id=997\nsource=1\nstatus=ok\n").expect("write target");
+        let sym_path = inc_dir.join("resp-997.txt");
+        std::os::unix::fs::symlink(&target, &sym_path).expect("symlink");
+        let sym_res = transport.poll_responses().expect("poll symlink");
+        assert_eq!(sym_res.len(), 1);
+        assert!(matches!(
+            sym_res[0].kind,
+            ElabResponseKind::ProtocolError(_)
+        ));
+        assert!(!sym_path.exists());
+
+        // FIFO response rejected immediately without blocking and deleted.
+        let fifo_path = inc_dir.join("resp-999.txt");
+        let status = Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("mkfifo available");
+        assert!(status.success(), "mkfifo failed");
+        let fifo_res = transport.poll_responses().expect("poll fifo");
+        assert_eq!(fifo_res.len(), 1);
+        assert!(matches!(
+            fifo_res[0].kind,
+            ElabResponseKind::ProtocolError(_)
+        ));
+        assert!(!fifo_path.exists());
+    }
+
+    transport.finish_incarnation(job);
+    assert!(!inc_dir.exists());
+    transport.cleanup().expect("cleanup");
+    assert!(!transport.root().exists());
+}
+
+#[cfg(target_os = "linux")]
+mod linux_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use krino_job::{
+        BackendJobRequest, BudgetKind, CancelAck, CancelDetail, CancelReason, CgroupPolicy,
+        CompletedOutcome, CompletionKind, ElabRequestOutcome, ElabSessionConfig, ElabSessionNotice,
+        ElabTransport, ExhaustionDetail, FailureReason, HandoffDir, HostBackend, HostBackendConfig,
+        HostCommandSpec, HostElabTransport, InteractiveElabSession, JobBackend, JobBudget, JobId,
+        JobLayer, JobPhase, JobSpec, ManualClock, OutputLimits, QuotaBackend, QuotaConfig,
+        RestartReason, RunRoleConfig, ScratchCleanup, SessionCloseReason, SessionPort,
+        SnapshotDigest, StreamKind, StreamLimit, TerminalState, Versions, WorkerRole,
+        WorkerRoleConfig,
+    };
+
+    fn sample_digest(tag: u8) -> SnapshotDigest {
+        SnapshotDigest::new([tag; 32])
+    }
+
+    fn worker_run_bin() -> PathBuf {
+        PathBuf::from(env!("CARGO_BIN_EXE_krino-worker-run"))
+    }
+
+    fn worker_elab_bin() -> PathBuf {
+        PathBuf::from(env!("CARGO_BIN_EXE_krino-worker-elab-session"))
+    }
+
+    fn elab_cmd(session_dir: &Path, trap_term: bool) -> HostCommandSpec {
+        let dir_arg = session_dir.to_string_lossy().into_owned();
+        if trap_term {
+            HostCommandSpec::new("/bin/sh").with_args([
+                "-c".to_owned(),
+                r#"trap "" TERM; exec "$@""#.to_owned(),
+                "krino-trap".to_owned(),
+                worker_elab_bin().to_string_lossy().into_owned(),
+                "--session-dir".to_owned(),
+                dir_arg,
+            ])
+        } else {
+            HostCommandSpec::new(worker_elab_bin()).with_args(["--session-dir".to_owned(), dir_arg])
+        }
+    }
+
+    fn require_cgroup_host(
+        clock: &ManualClock,
+        resolver: impl Fn(&BackendJobRequest) -> HostCommandSpec + 'static,
+    ) -> HostBackend {
+        let config = HostBackendConfig::new(
+            CgroupPolicy::RequireSystemdUserScope,
+            OutputLimits::new(StreamLimit::new(8192), 64, 512, 32, 512, 100),
+        );
+        HostBackend::new(clock.fork(), config, resolver).expect(
+            "CgroupPolicy::RequireSystemdUserScope requires unprivileged systemd-run --user memory delegation",
+        )
+    }
+
+    fn is_pid_alive(pid: u32) -> bool {
+        let stat_path = format!("/proc/{pid}/stat");
+        match fs::read_to_string(stat_path) {
+            Ok(content) => {
+                let state = content
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.split_whitespace().next());
+                state != Some("Z")
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn drain_stdout(host: &mut HostBackend, out: &mut BTreeMap<JobId, String>) {
+        while let Some(chunk) = host.channel_mut().try_recv_data() {
+            if chunk.stream == StreamKind::Stdout {
+                out.entry(chunk.job)
+                    .or_default()
+                    .push_str(&String::from_utf8_lossy(&chunk.bytes));
+            }
+        }
+    }
+
+    fn parse_complete_kv(text: &str, key: &str) -> Option<String> {
+        let prefix = format!("{key}=");
+        for line in text.split_inclusive('\n') {
+            if let Some(body) = line.strip_suffix('\n')
+                && let Some(val) = body.strip_prefix(&prefix)
+            {
+                return Some(val.to_owned());
+            }
+        }
+        None
+    }
+
+    fn has_complete_line(text: &str, target: &str) -> bool {
+        text.split_inclusive('\n')
+            .any(|line| line.strip_suffix('\n') == Some(target))
+    }
+
+    fn drive_layer_until<B: JobBackend, P>(
+        layer: &mut JobLayer<B, ManualClock>,
+        timeout: Duration,
+        mut predicate: P,
+    ) where
+        P: FnMut(&mut JobLayer<B, ManualClock>) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let _ = layer.poll_backend();
+            if predicate(layer) {
+                return;
+            }
+            if !layer.wait_one_event() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let _ = layer.poll_backend();
+        assert!(
+            predicate(layer),
+            "layer condition not satisfied within {} ms",
+            timeout.as_millis()
+        );
+    }
+
+    fn drive_session_until<B: JobBackend, T: ElabTransport, P>(
+        layer: &mut JobLayer<B, ManualClock>,
+        session: &mut InteractiveElabSession<T>,
+        timeout: Duration,
+        mut predicate: P,
+    ) where
+        P: FnMut(&mut JobLayer<B, ManualClock>, &mut InteractiveElabSession<T>) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let _ = layer.poll_backend();
+            session.poll(layer).expect("session poll");
+            if predicate(layer, session) {
+                return;
+            }
+            if !layer.wait_one_event() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let _ = layer.poll_backend();
+        session.poll(layer).expect("session poll");
+        assert!(
+            predicate(layer, session),
+            "session condition not satisfied within {} ms",
+            timeout.as_millis()
+        );
+    }
+
+    fn wait_until_path_removed(path: &Path, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !path.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !path.exists(),
+            "expected '{}' to be consumed within {} ms",
+            path.display(),
+            timeout.as_millis()
+        );
+    }
+
+    fn list_dir_names(dir: &Path) -> Vec<String> {
+        fs::read_dir(dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok().map(|d| d.file_name().to_string_lossy().into_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn linux_parallel_quota_two_enforces_bounds_and_scratch_isolation() {
+        let clock = ManualClock::new(0);
+        let mut stop_dir = HandoffDir::new("quota-par6").expect("stop dir");
+        let stop_root = stop_dir.path().to_path_buf();
+        let stop_root_clone = stop_root.clone();
+
+        let host = require_cgroup_host(&clock, move |req| {
+            let stop_file = stop_root_clone.join(format!("stop-{}.txt", req.id.get()));
+            HostCommandSpec::new(worker_run_bin()).with_args([
+                "--mode".to_owned(),
+                "spin".to_owned(),
+                "--stop-file".to_owned(),
+                stop_file.to_string_lossy().into_owned(),
+            ])
+        });
+        let quota_backend = QuotaBackend::new(host, QuotaConfig::new(2).expect("quota 2"));
+        let mut layer = JobLayer::new(quota_backend, clock);
+        let session = layer.open_session().expect("session");
+        let role = WorkerRoleConfig::Run(RunRoleConfig::new());
+        let budget = JobBudget::new(1, 2_000_000_000);
+
+        let mut jobs = Vec::new();
+        for i in 0..6u8 {
+            let id = layer
+                .submit_single(
+                    JobSpec::single(session, Versions::new(1, 0, 0)),
+                    role,
+                    budget,
+                    sample_digest(i),
+                )
+                .expect("submit");
+            jobs.push(id);
+        }
+
+        assert_eq!(layer.backend().live_count(), 2);
+        assert_eq!(layer.backend().queued_count(), 4);
+        assert_eq!(layer.backend().max_observed_live(), 2);
+
+        let mut stdout_by_job: BTreeMap<JobId, String> = BTreeMap::new();
+        let mut pids: BTreeMap<JobId, u32> = BTreeMap::new();
+        let mut tmpdirs: BTreeMap<JobId, String> = BTreeMap::new();
+        let mut checked_modes: BTreeSet<JobId> = BTreeSet::new();
+        let mut released: BTreeSet<JobId> = BTreeSet::new();
+        let mut os_max_observed_live = 0usize;
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            let _ = layer.poll_backend();
+            drain_stdout(layer.backend_mut().inner_mut(), &mut stdout_by_job);
+            assert!(
+                layer.backend().live_count() <= 2,
+                "live_count exceeded quota: {}",
+                layer.backend().live_count()
+            );
+
+            for &job in &jobs {
+                if let Some(text) = stdout_by_job.get(&job) {
+                    if !pids.contains_key(&job)
+                        && let Some(raw_pid) = parse_complete_kv(text, "PID")
+                        && let Ok(pid) = raw_pid.parse::<u32>()
+                    {
+                        pids.insert(job, pid);
+                    }
+                    if !tmpdirs.contains_key(&job)
+                        && let Some(dir) = parse_complete_kv(text, "TMPDIR")
+                        && !dir.is_empty()
+                    {
+                        tmpdirs.insert(job, dir);
+                    }
+                }
+                if !checked_modes.contains(&job)
+                    && layer.terminal(job).is_none()
+                    && let Some(dir) = tmpdirs.get(&job)
+                    && let Ok(meta) = fs::metadata(dir)
+                {
+                    assert_eq!(
+                        meta.permissions().mode() & 0o777,
+                        0o700,
+                        "job {job} scratch dir must be 0o700"
+                    );
+                    checked_modes.insert(job);
+                }
+            }
+
+            let non_terminal_count = jobs
+                .iter()
+                .filter(|&&j| layer.terminal(j).is_none())
+                .count();
+            if non_terminal_count == 0 {
+                break;
+            }
+
+            let ready_live: Vec<JobId> = jobs
+                .iter()
+                .copied()
+                .filter(|&j| {
+                    layer.terminal(j).is_none()
+                        && !released.contains(&j)
+                        && pids.contains_key(&j)
+                        && tmpdirs.contains_key(&j)
+                        && stdout_by_job
+                            .get(&j)
+                            .is_some_and(|text| has_complete_line(text, "ready"))
+                })
+                .collect();
+
+            if ready_live.len() == 2 {
+                let alive_now = ready_live.iter().filter(|j| is_pid_alive(pids[j])).count();
+                assert_eq!(
+                    alive_now, 2,
+                    "both live quota slots must be simultaneously alive on Linux"
+                );
+                os_max_observed_live = os_max_observed_live.max(alive_now);
+                let to_release = ready_live[0];
+                fs::write(
+                    stop_root.join(format!("stop-{}.txt", to_release.get())),
+                    b"go\n",
+                )
+                .expect("write stop file");
+                released.insert(to_release);
+            } else if layer.backend().queued_count() == 0
+                && non_terminal_count == 1
+                && ready_live.len() == 1
+            {
+                let last = ready_live[0];
+                fs::write(stop_root.join(format!("stop-{}.txt", last.get())), b"go\n")
+                    .expect("write last stop file");
+                released.insert(last);
+            }
+
+            let _ = layer.wait_one_event();
+        }
+
+        for &job in &jobs {
+            assert_eq!(
+                layer.terminal(job),
+                Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+                    CompletionKind::Standard
+                ))),
+                "job {job} did not succeed"
+            );
+        }
+        assert_eq!(layer.backend().max_observed_live(), 2);
+        assert_eq!(os_max_observed_live, 2);
+        assert_eq!(layer.backend().live_count(), 0);
+        assert_eq!(layer.backend().queued_count(), 0);
+        assert_eq!(pids.len(), 6);
+        assert_eq!(pids.values().copied().collect::<BTreeSet<_>>().len(), 6);
+        assert_eq!(tmpdirs.len(), 6);
+        assert_eq!(tmpdirs.values().cloned().collect::<BTreeSet<_>>().len(), 6);
+
+        for &job in &jobs {
+            let rec = layer.backend().inner().record(job).expect("host record");
+            assert_eq!(rec.scratch_cleanup, ScratchCleanup::Cleaned);
+            assert_eq!(rec.scratch_path.as_deref(), Some(tmpdirs[&job].as_str()));
+            assert!(
+                !Path::new(&tmpdirs[&job]).exists(),
+                "scratch dir '{}' remained after terminal",
+                tmpdirs[&job]
+            );
+        }
+
+        assert!(layer.shutdown().is_empty());
+        stop_dir.cleanup().expect("cleanup");
+    }
+
+    #[test]
+    fn linux_quota_cancel_supersede_time_limit_and_shutdown_zero_spawns() {
+        let clock = ManualClock::new(100);
+        let mut stop_dir = HandoffDir::new("quota-queued").expect("stop dir");
+        let never_stop = stop_dir.path().join("never-written.txt");
+        let never_stop_clone = never_stop.clone();
+
+        let host = require_cgroup_host(&clock, move |_| {
+            HostCommandSpec::new(worker_run_bin()).with_args([
+                "--mode".to_owned(),
+                "spin".to_owned(),
+                "--stop-file".to_owned(),
+                never_stop_clone.to_string_lossy().into_owned(),
+            ])
+        });
+        let quota_backend = QuotaBackend::new(host, QuotaConfig::new(1).expect("quota 1"));
+        let mut layer = JobLayer::new(quota_backend, clock.clone());
+        let blocker_session = layer.open_session().expect("blocker session");
+        let work_session = layer.open_session().expect("work session");
+        let role = WorkerRoleConfig::Run(RunRoleConfig::new());
+
+        let blocker = layer
+            .submit_single(
+                JobSpec::single(blocker_session, Versions::new(1, 1, 1)),
+                role,
+                JobBudget::new(1, 500_000_000),
+                sample_digest(0x01),
+            )
+            .expect("blocker");
+        drive_layer_until(&mut layer, Duration::from_secs(10), |l| {
+            l.machine().phase(blocker) == Some(JobPhase::Running)
+        });
+
+        let q1 = layer
+            .submit_single(
+                JobSpec::single(work_session, Versions::new(1, 1, 1)),
+                role,
+                JobBudget::new(1, 500_000_000),
+                sample_digest(0x02),
+            )
+            .expect("q1");
+        let q2 = layer
+            .submit_single(
+                JobSpec::single(work_session, Versions::new(1, 1, 1)),
+                role,
+                JobBudget::new(1, 500_000_000),
+                sample_digest(0x03),
+            )
+            .expect("q2");
+        let q3 = layer
+            .submit_single(
+                JobSpec::single(work_session, Versions::new(2, 1, 1)),
+                role,
+                JobBudget::new(1, 500_000_000).with_time_limit_ns(Some(500)),
+                sample_digest(0x04),
+            )
+            .expect("q3");
+
+        assert_eq!(layer.backend().live_count(), 1);
+        assert_eq!(layer.backend().queued_count(), 3);
+
+        // Cancel q1 -> zero OS spawns.
+        assert_eq!(
+            layer.cancel(q1, CancelReason::UserStop),
+            CancelAck::Cancelled
+        );
+        assert_eq!(layer.backend().inner().record(q1), None);
+
+        // Supersede q2 -> zero OS spawns.
+        let counts = layer.advance_versions(work_session, Versions::new(2, 1, 1));
+        assert_eq!(counts.queued, 1);
+        assert_eq!(
+            layer.terminal(q2),
+            Some(TerminalState::Cancelled(CancelDetail {
+                reason: CancelReason::Superseded,
+                forced: false,
+                budget_note: None,
+            }))
+        );
+        assert_eq!(layer.backend().inner().record(q2), None);
+
+        // Time-limit q3 from submission while queued -> zero OS spawns.
+        clock.advance_ns(500);
+        layer.tick_clock();
+        assert_eq!(
+            layer.terminal(q3),
+            Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+                kind: BudgetKind::Time,
+                forced: false,
+            }))
+        );
+        assert_eq!(layer.backend().inner().record(q3), None);
+
+        // Queued job q4 during shutdown converges cleanly with zero OS spawns.
+        let q4 = layer
+            .submit_single(
+                JobSpec::single(work_session, Versions::new(2, 1, 1)),
+                role,
+                JobBudget::new(1, 500_000_000),
+                sample_digest(0x05),
+            )
+            .expect("q4");
+        assert!(layer.shutdown().is_empty());
+        assert!(layer.terminal(blocker).is_some());
+        assert!(layer.terminal(q4).is_some());
+        assert_eq!(layer.backend().inner().record(q4), None);
+
+        stop_dir.cleanup().expect("cleanup");
+    }
+
+    #[test]
+    fn linux_interactive_session_quota_one_vs_two_policy() {
+        // Case 1: max_live == 1 (interactive session holds the single slot).
+        {
+            let clock = ManualClock::new(0);
+            let transport = HostElabTransport::new("quota1").expect("transport");
+            let root = transport.root().to_path_buf();
+            let host = require_cgroup_host(&clock, move |req| match req.role.role() {
+                WorkerRole::Compile => {
+                    elab_cmd(&HostElabTransport::incarnation_dir(&root, req.id), false)
+                }
+                WorkerRole::Run => {
+                    HostCommandSpec::new(worker_run_bin()).with_args(["--mode", "ok"])
+                }
+                WorkerRole::Check => unreachable!(),
+            });
+            let mut layer = JobLayer::new(
+                QuotaBackend::new(host, QuotaConfig::new(1).expect("quota 1")),
+                clock.clone(),
+            );
+            let user_session = layer.open_session().expect("user session");
+            let cfg = ElabSessionConfig::new(
+                JobBudget::new(1, 1_000_000_000),
+                500_000_000,
+                1,
+                sample_digest(0x31),
+            );
+            let mut session = InteractiveElabSession::open(
+                &mut layer,
+                user_session,
+                Versions::new(1, 1, 1),
+                cfg,
+                transport,
+            )
+            .expect("open");
+
+            let r1 = session
+                .submit_request(&mut layer, "elaborate:hold")
+                .expect("r1");
+            drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+                s.take_request_outcome(r1).is_some()
+            });
+
+            let n1 = layer
+                .submit_single(
+                    JobSpec::single(user_session, Versions::new(1, 1, 1)),
+                    WorkerRoleConfig::Run(RunRoleConfig::new()),
+                    JobBudget::new(1, 500_000_000),
+                    sample_digest(0x32),
+                )
+                .expect("n1");
+            let n2 = layer
+                .submit_single(
+                    JobSpec::single(user_session, Versions::new(1, 1, 1)),
+                    WorkerRoleConfig::Run(RunRoleConfig::new()),
+                    JobBudget::new(1, 500_000_000).with_time_limit_ns(Some(400)),
+                    sample_digest(0x33),
+                )
+                .expect("n2");
+            let n3 = layer
+                .submit_single(
+                    JobSpec::single(user_session, Versions::new(1, 1, 1)),
+                    WorkerRoleConfig::Run(RunRoleConfig::new()),
+                    JobBudget::new(1, 500_000_000),
+                    sample_digest(0x34),
+                )
+                .expect("n3");
+
+            for _ in 0..5 {
+                let _ = layer.poll_backend();
+                let _ = layer.wait_one_event();
+            }
+            assert!(layer.backend().is_queued(n1));
+            assert!(layer.backend().is_queued(n2));
+            assert!(layer.backend().is_queued(n3));
+            assert_eq!(layer.backend().inner().record(n1), None);
+            assert_eq!(layer.backend().inner().record(n2), None);
+            assert_eq!(layer.backend().inner().record(n3), None);
+            assert_eq!(layer.backend().live_count(), 1);
+            assert_eq!(layer.backend().max_observed_live(), 1);
+
+            // Queued jobs remain cancellable and time-limitable while interactive session is active.
+            assert_eq!(
+                layer.cancel(n1, CancelReason::UserStop),
+                CancelAck::Cancelled
+            );
+            assert_eq!(layer.backend().inner().record(n1), None);
+
+            clock.advance_ns(400);
+            layer.tick_clock();
+            assert_eq!(
+                layer.terminal(n2),
+                Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+                    kind: BudgetKind::Time,
+                    forced: false,
+                }))
+            );
+            assert_eq!(layer.backend().inner().record(n2), None);
+
+            // Closing interactive session frees the slot and n3 runs to completion.
+            session.close(&mut layer);
+            drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |l, s| {
+                s.is_closed() && l.terminal(n3).is_some()
+            });
+            assert_eq!(
+                layer.terminal(n3),
+                Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+                    CompletionKind::Standard
+                )))
+            );
+            assert_eq!(layer.backend().max_observed_live(), 1);
+            assert!(layer.shutdown().is_empty());
+        }
+
+        // Case 2: max_live == 2 (interactive session + normal job run simultaneously).
+        {
+            let clock = ManualClock::new(0);
+            let transport = HostElabTransport::new("quota2").expect("transport");
+            let root = transport.root().to_path_buf();
+            let mut stop_dir = HandoffDir::new("quota2-stop").expect("stop dir");
+            let stop_file = stop_dir.path().join("release.txt");
+            let stop_file_clone = stop_file.clone();
+
+            let host = require_cgroup_host(&clock, move |req| match req.role.role() {
+                WorkerRole::Compile => {
+                    elab_cmd(&HostElabTransport::incarnation_dir(&root, req.id), false)
+                }
+                WorkerRole::Run => HostCommandSpec::new(worker_run_bin()).with_args([
+                    "--mode".to_owned(),
+                    "spin".to_owned(),
+                    "--stop-file".to_owned(),
+                    stop_file_clone.to_string_lossy().into_owned(),
+                ]),
+                WorkerRole::Check => unreachable!(),
+            });
+            let mut layer = JobLayer::new(
+                QuotaBackend::new(host, QuotaConfig::new(2).expect("quota 2")),
+                clock,
+            );
+            let user_session = layer.open_session().expect("user session");
+            let cfg = ElabSessionConfig::new(
+                JobBudget::new(1, 1_000_000_000),
+                500_000_000,
+                1,
+                sample_digest(0x35),
+            );
+            let mut session = InteractiveElabSession::open(
+                &mut layer,
+                user_session,
+                Versions::new(1, 1, 1),
+                cfg,
+                transport,
+            )
+            .expect("open");
+
+            let r1 = session
+                .submit_request(&mut layer, "elaborate:slot1")
+                .expect("r1");
+            let mut elab_pid = None;
+            drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+                if let Some(ElabRequestOutcome::Completed { worker_pid, .. }) =
+                    s.take_request_outcome(r1)
+                {
+                    elab_pid = worker_pid;
+                    true
+                } else {
+                    false
+                }
+            });
+            let elab_pid = elab_pid.expect("elab pid");
+
+            let run_job = layer
+                .submit_single(
+                    JobSpec::single(user_session, Versions::new(1, 1, 1)),
+                    WorkerRoleConfig::Run(RunRoleConfig::new()),
+                    JobBudget::new(1, 1_000_000_000),
+                    sample_digest(0x36),
+                )
+                .expect("run job");
+
+            let mut stdout_by_job = BTreeMap::new();
+            let mut run_pid = None;
+            drive_layer_until(&mut layer, Duration::from_secs(10), |l| {
+                drain_stdout(l.backend_mut().inner_mut(), &mut stdout_by_job);
+                if let Some(text) = stdout_by_job.get(&run_job)
+                    && has_complete_line(text, "ready")
+                    && let Some(raw) = parse_complete_kv(text, "PID")
+                    && let Ok(pid) = raw.parse::<u32>()
+                {
+                    run_pid = Some(pid);
+                    return true;
+                }
+                false
+            });
+            let run_pid = run_pid.expect("run pid");
+            assert_eq!(layer.backend().live_count(), 2);
+            assert_eq!(layer.backend().max_observed_live(), 2);
+            assert!(is_pid_alive(elab_pid) && is_pid_alive(run_pid));
+
+            fs::write(&stop_file, b"go\n").expect("release run job");
+            drive_layer_until(&mut layer, Duration::from_secs(10), |l| {
+                l.terminal(run_job).is_some()
+            });
+            assert_eq!(
+                layer.terminal(run_job),
+                Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+                    CompletionKind::Standard
+                )))
+            );
+
+            // Interactive worker stayed alive throughout.
+            let r2 = session
+                .submit_request(&mut layer, "elaborate:after-run")
+                .expect("r2");
+            let mut outcome_r2 = None;
+            drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+                if let Some(out) = s.take_request_outcome(r2) {
+                    outcome_r2 = Some(out);
+                    true
+                } else {
+                    false
+                }
+            });
+            assert_eq!(
+                outcome_r2,
+                Some(ElabRequestOutcome::Completed {
+                    source_version: 1,
+                    payload: "elab:after-run:seq=2".to_owned(),
+                    worker_pid: Some(elab_pid),
+                    incremental_seq: 2,
+                })
+            );
+
+            session.close(&mut layer);
+            drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+                s.is_closed()
+            });
+            assert!(layer.shutdown().is_empty());
+            stop_dir.cleanup().expect("cleanup");
+        }
+    }
+
+    #[test]
+    fn linux_interactive_elab_session_full_lifecycle_and_version_policy() {
+        let clock = ManualClock::new(0);
+        let transport = HostElabTransport::new("lifecycle").expect("transport");
+        let root = transport.root().to_path_buf();
+        let mut stop_dir = HandoffDir::new("lifecycle-stop").expect("stop dir");
+        let never_stop = stop_dir.path().join("never.txt");
+        let never_stop_clone = never_stop.clone();
+
+        let host = require_cgroup_host(&clock, move |req| match req.role.role() {
+            WorkerRole::Compile => {
+                elab_cmd(&HostElabTransport::incarnation_dir(&root, req.id), false)
+            }
+            WorkerRole::Run => HostCommandSpec::new(worker_run_bin()).with_args([
+                "--mode".to_owned(),
+                "spin".to_owned(),
+                "--stop-file".to_owned(),
+                never_stop_clone.to_string_lossy().into_owned(),
+            ]),
+            WorkerRole::Check => unreachable!(),
+        });
+        let mut layer = JobLayer::new(host, clock);
+        let user_session = layer.open_session().expect("user session");
+        let cfg = ElabSessionConfig::new(
+            JobBudget::new(1, 2_000_000_000),
+            1_000_000_000,
+            1,
+            sample_digest(0x41),
+        );
+        let mut session = InteractiveElabSession::open(
+            &mut layer,
+            user_session,
+            Versions::new(1, 1, 1),
+            cfg,
+            transport,
+        )
+        .expect("open");
+        let w1 = session.current_worker_job().expect("w1");
+        drive_layer_until(&mut layer, Duration::from_secs(10), |l| {
+            l.machine().phase(w1) == Some(JobPhase::Running)
+        });
+
+        // 1. Multiple elaborate requests reuse the same OS PID, seq 1..=3, zero terminals.
+        let mut pid_1 = None;
+        for seq in 1..=3u64 {
+            let req = session
+                .submit_request(&mut layer, format!("elaborate:step{seq}"))
+                .expect("submit");
+            let mut got = None;
+            drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+                if let Some(out) = s.take_request_outcome(req) {
+                    got = Some(out);
+                    true
+                } else {
+                    false
+                }
+            });
+            match got.expect("completed") {
+                ElabRequestOutcome::Completed {
+                    source_version,
+                    payload,
+                    worker_pid,
+                    incremental_seq,
+                } => {
+                    assert_eq!(source_version, 1);
+                    assert_eq!(payload, format!("elab:step{seq}:seq={seq}"));
+                    assert_eq!(incremental_seq, seq);
+                    let pid = worker_pid.expect("pid");
+                    if let Some(first) = pid_1 {
+                        assert_eq!(pid, first);
+                    } else {
+                        pid_1 = Some(pid);
+                    }
+                }
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+        let pid_1 = pid_1.expect("pid_1");
+        assert!(session.terminated_workers().is_empty());
+        let inc1_dir = session
+            .transport()
+            .active_dir()
+            .expect("inc1")
+            .to_path_buf();
+        assert!(
+            list_dir_names(&inc1_dir).is_empty(),
+            "consumed req/resp files must be deleted"
+        );
+
+        // 2. Per-request cancel keeps same OS PID and deletes cancel/resp files.
+        let slow_req = session.submit_request(&mut layer, "slow").expect("slow");
+        wait_until_path_removed(
+            &inc1_dir.join(format!("req-{}.txt", slow_req.get())),
+            Duration::from_secs(5),
+        );
+        session
+            .cancel_request(&mut layer, slow_req)
+            .expect("cancel slow");
+        let mut slow_out = None;
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+            if let Some(out) = s.take_request_outcome(slow_req) {
+                slow_out = Some(out);
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(slow_out, Some(ElabRequestOutcome::Cancelled));
+        assert!(session.terminated_workers().is_empty());
+        assert!(list_dir_names(&inc1_dir).is_empty());
+
+        let post_cancel = session
+            .submit_request(&mut layer, "elaborate:after-cancel")
+            .expect("post cancel");
+        let mut post_out = None;
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+            if let Some(out) = s.take_request_outcome(post_cancel) {
+                post_out = Some(out);
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(
+            post_out,
+            Some(ElabRequestOutcome::Completed {
+                source_version: 1,
+                payload: "elab:after-cancel:seq=4".to_owned(),
+                worker_pid: Some(pid_1),
+                incremental_seq: 4,
+            })
+        );
+
+        // 3. Source-only version advance: normal job on user_session superseded,
+        //    interactive worker OS PID unchanged, stale late response dropped.
+        let normal_job = layer
+            .submit_single(
+                JobSpec::single(user_session, Versions::new(1, 1, 1)),
+                WorkerRoleConfig::Run(RunRoleConfig::new()),
+                JobBudget::new(1, 2_000_000_000),
+                sample_digest(0x42),
+            )
+            .expect("normal job");
+        drive_layer_until(&mut layer, Duration::from_secs(10), |l| {
+            l.machine().phase(normal_job) == Some(JobPhase::Running)
+        });
+
+        let stale_req = session
+            .submit_request(&mut layer, "delay-stale-after-cancel")
+            .expect("stale req");
+        wait_until_path_removed(
+            &inc1_dir.join(format!("req-{}.txt", stale_req.get())),
+            Duration::from_secs(5),
+        );
+
+        let counts = session
+            .advance_versions(&mut layer, Versions::new(2, 1, 1))
+            .expect("source advance");
+        assert_eq!(counts.requested, 1);
+
+        let mut stale_out = None;
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |l, s| {
+            if stale_out.is_none() {
+                stale_out = s.take_request_outcome(stale_req);
+            }
+            l.terminal(normal_job).is_some() && stale_out.is_some()
+        });
+        assert!(matches!(
+            layer.terminal(normal_job),
+            Some(TerminalState::Cancelled(CancelDetail {
+                reason: CancelReason::Superseded,
+                ..
+            }))
+        ));
+        assert_eq!(stale_out, Some(ElabRequestOutcome::Superseded));
+        let notices = session.drain_notices();
+        assert!(notices.contains(&ElabSessionNotice::StaleResponseDropped {
+            request: stale_req,
+            response_source_version: 1,
+            current_source_version: 2,
+        }));
+        assert_eq!(session.current_worker_job(), Some(w1));
+        assert!(session.terminated_workers().is_empty());
+
+        let v2_req = session
+            .submit_request(&mut layer, "elaborate:v2")
+            .expect("v2 req");
+        let mut v2_out = None;
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+            if let Some(out) = s.take_request_outcome(v2_req) {
+                v2_out = Some(out);
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(
+            v2_out,
+            Some(ElabRequestOutcome::Completed {
+                source_version: 2,
+                payload: "elab:v2:seq=5".to_owned(),
+                worker_pid: Some(pid_1),
+                incremental_seq: 5,
+            })
+        );
+
+        // 4. Env version change recycles worker -> new OS PID, seq resets to 1.
+        session
+            .advance_versions(&mut layer, Versions::new(2, 2, 1))
+            .expect("env advance");
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+            s.current_worker_job().is_some()
+        });
+        let w2 = session.current_worker_job().expect("w2");
+        drive_layer_until(&mut layer, Duration::from_secs(10), |l| {
+            l.machine().phase(w2) == Some(JobPhase::Running)
+        });
+        assert_ne!(w2, w1);
+        assert_eq!(session.terminated_workers().len(), 1);
+        assert_eq!(session.terminated_workers()[0].0, w1);
+        assert_eq!(layer.take_terminal(w1), None);
+        assert!(
+            session
+                .drain_notices()
+                .contains(&ElabSessionNotice::IncrementalStateLost {
+                    old_job: w1,
+                    new_job: Some(w2),
+                    reason: RestartReason::EnvOrSettingsChanged,
+                    restart_count: 0,
+                })
+        );
+
+        let env_req = session
+            .submit_request(&mut layer, "elaborate:env2")
+            .expect("env req");
+        let mut pid_2 = None;
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+            if let Some(ElabRequestOutcome::Completed {
+                worker_pid,
+                incremental_seq,
+                ..
+            }) = s.take_request_outcome(env_req)
+            {
+                assert_eq!(incremental_seq, 1);
+                pid_2 = worker_pid;
+                true
+            } else {
+                false
+            }
+        });
+        let pid_2 = pid_2.expect("pid_2");
+        assert_ne!(pid_2, pid_1);
+
+        // 5. Settings version change recycles worker -> new OS PID, seq resets to 1.
+        session
+            .advance_versions(&mut layer, Versions::new(2, 2, 2))
+            .expect("settings advance");
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+            s.current_worker_job().is_some()
+        });
+        let w3 = session.current_worker_job().expect("w3");
+        drive_layer_until(&mut layer, Duration::from_secs(10), |l| {
+            l.machine().phase(w3) == Some(JobPhase::Running)
+        });
+        assert_ne!(w3, w2);
+        assert_eq!(session.terminated_workers().len(), 2);
+        assert_eq!(session.terminated_workers()[1].0, w2);
+        assert_eq!(layer.take_terminal(w2), None);
+        assert!(
+            session
+                .drain_notices()
+                .contains(&ElabSessionNotice::IncrementalStateLost {
+                    old_job: w2,
+                    new_job: Some(w3),
+                    reason: RestartReason::EnvOrSettingsChanged,
+                    restart_count: 0,
+                })
+        );
+
+        let set_req = session
+            .submit_request(&mut layer, "elaborate:set2")
+            .expect("set req");
+        let mut pid_3 = None;
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+            if let Some(ElabRequestOutcome::Completed {
+                worker_pid,
+                incremental_seq,
+                ..
+            }) = s.take_request_outcome(set_req)
+            {
+                assert_eq!(incremental_seq, 1);
+                pid_3 = worker_pid;
+                true
+            } else {
+                false
+            }
+        });
+        let pid_3 = pid_3.expect("pid_3");
+        assert_ne!(pid_3, pid_2);
+        assert_ne!(pid_3, pid_1);
+
+        // 6. User close -> exact 1 terminal, UserStopped, zero restarts.
+        session.close(&mut layer);
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+            s.is_closed()
+        });
+        assert_eq!(
+            session.close_reason(),
+            Some(SessionCloseReason::UserStopped)
+        );
+        assert_eq!(session.terminated_workers().len(), 3);
+        assert_eq!(session.terminated_workers()[2].0, w3);
+        assert!(matches!(
+            session.terminated_workers()[2].1,
+            TerminalState::Cancelled(CancelDetail {
+                reason: CancelReason::UserStop,
+                ..
+            })
+        ));
+        assert_eq!(session.current_worker_job(), None);
+        assert!(layer.shutdown().is_empty());
+        stop_dir.cleanup().expect("cleanup");
+    }
+
+    #[test]
+    fn linux_interactive_elab_session_hung_force_kill_restart_and_cap() {
+        let clock = ManualClock::new(1_000);
+        let transport = HostElabTransport::new("hang-restart").expect("transport");
+        let root = transport.root().to_path_buf();
+
+        let host = require_cgroup_host(&clock, move |req| {
+            elab_cmd(&HostElabTransport::incarnation_dir(&root, req.id), true)
+        });
+        let mut layer = JobLayer::new(host, clock.clone());
+        let user_session = layer.open_session().expect("user session");
+        let cfg = ElabSessionConfig::new(
+            JobBudget::new(1, 500_000_000),
+            200_000_000,
+            1,
+            sample_digest(0x55),
+        );
+        let mut session = InteractiveElabSession::open(
+            &mut layer,
+            user_session,
+            Versions::new(1, 1, 1),
+            cfg,
+            transport,
+        )
+        .expect("open");
+
+        let w1 = session.current_worker_job().expect("w1");
+        drive_layer_until(&mut layer, Duration::from_secs(10), |l| {
+            l.machine().phase(w1) == Some(JobPhase::Running)
+        });
+        let init1 = session
+            .submit_request(&mut layer, "elaborate:w1")
+            .expect("init1");
+        let mut pid_1 = None;
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+            if let Some(ElabRequestOutcome::Completed { worker_pid, .. }) =
+                s.take_request_outcome(init1)
+            {
+                pid_1 = worker_pid;
+                true
+            } else {
+                false
+            }
+        });
+        let pid_1 = pid_1.expect("pid_1");
+        let inc1_dir = session
+            .transport()
+            .active_dir()
+            .expect("inc1")
+            .to_path_buf();
+
+        // First hung request -> force-killed -> restarted with fresh PID.
+        let hang1 = session.submit_request(&mut layer, "hang").expect("hang1");
+        wait_until_path_removed(
+            &inc1_dir.join(format!("req-{}.txt", hang1.get())),
+            Duration::from_secs(5),
+        );
+        session
+            .cancel_request(&mut layer, hang1)
+            .expect("cancel hang1");
+        clock.advance_ns(200_000_000);
+        session.poll(&mut layer).expect("poll hang1 cancel timeout");
+        clock.advance_ns(500_000_000);
+        layer.tick_clock();
+
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(15), |_, s| {
+            s.current_worker_job().is_some()
+        });
+        let w2 = session.current_worker_job().expect("w2");
+        assert_ne!(w2, w1);
+        assert_eq!(session.terminated_workers().len(), 1);
+        assert_eq!(session.terminated_workers()[0].0, w1);
+        assert!(session.terminated_workers()[0].1.is_forced());
+        assert_eq!(layer.take_terminal(w1), None);
+        assert!(!is_pid_alive(pid_1));
+        assert_eq!(session.hang_restart_count(), 1);
+        assert!(
+            session
+                .drain_notices()
+                .contains(&ElabSessionNotice::IncrementalStateLost {
+                    old_job: w1,
+                    new_job: Some(w2),
+                    reason: RestartReason::HungRequestForceKilled,
+                    restart_count: 1,
+                })
+        );
+
+        drive_layer_until(&mut layer, Duration::from_secs(10), |l| {
+            l.machine().phase(w2) == Some(JobPhase::Running)
+        });
+        let init2 = session
+            .submit_request(&mut layer, "elaborate:w2")
+            .expect("init2");
+        let mut pid_2 = None;
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+            if let Some(ElabRequestOutcome::Completed {
+                worker_pid,
+                incremental_seq,
+                ..
+            }) = s.take_request_outcome(init2)
+            {
+                assert_eq!(incremental_seq, 1);
+                pid_2 = worker_pid;
+                true
+            } else {
+                false
+            }
+        });
+        let pid_2 = pid_2.expect("pid_2");
+        assert_ne!(pid_2, pid_1);
+        let inc2_dir = session
+            .transport()
+            .active_dir()
+            .expect("inc2")
+            .to_path_buf();
+
+        // Second hung request exceeds max_restarts=1 -> closes without spawning w3.
+        let hang2 = session.submit_request(&mut layer, "hang").expect("hang2");
+        wait_until_path_removed(
+            &inc2_dir.join(format!("req-{}.txt", hang2.get())),
+            Duration::from_secs(5),
+        );
+        session
+            .cancel_request(&mut layer, hang2)
+            .expect("cancel hang2");
+        clock.advance_ns(200_000_000);
+        session.poll(&mut layer).expect("poll hang2 cancel timeout");
+        clock.advance_ns(500_000_000);
+        layer.tick_clock();
+
+        drive_session_until(&mut layer, &mut session, Duration::from_secs(15), |_, s| {
+            s.is_closed()
+        });
+        assert_eq!(
+            session.close_reason(),
+            Some(SessionCloseReason::RestartLimitExceeded)
+        );
+        assert_eq!(session.terminated_workers().len(), 2);
+        assert_eq!(session.terminated_workers()[1].0, w2);
+        assert!(session.terminated_workers()[1].1.is_forced());
+        assert!(!is_pid_alive(pid_2));
+        assert_eq!(session.current_worker_job(), None);
+        let cap_notices = session.drain_notices();
+        assert!(
+            cap_notices.contains(&ElabSessionNotice::IncrementalStateLost {
+                old_job: w2,
+                new_job: None,
+                reason: RestartReason::HungRequestForceKilled,
+                restart_count: 1,
+            })
+        );
+        assert!(cap_notices.contains(&ElabSessionNotice::SessionClosed {
+            reason: SessionCloseReason::RestartLimitExceeded,
+        }));
+        assert!(layer.shutdown().is_empty());
+    }
+
+    #[test]
+    fn linux_interactive_elab_session_fatal_crash_and_fifo_protocol_error_no_restart() {
+        // Fatal crash -> WorkerCrash, no restart.
+        {
+            let clock = ManualClock::new(0);
+            let transport = HostElabTransport::new("crash").expect("transport");
+            let root = transport.root().to_path_buf();
+            let host = require_cgroup_host(&clock, move |req| {
+                elab_cmd(&HostElabTransport::incarnation_dir(&root, req.id), false)
+            });
+            let mut layer = JobLayer::new(host, clock);
+            let user_session = layer.open_session().expect("user session");
+            let cfg = ElabSessionConfig::new(
+                JobBudget::new(1, 1_000_000_000),
+                500_000_000,
+                2,
+                sample_digest(0x61),
+            );
+            let mut session = InteractiveElabSession::open(
+                &mut layer,
+                user_session,
+                Versions::new(1, 1, 1),
+                cfg,
+                transport,
+            )
+            .expect("open");
+
+            let w_crash = session.current_worker_job().expect("w_crash");
+            drive_layer_until(&mut layer, Duration::from_secs(10), |l| {
+                l.machine().phase(w_crash) == Some(JobPhase::Running)
+            });
+
+            let r1 = session
+                .submit_request(&mut layer, "elaborate:pre-crash")
+                .expect("r1");
+            drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+                s.take_request_outcome(r1).is_some()
+            });
+
+            let crash_req = session.submit_request(&mut layer, "crash").expect("crash");
+            drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+                s.is_closed()
+            });
+            assert_eq!(
+                session.close_reason(),
+                Some(SessionCloseReason::FatalWorkerExit(TerminalState::Failed(
+                    FailureReason::WorkerCrash
+                )))
+            );
+            assert_eq!(session.terminated_workers().len(), 1);
+            assert_eq!(
+                session.terminated_workers()[0].1,
+                TerminalState::Failed(FailureReason::WorkerCrash)
+            );
+            assert!(matches!(
+                session.take_request_outcome(crash_req),
+                Some(ElabRequestOutcome::Failed(_))
+            ));
+            assert_eq!(session.current_worker_job(), None);
+            assert!(layer.shutdown().is_empty());
+        }
+
+        // FIFO placed as resp-999.txt -> ProtocolError without hanging, no restart.
+        {
+            let clock = ManualClock::new(0);
+            let transport = HostElabTransport::new("fifo-proto").expect("transport");
+            let root = transport.root().to_path_buf();
+            let host = require_cgroup_host(&clock, move |req| {
+                elab_cmd(&HostElabTransport::incarnation_dir(&root, req.id), false)
+            });
+            let mut layer = JobLayer::new(host, clock);
+            let user_session = layer.open_session().expect("user session");
+            let cfg = ElabSessionConfig::new(
+                JobBudget::new(1, 1_000_000_000),
+                500_000_000,
+                2,
+                sample_digest(0x62),
+            );
+            let mut session = InteractiveElabSession::open(
+                &mut layer,
+                user_session,
+                Versions::new(1, 1, 1),
+                cfg,
+                transport,
+            )
+            .expect("open");
+
+            let w_fifo = session.current_worker_job().expect("w_fifo");
+            drive_layer_until(&mut layer, Duration::from_secs(10), |l| {
+                l.machine().phase(w_fifo) == Some(JobPhase::Running)
+            });
+
+            let r1 = session
+                .submit_request(&mut layer, "elaborate:before-fifo")
+                .expect("r1");
+            drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+                s.take_request_outcome(r1).is_some()
+            });
+
+            let inc_dir = session.transport().active_dir().expect("inc").to_path_buf();
+            let fifo_path = inc_dir.join("resp-999.txt");
+            let status = Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+                .expect("mkfifo available");
+            assert!(status.success(), "mkfifo failed");
+
+            drive_session_until(&mut layer, &mut session, Duration::from_secs(10), |_, s| {
+                s.is_closed()
+            });
+            assert!(!fifo_path.exists());
+            assert_eq!(
+                session.close_reason(),
+                Some(SessionCloseReason::FatalWorkerExit(TerminalState::Failed(
+                    FailureReason::ProtocolError
+                )))
+            );
+            assert_eq!(session.terminated_workers().len(), 1);
+            assert_eq!(session.current_worker_job(), None);
+            assert!(layer.shutdown().is_empty());
+        }
+    }
+}

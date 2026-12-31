@@ -31,3 +31,8 @@ test = false
 name = "krino-worker-check"
 path = "tests/fixtures/worker_check.rs"
 test = false
+
+[[bin]]
+name = "krino-worker-elab-session"
+path = "tests/fixtures/worker_elab_session.rs"
+test = false

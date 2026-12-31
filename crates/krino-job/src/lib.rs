@@ -8,10 +8,11 @@
 //! - A single centralized transition table in [`transition`] covering both
 //!   single-job races and parent-child composition.
 //! - A pure core (`transition`, `machine`, `composite`, `port`, `role`,
-//!   `output`, `channel`, `layer`, `controllable`, `coordinator`) performing
-//!   zero operating system calls, threads, clocks, filesystem access, or I/O:
-//!   deadlines, grace expirations, forced kills, kernel out-of-memory kills,
-//!   cancellations, and worker reports arrive as pure input events.
+//!   `output`, `channel`, `layer`, `controllable`, `coordinator`, `quota`,
+//!   `session`) performing zero operating system calls, threads, clocks,
+//!   filesystem access, or I/O: deadlines, grace expirations, forced kills,
+//!   kernel out-of-memory kills, cancellations, and worker reports arrive as
+//!   pure input events.
 //! - Arbitrary-depth parent-child job trees and an atomic check-conclusion
 //!   commit gate ([`JobMachine::commit_gate`]).
 //! - Backend-independent execution, clock, and session ports ([`JobBackend`],
@@ -61,7 +62,9 @@ pub mod layer;
 pub mod machine;
 pub mod output;
 pub mod port;
+pub mod quota;
 pub mod role;
+pub mod session;
 pub mod transition;
 pub mod types;
 
@@ -74,9 +77,9 @@ pub use controllable::{ControllableBackend, ManualClock};
 pub use coordinator::{CheckingCoordinator, CommitReceipt, CoordinatorError, PresentationKind};
 pub use host::{
     BoundedReadError, DEFAULT_MAX_EXPORT_BYTES, FinalReportKind, HandoffDir, HandoffReport,
-    HostJobRecord, MAX_REPORT_BYTES, MemoryEnforcement, REPORT_FILE_ENV, ScratchCleanup,
-    StopTimeline, TeardownScope, WorkerBudgetEnv, format_digest_hex, parse_digest_hex,
-    read_regular_file_bounded,
+    HostElabTransport, HostJobRecord, MAX_ELAB_RESPONSE_BYTES, MAX_REPORT_BYTES, MemoryEnforcement,
+    REPORT_FILE_ENV, ScratchCleanup, StopTimeline, TeardownScope, WorkerBudgetEnv,
+    format_digest_hex, parse_digest_hex, read_regular_file_bounded,
 };
 #[cfg(target_os = "linux")]
 pub use host::{CgroupPolicy, HostBackend, HostBackendConfig, HostCommandSpec, HostError};
@@ -92,10 +95,16 @@ pub use port::{
     BackendEvent, BackendJobRequest, BudgetError, JobBackend, JobBudget, JobClock, SessionPort,
     SnapshotDigest,
 };
+pub use quota::{QuotaBackend, QuotaConfig, QuotaError};
 pub use role::{
     CheckRoleConfig, CompileRoleConfig, ExecRight, ExecutionMode, RawRoleDeclaration,
     RoleDeclarationError, RoleManifest, RunRoleConfig, WorkerRole, WorkerRoleConfig,
     parse_role_declaration, validate_role_declaration,
+};
+pub use session::{
+    ElabRequest, ElabRequestId, ElabRequestOutcome, ElabResponse, ElabResponseKind,
+    ElabSessionConfig, ElabSessionError, ElabSessionNotice, ElabTransport, InMemoryElabTransport,
+    InteractiveElabSession, RestartReason, SessionCloseReason,
 };
 pub use transition::{
     CancelTransition, CompositeChildInput, CompositeTransition, SingleStageProgress,

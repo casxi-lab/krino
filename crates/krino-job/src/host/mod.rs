@@ -10,6 +10,7 @@ pub mod cgroup;
 mod linux;
 pub mod report;
 pub mod scratch;
+pub mod session_io;
 #[cfg(target_os = "linux")]
 pub(crate) mod sys;
 
@@ -25,6 +26,7 @@ pub use report::{
     format_digest_hex, parse_digest_hex,
 };
 pub use scratch::{BoundedReadError, HandoffDir, read_regular_file_bounded};
+pub use session_io::{HostElabTransport, MAX_ELAB_RESPONSE_BYTES};
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use sys::reap_adopted_child_if_owned;
