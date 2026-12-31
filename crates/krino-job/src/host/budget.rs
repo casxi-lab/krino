@@ -73,17 +73,21 @@ impl StopTimeline {
             && self.last_worker_stopped_ns.is_some()
             && self.reusable_ns.is_some()
     }
+
     pub fn record_acked(&mut self, ts_ns: u64) {
         self.acked_ns.get_or_insert(ts_ns);
     }
+
     pub fn record_publishing_stopped(&mut self, ts_ns: u64) {
         self.publishing_stopped_ns
             .get_or_insert(ts_ns.max(self.acked_ns.unwrap_or(0)));
     }
+
     pub fn record_last_worker_stopped(&mut self, ts_ns: u64) {
         let floor = self.publishing_stopped_ns.or(self.acked_ns).unwrap_or(0);
         self.last_worker_stopped_ns.get_or_insert(ts_ns.max(floor));
     }
+
     pub fn record_reusable(&mut self, ts_ns: u64) {
         let floor = self
             .last_worker_stopped_ns
@@ -92,6 +96,7 @@ impl StopTimeline {
             .unwrap_or(0);
         self.reusable_ns.get_or_insert(ts_ns.max(floor));
     }
+
     pub fn mark_killed(&mut self) {
         self.killed = true;
         self.worker_reused = false;

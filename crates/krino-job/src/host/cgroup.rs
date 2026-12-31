@@ -35,6 +35,12 @@ oom=$(awk '$1==\"oom_kill\"{print $2}' \"/sys/fs/cgroup$cg/memory.events\" 2>/de
 printf 'rc=%s\\nsig=%s\\noom_kill=%s\\n' \"$rc\" \"$sig\" \"$oom\" > \"$sf.done.tmp\" && mv \"$sf.done.tmp\" \"$sf.done\"\n\
 exit \"$rc\"\n";
 
+/// Shell check script run inside the unprivileged scope probe (or against an
+/// explicit `KRINO_PROBE_CGROUP_DIR` directory in unit tests) to verify
+/// delegated `memory`, writable `cgroup.kill`, numeric `memory.max`, and
+/// zero `memory.swap.max`.
+pub(crate) const PROBE_CHECK_SCRIPT: &str = r#"d="${KRINO_PROBE_CGROUP_DIR:-}"; if [ -z "$d" ]; then cg=$(sed -n "s/^0:://p" /proc/self/cgroup); d="/sys/fs/cgroup$cg"; fi; grep -qw memory "$d/cgroup.controllers" && test -w "$d/cgroup.kill" && grep -Eq '^[0-9]+$' "$d/memory.max" && [ -r "$d/memory.swap.max" ] && [ "$(cat "$d/memory.swap.max")" = "0" ]"#;
+
 /// Policy selecting cgroup v2 enforcement versus process-group fallback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CgroupPolicy {
@@ -50,6 +56,7 @@ pub enum HostError {
     SystemdUnavailable(String),
     MemoryDelegationMissing(String),
     UnverifiedScopePath(String),
+    MemoryCeilingMismatch(String),
     Io(io::Error),
 }
 
@@ -62,6 +69,7 @@ impl fmt::Display for HostError {
                 write!(f, "cgroup v2 memory delegation missing: {d}")
             }
             Self::UnverifiedScopePath(d) => write!(f, "unverified cgroup scope path: {d}"),
+            Self::MemoryCeilingMismatch(d) => write!(f, "cgroup memory ceiling mismatch: {d}"),
             Self::Io(e) => write!(f, "host I/O error: {e}"),
         }
     }
@@ -82,6 +90,7 @@ impl From<BudgetError> for HostError {
         Self::Budget(e)
     }
 }
+
 impl From<io::Error> for HostError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
@@ -91,16 +100,25 @@ impl From<io::Error> for HostError {
 fn unverified(msg: impl Into<String>) -> HostError {
     HostError::UnverifiedScopePath(msg.into())
 }
+
+fn ceiling_mismatch(msg: impl Into<String>) -> HostError {
+    HostError::MemoryCeilingMismatch(msg.into())
+}
+
 fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
+
 fn read_cg_text(dir: &Path, name: &str) -> Result<String, HostError> {
     fs::read_to_string(dir.join(name)).map_err(|e| unverified(format!("{name}: {e}")))
 }
 
+fn read_ceiling_text(dir: &Path, name: &str) -> Result<String, HostError> {
+    fs::read_to_string(dir.join(name)).map_err(|e| ceiling_mismatch(format!("{name}: {e}")))
+}
+
 /// Probes unprivileged `systemd-run --user --scope` memory delegation and `cgroup.kill`.
 pub fn probe_systemd_user_memory_delegation() -> Result<(), HostError> {
-    const CMD: &str = r#"cg=$(sed -n "s/^0:://p" /proc/self/cgroup); d="/sys/fs/cgroup$cg"; grep -qw memory "$d/cgroup.controllers" && test -w "$d/cgroup.kill" && grep -Eq '^[0-9]+$' "$d/memory.max" && [ "$(cat "$d/memory.swap.max")" = "0" ]"#;
     let a = [
         "--user",
         "--scope",
@@ -110,10 +128,18 @@ pub fn probe_systemd_user_memory_delegation() -> Result<(), HostError> {
         "-p",
         "MemoryMax=67108864",
     ];
-    let b = ["-p", "MemorySwapMax=0", "--", "/bin/sh", "-c", CMD];
+    let b = [
+        "-p",
+        "MemorySwapMax=0",
+        "--",
+        "/bin/sh",
+        "-c",
+        PROBE_CHECK_SCRIPT,
+    ];
     let out = Command::new("systemd-run")
         .args(a)
         .args(b)
+        .env_remove("KRINO_PROBE_CGROUP_DIR")
         .stdin(Stdio::null())
         .output()
         .map_err(|e| HostError::SystemdUnavailable(format!("systemd-run --user failed: {e}")))?;
@@ -142,12 +168,15 @@ fn read_cgroup_file(path: &str) -> io::Result<String> {
 pub fn read_self_cgroup_path() -> io::Result<String> {
     read_cgroup_file("/proc/self/cgroup")
 }
+
 pub fn read_pid_cgroup_path(pid: u32) -> io::Result<String> {
     read_cgroup_file(&format!("/proc/{pid}/cgroup"))
 }
+
 pub fn scope_unit_name(owner_pid: u32, job_id: JobId, seq: u64) -> String {
     format!("krino-job-{owner_pid}-{}-{seq}.scope", job_id.get())
 }
+
 pub fn verify_scope_path_lexical(unit: &str, cg: &str, self_cg: &str) -> Result<(), HostError> {
     if unit.is_empty() || unit.contains('/') || unit.contains("..") {
         return Err(unverified(format!("invalid unit name '{unit}'")));
@@ -174,8 +203,26 @@ pub fn verify_scope_path(
     require_memory: bool,
     expected_hard_memory: Option<u64>,
 ) -> Result<PathBuf, HostError> {
+    verify_scope_path_under(
+        Path::new(CGROUP_ROOT),
+        unit_name,
+        reported_cg,
+        self_cg,
+        require_memory,
+        expected_hard_memory,
+    )
+}
+
+pub(crate) fn verify_scope_path_under(
+    cgroup_root: &Path,
+    unit_name: &str,
+    reported_cg: &str,
+    self_cg: &str,
+    require_memory: bool,
+    expected_hard_memory: Option<u64>,
+) -> Result<PathBuf, HostError> {
     verify_scope_path_lexical(unit_name, reported_cg, self_cg)?;
-    let dir = PathBuf::from(CGROUP_ROOT).join(reported_cg.trim_start_matches('/'));
+    let dir = cgroup_root.join(reported_cg.trim_start_matches('/'));
     if dir.file_name().and_then(|n| n.to_str()) != Some(unit_name) {
         return Err(unverified("scope directory basename mismatch"));
     }
@@ -197,17 +244,17 @@ pub fn verify_scope_path(
         }
     }
     if let Some(hard) = expected_hard_memory {
-        let max_s = read_cg_text(&dir, "memory.max")?;
+        let max_s = read_ceiling_text(&dir, "memory.max")?;
         let max_b = max_s
             .trim()
             .parse::<u64>()
-            .map_err(|_| unverified(format!("non-numeric memory.max '{}'", max_s.trim())))?;
+            .map_err(|_| ceiling_mismatch(format!("non-numeric memory.max '{}'", max_s.trim())))?;
         if max_b > hard.saturating_add(65_536) {
-            return Err(unverified(format!("memory.max {max_b} > {hard}")));
+            return Err(ceiling_mismatch(format!("memory.max {max_b} > {hard}")));
         }
-        let swap_s = read_cg_text(&dir, "memory.swap.max")?;
+        let swap_s = read_ceiling_text(&dir, "memory.swap.max")?;
         if swap_s.trim() != "0" {
-            return Err(unverified(format!(
+            return Err(ceiling_mismatch(format!(
                 "memory.swap.max '{}' != 0",
                 swap_s.trim()
             )));
@@ -231,7 +278,26 @@ impl VerifiedScope {
         require_memory: bool,
         expected_hard: Option<u64>,
     ) -> Result<Self, HostError> {
-        let dir = verify_scope_path(
+        Self::verify_under(
+            Path::new(CGROUP_ROOT),
+            unit_name,
+            reported_cg,
+            self_cg,
+            require_memory,
+            expected_hard,
+        )
+    }
+
+    pub(crate) fn verify_under(
+        cgroup_root: &Path,
+        unit_name: String,
+        reported_cg: &str,
+        self_cg: &str,
+        require_memory: bool,
+        expected_hard: Option<u64>,
+    ) -> Result<Self, HostError> {
+        let dir = verify_scope_path_under(
+            cgroup_root,
             &unit_name,
             reported_cg,
             self_cg,
@@ -251,18 +317,22 @@ impl VerifiedScope {
             scope_dir,
         }
     }
+
     pub fn unit_name(&self) -> &str {
         &self.unit_name
     }
+
     pub fn scope_dir(&self) -> &Path {
         &self.scope_dir
     }
+
     pub fn read_memory_current(&self) -> io::Result<u64> {
         fs::read_to_string(self.scope_dir.join("memory.current"))?
             .trim()
             .parse::<u64>()
             .map_err(|e| invalid_data(e.to_string()))
     }
+
     pub fn read_oom_kill_count(&self) -> io::Result<u64> {
         let raw = fs::read_to_string(self.scope_dir.join("memory.events"))?;
         match raw
@@ -273,11 +343,13 @@ impl VerifiedScope {
             None => Ok(0),
         }
     }
+
     pub fn read_pids(&self) -> io::Result<Vec<u32>> {
         Ok(read_optional_file(&self.scope_dir.join("cgroup.procs"))?
             .map(|r| r.lines().filter_map(|l| l.trim().parse().ok()).collect())
             .unwrap_or_default())
     }
+
     pub fn contains_pid(&self, pid: u32) -> io::Result<bool> {
         Ok(self.read_pids()?.contains(&pid))
     }

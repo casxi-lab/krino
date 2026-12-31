@@ -8,10 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
-use std::process::{ChildStderr, ChildStdout, Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use std::{fmt, fs, path::PathBuf};
+use std::{fmt, fs};
 
 use crate::channel::{
     ControlMessage, DrainOptions, DrainPolicy, DrainStopReason, OutputChannel,
@@ -92,10 +93,12 @@ impl HostCommandSpec {
             forward_budget_args: true,
         }
     }
+
     pub fn with_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.args = args.into_iter().map(Into::into).collect();
         self
     }
+
     pub const fn with_forward_budget_args(mut self, forward: bool) -> Self {
         self.forward_budget_args = forward;
         self
@@ -173,6 +176,7 @@ struct JobState {
     soft_mem_sent: bool,
     saw_oom: bool,
     unverified_scope: bool,
+    unverified_reason: Option<String>,
 }
 
 struct ActiveHostJob {
@@ -193,6 +197,7 @@ impl ActiveHostJob {
             st: JobState::default(),
         }
     }
+
     fn state_file(&self, suffix: &str) -> Option<PathBuf> {
         self.st.state_prefix.as_ref().map(|p| {
             let mut os = p.as_os_str().to_os_string();
@@ -200,6 +205,7 @@ impl ActiveHostJob {
             PathBuf::from(os)
         })
     }
+
     fn cleanup_state_files(&self) {
         for s in [".start", ".start.tmp", ".done", ".done.tmp"] {
             if let Some(p) = self.state_file(s) {
@@ -207,9 +213,11 @@ impl ActiveHostJob {
             }
         }
     }
+
     fn require_mem(&self) -> bool {
         self.budget.memory_hard_bytes.is_some() || self.budget.memory_soft_bytes.is_some()
     }
+
     fn record_scope_pid(&mut self, pid: u32) {
         if pid > 1
             && pid != std::process::id()
@@ -219,6 +227,7 @@ impl ActiveHostJob {
             self.st.known_scope_pids.push(pid);
         }
     }
+
     fn refresh_scope_pids(&mut self) {
         if let Some(scope) = &self.st.scope
             && let Ok(pids) = scope.read_pids()
@@ -228,6 +237,7 @@ impl ActiveHostJob {
             }
         }
     }
+
     fn set_scope(&mut self, records: &mut BTreeMap<JobId, HostJobRecord>, sc: VerifiedScope) {
         if let Some(rec) = records.get_mut(&self.id) {
             rec.scope_path = Some(sc.scope_dir().to_string_lossy().into_owned());
@@ -235,6 +245,7 @@ impl ActiveHostJob {
         self.st.scope = Some(sc);
         self.refresh_scope_pids();
     }
+
     fn is_scope_empty(&self) -> bool {
         self.st.scope_closed
             || self
@@ -243,11 +254,13 @@ impl ActiveHostJob {
                 .as_ref()
                 .is_some_and(|s| s.is_procs_empty().unwrap_or(false))
     }
+
     fn is_pgrp_empty(&self) -> bool {
         self.st
             .owned_pgid
             .is_none_or(|pg| sys::is_pgrp_empty(pg).unwrap_or(false))
     }
+
     fn teardown_timed_out(&self, uses_cg: bool) -> bool {
         let limit = if uses_cg && self.st.scope.is_none() && self.st.launcher_exit.is_some() {
             START_WAIT_FOR_STOP
@@ -259,6 +272,7 @@ impl ActiveHostJob {
             .or(self.st.exit_observed_at)
             .is_some_and(|t| t.elapsed() >= limit)
     }
+
     fn mark_exit(&mut self, exit: ReapedExit) {
         self.st.launcher_exit = Some(exit);
         self.st.exit_observed_at.get_or_insert_with(Instant::now);
@@ -437,6 +451,9 @@ pub struct HostBackend {
     resolver: CommandResolver,
     uses_cgroup_v2: bool,
     fallback_reason: Option<String>,
+    cgroup_root: PathBuf,
+    #[cfg(test)]
+    proc_cgroup_override: Option<String>,
     self_cgroup: String,
     runtime_dir: PathBuf,
     channel: OutputChannel,
@@ -492,6 +509,9 @@ impl HostBackend {
             resolver: Box::new(resolver),
             uses_cgroup_v2,
             fallback_reason,
+            cgroup_root: PathBuf::from("/sys/fs/cgroup"),
+            #[cfg(test)]
+            proc_cgroup_override: None,
             self_cgroup: if uses_cgroup_v2 {
                 cgroup::read_self_cgroup_path()?
             } else {
@@ -508,18 +528,33 @@ impl HostBackend {
     pub fn record(&self, id: JobId) -> Option<&HostJobRecord> {
         self.records.get(&id)
     }
+
+    /// Removes and returns the stored [`HostJobRecord`] for `id` once the job
+    /// has finalized. Active or unknown jobs return `None` without removal.
+    pub fn take_record(&mut self, id: JobId) -> Option<HostJobRecord> {
+        if self.finished_jobs.contains(&id) && !self.active.contains_key(&id) {
+            self.records.remove(&id)
+        } else {
+            None
+        }
+    }
+
     pub fn channel(&self) -> &OutputChannel {
         &self.channel
     }
+
     pub fn channel_mut(&mut self) -> &mut OutputChannel {
         &mut self.channel
     }
+
     pub const fn uses_cgroup_v2(&self) -> bool {
         self.uses_cgroup_v2
     }
+
     fn send_ev(&mut self, ev: BackendEvent) {
         self.channel.send_control(ControlMessage::Backend(ev));
     }
+
     fn emit_internal_error(&mut self, id: JobId) {
         self.finished_jobs.insert(id);
         self.send_ev(internal_err_ev(id));
@@ -528,12 +563,15 @@ impl HostBackend {
     fn memory_enforcement_for(&self, budget: &JobBudget) -> MemoryEnforcement {
         if self.uses_cgroup_v2 {
             return match budget.memory_hard_bytes {
-                Some(hard_bytes) => MemoryEnforcement::CgroupV2 {
-                    soft_bytes: budget.memory_soft_bytes,
-                    hard_bytes,
+                Some(_) => MemoryEnforcement::UnenforcedNoCgroup {
+                    reason: format!(
+                        "{UNENFORCED_MEMORY_PHRASE}: cgroup scope pending verification"
+                    ),
                 },
                 None => MemoryEnforcement::UnenforcedNoCgroup {
-                    reason: format!("{UNENFORCED_MEMORY_PHRASE}: no hard memory limit configured"),
+                    reason: format!(
+                        "{UNENFORCED_MEMORY_PHRASE}: job budget declared no hard memory limit"
+                    ),
                 },
             };
         }
@@ -561,6 +599,7 @@ impl HostBackend {
 
     fn attach_from_start(
         records: &mut BTreeMap<JobId, HostJobRecord>,
+        cgroup_root: &Path,
         self_cg: &str,
         job: &mut ActiveHostJob,
         info: &cgroup::StartInfo,
@@ -572,45 +611,82 @@ impl HostBackend {
         };
         let cg = &info.cgroup_path;
         let hard = req_mem.then_some(job.budget.memory_hard_bytes).flatten();
-        if let Ok(sc) = VerifiedScope::verify(unit.clone(), cg, self_cg, req_mem, hard) {
-            job.record_scope_pid(info.worker_pid);
-            // Must open pidfd BEFORE checking cgroup membership to prevent PID reuse.
-            if open_fd
-                && let Ok(fd) = sys::PidFd::open(info.worker_pid)
-                && sc.contains_pid(info.worker_pid).unwrap_or(false)
-            {
-                job.st.worker_pidfd = Some(fd);
+        match VerifiedScope::verify_under(cgroup_root, unit.clone(), cg, self_cg, req_mem, hard) {
+            Ok(sc) => {
+                job.record_scope_pid(info.worker_pid);
+                // Must open pidfd BEFORE checking cgroup membership to prevent PID reuse.
+                if open_fd
+                    && let Ok(fd) = sys::PidFd::open(info.worker_pid)
+                    && sc.contains_pid(info.worker_pid).unwrap_or(false)
+                {
+                    job.st.worker_pidfd = Some(fd);
+                }
+                if let Some(hard_bytes) = hard
+                    && let Some(rec) = records.get_mut(&job.id)
+                {
+                    rec.memory_enforcement = MemoryEnforcement::CgroupV2 {
+                        soft_bytes: job.budget.memory_soft_bytes,
+                        hard_bytes,
+                    };
+                }
+                job.set_scope(records, sc);
+                true
             }
-            job.set_scope(records, sc);
-            return true;
-        }
-        let dir = PathBuf::from("/sys/fs/cgroup").join(cg.trim_start_matches('/'));
-        let gone = fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
-        job.reap_launcher_now();
-        let done =
-            job.st.launcher_exit.is_some() || job.state_file(".done").is_some_and(|p| p.exists());
-        if done && gone && cgroup::verify_scope_path_lexical(&unit, cg, self_cg).is_ok() {
-            job.record_scope_pid(info.worker_pid);
-            job.st.scope_closed = true;
-            if let Some(rec) = records.get_mut(&job.id) {
-                rec.scope_path = Some(dir.to_string_lossy().into_owned());
+            Err(err) => {
+                let dir = cgroup_root.join(cg.trim_start_matches('/'));
+                let gone =
+                    fs::symlink_metadata(&dir).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+                job.reap_launcher_now();
+                let done = job.st.launcher_exit.is_some()
+                    || job.state_file(".done").is_some_and(|p| p.exists());
+                if done && gone && cgroup::verify_scope_path_lexical(&unit, cg, self_cg).is_ok() {
+                    job.record_scope_pid(info.worker_pid);
+                    job.st.scope_closed = true;
+                    if let Some(rec) = records.get_mut(&job.id) {
+                        rec.scope_path = Some(dir.to_string_lossy().into_owned());
+                        if job.budget.memory_hard_bytes.is_some() {
+                            rec.memory_enforcement = MemoryEnforcement::UnenforcedNoCgroup {
+                                reason: format!(
+                                    "{UNENFORCED_MEMORY_PHRASE}: scope exited before kernel ceiling verification"
+                                ),
+                            };
+                        }
+                    }
+                    return true;
+                }
+                let reason = match err {
+                    HostError::MemoryCeilingMismatch(_) => {
+                        "cgroup memory ceiling verification failed"
+                    }
+                    _ => "scope path verification failed",
+                };
+                job.st.unverified_reason = Some(reason.to_owned());
+                false
             }
-            return true;
         }
-        false
+    }
+
+    fn read_launcher_cgroup(pid: u32, override_cg: Option<&str>) -> io::Result<String> {
+        if let Some(cg) = override_cg {
+            return Ok(cg.to_owned());
+        }
+        cgroup::read_pid_cgroup_path(pid)
     }
 
     fn attach_from_proc(
         records: &mut BTreeMap<JobId, HostJobRecord>,
+        cgroup_root: &Path,
         self_cg: &str,
+        override_cg: Option<&str>,
         job: &mut ActiveHostJob,
         req_mem: bool,
     ) -> bool {
         let hard = req_mem.then_some(job.budget.memory_hard_bytes).flatten();
         if job.st.launcher_exit.is_none()
             && let Some(unit) = job.st.unit_name.clone()
-            && let Ok(cg) = cgroup::read_pid_cgroup_path(job.launcher_pid)
-            && let Ok(sc) = VerifiedScope::verify(unit, &cg, self_cg, req_mem, hard)
+            && let Ok(cg) = Self::read_launcher_cgroup(job.launcher_pid, override_cg)
+            && let Ok(sc) =
+                VerifiedScope::verify_under(cgroup_root, unit, &cg, self_cg, req_mem, hard)
         {
             job.set_scope(records, sc);
             return true;
@@ -633,6 +709,7 @@ impl HostBackend {
             Ok(None) => return,
             Err(_) => {
                 job.st.unverified_scope = true;
+                job.st.unverified_reason = Some("start file malformed or unreadable".to_owned());
                 return;
             }
         };
@@ -640,6 +717,7 @@ impl HostBackend {
         let req_mem = job.require_mem();
         if !Self::attach_from_start(
             &mut self.records,
+            &self.cgroup_root,
             &self.self_cgroup,
             job,
             &info,
@@ -789,19 +867,31 @@ impl HostBackend {
             );
             if unv {
                 if let Some(mut job) = self.active.remove(&id) {
+                    if let Some(rec) = self.records.get_mut(&id)
+                        && (job.budget.memory_hard_bytes.is_some()
+                            || rec.memory_enforcement.is_enforced())
+                    {
+                        let detail = job
+                            .st
+                            .unverified_reason
+                            .as_deref()
+                            .unwrap_or("scope path verification failed");
+                        rec.memory_enforcement = MemoryEnforcement::UnenforcedNoCgroup {
+                            reason: format!("{UNENFORCED_MEMORY_PHRASE}: {detail}"),
+                        };
+                    }
+                    #[cfg(test)]
+                    let ov = self.proc_cgroup_override.as_deref();
+                    #[cfg(not(test))]
+                    let ov: Option<&str> = None;
                     let (ok, note) = if Self::attach_from_proc(
                         &mut self.records,
+                        &self.cgroup_root,
                         &self.self_cgroup,
+                        ov,
                         &mut job,
                         false,
                     ) {
-                        if let Some(rec) = self.records.get_mut(&id) {
-                            let reason = format!(
-                                "{UNENFORCED_MEMORY_PHRASE}: cgroup ceiling verification failed"
-                            );
-                            rec.memory_enforcement =
-                                MemoryEnforcement::UnenforcedNoCgroup { reason };
-                        }
                         (
                             self.terminate_and_reap_sync(&mut job),
                             UNVERIFIED_SWEPT_NOTE,
@@ -828,10 +918,14 @@ impl HostBackend {
 
     fn step_force_kill(&mut self, id: JobId) {
         let uses_cg = self.uses_cgroup_v2;
-        let (self_cg, records) = (&self.self_cgroup, &mut self.records);
+        #[cfg(test)]
+        let ov = self.proc_cgroup_override.as_deref();
+        #[cfg(not(test))]
+        let ov: Option<&str> = None;
+        let (cg_root, self_cg, records) = (&self.cgroup_root, &self.self_cgroup, &mut self.records);
         let outcome = self.active.get_mut(&id).and_then(|j| {
             if uses_cg && j.st.scope.is_none() && !j.st.scope_closed {
-                let _ = Self::attach_from_proc(records, self_cg, j, false);
+                let _ = Self::attach_from_proc(records, cg_root, self_cg, ov, j, false);
             }
             j.issue_kill(uses_cg);
             if j.st.kill_fallback_direct {
@@ -965,6 +1059,7 @@ impl HostBackend {
             && let Ok(Some(info)) = cgroup::read_start_file(&p)
             && Self::attach_from_start(
                 &mut self.records,
+                &self.cgroup_root,
                 &self.self_cgroup,
                 job,
                 &info,
@@ -974,7 +1069,18 @@ impl HostBackend {
         {
             return true;
         }
-        Self::attach_from_proc(&mut self.records, &self.self_cgroup, job, require_mem)
+        #[cfg(test)]
+        let ov = self.proc_cgroup_override.as_deref();
+        #[cfg(not(test))]
+        let ov: Option<&str> = None;
+        Self::attach_from_proc(
+            &mut self.records,
+            &self.cgroup_root,
+            &self.self_cgroup,
+            ov,
+            job,
+            require_mem,
+        )
     }
 
     fn terminate_and_reap_sync(&mut self, job: &mut ActiveHostJob) -> bool {
@@ -1108,6 +1214,25 @@ impl HostBackend {
             .stderr(Stdio::piped());
         (cmd, unit, prefix)
     }
+    fn cleanup_failed_pidfd_open(&mut self, id: JobId, mut child: Child, pid: u32) {
+        if !self.uses_cgroup_v2 {
+            let _ = sys::signal_owned_pgrp(pid, sys::SIGNAL_KILL);
+        }
+        let _ = child.kill();
+        let dl = Instant::now() + SYNC_STOP_TIMEOUT;
+        while child.try_wait().ok().flatten().is_none() && Instant::now() < dl {
+            std::thread::sleep(SYNC_POLL_STEP);
+        }
+        if !self.uses_cgroup_v2 {
+            let _ = sys::reap_owned_pgrp(pid);
+        }
+        if let Some(rec) = self.records.get_mut(&id) {
+            rec.stop_timeline.mark_killed();
+            rec.teardown_scope = TeardownScope::Unconfirmed;
+            rec.teardown_note = Some("failed to open launcher pidfd; child killed".to_owned());
+        }
+        self.emit_internal_error(id);
+    }
 }
 
 impl JobBackend for HostBackend {
@@ -1135,23 +1260,8 @@ impl JobBackend for HostBackend {
         };
         let pid = child.id();
         let Ok(launcher_pidfd) = sys::PidFd::open(pid) else {
-            if !self.uses_cgroup_v2 {
-                let _ = sys::signal_owned_pgrp(pid, sys::SIGNAL_KILL);
-            }
-            let _ = child.kill();
-            let dl = Instant::now() + SYNC_STOP_TIMEOUT;
-            while child.try_wait().ok().flatten().is_none() && Instant::now() < dl {
-                std::thread::sleep(SYNC_POLL_STEP);
-            }
-            if !self.uses_cgroup_v2 {
-                let _ = sys::reap_owned_pgrp(pid);
-            }
-            if let Some(rec) = self.records.get_mut(&request.id) {
-                rec.stop_timeline.mark_killed();
-                rec.teardown_scope = TeardownScope::Unconfirmed;
-                rec.teardown_note = Some("failed to open launcher pidfd; child killed".to_owned());
-            }
-            return self.emit_internal_error(request.id);
+            self.cleanup_failed_pidfd_open(request.id, child, pid);
+            return;
         };
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let nb = stdout
@@ -1291,6 +1401,7 @@ mod tests {
     fn test_lim() -> OutputLimits {
         OutputLimits::new(StreamLimit::new(4096), 16, 256, 8, 256, 100)
     }
+
     fn test_backend(clock: &ManualClock) -> HostBackend {
         let cfg = HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, test_lim());
         HostBackend::new(clock.fork(), cfg, |_| {
@@ -1298,6 +1409,7 @@ mod tests {
         })
         .expect("backend")
     }
+
     fn spawn_sleep() -> u32 {
         Command::new("/bin/sleep")
             .arg("30")
@@ -1305,12 +1417,27 @@ mod tests {
             .expect("sleep")
             .id()
     }
+
+    fn spawn_exit_on_nonempty_file(watch: &Path) -> u32 {
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"while [ ! -s "$1" ]; do sleep 0.01; done"#,
+                "krino-watch",
+            ])
+            .arg(watch)
+            .spawn()
+            .expect("watcher")
+            .id()
+    }
+
     fn reap_bounded(pid: u32) {
         let dl = Instant::now() + Duration::from_secs(5);
         while Instant::now() < dl && sys::try_wait_pid(pid).ok().flatten().is_none() {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
+
     fn sleep_job(id: JobId, unit: &str, pfx: Option<PathBuf>) -> (u32, ActiveHostJob) {
         let (pid, b) = (spawn_sleep(), JobBudget::new(1, 500));
         let pipe = OutputPipeline::for_budget(test_lim(), &b).expect("pipe");
@@ -1318,6 +1445,17 @@ mod tests {
         (job.st.launcher_pidfd, job.st.unit_name, job.st.state_prefix) =
             (sys::PidFd::open(pid).ok(), Some(unit.to_owned()), pfx);
         (pid, job)
+    }
+
+    fn create_mock_scope(root: &Path, unit: &str, mem_max: &str, swap_max: &str) -> PathBuf {
+        let dir = root.join("user.slice").join(unit);
+        fs::create_dir_all(&dir).expect("mock scope dir");
+        fs::write(dir.join("cgroup.procs"), "").expect("cgroup.procs");
+        fs::write(dir.join("cgroup.kill"), "").expect("cgroup.kill");
+        fs::write(dir.join("cgroup.controllers"), "cpu memory pids\n").expect("controllers");
+        fs::write(dir.join("memory.max"), mem_max).expect("memory.max");
+        fs::write(dir.join("memory.swap.max"), swap_max).expect("memory.swap.max");
+        dir
     }
 
     #[test]
@@ -1396,5 +1534,296 @@ mod tests {
             reap_bounded(p);
             assert!(sys::try_wait_pid(p).is_err_and(|e| sys::is_echild(&e)));
         }
+    }
+
+    #[test]
+    fn unverified_reaped_launcher_never_reports_cgroup_v2() {
+        let clock = ManualClock::new(10);
+        let mut b = test_backend(&clock);
+        (b.uses_cgroup_v2, b.self_cgroup) = (true, "/user.slice/self.scope".to_owned());
+        let id = JobId::new(903).expect("id");
+        let pfx = b.runtime_dir.join("reaped-unverified");
+        fs::write(
+            format!("{}.start", pfx.display()),
+            "pid=999999\ncgroup=/user.slice/forged.scope\n",
+        )
+        .expect("start");
+        let budget = JobBudget::new(1, 500).with_memory_limits(None, Some(64 * 1024 * 1024));
+        let env = WorkerBudgetEnv::from_budget(&budget).expect("env");
+        let enf = b.memory_enforcement_for(&budget);
+        assert!(!enf.is_enforced());
+        b.records.insert(id, HostJobRecord::new(id, enf, env));
+
+        let pid = Command::new("/bin/true").spawn().expect("true").id();
+        reap_bounded(pid);
+        let pipe = OutputPipeline::for_budget(test_lim(), &budget).expect("pipe");
+        let mut job = ActiveHostJob::new(id, budget, pid, pipe);
+        job.st.unit_name = Some("krino-job-1-903-1.scope".to_owned());
+        job.st.state_prefix = Some(pfx);
+        b.active.insert(id, job);
+
+        b.step_jobs();
+        assert!(b.active.is_empty());
+        assert_eq!(b.pop_next_backend_event(), Some(internal_err_ev(id)));
+        let rec = b.record(id).expect("record");
+        assert_eq!(rec.teardown_scope, TeardownScope::Unconfirmed);
+        assert!(!rec.memory_enforcement.is_enforced());
+        assert!(
+            rec.memory_enforcement
+                .to_string()
+                .contains("scope path verification failed")
+        );
+    }
+
+    #[test]
+    fn unverified_scope_reason_distinguishes_parse_path_and_ceiling_failures() {
+        let clock = ManualClock::new(10);
+        let mut b = test_backend(&clock);
+        (b.uses_cgroup_v2, b.self_cgroup) = (true, "/user.slice/self.scope".to_owned());
+        b.cgroup_root = b.runtime_dir.clone();
+
+        let hard = 64 * 1024 * 1024u64;
+        let budget = JobBudget::new(1, 500).with_memory_limits(None, Some(hard));
+        let env = WorkerBudgetEnv::from_budget(&budget).expect("env");
+
+        let unit_ceiling = "krino-job-1-906-1.scope";
+        let _ = create_mock_scope(&b.runtime_dir, unit_ceiling, "999999999\n", "0\n");
+
+        let cases = [
+            (
+                904u64,
+                "krino-job-1-904-1.scope",
+                "malformed-start-content\n".to_owned(),
+                "start file malformed or unreadable",
+            ),
+            (
+                905u64,
+                "krino-job-1-905-1.scope",
+                "pid=999999\ncgroup=/user.slice/wrong.scope\n".to_owned(),
+                "scope path verification failed",
+            ),
+            (
+                906u64,
+                unit_ceiling,
+                format!("pid=999999\ncgroup=/user.slice/{unit_ceiling}\n"),
+                "cgroup memory ceiling verification failed",
+            ),
+        ];
+
+        for (raw_id, unit, start_text, expected_phrase) in cases {
+            let id = JobId::new(raw_id).expect("id");
+            let pfx = b.runtime_dir.join(format!("reason-{raw_id}"));
+            fs::write(format!("{}.start", pfx.display()), start_text).expect("start");
+            let enf = b.memory_enforcement_for(&budget);
+            b.records.insert(id, HostJobRecord::new(id, enf, env));
+            let pid = spawn_sleep();
+            let pipe = OutputPipeline::for_budget(test_lim(), &budget).expect("pipe");
+            let mut job = ActiveHostJob::new(id, budget, pid, pipe);
+            job.st.launcher_pidfd = sys::PidFd::open(pid).ok();
+            job.st.unit_name = Some(unit.to_owned());
+            job.st.state_prefix = Some(pfx);
+            b.active.insert(id, job);
+
+            b.step_jobs();
+            assert_eq!(b.pop_next_backend_event(), Some(internal_err_ev(id)));
+            let rec = b.record(id).expect("record");
+            assert!(!rec.memory_enforcement.is_enforced());
+            let rendered = rec.memory_enforcement.to_string();
+            assert!(
+                rendered.contains(expected_phrase),
+                "expected '{expected_phrase}' in '{rendered}'"
+            );
+            assert!(sys::try_wait_pid(pid).is_err_and(|e| sys::is_echild(&e)));
+        }
+    }
+
+    #[test]
+    fn unverified_proc_attached_sweeps_and_downgrades() {
+        let clock = ManualClock::new(10);
+        let mut b = test_backend(&clock);
+        (b.uses_cgroup_v2, b.self_cgroup) = (true, "/user.slice/self.scope".to_owned());
+        b.cgroup_root = b.runtime_dir.clone();
+
+        let id = JobId::new(907).expect("id");
+        let unit = "krino-job-1-907-1.scope";
+        let scope_dir = create_mock_scope(&b.runtime_dir, unit, "999999999\n", "0\n");
+        b.proc_cgroup_override = Some(format!("/user.slice/{unit}"));
+
+        let pfx = b.runtime_dir.join("proc-sweep");
+        fs::write(
+            format!("{}.start", pfx.display()),
+            format!("pid=999999\ncgroup=/user.slice/{unit}\n"),
+        )
+        .expect("start");
+        let budget = JobBudget::new(1, 500).with_memory_limits(None, Some(64 * 1024 * 1024));
+        let env = WorkerBudgetEnv::from_budget(&budget).expect("env");
+        let enf = b.memory_enforcement_for(&budget);
+        b.records.insert(id, HostJobRecord::new(id, enf, env));
+
+        let pid = spawn_exit_on_nonempty_file(&scope_dir.join("cgroup.kill"));
+        let pipe = OutputPipeline::for_budget(test_lim(), &budget).expect("pipe");
+        let mut job = ActiveHostJob::new(id, budget, pid, pipe);
+        job.st.launcher_pidfd = sys::PidFd::open(pid).ok();
+        job.st.unit_name = Some(unit.to_owned());
+        job.st.state_prefix = Some(pfx);
+        b.active.insert(id, job);
+
+        b.step_jobs();
+        assert!(b.active.is_empty());
+        assert_eq!(b.pop_next_backend_event(), Some(internal_err_ev(id)));
+        let rec = b.record(id).expect("record");
+        assert_eq!(rec.teardown_scope, TeardownScope::ProcessTreeConfirmed);
+        assert_eq!(rec.teardown_note.as_deref(), Some(UNVERIFIED_SWEPT_NOTE));
+        assert!(!rec.memory_enforcement.is_enforced());
+        assert!(
+            rec.memory_enforcement
+                .to_string()
+                .contains("cgroup memory ceiling verification failed")
+        );
+        assert_eq!(
+            fs::read_to_string(scope_dir.join("cgroup.kill")).expect("kill"),
+            "1"
+        );
+        assert!(sys::try_wait_pid(pid).is_err_and(|e| sys::is_echild(&e)));
+    }
+
+    #[test]
+    fn force_kill_timeout_kills_and_reaps_unattached_launcher() {
+        let clock = ManualClock::new(10);
+        let mut b = test_backend(&clock);
+        (b.uses_cgroup_v2, b.self_cgroup) = (true, "/user.slice/self.scope".to_owned());
+        let id = JobId::new(908).expect("id");
+        let budget = JobBudget::new(1, 500);
+        let env = WorkerBudgetEnv::from_budget(&budget).expect("env");
+        b.records.insert(
+            id,
+            HostJobRecord::new(id, b.memory_enforcement_for(&budget), env),
+        );
+
+        let (pid, mut job) = sleep_job(id, "krino-job-1-908-1.scope", None);
+        job.st.kill_req = true;
+        job.st.kill_requested_at =
+            Some(Instant::now() - SYNC_STOP_TIMEOUT - Duration::from_secs(1));
+        b.active.insert(id, job);
+
+        b.step_jobs();
+        assert!(b.active.is_empty());
+        assert_eq!(
+            b.pop_next_backend_event(),
+            Some(BackendEvent::ForcedKill(id))
+        );
+        let rec = b.record(id).expect("record");
+        assert_eq!(rec.teardown_scope, TeardownScope::Unconfirmed);
+        assert_eq!(rec.teardown_note.as_deref(), Some(TEARDOWN_TIMEOUT_NOTE));
+        assert!(sys::try_wait_pid(pid).is_err_and(|e| sys::is_echild(&e)));
+    }
+
+    #[test]
+    fn sync_stop_attaches_scope_before_reaping_launcher() {
+        let clock = ManualClock::new(10);
+        let mut b = test_backend(&clock);
+        (b.uses_cgroup_v2, b.self_cgroup) = (true, "/user.slice/self.scope".to_owned());
+        b.cgroup_root = b.runtime_dir.clone();
+
+        let id = JobId::new(909).expect("id");
+        let unit = "krino-job-1-909-1.scope";
+        let hard = 64 * 1024 * 1024u64;
+        let scope_dir = create_mock_scope(&b.runtime_dir, unit, &format!("{hard}\n"), "0\n");
+
+        let pfx = b.runtime_dir.join("sync-stop");
+        fs::write(
+            format!("{}.start", pfx.display()),
+            format!("pid=999999\ncgroup=/user.slice/{unit}\n"),
+        )
+        .expect("start");
+        let budget = JobBudget::new(1, 500).with_memory_limits(None, Some(hard));
+        let env = WorkerBudgetEnv::from_budget(&budget).expect("env");
+        b.records.insert(
+            id,
+            HostJobRecord::new(id, b.memory_enforcement_for(&budget), env),
+        );
+
+        let pid = spawn_exit_on_nonempty_file(&scope_dir.join("cgroup.kill"));
+        let pipe = OutputPipeline::for_budget(test_lim(), &budget).expect("pipe");
+        let mut job = ActiveHostJob::new(id, budget, pid, pipe);
+        job.st.launcher_pidfd = sys::PidFd::open(pid).ok();
+        job.st.unit_name = Some(unit.to_owned());
+        job.st.state_prefix = Some(pfx);
+        b.active.insert(id, job);
+
+        b.stop_queued(id);
+        assert!(b.active.is_empty());
+        let rec = b.record(id).expect("record");
+        assert_eq!(rec.teardown_scope, TeardownScope::ProcessTreeConfirmed);
+        assert_eq!(
+            rec.scope_path.as_deref(),
+            Some(scope_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            fs::read_to_string(scope_dir.join("cgroup.kill")).expect("kill"),
+            "1"
+        );
+        assert!(sys::try_wait_pid(pid).is_err_and(|e| sys::is_echild(&e)));
+    }
+
+    #[test]
+    fn launcher_pidfd_open_failure_cleans_child_and_marks_record() {
+        let clock = ManualClock::new(10);
+        let mut b = test_backend(&clock);
+        let id = JobId::new(910).expect("id");
+        let budget = JobBudget::new(1, 500);
+        let env = WorkerBudgetEnv::from_budget(&budget).expect("env");
+        b.records.insert(
+            id,
+            HostJobRecord::new(id, b.memory_enforcement_for(&budget), env),
+        );
+
+        let child = Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .expect("sleep");
+        let pid = child.id();
+
+        b.cleanup_failed_pidfd_open(id, child, pid);
+        assert!(b.finished_jobs.contains(&id));
+        assert_eq!(b.pop_next_backend_event(), Some(internal_err_ev(id)));
+        let rec = b.record(id).expect("record");
+        assert!(rec.stop_timeline.killed);
+        assert_eq!(rec.teardown_scope, TeardownScope::Unconfirmed);
+        assert!(
+            rec.teardown_note
+                .as_deref()
+                .is_some_and(|n| n.contains("pidfd"))
+        );
+        assert!(sys::try_wait_pid(pid).is_err_and(|e| sys::is_echild(&e)));
+    }
+
+    #[test]
+    fn probe_script_rejects_missing_or_nonzero_swap_max() {
+        let clock = ManualClock::new(10);
+        let b = test_backend(&clock);
+        let dir = b.runtime_dir.join("probe-mock");
+        fs::create_dir_all(&dir).expect("dir");
+        fs::write(dir.join("cgroup.controllers"), "cpu memory pids\n").expect("controllers");
+        fs::write(dir.join("cgroup.kill"), "").expect("kill");
+        fs::write(dir.join("memory.max"), "67108864\n").expect("max");
+
+        let run_probe = || {
+            Command::new("/bin/sh")
+                .args(["-c", cgroup::PROBE_CHECK_SCRIPT])
+                .env("KRINO_PROBE_CGROUP_DIR", &dir)
+                .status()
+                .expect("probe sh")
+                .success()
+        };
+
+        assert!(!run_probe(), "missing memory.swap.max must fail probe");
+        fs::write(dir.join("memory.swap.max"), "1\n").expect("swap 1");
+        assert!(!run_probe(), "non-zero memory.swap.max=1 must fail probe");
+        fs::write(dir.join("memory.swap.max"), "max\n").expect("swap max");
+        assert!(!run_probe(), "non-zero memory.swap.max=max must fail probe");
+        fs::write(dir.join("memory.swap.max"), "0\n").expect("swap 0");
+        assert!(run_probe(), "valid memory.swap.max=0 must pass probe");
     }
 }

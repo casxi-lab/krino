@@ -13,12 +13,15 @@ pub const SIGNAL_KILL: i32 = libc::SIGKILL;
 fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
+
 fn check_zero(rc: libc::c_int) -> io::Result<()> {
     (rc == 0).then_some(()).ok_or_else(io::Error::last_os_error)
 }
+
 fn to_pid_t(id: u32) -> io::Result<libc::pid_t> {
     libc::pid_t::try_from(id).map_err(|_| invalid("process id out of range"))
 }
+
 fn current_pgrp() -> libc::pid_t {
     // SAFETY: `getpgrp` takes no pointers and always succeeds on Linux.
     #[allow(unsafe_code)]
@@ -26,6 +29,7 @@ fn current_pgrp() -> libc::pid_t {
         libc::getpgrp()
     }
 }
+
 fn validate_owned_pgid(pgid: u32) -> io::Result<libc::pid_t> {
     let raw = to_pid_t(pgid)?;
     if pgid <= 1 || pgid == std::process::id() || raw == current_pgrp() {
@@ -155,6 +159,7 @@ pub fn reap_owned_pgrp(pgid: u32) -> io::Result<usize> {
 pub fn is_esrch(err: &io::Error) -> bool {
     err.raw_os_error() == Some(libc::ESRCH)
 }
+
 pub fn is_echild(err: &io::Error) -> bool {
     err.raw_os_error() == Some(libc::ECHILD)
 }
@@ -231,6 +236,7 @@ fn read_proc_opt(path: String) -> io::Result<Option<String>> {
         Err(e) => Err(e),
     }
 }
+
 fn is_ppid_self(pid: u32) -> io::Result<bool> {
     Ok(read_proc_opt(format!("/proc/{pid}/status"))?.and_then(|s| {
         s.lines()
@@ -238,6 +244,7 @@ fn is_ppid_self(pid: u32) -> io::Result<bool> {
             .and_then(|v| v.trim().parse::<u32>().ok())
     }) == Some(std::process::id()))
 }
+
 fn reap_verified_child(pid: u32) -> io::Result<bool> {
     match try_wait_pid(pid) {
         Ok(Some(_)) => Ok(true),
@@ -246,6 +253,7 @@ fn reap_verified_child(pid: u32) -> io::Result<bool> {
         Err(e) => Err(e),
     }
 }
+
 pub fn reap_adopted_child_if_owned(pid: u32) -> io::Result<bool> {
     if pid == 0 || pid == std::process::id() {
         return Err(invalid("refusing to reap pid 0 or self"));
