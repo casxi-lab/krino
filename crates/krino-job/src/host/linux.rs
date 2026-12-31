@@ -406,10 +406,16 @@ impl ActiveHostJob {
 
 fn reap_known_adopted_pids(pids: &[u32], unit: &str) {
     let dl = Instant::now() + Duration::from_millis(25);
-    while pids.iter().fold(false, |p, &pid| {
-        sys::reap_adopted_child_in_unit(pid, unit).unwrap_or(false) || p
-    }) && Instant::now() < dl
-    {
+    loop {
+        let mut progress = false;
+        for &pid in pids {
+            if sys::reap_adopted_child_in_unit(pid, unit).unwrap_or(false) {
+                progress = true;
+            }
+        }
+        if !progress || Instant::now() >= dl {
+            break;
+        }
         std::thread::sleep(Duration::from_millis(2));
     }
 }
