@@ -9,7 +9,7 @@ something into it, and that change updates this page.
 
 | Path | Holds | Status |
 | --- | --- | --- |
-| `docs/` | The documentation, with one feature document per implemented capability in `docs/features/` | present; `docs/features/` planned |
+| `docs/` | The documentation, with one feature document per implemented capability in `docs/features/` | present |
 | `xtask/` | The repository checks, a Cargo workspace of its own that is not part of krino | present |
 | `.cargo/` | The alias that makes `cargo xtask` run the checks | present |
 | `.githooks/` | The commit message hook | present |
@@ -31,7 +31,7 @@ The names are working names; a package may get another one when it is added.
 | Package | Role | Status |
 | --- | --- | --- |
 | `krino-check` | Reads exported proofs, compares statements, lists axioms and unfinished items, applies the acceptance policy and writes the check record | planned |
-| `krino-job` | Runs elaboration, compiling, running and checking as jobs with budgets, cancellation and one final state | present; implementation planned |
+| `krino-job` | Runs elaboration, compiling, running and checking as jobs with budgets, cancellation and one final state | present; pure job state machine implemented, host runner planned |
 | `krino-source` | Holds versions of the source, with the goals and diagnostics that belong to each version | planned |
 | `krino-build` | Compiles and runs programs written in Lean | planned |
 | `krino-lake` | Opens and builds Lake projects from fixed sources | planned |
