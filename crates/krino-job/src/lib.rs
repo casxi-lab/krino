@@ -1,6 +1,6 @@
 //! Job state machine, budgets, bounded output and host runner for krino.
 //!
-//! This package is under development. Its public API and implementation are
-//! added in subsequent changes.
+//! Nothing is implemented yet: the state machine, budgets, bounded output and
+//! host runner are planned.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]

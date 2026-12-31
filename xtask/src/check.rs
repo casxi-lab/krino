@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use crate::repo::{Entry, Tree};
 use crate::{commits, corpus, deps, docs, pins, receipt, workflows};
 
-/// The Cargo workspaces that the format, Clippy and test steps cover, as
+/// The Cargo workspaces that the deps, format, Clippy and test steps cover, as
 /// repository-relative directories.
 pub const WORKSPACES: [&str; 2] = ["xtask", "crates"];
 
