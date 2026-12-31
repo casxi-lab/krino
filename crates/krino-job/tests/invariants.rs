@@ -903,37 +903,17 @@ fn worker_and_tree_effects_cover_start_stop_force_kill_and_child_halted_grace() 
     );
 
     // 3. Direct dispatch_tree_effects / dispatch_cancel_effects with ForceKillChild on Queued,
-    // Running, and AwaitingCommitGate children.
-    let (p_fk, _) = machine
-        .submit(JobSpec::composite(session, v, 3))
-        .expect("p_fk");
-    let (c_queued, _) = machine
-        .submit(JobSpec::single(session, v).with_parent(p_fk))
-        .expect("c_queued");
-    let (c_running, _) = machine
-        .submit(JobSpec::single(session, v).with_parent(p_fk))
-        .expect("c_running");
-    let (c_gate_parent, _) = machine
-        .submit(JobSpec::check_parent(session, v, 1).with_parent(p_fk))
-        .expect("c_gate_parent");
-    let (c_gate_leaf, _) = machine
-        .submit(JobSpec::single(session, v).with_parent(c_gate_parent))
-        .expect("c_gate_leaf");
-
-    machine.apply_event(c_running, SingleEvent::Started);
-    machine.apply_event(c_gate_leaf, SingleEvent::Started);
-    machine.apply_event(
-        c_gate_leaf,
-        SingleEvent::Finished(FinishReport::CompletedOk),
-    );
-    assert_eq!(
-        machine.phase(c_gate_parent),
-        Some(JobPhase::AwaitingCommitGate)
-    );
+    // Running, and AwaitingCommitGate children (each under its own 1-child composite parent).
 
     // 3a. Queued child via dispatch_tree_effects.
+    let (p_q, _) = machine
+        .submit(JobSpec::composite(session, v, 1))
+        .expect("p_q");
+    let (c_queued, _) = machine
+        .submit(JobSpec::single(session, v).with_parent(p_q))
+        .expect("c_queued");
     let fwd_queued = machine.dispatch_tree_effects(&[Effect::ForceKillChild {
-        parent: p_fk,
+        parent: p_q,
         child: c_queued,
     }]);
     assert_eq!(fwd_queued, vec![Effect::StopWorker(c_queued)]);
@@ -947,8 +927,16 @@ fn worker_and_tree_effects_cover_start_stop_force_kill_and_child_halted_grace() 
     );
 
     // 3b. Running child via dispatch_cancel_effects alias.
+    let (p_r, _) = machine
+        .submit(JobSpec::composite(session, v, 1))
+        .expect("p_r");
+    let (c_running, _) = machine
+        .submit(JobSpec::single(session, v).with_parent(p_r))
+        .expect("c_running");
+    machine.apply_event(c_running, SingleEvent::Started);
+    assert_eq!(machine.phase(c_running), Some(JobPhase::Running));
     let fwd_running = machine.dispatch_cancel_effects(&[Effect::ForceKillChild {
-        parent: p_fk,
+        parent: p_r,
         child: c_running,
     }]);
     assert_eq!(
@@ -974,8 +962,26 @@ fn worker_and_tree_effects_cover_start_stop_force_kill_and_child_halted_grace() 
     );
 
     // 3c. AwaitingCommitGate child composite via dispatch_tree_effects.
+    let (p_g, _) = machine
+        .submit(JobSpec::composite(session, v, 1))
+        .expect("p_g");
+    let (c_gate_parent, _) = machine
+        .submit(JobSpec::check_parent(session, v, 1).with_parent(p_g))
+        .expect("c_gate_parent");
+    let (c_gate_leaf, _) = machine
+        .submit(JobSpec::single(session, v).with_parent(c_gate_parent))
+        .expect("c_gate_leaf");
+    machine.apply_event(c_gate_leaf, SingleEvent::Started);
+    machine.apply_event(
+        c_gate_leaf,
+        SingleEvent::Finished(FinishReport::CompletedOk),
+    );
+    assert_eq!(
+        machine.phase(c_gate_parent),
+        Some(JobPhase::AwaitingCommitGate)
+    );
     let fwd_gate = machine.dispatch_tree_effects(&[Effect::ForceKillChild {
-        parent: p_fk,
+        parent: p_g,
         child: c_gate_parent,
     }]);
     assert!(fwd_gate.is_empty());
