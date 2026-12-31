@@ -1,0 +1,10 @@
+[package]
+name = "krino-job"
+version = "0.1.0-dev.1"
+description = "Job state machine, budgets, bounded output and host runner for krino"
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.99"
+
+[dependencies]

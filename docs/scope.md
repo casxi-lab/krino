@@ -2,7 +2,8 @@
 
 This page describes the complete target scope of krino: what it will provide,
 which other parts of casξ it builds on, and the status of each capability.
-krino has no code yet, so every capability has the status `planned`.
+The `crates/` workspace now holds the initial `krino-job` package skeleton, but
+no capability is implemented yet, so every capability has the status `planned`.
 
 | Status | Meaning |
 | --- | --- |

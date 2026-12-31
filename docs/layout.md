@@ -15,7 +15,7 @@ something into it, and that change updates this page.
 | `.githooks/` | The commit message hook | present |
 | `.github/` | The CI workflows and the krino logo | present |
 | `third-party.toml` | The register of third-party code and data; [Third-party code and data](third-party.md) describes it | present |
-| `crates/` | The Rust packages of krino, one Cargo workspace | planned |
+| `crates/` | The Rust packages of krino, one Cargo workspace | present |
 | `engine/` | The port of Lean and Lake: which upstream commit it starts from, the patches to it, and the recipes that build it. It is not a Cargo workspace, because Lean is built with CMake. [The port of Lean](engine.md) describes it | present; patches and recipes planned |
 | `toolchain/` | Which Lean release krino uses, with the digests of the release package and of the programs in it. [Lean version](lean-version.md) describes it | present |
 | `corpus/` | The Lean sources that the checks run, with the results they must give: `corpus/core/` for files that use the core library only. `corpus/upstream-failures.toml` lists the tests of Lean itself that fail for a known reason | present |
@@ -31,7 +31,7 @@ The names are working names; a package may get another one when it is added.
 | Package | Role | Status |
 | --- | --- | --- |
 | `krino-check` | Reads exported proofs, compares statements, lists axioms and unfinished items, applies the acceptance policy and writes the check record | planned |
-| `krino-job` | Runs elaboration, compiling, running and checking as jobs with budgets, cancellation and one final state | planned |
+| `krino-job` | Runs elaboration, compiling, running and checking as jobs with budgets, cancellation and one final state | present; implementation planned |
 | `krino-source` | Holds versions of the source, with the goals and diagnostics that belong to each version | planned |
 | `krino-build` | Compiles and runs programs written in Lean | planned |
 | `krino-lake` | Opens and builds Lake projects from fixed sources | planned |

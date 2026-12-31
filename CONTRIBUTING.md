@@ -1,9 +1,8 @@
 # Contributing
 
-krino is newly initialized. krino itself has no code yet; the only Cargo
-package is the repository-task workspace in `xtask/`. Before proposing a
-change, enable the commit message hook once and run these commands from the
-repository root:
+The krino packages live in the Cargo workspace in `crates/`, alongside the
+repository-task workspace in `xtask/`. Before proposing a change, enable the
+commit message hook once and run these commands from the repository root:
 
 ```sh
 git config --local core.hooksPath .githooks
@@ -35,8 +34,8 @@ runs these steps in order and stops at the first one that fails:
    release, and the patches in `engine/patches/` are those of
    `engine/patches.toml`. [Lean version](docs/lean-version.md) and
    [The port of Lean](docs/engine.md) describe the rules;
-3. `fmt`, `clippy` with warnings as errors, and `test`, in the `xtask`
-   workspace;
+3. `fmt`, `clippy` with warnings as errors, and `test`, in the `xtask` and
+   `crates` workspaces;
 4. `docs`: relative links and anchors in the Markdown files;
 5. `commits`: the header of every commit message in `<base>..HEAD` keeps to
    the rules of the commit message hook. The base is the commit that the
@@ -118,9 +117,6 @@ and enables a disabled schedule again.
 To add a file to `corpus/core/`, add its entry to `corpus/core/corpus.toml` and
 an `.out` file with the output you expect. When the output differs, the step
 prints what Lean wrote; read it before you copy it.
-
-The change that adds the first krino code also adds it to the check and updates
-this section and [AGENTS](AGENTS.md) to match.
 
 ## Commit messages
 
