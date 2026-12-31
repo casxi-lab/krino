@@ -78,9 +78,10 @@ Key single-job and race rules:
   expects sequential 1-based `StageDone { stage, outcome }` events from `1`
   through `stages` before `Finished(CompletedOk)`. Any out-of-order, duplicate,
   or overflow `StageDone` immediately transitions the job to
-  `Terminal(Failed(ProtocolError))` with empty effects in `JobMachine`;
-  `JobLayer` immediately invokes `JobBackend::force_kill` whenever a
-  `StageDone` protocol error terminates a running job (and any subsequent
+  `Terminal(Failed(ProtocolError))` and emits `Effect::ForceKill(job)` directly
+  from `JobMachine`; `JobLayer` keeps an idempotent guard so unauthorized
+  `StageDone(NeedsExecRight)` also triggers a single `JobBackend::force_kill`
+  without double-killing invalid `StageDone` transitions (and any subsequent
   `ForcedKill` event is dropped and counted in `late_dropped`). On
   `Finished(CompletedOk)`, missing stages yield
   `Terminal(Failed(ProtocolError))` before any non-succeeded stage outcome is
@@ -382,7 +383,90 @@ or unbounded buffering:
   only after worker exit or forced kill (`StopRequested` does not guarantee
   EOF, so drop counts exclude unread bytes). Waking a silent blocking
   `std::io::Read` (via OS `poll`, non-blocking descriptors, or closing the
-  write end on teardown) is the responsibility of the planned host backend.
+  write end on teardown) is handled by `HostBackend` on Linux.
+
+## Host process backend and budget enforcement
+
+`krino-job` includes a portable host budget/timeline model
+([budget.rs](../../../crates/krino-job/src/host/budget.rs)) and a Linux host
+process runner ([host/mod.rs](../../../crates/krino-job/src/host/mod.rs),
+[cgroup.rs](../../../crates/krino-job/src/host/cgroup.rs), and
+[sys.rs](../../../crates/krino-job/src/host/sys.rs)).
+
+- **Host honesty boundary (`ExecutionMode::HostSimulated`).** `HostBackend`
+  always reports `ExecutionMode::HostSimulated` on every job manifest and
+  `HostJobRecord`, even when Linux cgroup v2 limits are active. Host runs are
+  for development and testing only: they make no OS or hardware isolation claims
+  and never replace on-device isolation or independent proof checking.
+- **Unprivileged Linux cgroup v2 scope mode.** Under
+  `CgroupPolicy::RequireSystemdUserScope` (or `CgroupPolicy::AutoWithFallback`
+  when delegated memory control is available), `HostBackend` probes
+  unprivileged `systemd-run --user --scope` for delegated `memory` controller
+  and writable `cgroup.kill` without elevated privileges. Each job launches
+  inside a dedicated `krino-job-<pid>-<job>-<seq>.scope` unit with
+  `Delegate=yes` and, when a hard memory ceiling is configured,
+  `MemoryMax=<hard>` and `MemorySwapMax=0` (without relying on virtual
+  address-space rlimits).
+  - Before any cgroup control file is touched, `verify_scope_path` checks that
+    the reported unified cgroup path starts with `/`, contains no `..`, ends
+    with `/<unit_name>`, differs from the coordinator's own cgroup, is a
+    directory owned by `geteuid()`, contains regular `cgroup.procs` and
+    `cgroup.kill` files, and lists `memory` in `cgroup.controllers` when memory
+    limits are configured. Unverified paths are rejected with
+    `HostError::UnverifiedScopePath` without writing `cgroup.kill` or falling
+    back to process-name or arbitrary-PGID kills.
+  - When `memory_soft_bytes < memory_hard_bytes`, `HostBackend` polls
+    `memory.current` and emits `BackendEvent::BudgetExceeded { job, kind: BudgetKind::Memory }`
+    upon crossing the soft threshold, driving cooperative `SIGTERM` and
+    injected-clock grace escalation to `cgroup.kill`.
+  - On sudden memory spikes hitting `memory.max` (`MemorySwapMax=0`), the scope
+    wrapper raises `oom_score_adj` on the worker process so the kernel
+    terminates the worker first and reads `memory.events` (`oom_kill`) before
+    the scope exits. Any `oom_kill >= 1` is reported as
+    `BackendEvent::KernelOomKilled`, mapping to
+    `TerminalState::ResourceExhausted` (`Memory`, `forced = true`) or
+    `TerminalState::Cancelled` (`forced = true`, `budget_note = Some(Memory)`)
+    when cancellation was accepted first, never `WorkerCrash`.
+  - Forced termination writes `1` to `cgroup.kill` (after re-verifying the
+    scope basename and ownership), atomically killing the wrapper, worker, and
+    any descendants that escaped via `setsid`, and waits until `cgroup.procs`
+    is empty (or reaped with `ENOENT`) before recording `last_worker_stopped_ns`
+    and setting `stop_flag` to close pipe draining.
+- **Process-group fallback mode and `setsid` limits.** Under
+  `CgroupPolicy::ForceFallbackNoCgroup` (or `AutoWithFallback` when user cgroup
+  delegation is unavailable), `HostBackend` spawns workers in a fresh owned
+  process group (`setpgid(0, 0)`), enables `PR_SET_CHILD_SUBREAPER`, and tracks
+  workers via `pidfd_open` / `pidfd_send_signal`. Every fallback job record
+  explicitly stores `MemoryEnforcement::UnenforcedNoCgroup`, whose `Display`
+  always includes `"host has no enforced memory budget"`. In fallback mode,
+  `killpg` terminates processes remaining in the worker's process group, while
+  a descendant that escapes via `setsid` leaves that process group; setting
+  `stop_flag` after worker teardown ensures pipe draining never hangs even when
+  an escaped descendant holds inherited pipe descriptors.
+- **Stop timeline and no reuse after kill.** Every `HostJobRecord` records a
+  four-point monotonic `StopTimeline` (`acked_ns <= publishing_stopped_ns <=
+  last_worker_stopped_ns <= reusable_ns`) using the injected `JobClock`, along
+  with `killed` and `worker_reused` flags enforcing that any killed worker is
+  never reused (`killed => !worker_reused`).
+- **Worker budget propagation.** `WorkerBudgetEnv::from_budget` validates
+  `JobBudget` without reading host CPU counts, injects `LEAN_NUM_THREADS` from
+  `budget.parallelism` (`>= 1`), derives `--memory <MiB>` from
+  `memory_hard_bytes.or(memory_soft_bytes)` (clamped to at least `1` MiB), and
+  forwards `-DmaxHeartbeats=<N>` verbatim from `budget.max_heartbeats`.
+- **Bounded pipe draining and per-job drop cleanup.** `HostBackend` constructs
+  every job's `OutputPipeline` strictly through `OutputPipeline::for_budget`,
+  marks both `stdout` and `stderr` descriptors `O_NONBLOCK`, drains in finite
+  `DrainOptions::max_chunks_per_call` slices under
+  `DrainPolicy::DiscardAfterBudgetUntilEof`, and on every completion or
+  termination attaches `OutputChannel::take_job_drop_counts` to
+  `OutputSummary::with_channel_drops`, purges unread data chunks with
+  `discard_pending_data_for_job`, and blocks further data routing for finished
+  jobs so per-job drop counters never regrow.
+- **Narrow `unsafe` boundary.** Only
+  [sys.rs](../../../crates/krino-job/src/host/sys.rs) (`#[cfg(target_os = "linux")]`)
+  contains `unsafe` blocks, scoped statement-by-statement with explicit
+  `SAFETY` invariants; all other modules and tests enforce
+  `#![forbid(unsafe_code)]`.
 
 ## Verification
 
@@ -488,6 +572,25 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
   `Yielded`, `WouldBlock`, mid-discard `StopRequested`, `Interrupted` retry,
   and I/O error handling.
 
+- **Host backend and budget-enforcement suite**
+  (`crates/krino-job/tests/host_budget_portable.rs`,
+  `crates/krino-job/tests/host_backend_linux.rs`, and fixture binary
+  `crates/krino-job/tests/fixtures/host_fixture.rs`): verifies portable
+  `WorkerBudgetEnv`, `StopTimeline`, `MemoryEnforcement`, and `HostJobRecord`
+  invariants on all hosts; on Linux, executes shared backend contract tests
+  (completion, queued/buffered-start `stop_queued`, cooperative and
+  injected-clock forced cancel, deadline-aware `wait_next_event` time budgets,
+  `SessionPort` isolation, and `shutdown()` convergence) against both
+  `ControllableBackend` and `HostBackend`, verifies all four mandatory
+  unprivileged `systemd-run --user --scope` cgroup v2 enforcement fixtures
+  (infinite loop, cooperative stop, output flood with non-blocking sibling
+  `stdout`/`stderr` draining and drop-count cleanup, slow soft-threshold memory
+  growth, and sudden OOM classification including prior-cancel + OOM races),
+  verifies `setsid` escape cleanup in cgroup v2 mode and non-hanging honest
+  fallback reporting (`"host has no enforced memory budget"`), verifies real
+  worker propagation of `LEAN_NUM_THREADS`, `--memory`, and `-DmaxHeartbeats`,
+  and verifies rejection of unverified cgroup scope paths.
+
 Run the full test suite for `crates/` with:
 
 ```sh
@@ -496,13 +599,14 @@ cargo test --workspace --locked --manifest-path crates/Cargo.toml
 
 ## Limits and planned work
 
-- Only the pure job state machine, backend-independent ports, deterministic
-  controllable backend, typed worker-role/execution-right model, and bounded
-  output/diagnostics/control-channel pipeline are implemented. The host process
-  runner and budget enforcement adapter are planned in `crates/krino-job/`.
+- `krino-job` currently provides the pure job state machine,
+  backend-independent ports, deterministic controllable backend, typed
+  worker-role/execution-right model, bounded output/diagnostics/control-channel
+  pipeline, and Linux host process backend with unprivileged cgroup v2 scope
+  enforcement and honest fallback.
 - Device-side execution, hardware isolation, and integration with krepi's job
   and document services are planned; see [Scope](../../scope.md) and
   [Repository layout](../../layout.md).
 - Host runs are for development only: they never claim process or memory
-  isolation, never display `"Proof passed"`, and never replace the local
-  on-device checking chain.
+  isolation, never replace the local on-device checking chain, and never
+  upgrade host execution into an accepted proof verdict.

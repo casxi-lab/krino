@@ -1251,6 +1251,71 @@ fn stage_done_protocol_errors_immediately_force_kill_worker() {
         .push_event(BackendEvent::ForcedKill(out_of_order));
     assert_eq!(layer.poll_backend(), 1);
     assert_eq!(layer.machine().late_dropped(out_of_order), Some(1));
+
+    // 3. Duplicate StageDone on running multi-stage Compile worker -> single force_kill.
+    let duplicate = layer
+        .submit_single(
+            JobSpec::multi_stage(session, versions, 2),
+            WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+            JobBudget::new(1, 250).with_time_limit_ns(Some(5_000)),
+            sample_digest(0xa3),
+        )
+        .expect("submit multi-stage duplicate");
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(duplicate));
+    layer.backend_mut().push_event(BackendEvent::StageDone {
+        job: duplicate,
+        stage: 1,
+        outcome: CompletedOutcome::Succeeded(CompletionKind::Standard),
+    });
+    layer.backend_mut().push_event(BackendEvent::StageDone {
+        job: duplicate,
+        stage: 1,
+        outcome: CompletedOutcome::Succeeded(CompletionKind::Standard),
+    });
+    assert_eq!(layer.poll_backend(), 3);
+    assert_eq!(
+        layer.terminal(duplicate),
+        Some(TerminalState::Failed(FailureReason::ProtocolError))
+    );
+    assert_eq!(
+        layer.backend().force_kills(),
+        &[unauth, out_of_order, duplicate]
+    );
+
+    // 4. Overflow StageDone on running multi-stage Compile worker -> single force_kill.
+    let overflow = layer
+        .submit_single(
+            JobSpec::multi_stage(session, versions, 1),
+            WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+            JobBudget::new(1, 250).with_time_limit_ns(Some(5_000)),
+            sample_digest(0xa4),
+        )
+        .expect("submit multi-stage overflow");
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(overflow));
+    layer.backend_mut().push_event(BackendEvent::StageDone {
+        job: overflow,
+        stage: 1,
+        outcome: CompletedOutcome::Succeeded(CompletionKind::Standard),
+    });
+    layer.backend_mut().push_event(BackendEvent::StageDone {
+        job: overflow,
+        stage: 2,
+        outcome: CompletedOutcome::Succeeded(CompletionKind::Standard),
+    });
+    assert_eq!(layer.poll_backend(), 3);
+    assert_eq!(
+        layer.terminal(overflow),
+        Some(TerminalState::Failed(FailureReason::ProtocolError))
+    );
+    assert_eq!(
+        layer.backend().force_kills(),
+        &[unauth, out_of_order, duplicate, overflow]
+    );
+    assert_eq!(layer.backend().force_kills().len(), 4);
 }
 
 #[test]

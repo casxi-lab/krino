@@ -72,6 +72,14 @@ license = "MIT OR Apache-2.0"
 purpose = "Writes integers as text, for serde_json."
 
 [[crate]]
+name = "libc"
+version = "0.2.192"
+license = "MIT OR Apache-2.0"
+purpose = "Linux system call bindings for the host job backend in krino-job (prctl, pidfd_open, pidfd_send_signal, setpgid, killpg, waitpid, fcntl, poll)."
+used-by = ["krino-job"]
+build-script = "Inspects the rustc version and target environment variables to emit rustc-cfg flags selecting platform ABI layouts."
+
+[[crate]]
 name = "memchr"
 version = "2.8.3"
 license = "Unlicense OR MIT"

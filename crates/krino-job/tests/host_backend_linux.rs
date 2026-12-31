@@ -1,0 +1,1178 @@
+//! Linux integration tests for [`HostBackend`]: shared backend contract suite
+//! on both [`ControllableBackend`] and [`HostBackend`], mandatory unprivileged
+//! `systemd-run --user --scope` cgroup v2 enforcement fixtures, `setsid`
+//! process-escape teardown in cgroup and fallback modes, real worker budget
+//! environment propagation, and cgroup path verification safety.
+
+#![cfg(target_os = "linux")]
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use krino_job::host::cgroup;
+use krino_job::host::sys;
+use krino_job::{
+    BackendEvent, BackendJobRequest, BudgetKind, CancelAck, CancelCount, CancelDetail,
+    CancelReason, CgroupPolicy, CompileRoleConfig, CompletedOutcome, CompletionKind,
+    ControllableBackend, ExecutionMode, ExhaustionDetail, FinishReport, HostBackend,
+    HostBackendConfig, HostCommandSpec, HostError, JobBackend, JobBudget, JobClock, JobId,
+    JobLayer, JobPhase, JobSpec, ManualClock, MemoryEnforcement, OutputLimits, RunRoleConfig,
+    SessionPort, SnapshotDigest, StopCause, StreamLimit, TerminalState, Versions, WorkerBudgetEnv,
+    WorkerRoleConfig,
+};
+
+static TEST_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn fixture_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_krino-host-fixture"))
+}
+
+fn fixture_cmd(args: &[&str]) -> HostCommandSpec {
+    HostCommandSpec::new(fixture_bin()).with_args(args.iter().copied())
+}
+
+fn trap_term_cmd(fixture_args: &[&str]) -> HostCommandSpec {
+    let mut args = vec![
+        "-c".to_owned(),
+        r#"trap "" TERM; exec "$@""#.to_owned(),
+        "krino-trap".to_owned(),
+        fixture_bin().to_string_lossy().into_owned(),
+    ];
+    args.extend(fixture_args.iter().map(|s| (*s).to_owned()));
+    HostCommandSpec::new("/bin/sh").with_args(args)
+}
+
+fn unique_temp_path(label: &str) -> PathBuf {
+    let seq = TEST_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "krino-host-test-{}-{label}-{seq}",
+        std::process::id()
+    ))
+}
+
+fn default_limits() -> OutputLimits {
+    OutputLimits::new(StreamLimit::new(4096), 64, 512, 32, 512, 100)
+}
+
+fn sample_digest(tag: u8) -> SnapshotDigest {
+    SnapshotDigest::new([tag; 32])
+}
+
+fn require_cgroup_backend(
+    clock: &ManualClock,
+    mut config: HostBackendConfig,
+    resolver: impl Fn(&BackendJobRequest) -> HostCommandSpec + 'static,
+) -> HostBackend {
+    config.cgroup_policy = CgroupPolicy::RequireSystemdUserScope;
+    HostBackend::new(clock.fork(), config, resolver).expect(
+        "CgroupPolicy::RequireSystemdUserScope requires unprivileged systemd-run --user memory delegation",
+    )
+}
+
+fn drain_until<B, P>(layer: &mut JobLayer<B, ManualClock>, timeout: Duration, mut predicate: P)
+where
+    B: JobBackend,
+    P: FnMut(&mut JobLayer<B, ManualClock>) -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if predicate(layer) {
+            return;
+        }
+        let _ = layer.poll_backend();
+        if predicate(layer) {
+            return;
+        }
+        let _ = layer.wait_one_event();
+    }
+    let _ = layer.poll_backend();
+    assert!(
+        predicate(layer),
+        "condition not satisfied within {} ms",
+        timeout.as_millis()
+    );
+}
+
+fn assert_all_terminal<B: JobBackend>(layer: &JobLayer<B, ManualClock>) {
+    for id in layer.machine().job_ids() {
+        assert!(
+            layer.machine().is_terminal(id),
+            "job {id} remained non-terminal after shutdown"
+        );
+    }
+}
+
+fn read_pid_file(path: &Path) -> u32 {
+    fs::read_to_string(path)
+        .expect("pid file readable")
+        .trim()
+        .parse::<u32>()
+        .expect("valid pid")
+}
+
+fn is_pid_alive(pid: u32) -> bool {
+    let stat_path = format!("/proc/{pid}/stat");
+    match fs::read_to_string(stat_path) {
+        Ok(content) => {
+            // Format: "<pid> (<comm>) <state> ..."; zombie 'Z' is already dead.
+            let state = content
+                .rsplit_once(')')
+                .and_then(|(_, rest)| rest.split_whitespace().next());
+            state != Some("Z")
+        }
+        Err(_) => false,
+    }
+}
+
+fn collect_channel_text(backend: &mut HostBackend, buf: &mut Vec<u8>) {
+    while let Some(chunk) = backend.channel_mut().try_recv_data() {
+        buf.extend_from_slice(&chunk.bytes);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Shared backend contract tests run on BOTH ControllableBackend and HostBackend
+// ---------------------------------------------------------------------------
+
+fn run_shared_completion_contract<B, F>(backend: B, clock: ManualClock, mut on_submit: F)
+where
+    B: JobBackend,
+    F: FnMut(&mut B, JobId),
+{
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+            JobBudget::new(1, 500),
+            sample_digest(0x01),
+        )
+        .expect("submit");
+    assert_eq!(
+        layer
+            .metadata(job)
+            .expect("meta")
+            .manifest()
+            .execution_mode(),
+        ExecutionMode::HostSimulated
+    );
+    on_submit(layer.backend_mut(), job);
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(job),
+        Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+            CompletionKind::Standard
+        )))
+    );
+    assert!(layer.shutdown().is_empty());
+    assert_all_terminal(&layer);
+}
+
+fn run_shared_cancel_contract<B, FStart, FCoop, FKill>(
+    backend: B,
+    clock: ManualClock,
+    mut on_start: FStart,
+    mut on_coop: FCoop,
+    mut on_kill: FKill,
+) where
+    B: JobBackend,
+    FStart: FnMut(&mut B, JobId),
+    FCoop: FnMut(&mut B, JobId),
+    FKill: FnMut(&mut B, JobId),
+{
+    let mut layer = JobLayer::new(backend, clock.clone());
+    let session = layer.open_session().expect("session");
+    let role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
+
+    // Queued cancel (exercises stop_queued even if Started is buffered).
+    let queued = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            role,
+            JobBudget::new(1, 200),
+            sample_digest(0x11),
+        )
+        .expect("queued");
+    assert_eq!(
+        layer.cancel(queued, CancelReason::UserStop),
+        CancelAck::Cancelled
+    );
+    assert_eq!(
+        layer.terminal(queued),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+
+    // Cooperative running cancel.
+    let coop = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(2, 0, 0)),
+            role,
+            JobBudget::new(1, 200),
+            sample_digest(0x12),
+        )
+        .expect("coop");
+    on_start(layer.backend_mut(), coop);
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.machine().phase(coop) == Some(JobPhase::Running)
+    });
+    assert_eq!(
+        layer.cancel(coop, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    on_coop(layer.backend_mut(), coop);
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(coop).is_some()
+    });
+    assert_eq!(
+        layer.terminal(coop),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+
+    // Forced kill after injected ManualClock grace expiry.
+    let forced = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(3, 0, 0)),
+            role,
+            JobBudget::new(1, 200),
+            sample_digest(0x13),
+        )
+        .expect("forced");
+    on_start(layer.backend_mut(), forced);
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.machine().phase(forced) == Some(JobPhase::Running)
+    });
+    assert_eq!(
+        layer.cancel(forced, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    clock.advance_ns(199);
+    layer.tick_clock();
+    assert_eq!(layer.terminal(forced), None);
+
+    clock.advance_ns(1);
+    layer.tick_clock();
+    on_kill(layer.backend_mut(), forced);
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(forced).is_some()
+    });
+    assert_eq!(
+        layer.terminal(forced),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: true,
+            budget_note: None,
+        }))
+    );
+
+    assert!(layer.shutdown().is_empty());
+    assert_all_terminal(&layer);
+}
+
+fn run_shared_time_budget_contract<B, FStart, FKill>(
+    backend: B,
+    clock: ManualClock,
+    mut on_start: FStart,
+    mut on_kill: FKill,
+) where
+    B: JobBackend,
+    FStart: FnMut(&mut B, JobId),
+    FKill: FnMut(&mut B, JobId),
+{
+    let mut layer = JobLayer::new(backend, clock.clone());
+    let session = layer.open_session().expect("session");
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+            JobBudget::new(1, 250).with_time_limit_ns(Some(1_000)),
+            sample_digest(0x21),
+        )
+        .expect("timed job");
+    on_start(layer.backend_mut(), job);
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.machine().phase(job) == Some(JobPhase::Running)
+    });
+
+    clock.advance_ns(1_000);
+    // wait_one_event must wake immediately when injected clock reaches deadline_ns.
+    assert!(!layer.wait_one_event());
+    layer.tick_clock();
+    assert_eq!(
+        layer.machine().phase(job),
+        Some(JobPhase::Stopping {
+            cause: StopCause::Budget(BudgetKind::Time),
+            grace_expired: false,
+        })
+    );
+
+    clock.advance_ns(250);
+    assert!(!layer.wait_one_event());
+    layer.tick_clock();
+    on_kill(layer.backend_mut(), job);
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(job),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Time,
+            forced: true,
+        }))
+    );
+
+    assert!(layer.shutdown().is_empty());
+    assert_all_terminal(&layer);
+}
+
+fn run_shared_session_and_shutdown_contract<B, FStart, FFinish>(
+    backend: B,
+    clock: ManualClock,
+    mut on_start: FStart,
+    mut on_finish: FFinish,
+) where
+    B: JobBackend,
+    FStart: FnMut(&mut B, JobId),
+    FFinish: FnMut(&mut B, JobId),
+{
+    let mut layer = JobLayer::new(backend, clock);
+    let s_a = layer.open_session().expect("session a");
+    let s_b = layer.open_session().expect("session b");
+    let role = WorkerRoleConfig::Run(RunRoleConfig::new());
+    let budget = JobBudget::new(1, 500);
+
+    let a_v1 = layer
+        .submit_single(
+            JobSpec::single(s_a, Versions::new(1, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x31),
+        )
+        .expect("a_v1");
+    let a_v2 = layer
+        .submit_single(
+            JobSpec::single(s_a, Versions::new(2, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x32),
+        )
+        .expect("a_v2");
+    let b_v1 = layer
+        .submit_single(
+            JobSpec::single(s_b, Versions::new(1, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x33),
+        )
+        .expect("b_v1");
+
+    for id in [a_v1, a_v2, b_v1] {
+        on_start(layer.backend_mut(), id);
+    }
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.machine().phase(a_v1) == Some(JobPhase::Running)
+            && l.machine().phase(a_v2) == Some(JobPhase::Running)
+            && l.machine().phase(b_v1) == Some(JobPhase::Running)
+    });
+
+    assert_eq!(
+        layer.advance_versions(s_a, Versions::new(2, 0, 0)),
+        CancelCount {
+            queued: 0,
+            requested: 1,
+        }
+    );
+    assert_eq!(
+        layer.cancel_session(s_a),
+        CancelCount {
+            queued: 0,
+            requested: 1,
+        }
+    );
+    assert_eq!(layer.machine().phase(b_v1), Some(JobPhase::Running));
+
+    // Also test shutdown() convergence while b_v1 is still active (plus optional finish).
+    on_finish(layer.backend_mut(), a_v1);
+    assert!(layer.shutdown().is_empty());
+    assert!(layer.is_shutdown());
+    assert_all_terminal(&layer);
+}
+
+#[test]
+fn shared_contracts_pass_on_controllable_and_host_backends() {
+    // A. ControllableBackend
+    run_shared_completion_contract(
+        ControllableBackend::new(),
+        ManualClock::new(10),
+        |backend, job| {
+            backend.push_event(BackendEvent::Started(job));
+            backend.push_event(BackendEvent::Finished {
+                job,
+                report: FinishReport::CompletedOk,
+            });
+        },
+    );
+    run_shared_cancel_contract(
+        ControllableBackend::new(),
+        ManualClock::new(10),
+        |b, id| b.push_event(BackendEvent::Started(id)),
+        |b, id| {
+            b.push_event(BackendEvent::Finished {
+                job: id,
+                report: FinishReport::Cancelled,
+            });
+        },
+        |b, id| b.push_event(BackendEvent::ForcedKill(id)),
+    );
+    run_shared_time_budget_contract(
+        ControllableBackend::new(),
+        ManualClock::new(100),
+        |b, id| b.push_event(BackendEvent::Started(id)),
+        |b, id| b.push_event(BackendEvent::ForcedKill(id)),
+    );
+    run_shared_session_and_shutdown_contract(
+        ControllableBackend::new(),
+        ManualClock::new(0),
+        |b, id| b.push_event(BackendEvent::Started(id)),
+        |b, id| {
+            b.push_event(BackendEvent::Finished {
+                job: id,
+                report: FinishReport::Cancelled,
+            });
+        },
+    );
+
+    // B. HostBackend (completion, cancel + buffered-start stop_queued, time budget, session/shutdown)
+    let clock_ok = ManualClock::new(10);
+    let backend_ok = require_cgroup_backend(
+        &clock_ok,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        |_| fixture_cmd(&["--mode", "ok"]),
+    );
+    run_shared_completion_contract(backend_ok, clock_ok, |_, _| {});
+
+    let clock_cancel = ManualClock::new(10);
+    let backend_cancel = HostBackend::new(
+        clock_cancel.fork(),
+        HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
+        |req| match req.versions.source {
+            1 | 2 => fixture_cmd(&["--mode", "spin"]),
+            _ => trap_term_cmd(&["--mode", "spin"]),
+        },
+    )
+    .expect("fallback host backend");
+    run_shared_cancel_contract(
+        backend_cancel,
+        clock_cancel,
+        |_, _| {},
+        |_, _| {},
+        |_, _| {},
+    );
+
+    let clock_time = ManualClock::new(100);
+    let backend_time = require_cgroup_backend(
+        &clock_time,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        |_| trap_term_cmd(&["--mode", "spin"]),
+    );
+    run_shared_time_budget_contract(backend_time, clock_time, |_, _| {}, |_, _| {});
+
+    let clock_sess = ManualClock::new(0);
+    let backend_sess = require_cgroup_backend(
+        &clock_sess,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        |_| trap_term_cmd(&["--mode", "spin"]),
+    );
+    run_shared_session_and_shutdown_contract(backend_sess, clock_sess, |_, _| {}, |_, _| {});
+}
+
+// ---------------------------------------------------------------------------
+// 2. Mandatory systemd-run --user cgroup v2 enforcement fixtures
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cgroup_infinite_and_cooperative_loop_stop_timelines() {
+    let clock = ManualClock::new(1_000);
+    let backend = require_cgroup_backend(
+        &clock,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        |req| {
+            if req.versions.source == 1 {
+                trap_term_cmd(&["--mode", "spin"])
+            } else {
+                fixture_cmd(&["--mode", "spin"])
+            }
+        },
+    );
+    assert!(backend.uses_cgroup_v2());
+    let mut layer = JobLayer::new(backend, clock.clone());
+    let session = layer.open_session().expect("session");
+    let role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
+    let budget =
+        JobBudget::new(1, 500).with_memory_limits(Some(16 * 1024 * 1024), Some(64 * 1024 * 1024));
+
+    // Infinite loop ignoring SIGTERM -> grace expiry -> cgroup.kill -> forced=true.
+    let inf_job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x41),
+        )
+        .expect("submit infinite");
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.machine().phase(inf_job) == Some(JobPhase::Running)
+    });
+    assert_eq!(
+        layer.cancel(inf_job, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    clock.advance_ns(500);
+    layer.tick_clock();
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(inf_job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(inf_job),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: true,
+            budget_note: None,
+        }))
+    );
+    let inf_rec = layer.backend().record(inf_job).expect("inf record");
+    assert_eq!(inf_rec.execution_mode, ExecutionMode::HostSimulated);
+    assert!(inf_rec.memory_enforcement.is_enforced());
+    assert!(inf_rec.stop_timeline.is_complete());
+    assert!(inf_rec.stop_timeline.is_monotonic());
+    assert!(inf_rec.stop_timeline.killed);
+    assert!(!inf_rec.stop_timeline.worker_reused);
+
+    // Cooperative loop -> SIGTERM -> forced=false.
+    let coop_job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(2, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x42),
+        )
+        .expect("submit cooperative");
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.machine().phase(coop_job) == Some(JobPhase::Running)
+    });
+    clock.advance_ns(50);
+    assert_eq!(
+        layer.cancel(coop_job, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(coop_job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(coop_job),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+    let coop_rec = layer.backend().record(coop_job).expect("coop record");
+    assert!(coop_rec.stop_timeline.is_complete());
+    assert!(coop_rec.stop_timeline.is_monotonic());
+    assert!(!coop_rec.stop_timeline.killed);
+    assert!(!coop_rec.stop_timeline.worker_reused);
+
+    // Immediate queued cancel (stop_queued) under RequireSystemdUserScope.
+    let queued_job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(3, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x43),
+        )
+        .expect("submit queued");
+    assert_eq!(
+        layer.cancel(queued_job, CancelReason::UserStop),
+        CancelAck::Cancelled
+    );
+    assert_eq!(
+        layer.terminal(queued_job),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+
+    assert!(layer.shutdown().is_empty());
+}
+
+#[test]
+fn cgroup_output_flood_and_silent_stdout_stderr_interleaving() {
+    let clock = ManualClock::new(10);
+    let mut cfg = HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits());
+    cfg.channel_max_chunks = 2;
+    cfg.channel_max_bytes = 4096;
+    cfg.drain_chunk_size = 1024;
+    cfg.drain_max_chunks_per_call = 4;
+
+    let backend = require_cgroup_backend(&clock, cfg, |req| {
+        if req.versions.source == 1 {
+            trap_term_cmd(&["--mode", "flood", "--stderr-too"])
+        } else {
+            fixture_cmd(&["--mode", "silent-stdout-stderr"])
+        }
+    });
+    let mut layer = JobLayer::new(backend, clock.clone());
+    let session = layer.open_session().expect("session");
+    let role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
+
+    // A. Continuous output flood across stdout & stderr exceeds Output budget.
+    let flood_job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            role,
+            JobBudget::new(1, 300)
+                .with_max_output_bytes(Some(16 * 1024))
+                .with_memory_limits(None, Some(64 * 1024 * 1024)),
+            sample_digest(0x51),
+        )
+        .expect("submit flood");
+
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        matches!(
+            l.machine().phase(flood_job),
+            Some(JobPhase::Stopping {
+                cause: StopCause::Budget(BudgetKind::Output),
+                ..
+            })
+        )
+    });
+    clock.advance_ns(300);
+    layer.tick_clock();
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(flood_job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(flood_job),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Output,
+            forced: true,
+        }))
+    );
+
+    let summary = layer
+        .backend()
+        .record(flood_job)
+        .expect("flood record")
+        .output_summary
+        .as_ref()
+        .expect("output summary");
+    assert!(summary.output_budget_exceeded);
+    assert!(summary.total_raw_bytes > 16 * 1024);
+    assert!(summary.dropped_channel_chunks > 0);
+    assert!(summary.dropped_channel_bytes > 0);
+    // Per-job drops and pending data chunks must be cleaned up and never re-grow.
+    assert_eq!(
+        layer
+            .backend()
+            .channel()
+            .dropped_data_chunks_for_job(flood_job),
+        0
+    );
+    assert_eq!(
+        layer
+            .backend()
+            .channel()
+            .dropped_data_bytes_for_job(flood_job),
+        0
+    );
+    assert_eq!(layer.backend().channel().pending_data_chunks(), 0);
+    // Subsequent polling must never regrow per_job_drops for the finished job.
+    let _ = layer.poll_backend();
+    let _ = layer.wait_one_event();
+    assert_eq!(
+        layer
+            .backend()
+            .channel()
+            .dropped_data_chunks_for_job(flood_job),
+        0
+    );
+    assert_eq!(
+        layer
+            .backend()
+            .channel()
+            .dropped_data_bytes_for_job(flood_job),
+        0
+    );
+
+    // B. Silent open stdout must never block draining active sibling stderr.
+    let sibling_job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(2, 0, 0)),
+            role,
+            JobBudget::new(1, 500).with_memory_limits(None, Some(64 * 1024 * 1024)),
+            sample_digest(0x52),
+        )
+        .expect("submit sibling");
+
+    let mut observed_stderr = Vec::new();
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        collect_channel_text(l.backend_mut(), &mut observed_stderr);
+        String::from_utf8_lossy(&observed_stderr).contains("stderr-line-3")
+    });
+    assert_eq!(
+        layer.cancel(sibling_job, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(sibling_job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(sibling_job),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+
+    assert!(layer.shutdown().is_empty());
+}
+
+#[test]
+fn cgroup_slow_memory_growth_soft_threshold_cooperative_and_forced() {
+    let clock = ManualClock::new(10);
+    let backend = require_cgroup_backend(
+        &clock,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        |req| {
+            if req.versions.source == 1 {
+                trap_term_cmd(&["--mode", "slow-mem", "--step-ms", "50"])
+            } else {
+                fixture_cmd(&["--mode", "slow-mem", "--step-ms", "40"])
+            }
+        },
+    );
+    let mut layer = JobLayer::new(backend, clock.clone());
+    let session = layer.open_session().expect("session");
+    let role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
+    let budget =
+        JobBudget::new(1, 400).with_memory_limits(Some(16 * 1024 * 1024), Some(64 * 1024 * 1024));
+
+    // Forced variant: crosses soft 16 MiB -> grace expiry -> cgroup.kill before hard 64 MiB.
+    let forced_mem = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x61),
+        )
+        .expect("submit forced slow-mem");
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        matches!(
+            l.machine().phase(forced_mem),
+            Some(JobPhase::Stopping {
+                cause: StopCause::Budget(BudgetKind::Memory),
+                ..
+            })
+        )
+    });
+    clock.advance_ns(400);
+    layer.tick_clock();
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(forced_mem).is_some()
+    });
+    assert_eq!(
+        layer.terminal(forced_mem),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Memory,
+            forced: true,
+        }))
+    );
+
+    // Cooperative variant: crosses soft 16 MiB -> SIGTERM -> forced=false.
+    let coop_mem = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(2, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x62),
+        )
+        .expect("submit coop slow-mem");
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(coop_mem).is_some()
+    });
+    assert_eq!(
+        layer.terminal(coop_mem),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Memory,
+            forced: false,
+        }))
+    );
+
+    assert!(layer.shutdown().is_empty());
+}
+
+#[test]
+fn cgroup_sudden_oom_and_prior_cancel_oom_classification() {
+    let clock = ManualClock::new(10);
+    let backend = require_cgroup_backend(
+        &clock,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        |req| {
+            if req.versions.source == 1 {
+                fixture_cmd(&["--mode", "sudden-oom"])
+            } else {
+                // Arms SIGTERM handler that execs sudden-oom so cancel-then-OOM is deterministic.
+                HostCommandSpec::new("/bin/sh").with_args([
+                    "-c".to_owned(),
+                    r#"trap 'kill $! 2>/dev/null || true; exec "$1" --mode sudden-oom' TERM; printf 'armed\n'; while :; do sleep 1 >/dev/null 2>&1 & wait $!; done"#
+                        .to_owned(),
+                    "krino-oom-arm".to_owned(),
+                    fixture_bin().to_string_lossy().into_owned(),
+                ])
+            }
+        },
+    );
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
+    let oom_budget = JobBudget::new(1, 500).with_memory_limits(None, Some(48 * 1024 * 1024));
+
+    // A. Direct OOM spike -> ResourceExhausted(Memory, forced=true), never WorkerCrash.
+    let oom_job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            role,
+            oom_budget,
+            sample_digest(0x71),
+        )
+        .expect("submit oom");
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(oom_job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(oom_job),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Memory,
+            forced: true,
+        }))
+    );
+
+    // B. Prior cancel + OOM -> Cancelled(UserStop, forced=true, budget_note=Some(Memory)).
+    let race_job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(2, 0, 0)),
+            role,
+            oom_budget,
+            sample_digest(0x72),
+        )
+        .expect("submit cancel+oom");
+    let mut armed_buf = Vec::new();
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        collect_channel_text(l.backend_mut(), &mut armed_buf);
+        l.machine().phase(race_job) == Some(JobPhase::Running)
+            && String::from_utf8_lossy(&armed_buf).contains("armed")
+    });
+    assert_eq!(
+        layer.cancel(race_job, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(race_job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(race_job),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: true,
+            budget_note: Some(BudgetKind::Memory),
+        }))
+    );
+
+    assert!(layer.shutdown().is_empty());
+}
+
+// ---------------------------------------------------------------------------
+// 3. setsid escape fixture in BOTH cgroup v2 mode and fallback mode
+// ---------------------------------------------------------------------------
+
+#[test]
+fn setsid_escape_killed_atomically_in_cgroup_and_non_hanging_in_fallback() {
+    // A. Cgroup v2 mode kills the setsid grandchild atomically via cgroup.kill.
+    let cg_pid_file = unique_temp_path("setsid-cg.pid");
+    let _ = fs::remove_file(&cg_pid_file);
+    let cg_pid_str = cg_pid_file.to_string_lossy().into_owned();
+    let cg_clock = ManualClock::new(10);
+    let cg_backend = require_cgroup_backend(
+        &cg_clock,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        move |_| trap_term_cmd(&["--mode", "setsid-escape", "--pid-file", &cg_pid_str]),
+    );
+    let mut cg_layer = JobLayer::new(cg_backend, cg_clock.clone());
+    let cg_session = cg_layer.open_session().expect("session");
+    let cg_job = cg_layer
+        .submit_single(
+            JobSpec::single(cg_session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 200).with_memory_limits(None, Some(64 * 1024 * 1024)),
+            sample_digest(0x81),
+        )
+        .expect("submit cg setsid");
+
+    let mut ready_buf = Vec::new();
+    drain_until(&mut cg_layer, Duration::from_secs(10), |l| {
+        collect_channel_text(l.backend_mut(), &mut ready_buf);
+        l.machine().phase(cg_job) == Some(JobPhase::Running)
+            && String::from_utf8_lossy(&ready_buf).contains("ready")
+            && cg_pid_file.exists()
+    });
+    let cg_grandchild_pid = read_pid_file(&cg_pid_file);
+    assert!(
+        is_pid_alive(cg_grandchild_pid),
+        "grandchild should be alive"
+    );
+
+    assert_eq!(
+        cg_layer.cancel(cg_job, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    cg_clock.advance_ns(200);
+    cg_layer.tick_clock();
+    drain_until(&mut cg_layer, Duration::from_secs(10), |l| {
+        l.terminal(cg_job).is_some()
+    });
+    assert_eq!(
+        cg_layer.terminal(cg_job),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: true,
+            budget_note: None,
+        }))
+    );
+
+    // Give kernel/subreaper a brief window to reap and confirm grandchild is dead.
+    let reap_deadline = Instant::now() + Duration::from_secs(3);
+    while is_pid_alive(cg_grandchild_pid) && Instant::now() < reap_deadline {
+        let _ = sys::try_wait_any_adopted();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !is_pid_alive(cg_grandchild_pid),
+        "cgroup.kill must terminate escaped setsid grandchild {cg_grandchild_pid}"
+    );
+    assert!(cg_layer.shutdown().is_empty());
+    let _ = fs::remove_file(&cg_pid_file);
+
+    // B. Fallback mode records unenforced memory honestly and stops without hanging on held pipe.
+    let fb_pid_file = unique_temp_path("setsid-fb.pid");
+    let _ = fs::remove_file(&fb_pid_file);
+    let fb_pid_str = fb_pid_file.to_string_lossy().into_owned();
+    let fb_clock = ManualClock::new(10);
+    let fb_backend = HostBackend::new(
+        fb_clock.fork(),
+        HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
+        move |_| trap_term_cmd(&["--mode", "setsid-escape", "--pid-file", &fb_pid_str]),
+    )
+    .expect("fallback backend");
+    assert!(!fb_backend.uses_cgroup_v2());
+    let mut fb_layer = JobLayer::new(fb_backend, fb_clock.clone());
+    let fb_session = fb_layer.open_session().expect("session");
+    let fb_job = fb_layer
+        .submit_single(
+            JobSpec::single(fb_session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 200).with_memory_limits(None, Some(64 * 1024 * 1024)),
+            sample_digest(0x82),
+        )
+        .expect("submit fb setsid");
+
+    let fb_rec = fb_layer.backend().record(fb_job).expect("fb record");
+    assert!(matches!(
+        fb_rec.memory_enforcement,
+        MemoryEnforcement::UnenforcedNoCgroup { .. }
+    ));
+    assert!(
+        fb_rec
+            .memory_enforcement
+            .to_string()
+            .contains("host has no enforced memory budget")
+    );
+
+    let mut fb_ready = Vec::new();
+    drain_until(&mut fb_layer, Duration::from_secs(10), |l| {
+        collect_channel_text(l.backend_mut(), &mut fb_ready);
+        l.machine().phase(fb_job) == Some(JobPhase::Running)
+            && String::from_utf8_lossy(&fb_ready).contains("ready")
+            && fb_pid_file.exists()
+    });
+    let fb_grandchild_pid = read_pid_file(&fb_pid_file);
+
+    assert_eq!(
+        fb_layer.cancel(fb_job, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    fb_clock.advance_ns(200);
+    fb_layer.tick_clock();
+    drain_until(&mut fb_layer, Duration::from_secs(10), |l| {
+        l.terminal(fb_job).is_some()
+    });
+    assert_eq!(
+        fb_layer.terminal(fb_job),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: true,
+            budget_note: None,
+        }))
+    );
+
+    // If the escaped setsid grandchild is still alive, verify PR_SET_CHILD_SUBREAPER adopted it.
+    if is_pid_alive(fb_grandchild_pid)
+        && let Ok(status) = fs::read_to_string(format!("/proc/{fb_grandchild_pid}/status"))
+    {
+        let ppid = status
+            .lines()
+            .find_map(|line| line.strip_prefix("PPid:"))
+            .and_then(|val| val.trim().parse::<u32>().ok());
+        assert_eq!(
+            ppid,
+            Some(std::process::id()),
+            "PR_SET_CHILD_SUBREAPER must adopt escaped setsid grandchild {fb_grandchild_pid}"
+        );
+    }
+
+    assert!(fb_layer.shutdown().is_empty());
+
+    // Clean up the escaped setsid grandchild explicitly so CI leaves zero stray processes.
+    if let Ok(pidfd) = sys::PidFd::open(fb_grandchild_pid) {
+        let _ = pidfd.send_signal(sys::SIGNAL_KILL);
+    }
+    let clean_deadline = Instant::now() + Duration::from_secs(3);
+    while is_pid_alive(fb_grandchild_pid) && Instant::now() < clean_deadline {
+        let _ = sys::try_wait_any_adopted();
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !is_pid_alive(fb_grandchild_pid),
+        "fallback cleanup must terminate and reap setsid grandchild {fb_grandchild_pid}"
+    );
+    let _ = fs::remove_file(&fb_pid_file);
+}
+
+// ---------------------------------------------------------------------------
+// 4. Real spawned worker budget environment propagation & scope safety checks
+// ---------------------------------------------------------------------------
+
+#[test]
+fn real_worker_observes_derived_threads_memory_and_heartbeats() {
+    let out_file = unique_temp_path("worker-env.txt");
+    let _ = fs::remove_file(&out_file);
+    let out_str = out_file.to_string_lossy().into_owned();
+
+    let clock = ManualClock::new(0);
+    let backend = require_cgroup_backend(
+        &clock,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        move |req| {
+            let derived = WorkerBudgetEnv::from_budget(&req.budget).expect("valid budget");
+            let mut args = vec![
+                "--mode".to_owned(),
+                "ok".to_owned(),
+                "--out-file".to_owned(),
+                out_str.clone(),
+            ];
+            args.extend(derived.cli_args());
+            HostCommandSpec::new(fixture_bin()).with_args(args)
+        },
+    );
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let budget = JobBudget::new(3, 500)
+        .with_memory_limits(Some(32 * 1024 * 1024), Some(64 * 1024 * 1024))
+        .with_max_heartbeats(Some(123_456));
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+            budget,
+            sample_digest(0x91),
+        )
+        .expect("submit worker env job");
+
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(job),
+        Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+            CompletionKind::Standard
+        )))
+    );
+
+    let observed = fs::read_to_string(&out_file).expect("read observed worker output");
+    assert!(
+        observed.contains("LEAN_NUM_THREADS=3"),
+        "expected LEAN_NUM_THREADS=3 in '{observed}'"
+    );
+    assert!(
+        observed.contains("--memory 64"),
+        "expected --memory 64 in '{observed}'"
+    );
+    assert!(
+        observed.contains("-DmaxHeartbeats=123456"),
+        "expected -DmaxHeartbeats=123456 in '{observed}'"
+    );
+    let _ = fs::remove_file(&out_file);
+    assert!(layer.shutdown().is_empty());
+}
+
+#[test]
+fn cgroup_scope_path_verification_rejects_unverified_paths() {
+    let unit = "krino-job-1234-1-1.scope";
+    let self_cg = "/user.slice/user-1000.slice/session-1.scope";
+
+    assert!(matches!(
+        cgroup::verify_scope_path(unit, "relative/krino-job-1234-1-1.scope", self_cg, true),
+        Err(HostError::UnverifiedScopePath(_))
+    ));
+    assert!(matches!(
+        cgroup::verify_scope_path(
+            unit,
+            "/user.slice/../krino-job-1234-1-1.scope",
+            self_cg,
+            true
+        ),
+        Err(HostError::UnverifiedScopePath(_))
+    ));
+    assert!(matches!(
+        cgroup::verify_scope_path(unit, "/user.slice/other.scope", self_cg, true),
+        Err(HostError::UnverifiedScopePath(_))
+    ));
+    assert!(matches!(
+        cgroup::verify_scope_path("session-1.scope", self_cg, self_cg, true),
+        Err(HostError::UnverifiedScopePath(_))
+    ));
+    assert!(matches!(
+        cgroup::verify_scope_path(
+            unit,
+            "/user.slice/nonexistent-krino-dir/krino-job-1234-1-1.scope",
+            self_cg,
+            true
+        ),
+        Err(HostError::UnverifiedScopePath(_))
+    ));
+}

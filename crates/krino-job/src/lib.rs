@@ -1,13 +1,16 @@
-//! Pure deterministic job state machine for krino.
+//! Job state machine, budgets, bounded output, and host process runner for krino.
 //!
-//! This crate defines the pure core of krino's job lifecycle:
+//! This crate defines the deterministic core of krino's job lifecycle together
+//! with its host process backend:
 //!
 //! - Exactly four absorbing terminal states ([`TerminalState`]): `Completed`,
 //!   `Failed`, `Cancelled`, and `ResourceExhausted`.
 //! - A single centralized transition table in [`transition`] covering both
 //!   single-job races and parent-child composition.
-//! - Zero operating system calls, threads, clocks, filesystem access, or I/O:
-//!   deadlines, grace expirations, forced kills, kernel out-of-memory kills,
+//! - A pure core (`transition`, `machine`, `composite`, `port`, `role`,
+//!   `output`, `channel`, `layer`, `controllable`) performing zero operating
+//!   system calls, threads, clocks, filesystem access, or I/O: deadlines,
+//!   grace expirations, forced kills, kernel out-of-memory kills,
 //!   cancellations, and worker reports arrive as pure input events.
 //! - Arbitrary-depth parent-child job trees and an atomic check-conclusion
 //!   commit gate ([`JobMachine::commit_gate`]).
@@ -18,11 +21,11 @@
 //!   coordinator.
 //! - Bounded streaming output buffers, structured diagnostics, goal snapshots,
 //!   logical-clock progress coalescing, job-level output byte budget tracking
-//!   ([`output`]), and a split bounded data/control channel with non-blocking
-//!   stream draining ([`channel`]).
-//!
-//! The host process runner and budget enforcement adapter are planned in
-//! subsequent changes.
+//!   ([`output`]), and a split bounded data/control channel with yielding
+//!   bounded stream draining ([`channel`]).
+//! - Portable host budget/timeline records and the Linux host process runner
+//!   with unprivileged cgroup v2 scope enforcement and honest fallback
+//!   ([`host`]).
 //!
 //! ```
 //! use krino_job::{
@@ -52,6 +55,7 @@
 pub mod channel;
 pub mod composite;
 pub mod controllable;
+pub mod host;
 pub mod layer;
 pub mod machine;
 pub mod output;
@@ -66,6 +70,9 @@ pub use channel::{
 };
 pub use composite::{CheckPipeline, CheckStage, depth, is_descendant_of};
 pub use controllable::{ControllableBackend, ManualClock};
+#[cfg(target_os = "linux")]
+pub use host::{CgroupPolicy, HostBackend, HostBackendConfig, HostCommandSpec, HostError};
+pub use host::{HostJobRecord, MemoryEnforcement, StopTimeline, WorkerBudgetEnv};
 pub use layer::{JobLayer, JobMetadata, LayerSubmitError};
 pub use machine::JobMachine;
 pub use output::{
