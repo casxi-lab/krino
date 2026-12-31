@@ -16,12 +16,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const SAFETY_MAX_RUN: Duration = Duration::from_secs(60);
+const SCRATCH_MARKER: &str = "run-private.txt";
 
 struct Cli {
     mode: String,
     exit_code: u8,
     stop_file: Option<PathBuf>,
-    scratch_marker: String,
 }
 
 fn parse_cli() -> Result<Cli, String> {
@@ -29,7 +29,6 @@ fn parse_cli() -> Result<Cli, String> {
     let mut mode = "ok".to_owned();
     let mut exit_code: u8 = 0;
     let mut stop_file: Option<PathBuf> = None;
-    let mut scratch_marker = "run-private.txt".to_owned();
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -50,11 +49,6 @@ fn parse_cli() -> Result<Cli, String> {
                         .ok_or_else(|| "missing --stop-file".to_owned())?,
                 ));
             }
-            "--scratch-marker" => {
-                scratch_marker = args
-                    .next()
-                    .ok_or_else(|| "missing --scratch-marker".to_owned())?;
-            }
             _ => {}
         }
     }
@@ -63,7 +57,6 @@ fn parse_cli() -> Result<Cli, String> {
         mode,
         exit_code,
         stop_file,
-        scratch_marker,
     })
 }
 
@@ -100,7 +93,7 @@ fn main() -> ExitCode {
     let _ = writeln!(io::stdout(), "PID={pid}\nTMPDIR={tmpdir}");
 
     if !tmpdir.is_empty() {
-        let marker_path = PathBuf::from(&tmpdir).join(&cli.scratch_marker);
+        let marker_path = PathBuf::from(&tmpdir).join(SCRATCH_MARKER);
         let payload = format!("run-pid={pid}\n");
         if let Err(err) = fs::write(&marker_path, payload.as_bytes()) {
             let _ = writeln!(io::stderr(), "failed writing private scratch: {err}");
@@ -124,6 +117,10 @@ fn main() -> ExitCode {
                 write_report("final ok\n");
             }
             ExitCode::from(cli.exit_code)
+        }
+        "stage-check-rejected" => {
+            write_report("stage 1 semantic_error check_rejected\nfinal ok\n");
+            ExitCode::SUCCESS
         }
         "non-zero" => ExitCode::from(if cli.exit_code == 0 { 7 } else { cli.exit_code }),
         "spin" => {

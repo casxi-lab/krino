@@ -22,6 +22,8 @@ use std::time::Duration;
 const MAX_EXPORT_READ_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SCAN_DEPTH: usize = 4;
 const MAX_SCAN_ENTRIES: usize = 1024;
+const FALLBACK_HEX_DIGEST: &str =
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 
 struct Cli {
     export_in: Option<PathBuf>,
@@ -40,6 +42,11 @@ fn is_forbidden_env_key(key: &str) -> bool {
 }
 
 fn scan_dir_for_olean(root: &Path) -> Result<bool, String> {
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|e| format!("unable to stat directory '{}': {e}", root.display()))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(format!("directory '{}' is a symlink", root.display()));
+    }
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     let mut visited = 0usize;
     while let Some((dir, depth)) = stack.pop() {
@@ -62,6 +69,13 @@ fn scan_dir_for_olean(root: &Path) -> Result<bool, String> {
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("metadata error for '{}': {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "directory '{}' contains symlink '{}'",
+                    root.display(),
+                    path.display()
+                ));
+            }
             if meta.is_dir() {
                 if depth >= MAX_SCAN_DEPTH {
                     return Err(format!(
@@ -325,14 +339,26 @@ fn main() -> ExitCode {
             let _ = write_report_bytes(b"final ok\n");
             ExitCode::SUCCESS
         }
+        "stage-elaboration" => {
+            let Ok(digest) = need_digest() else {
+                let _ = writeln!(io::stderr(), "missing --export-in for stage-elaboration");
+                return ExitCode::from(6);
+            };
+            let line = format!(
+                "stage 1 semantic_error elaboration\nfinal check_accepted digest={digest}\n"
+            );
+            let _ = write_report_bytes(line.as_bytes());
+            ExitCode::SUCCESS
+        }
         "missing-report" => ExitCode::SUCCESS,
         "malformed-report" => {
             let _ = write_report_bytes(b"final unknown_verdict_tag\n");
             ExitCode::SUCCESS
         }
         "oversized-report" => {
-            let mut big = vec![b'a'; 20_000];
-            big.push(b'\n');
+            let digest = parsed_digest.as_deref().unwrap_or(FALLBACK_HEX_DIGEST);
+            let mut big = format!("final check_accepted digest={digest}\n").into_bytes();
+            big.resize(big.len() + 20_000, b'\n');
             let _ = write_report_bytes(&big);
             ExitCode::SUCCESS
         }
@@ -348,7 +374,17 @@ fn main() -> ExitCode {
         }
         "fifo-report" => {
             if let Some(path) = env::var_os("KRINO_REPORT_FILE") {
-                let _ = Command::new("mkfifo").arg(path).status();
+                match Command::new("mkfifo").arg(&path).status() {
+                    Ok(st) if st.success() => {}
+                    Ok(st) => {
+                        let _ = writeln!(io::stderr(), "mkfifo failed with status {st}");
+                        return ExitCode::from(79);
+                    }
+                    Err(err) => {
+                        let _ = writeln!(io::stderr(), "mkfifo spawn error: {err}");
+                        return ExitCode::from(79);
+                    }
+                }
             }
             ExitCode::SUCCESS
         }

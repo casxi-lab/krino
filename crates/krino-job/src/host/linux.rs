@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::io::{self, Read};
 use std::os::fd::AsFd;
 use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
@@ -31,7 +32,9 @@ use crate::port::{
     BackendEvent, BackendJobRequest, JobBackend, JobBudget, JobClock, SnapshotDigest,
 };
 use crate::role::{ExecutionMode, WorkerRole};
-use crate::types::{BudgetKind, FailureReason, FinishReport, JobId, SemanticError};
+use crate::types::{
+    BudgetKind, CompletedOutcome, FailureReason, FinishReport, JobId, SemanticError,
+};
 
 static RUNTIME_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 static SCOPE_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -88,6 +91,14 @@ fn dir_contains_olean_bounded(
     max_depth: usize,
     max_entries: usize,
 ) -> Result<bool, String> {
+    let root_meta = fs::symlink_metadata(root)
+        .map_err(|e| format!("unable to stat check working_dir '{}': {e}", root.display()))?;
+    if root_meta.file_type().is_symlink() {
+        return Err(format!(
+            "check working_dir '{}' is a symlink",
+            root.display()
+        ));
+    }
     let mut visited = 0usize;
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
@@ -110,6 +121,13 @@ fn dir_contains_olean_bounded(
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("metadata error for '{}': {e}", path.display()))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "check working_dir '{}' contains symlink '{}'",
+                    root.display(),
+                    path.display()
+                ));
+            }
             if meta.is_dir() {
                 if depth >= max_depth {
                     return Err(format!(
@@ -312,7 +330,7 @@ struct JobState {
     handoff_root: Option<PathBuf>,
     max_export_bytes: u64,
     expected_digest: SnapshotDigest,
-    parsed_report_lines: usize,
+    emitted_stages: Vec<(u32, CompletedOutcome)>,
     report_protocol_error: Option<String>,
     scope: Option<VerifiedScope>,
     known_scope_pids: Vec<u32>,
@@ -355,7 +373,7 @@ impl JobState {
             handoff_root: None,
             max_export_bytes: 0,
             expected_digest: SnapshotDigest::zero(),
-            parsed_report_lines: 0,
+            emitted_stages: Vec::new(),
             report_protocol_error: None,
             scope: None,
             known_scope_pids: Vec::new(),
@@ -655,9 +673,10 @@ fn create_private_runtime_dir() -> io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Linux host [`JobBackend`] running single-stage workers under unprivileged
-/// `systemd-run --user --scope` cgroup v2 limits or honest process-group
-/// fallback mode. Always reports [`ExecutionMode::HostSimulated`].
+/// Linux host [`JobBackend`] running single- and multi-stage structured
+/// workers under unprivileged `systemd-run --user --scope` cgroup v2 limits or
+/// honest process-group fallback mode. Always reports
+/// [`ExecutionMode::HostSimulated`].
 pub struct HostBackend {
     clock: Box<dyn JobClock>,
     config: HostBackendConfig,
@@ -669,6 +688,7 @@ pub struct HostBackend {
     proc_cgroup_override: Option<String>,
     self_cgroup: String,
     runtime_dir: PathBuf,
+    runtime_dir_cleanup_error: Option<String>,
     channel: OutputChannel,
     active: BTreeMap<JobId, ActiveHostJob>,
     records: BTreeMap<JobId, HostJobRecord>,
@@ -731,6 +751,7 @@ impl HostBackend {
                 String::new()
             },
             runtime_dir: create_private_runtime_dir()?,
+            runtime_dir_cleanup_error: None,
             channel: OutputChannel::new(config.channel_max_chunks, config.channel_max_bytes),
             active: BTreeMap::new(),
             records: BTreeMap::new(),
@@ -762,6 +783,12 @@ impl HostBackend {
 
     pub const fn uses_cgroup_v2(&self) -> bool {
         self.uses_cgroup_v2
+    }
+
+    /// Returns any error observed while removing the backend's `runtime_dir`
+    /// during [`JobBackend::shutdown`].
+    pub fn runtime_dir_cleanup_error(&self) -> Option<&str> {
+        self.runtime_dir_cleanup_error.as_deref()
     }
 
     fn send_ev(&mut self, ev: BackendEvent) {
@@ -1033,9 +1060,9 @@ impl HostBackend {
             let Some(path) = job.st.report_path.as_deref() else {
                 return;
             };
-            match report::poll_stage_reports(path, job.st.parsed_report_lines) {
+            match report::poll_stage_reports(path, job.st.role, &job.st.emitted_stages) {
                 Ok(stages) => {
-                    job.st.parsed_report_lines += stages.len();
+                    job.st.emitted_stages.extend_from_slice(&stages);
                     stages
                 }
                 Err(err) => {
@@ -1131,7 +1158,7 @@ impl HostBackend {
             if let Some(prev_err) = job.st.report_protocol_error.take() {
                 handoff_report = Some(HandoffReport::protocol_error(
                     prev_err,
-                    job.st.parsed_report_lines,
+                    job.st.emitted_stages.len(),
                 ));
                 ev = Some(BackendEvent::Finished {
                     job: ev_job,
@@ -1147,7 +1174,7 @@ impl HostBackend {
                     job.st.expected_digest,
                     job.st.handoff_root.as_deref(),
                     job.st.max_export_bytes,
-                    job.st.parsed_report_lines,
+                    &job.st.emitted_stages,
                 );
                 if !ok
                     && let Some(err_msg) = hr.as_ref().and_then(|h| h.protocol_error.as_deref())
@@ -1566,12 +1593,13 @@ impl HostBackend {
                 for (k, v) in &spec.extra_env {
                     c.arg(format!("{k}={v}"));
                 }
-                c.arg(format!("TMPDIR={}", scratch_dir.display()));
-                c.arg(format!(
-                    "{}={}",
-                    report::REPORT_FILE_ENV,
-                    report_path.display()
-                ));
+                let mut tmpdir_arg = OsString::from("TMPDIR=");
+                tmpdir_arg.push(scratch_dir.as_os_str());
+                c.arg(tmpdir_arg);
+                let mut report_arg = OsString::from(report::REPORT_FILE_ENV);
+                report_arg.push("=");
+                report_arg.push(report_path.as_os_str());
+                c.arg(report_arg);
                 for (k, v) in env.env_pairs() {
                     c.arg(format!("{k}={v}"));
                 }
@@ -1832,7 +1860,14 @@ impl JobBackend for HostBackend {
             let ok = self.terminate_and_reap_sync(&mut job);
             self.finalize_job(job, Some(BackendEvent::ForcedKill(id)), ok, true, None);
         }
-        let _ = fs::remove_dir_all(&self.runtime_dir);
+        if let Err(e) = fs::remove_dir_all(&self.runtime_dir)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            self.runtime_dir_cleanup_error = Some(format!(
+                "failed to remove runtime_dir '{}': {e}",
+                self.runtime_dir.display()
+            ));
+        }
     }
 }
 
@@ -2156,7 +2191,11 @@ mod tests {
             HostJobRecord::new(id, b.memory_enforcement_for(&budget), env),
         );
 
+        let scratch_dir =
+            scratch::create_private_job_scratch(&b.runtime_dir, id, 1).expect("scratch");
+        let scratch_str = scratch_dir.to_string_lossy().into_owned();
         let (pid, mut job) = sleep_job(id, "krino-job-1-908-1.scope", None);
+        job.st.scratch_dir = Some(scratch_dir.clone());
         job.st.kill_req = true;
         job.st.kill_requested_at =
             Some(Instant::now() - SYNC_STOP_TIMEOUT - Duration::from_secs(1));
@@ -2170,8 +2209,20 @@ mod tests {
         );
         let rec = b.record(id).expect("record");
         assert_eq!(rec.teardown_scope, TeardownScope::Unconfirmed);
-        assert_eq!(rec.teardown_note.as_deref(), Some(TEARDOWN_TIMEOUT_NOTE));
+        assert!(
+            rec.teardown_note
+                .as_deref()
+                .is_some_and(|n| n.contains(TEARDOWN_TIMEOUT_NOTE) && n.contains(&scratch_str))
+        );
+        assert_eq!(
+            rec.scratch_cleanup,
+            ScratchCleanup::RetainedUnconfirmedTeardown { path: scratch_str }
+        );
+        assert!(scratch_dir.exists());
         assert!(sys::try_wait_pid(pid).is_err_and(|e| sys::is_echild(&e)));
+
+        b.shutdown();
+        assert!(!scratch_dir.exists());
     }
 
     #[test]
@@ -2234,6 +2285,9 @@ mod tests {
             HostJobRecord::new(id, b.memory_enforcement_for(&budget), env),
         );
 
+        let scratch_dir =
+            scratch::create_private_job_scratch(&b.runtime_dir, id, 1).expect("scratch");
+        let scratch_str = scratch_dir.to_string_lossy().into_owned();
         let child = Command::new("/bin/sleep")
             .arg("30")
             .process_group(0)
@@ -2241,7 +2295,7 @@ mod tests {
             .expect("sleep");
         let pid = child.id();
 
-        b.cleanup_failed_pidfd_open(id, child, pid, None);
+        b.cleanup_failed_pidfd_open(id, child, pid, Some(&scratch_dir));
         assert!(b.finished_jobs.contains(&id));
         assert_eq!(b.pop_next_backend_event(), Some(internal_err_ev(id)));
         let rec = b.record(id).expect("record");
@@ -2252,7 +2306,84 @@ mod tests {
                 .as_deref()
                 .is_some_and(|n| n.contains("pidfd"))
         );
+        assert_eq!(
+            rec.scratch_cleanup,
+            ScratchCleanup::RetainedUnconfirmedTeardown { path: scratch_str }
+        );
+        assert!(scratch_dir.exists());
         assert!(sys::try_wait_pid(pid).is_err_and(|e| sys::is_echild(&e)));
+
+        b.shutdown();
+        assert!(!scratch_dir.exists());
+    }
+
+    #[test]
+    fn finalize_job_rejects_check_accepted_when_teardown_unconfirmed() {
+        let clock = ManualClock::new(10);
+        let mut b = test_backend(&clock);
+        let id = JobId::new(911).expect("id");
+        let digest = SnapshotDigest::new([0x44u8; 32]);
+        let budget = JobBudget::new(1, 500);
+        let env = WorkerBudgetEnv::from_budget(&budget).expect("env");
+        b.records.insert(
+            id,
+            HostJobRecord::new(id, b.memory_enforcement_for(&budget), env),
+        );
+
+        let scratch_dir =
+            scratch::create_private_job_scratch(&b.runtime_dir, id, 1).expect("scratch");
+        let scratch_str = scratch_dir.to_string_lossy().into_owned();
+        let report_path = b.runtime_dir.join("check-unconf.report");
+        fs::write(
+            &report_path,
+            format!(
+                "final check_accepted digest={}\n",
+                report::format_digest_hex(digest)
+            ),
+        )
+        .expect("write report");
+
+        let pipe = OutputPipeline::for_budget(test_lim(), &budget).expect("pipe");
+        let mut job = ActiveHostJob::new(id, WorkerRole::Check, budget, 999_999, pipe);
+        job.st.launcher_exit = Some(ReapedExit::Known(sys::WaitExit::Exited(0)));
+        job.st.scratch_dir = Some(scratch_dir.clone());
+        job.st.report_path = Some(report_path);
+        job.st.require_structured_report = true;
+        job.st.expected_digest = digest;
+
+        b.finalize_job(
+            job,
+            Some(BackendEvent::Finished {
+                job: id,
+                report: FinishReport::CompletedOk,
+            }),
+            false,
+            false,
+            None,
+        );
+        assert_eq!(
+            b.pop_next_backend_event(),
+            Some(BackendEvent::Finished {
+                job: id,
+                report: FinishReport::Failed(FailureReason::ProtocolError),
+            })
+        );
+        let rec = b.record(id).expect("record");
+        assert_eq!(rec.teardown_scope, TeardownScope::Unconfirmed);
+        assert!(
+            rec.handoff_report
+                .as_ref()
+                .and_then(|h| h.protocol_error.as_deref())
+                .is_some_and(|e| e.contains("unconfirmed teardown"))
+        );
+        assert_eq!(
+            rec.scratch_cleanup,
+            ScratchCleanup::RetainedUnconfirmedTeardown { path: scratch_str }
+        );
+        assert!(scratch_dir.exists());
+
+        b.shutdown();
+        assert!(!scratch_dir.exists());
     }
 
     #[test]

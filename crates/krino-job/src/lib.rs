@@ -8,9 +8,9 @@
 //! - A single centralized transition table in [`transition`] covering both
 //!   single-job races and parent-child composition.
 //! - A pure core (`transition`, `machine`, `composite`, `port`, `role`,
-//!   `output`, `channel`, `layer`, `controllable`) performing zero operating
-//!   system calls, threads, clocks, filesystem access, or I/O: deadlines,
-//!   grace expirations, forced kills, kernel out-of-memory kills,
+//!   `output`, `channel`, `layer`, `controllable`, `coordinator`) performing
+//!   zero operating system calls, threads, clocks, filesystem access, or I/O:
+//!   deadlines, grace expirations, forced kills, kernel out-of-memory kills,
 //!   cancellations, and worker reports arrive as pure input events.
 //! - Arbitrary-depth parent-child job trees and an atomic check-conclusion
 //!   commit gate ([`JobMachine::commit_gate`]).

@@ -125,38 +125,84 @@ struct ParsedReport {
     final_entry: Option<ParsedFinal>,
 }
 
-fn parse_stage_line(tokens: &[&str]) -> Result<(u32, CompletedOutcome), String> {
+fn parse_u32_strict(s: &str) -> Option<u32> {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_u64_strict(s: &str) -> Option<u64> {
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn parse_i32_strict(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        s.parse().ok()
+    } else {
+        None
+    }
+}
+
+fn stage_outcome_allowed(role: WorkerRole, outcome: CompletedOutcome) -> bool {
+    match role {
+        WorkerRole::Compile => matches!(
+            outcome,
+            CompletedOutcome::Succeeded(CompletionKind::Standard)
+                | CompletedOutcome::NeedsExecRight
+                | CompletedOutcome::SemanticError(SemanticError::ElaborationError)
+        ),
+        WorkerRole::Run => matches!(
+            outcome,
+            CompletedOutcome::Succeeded(CompletionKind::Standard)
+                | CompletedOutcome::SemanticError(SemanticError::NonZeroExit(_))
+        ),
+        WorkerRole::Check => matches!(
+            outcome,
+            CompletedOutcome::Succeeded(CompletionKind::Standard)
+        ),
+    }
+}
+
+fn parse_stage_line(role: WorkerRole, tokens: &[&str]) -> Result<(u32, CompletedOutcome), String> {
     if tokens.len() < 3 {
         return Err("stage line requires stage index and outcome".to_owned());
     }
-    let stage = tokens[1]
-        .parse::<u32>()
-        .map_err(|_| format!("invalid stage index '{}'", tokens[1]))?;
-    match (tokens[2], tokens.get(3).copied(), tokens.len()) {
-        ("ok", None, 3) => Ok((stage, CompletedOutcome::Succeeded(CompletionKind::Standard))),
-        ("needs_exec_right", None, 3) => Ok((stage, CompletedOutcome::NeedsExecRight)),
-        ("semantic_error", Some("elaboration"), 4) => Ok((
-            stage,
-            CompletedOutcome::SemanticError(SemanticError::ElaborationError),
-        )),
-        ("semantic_error", Some("check_rejected"), 4) => Ok((
-            stage,
-            CompletedOutcome::SemanticError(SemanticError::CheckerRejected),
-        )),
+    let stage = parse_u32_strict(tokens[1])
+        .ok_or_else(|| format!("invalid stage index '{}'", tokens[1]))?;
+    let outcome = match (tokens[2], tokens.get(3).copied(), tokens.len()) {
+        ("ok", None, 3) => CompletedOutcome::Succeeded(CompletionKind::Standard),
+        ("needs_exec_right", None, 3) => CompletedOutcome::NeedsExecRight,
+        ("semantic_error", Some("elaboration"), 4) => {
+            CompletedOutcome::SemanticError(SemanticError::ElaborationError)
+        }
+        ("semantic_error", Some("check_rejected"), 4) => {
+            CompletedOutcome::SemanticError(SemanticError::CheckerRejected)
+        }
         ("semantic_error", Some(detail), 4) => {
             let Some(code_str) = detail.strip_prefix("non_zero_exit:") else {
                 return Err(format!("unknown stage semantic_error '{detail}'"));
             };
-            let code = code_str
-                .parse::<i32>()
-                .map_err(|_| format!("invalid non_zero_exit code '{code_str}'"))?;
-            Ok((
-                stage,
-                CompletedOutcome::SemanticError(SemanticError::NonZeroExit(code)),
-            ))
+            let code = parse_i32_strict(code_str)
+                .ok_or_else(|| format!("invalid non_zero_exit code '{code_str}'"))?;
+            CompletedOutcome::SemanticError(SemanticError::NonZeroExit(code))
         }
-        _ => Err(format!("malformed stage outcome in '{}'", tokens.join(" "))),
+        _ => {
+            return Err(format!("malformed stage outcome in '{}'", tokens.join(" ")));
+        }
+    };
+    if !stage_outcome_allowed(role, outcome) {
+        return Err(format!(
+            "stage outcome is not permitted for {role} worker role"
+        ));
     }
+    Ok((stage, outcome))
 }
 
 fn parse_final_line(tokens: &[&str]) -> Result<ParsedFinal, String> {
@@ -187,9 +233,8 @@ fn parse_final_line(tokens: &[&str]) -> Result<ParsedFinal, String> {
                         if size.is_some() {
                             return Err("duplicate size field in final ok".to_owned());
                         }
-                        let parsed = v
-                            .parse::<u64>()
-                            .map_err(|_| format!("invalid export size '{v}'"))?;
+                        let parsed = parse_u64_strict(v)
+                            .ok_or_else(|| format!("invalid export size '{v}'"))?;
                         size = Some(parsed);
                     }
                     other => return Err(format!("unknown field '{other}' in final ok")),
@@ -231,9 +276,16 @@ fn parse_final_line(tokens: &[&str]) -> Result<ParsedFinal, String> {
     }
 }
 
-fn parse_report_bytes(bytes: &[u8], allow_trailing_partial: bool) -> Result<ParsedReport, String> {
-    if !bytes.is_ascii() || bytes.contains(&0) {
-        return Err("report contains non-ASCII or NUL bytes".to_owned());
+fn parse_report_bytes(
+    role: WorkerRole,
+    bytes: &[u8],
+    allow_trailing_partial: bool,
+) -> Result<ParsedReport, String> {
+    if !bytes
+        .iter()
+        .all(|&b| b == b'\n' || (0x20..=0x7E).contains(&b))
+    {
+        return Err("report contains non-printable, control, or non-ASCII bytes".to_owned());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| "report is not valid ASCII".to_owned())?;
     let complete_slice = match text.rfind('\n') {
@@ -260,9 +312,6 @@ fn parse_report_bytes(bytes: &[u8], allow_trailing_partial: bool) -> Result<Pars
         if raw_line.is_empty() {
             continue;
         }
-        if raw_line.ends_with('\r') {
-            return Err("report line must terminate with LF only".to_owned());
-        }
         let tokens: Vec<&str> = raw_line.split(' ').collect();
         if tokens.iter().any(|t| t.is_empty()) {
             return Err(format!("malformed spacing in report line '{raw_line}'"));
@@ -272,7 +321,7 @@ fn parse_report_bytes(bytes: &[u8], allow_trailing_partial: bool) -> Result<Pars
                 if final_entry.is_some() {
                     return Err("stage line appeared after final line".to_owned());
                 }
-                stages.push(parse_stage_line(&tokens)?);
+                stages.push(parse_stage_line(role, &tokens)?);
             }
             "final" => {
                 if final_entry.is_some() {
@@ -344,21 +393,27 @@ pub fn validate_export_artifact(
 }
 
 /// Incrementally polls newly completed `\n`-terminated `stage` lines while a
-/// job is running. Ignores any unterminated trailing fragment.
+/// job is running. Ignores any unterminated trailing fragment and verifies
+/// per-role stage whitelists as well as immutability of previously emitted
+/// stage lines.
 pub fn poll_stage_reports(
     report_path: &Path,
-    already_emitted: usize,
+    role: WorkerRole,
+    already_emitted: &[(u32, CompletedOutcome)],
 ) -> Result<Vec<(u32, CompletedOutcome)>, String> {
     let Some(bytes) = read_regular_file_bounded(report_path, MAX_REPORT_BYTES)
         .map_err(|e| format!("report read failed: {e}"))?
     else {
         return Ok(Vec::new());
     };
-    let parsed = parse_report_bytes(&bytes, true)?;
-    if parsed.stages.len() < already_emitted {
+    let parsed = parse_report_bytes(role, &bytes, true)?;
+    if parsed.stages.len() < already_emitted.len() {
         return Err("report file shrank during execution".to_owned());
     }
-    Ok(parsed.stages[already_emitted..].to_vec())
+    if parsed.stages[..already_emitted.len()] != *already_emitted {
+        return Err("report file rewrote previously emitted stage lines".to_owned());
+    }
+    Ok(parsed.stages[already_emitted.len()..].to_vec())
 }
 
 /// Performs the final bounded report read after teardown confirmation (or
@@ -366,9 +421,11 @@ pub fn poll_stage_reports(
 /// remaining `StageDone` events, the final [`FinishReport`], and an optional
 /// [`HandoffReport`] for [`crate::HostJobRecord`].
 ///
-/// Enforces strict per-role final-tag whitelists, unconditional structured
-/// reporting for [`WorkerRole::Check`], and rejection of `check_accepted` or
-/// exported artifacts whenever `teardown_confirmed` is `false`.
+/// Enforces strict per-role `stage` and `final` tag whitelists, unconditional
+/// structured reporting for [`WorkerRole::Check`], emitted-stage prefix
+/// immutability, `WorkerCrash` classification when signaled before writing a
+/// `final` line, and rejection of `check_accepted` or exported artifacts
+/// whenever `teardown_confirmed` is `false`.
 #[allow(clippy::too_many_arguments)]
 pub fn resolve_final_report(
     report_path: &Path,
@@ -379,12 +436,13 @@ pub fn resolve_final_report(
     expected_digest: SnapshotDigest,
     handoff_root: Option<&Path>,
     max_export_bytes: u64,
-    already_emitted_stages: usize,
+    already_emitted_stages: &[(u32, CompletedOutcome)],
 ) -> (
     Vec<(u32, CompletedOutcome)>,
     FinishReport,
     Option<HandoffReport>,
 ) {
+    let emitted_count = already_emitted_stages.len();
     let must_have_report = require_structured || role == WorkerRole::Check;
     let read_res = read_regular_file_bounded(report_path, MAX_REPORT_BYTES);
     let bytes = match read_res {
@@ -403,7 +461,7 @@ pub fn resolve_final_report(
                     FinishReport::Failed(FailureReason::ProtocolError),
                     Some(HandoffReport::protocol_error(
                         "missing required structured report file",
-                        already_emitted_stages,
+                        emitted_count,
                     )),
                 );
             }
@@ -422,35 +480,65 @@ pub fn resolve_final_report(
                 FinishReport::Failed(FailureReason::ProtocolError),
                 Some(HandoffReport::protocol_error(
                     format!("report file read error: {err}"),
-                    already_emitted_stages,
+                    emitted_count,
                 )),
             );
         }
     };
 
-    let parsed = match parse_report_bytes(&bytes, false) {
+    let parsed = match parse_report_bytes(role, &bytes, false) {
         Ok(p) => p,
         Err(err) => {
+            if exit_status == ProcessExitStatus::Signaled {
+                return (
+                    Vec::new(),
+                    FinishReport::Failed(FailureReason::WorkerCrash),
+                    Some(HandoffReport::protocol_error(
+                        format!("worker signaled with incomplete report: {err}"),
+                        emitted_count,
+                    )),
+                );
+            }
             return (
                 Vec::new(),
                 FinishReport::Failed(FailureReason::ProtocolError),
-                Some(HandoffReport::protocol_error(err, already_emitted_stages)),
+                Some(HandoffReport::protocol_error(err, emitted_count)),
             );
         }
     };
-    if parsed.stages.len() < already_emitted_stages {
+    if parsed.stages.len() < emitted_count {
         return (
             Vec::new(),
             FinishReport::Failed(FailureReason::ProtocolError),
             Some(HandoffReport::protocol_error(
                 "report file shrank before finalization",
-                already_emitted_stages,
+                emitted_count,
+            )),
+        );
+    }
+    if parsed.stages[..emitted_count] != *already_emitted_stages {
+        return (
+            Vec::new(),
+            FinishReport::Failed(FailureReason::ProtocolError),
+            Some(HandoffReport::protocol_error(
+                "report file rewrote previously emitted stage lines",
+                emitted_count,
             )),
         );
     }
     let total_stages = parsed.stages.len();
-    let remaining_stages = parsed.stages[already_emitted_stages..].to_vec();
+    let remaining_stages = parsed.stages[emitted_count..].to_vec();
     let Some(final_entry) = parsed.final_entry else {
+        if exit_status == ProcessExitStatus::Signaled {
+            return (
+                remaining_stages,
+                FinishReport::Failed(FailureReason::WorkerCrash),
+                Some(HandoffReport::protocol_error(
+                    "worker signaled before writing final report line",
+                    total_stages,
+                )),
+            );
+        }
         return (
             Vec::new(),
             FinishReport::Failed(FailureReason::ProtocolError),

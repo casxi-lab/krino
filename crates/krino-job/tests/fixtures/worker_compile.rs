@@ -9,7 +9,6 @@
 
 use std::env;
 use std::fs::{self, OpenOptions};
-use std::hint::black_box;
 use std::io::{self, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -20,15 +19,14 @@ use std::time::{Duration, Instant};
 
 const SAFETY_MAX_RUN: Duration = Duration::from_secs(60);
 const DEFAULT_DIGEST: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const EXPORT_PAYLOAD: &str = "krino-compile-export-payload\n";
 
 struct Cli {
     mode: String,
     export_out: Option<PathBuf>,
     export_rel: Option<String>,
-    export_payload: String,
     digest: Option<String>,
     stop_file: Option<PathBuf>,
-    pid_file: Option<PathBuf>,
     bytes: usize,
 }
 
@@ -37,10 +35,8 @@ fn parse_cli() -> Result<Cli, String> {
     let mut mode: Option<String> = None;
     let mut export_out: Option<PathBuf> = None;
     let mut export_rel: Option<String> = None;
-    let mut export_payload = "krino-compile-export-payload\n".to_owned();
     let mut digest: Option<String> = None;
     let mut stop_file: Option<PathBuf> = None;
-    let mut pid_file: Option<PathBuf> = None;
     let mut bytes: usize = 131_072;
 
     while let Some(arg) = args.next() {
@@ -60,11 +56,6 @@ fn parse_cli() -> Result<Cli, String> {
                         .ok_or_else(|| "missing --export-rel".to_owned())?,
                 );
             }
-            "--export-payload" => {
-                export_payload = args
-                    .next()
-                    .ok_or_else(|| "missing --export-payload".to_owned())?;
-            }
             "--digest" => {
                 digest = Some(args.next().ok_or_else(|| "missing --digest".to_owned())?);
             }
@@ -72,11 +63,6 @@ fn parse_cli() -> Result<Cli, String> {
                 stop_file = Some(PathBuf::from(
                     args.next()
                         .ok_or_else(|| "missing --stop-file".to_owned())?,
-                ));
-            }
-            "--pid-file" => {
-                pid_file = Some(PathBuf::from(
-                    args.next().ok_or_else(|| "missing --pid-file".to_owned())?,
                 ));
             }
             "--bytes" => {
@@ -93,10 +79,8 @@ fn parse_cli() -> Result<Cli, String> {
         mode: mode.unwrap_or_else(|| "ok".to_owned()),
         export_out,
         export_rel,
-        export_payload,
         digest,
         stop_file,
-        pid_file,
         bytes,
     })
 }
@@ -121,15 +105,6 @@ fn spin_until(stop_file: Option<&Path>, max_run: Duration) {
             break;
         }
         thread::sleep(Duration::from_millis(15));
-    }
-}
-
-fn write_pid_file(path: &Path) {
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    let tmp_path = PathBuf::from(tmp);
-    if fs::write(&tmp_path, format!("{}\n", std::process::id())).is_ok() {
-        let _ = fs::rename(&tmp_path, path);
     }
 }
 
@@ -163,10 +138,6 @@ fn main() -> ExitCode {
         }
     };
 
-    if let Some(pid_path) = &cli.pid_file {
-        write_pid_file(pid_path);
-    }
-
     let tmpdir = env::var("TMPDIR").unwrap_or_default();
     let _ = writeln!(io::stdout(), "PID={}\nTMPDIR={tmpdir}", std::process::id());
     let _ = io::stdout().flush();
@@ -179,7 +150,7 @@ fn main() -> ExitCode {
                 // Test-only marker line carried in the exported file for
                 // fixture handoff checks; not a cryptographic hash.
                 let tag = cli.digest.as_deref().unwrap_or(DEFAULT_DIGEST);
-                let content = format!("test-digest={tag}\n{}", cli.export_payload);
+                let content = format!("test-digest={tag}\n{EXPORT_PAYLOAD}");
                 if let Err(err) = fs::write(out_path, content.as_bytes()) {
                     let _ = writeln!(io::stderr(), "failed to write export: {err}");
                     return ExitCode::from(3);
@@ -191,6 +162,18 @@ fn main() -> ExitCode {
                 build_final_ok_line(reported_digest.as_deref(), cli.export_rel.as_deref(), size);
             let _ = append_report_line(&line);
             ExitCode::SUCCESS
+        }
+        "no-report-exit1" => ExitCode::from(1),
+        "stage-check-rejected" => {
+            let _ = append_report_line("stage 1 semantic_error check_rejected\nfinal ok\n");
+            ExitCode::SUCCESS
+        }
+        "stage-then-crash" => {
+            let _ = append_report_line("stage 1 ok\n");
+            let pid = std::process::id().to_string();
+            let _ = Command::new("kill").args(["-9", &pid]).status();
+            spin_until(None, Duration::from_secs(5));
+            ExitCode::from(99)
         }
         "check-accepted-forgery" => {
             let d = cli.digest.as_deref().unwrap_or(DEFAULT_DIGEST);
@@ -253,12 +236,6 @@ fn main() -> ExitCode {
             spin_until(None, Duration::from_secs(5));
             ExitCode::from(99)
         }
-        "fifo-report" => {
-            if let Some(path) = report_path() {
-                let _ = Command::new("mkfifo").arg(path).status();
-            }
-            ExitCode::SUCCESS
-        }
         "missing-export" => {
             let d = cli.digest.as_deref().unwrap_or(DEFAULT_DIGEST);
             let rel = cli.export_rel.as_deref().unwrap_or("missing.export");
@@ -270,14 +247,21 @@ fn main() -> ExitCode {
             let Some(out_path) = &cli.export_out else {
                 return ExitCode::from(2);
             };
-            let target = PathBuf::from(&tmpdir).join("symlink-target.bin");
-            let _ = fs::write(&target, cli.export_payload.as_bytes());
-            #[cfg(unix)]
-            let _ = symlink(&target, out_path);
+            let Some(parent) = out_path.parent() else {
+                return ExitCode::from(2);
+            };
             let d = cli.digest.as_deref().unwrap_or(DEFAULT_DIGEST);
+            let content = format!("test-digest={d}\n{EXPORT_PAYLOAD}");
+            let target = parent.join("symlink-target.bin");
+            if fs::write(&target, content.as_bytes()).is_err() {
+                return ExitCode::from(3);
+            }
+            #[cfg(unix)]
+            if symlink(&target, out_path).is_err() {
+                return ExitCode::from(3);
+            }
             let rel = cli.export_rel.as_deref().unwrap_or("sym.export");
-            let line =
-                build_final_ok_line(Some(d), Some(rel), Some(cli.export_payload.len() as u64));
+            let line = build_final_ok_line(Some(d), Some(rel), Some(content.len() as u64));
             let _ = append_report_line(&line);
             ExitCode::SUCCESS
         }
@@ -293,23 +277,6 @@ fn main() -> ExitCode {
             let rel = cli.export_rel.as_deref().unwrap_or("big.export");
             let line = build_final_ok_line(Some(d), Some(rel), Some(payload.len() as u64));
             let _ = append_report_line(&line);
-            ExitCode::SUCCESS
-        }
-        "oom" => {
-            const CHUNK: usize = 1024 * 1024;
-            let mut held = Vec::new();
-            for i in 0..256usize {
-                let mut buf = vec![1u8; CHUNK];
-                let mut off = 0;
-                while off < buf.len() {
-                    buf[off] = (i & 0xff) as u8;
-                    off += 4096;
-                }
-                black_box(&buf);
-                held.push(buf);
-            }
-            black_box(&held);
-            spin_until(None, SAFETY_MAX_RUN);
             ExitCode::SUCCESS
         }
         other => {

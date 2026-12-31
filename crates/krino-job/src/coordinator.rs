@@ -250,6 +250,12 @@ impl<B: JobBackend, C: JobClock> CheckingCoordinator<B, C> {
     /// stage, mismatched role, mismatched versions, inactive parent, or
     /// uncompleted predecessor without creating a child job or invoking the
     /// backend.
+    ///
+    /// Because this coordinator is path-free and does not inspect host export
+    /// records, the caller is responsible for passing the exported proof's
+    /// digest as `snapshot_digest` when submitting [`CheckStage::Check`]; the
+    /// backend then enforces equality between the check worker's sideband
+    /// report digest and that request digest.
     pub fn submit_stage(
         &mut self,
         parent: JobId,
@@ -366,9 +372,14 @@ impl<B: JobBackend, C: JobClock> CheckingCoordinator<B, C> {
     }
 
     /// Attempts atomic commit of a checking pipeline after all three stages
-    /// succeed. The committed digest is read from the check child's recorded
-    /// metadata (already verified against the check worker's sideband report by
-    /// the backend).
+    /// succeed.
+    ///
+    /// Because this coordinator is path-free and does not inspect host export
+    /// records, the caller binds the exported proof's digest onto
+    /// [`CheckStage::Check`] at submission time; the backend verifies that the
+    /// check worker's sideband report matches that request digest, and this
+    /// method reads the committed digest from the check child's recorded
+    /// metadata.
     pub fn try_commit(&mut self, parent: JobId) -> Result<CommitReceipt, CoordinatorError> {
         let state = self
             .pipelines
@@ -418,8 +429,36 @@ impl<B: JobBackend, C: JobClock> CheckingCoordinator<B, C> {
     /// Returns the presentation category for a terminal job, keeping compile,
     /// run, and check completion and semantic-error categories strictly
     /// separate from infrastructure failures.
+    ///
+    /// For a checking pipeline parent that completed with a semantic error,
+    /// delegates to the first non-succeeded child stage so compile failures
+    /// never present as run or check outcomes.
     pub fn presentation_for(&self, job: JobId) -> Option<PresentationKind> {
         let terminal = self.layer.terminal(job)?;
+        if let Some(state) = self.pipelines.get(&job) {
+            return Some(match terminal {
+                TerminalState::Completed(CompletedOutcome::Succeeded(_)) => {
+                    PresentationKind::CheckCompleted
+                }
+                TerminalState::Completed(CompletedOutcome::SemanticError(_)) => {
+                    if let Some(&cid) =
+                        state.stages.iter().flatten().find(|&&cid| {
+                            self.layer.terminal(cid).is_some_and(|t| !t.is_succeeded())
+                        })
+                        && let Some(kind) = self.presentation_for(cid)
+                    {
+                        return Some(kind);
+                    }
+                    PresentationKind::Failed
+                }
+                TerminalState::Completed(CompletedOutcome::NeedsExecRight) => {
+                    PresentationKind::NeedsExecRight
+                }
+                TerminalState::Failed(_) => PresentationKind::Failed,
+                TerminalState::Cancelled(_) => PresentationKind::Cancelled,
+                TerminalState::ResourceExhausted(_) => PresentationKind::ResourceExhausted,
+            });
+        }
         let role = self.layer.metadata(job)?.manifest().role();
         Some(match terminal {
             TerminalState::Completed(CompletedOutcome::Succeeded(_)) => match role {
@@ -427,15 +466,19 @@ impl<B: JobBackend, C: JobClock> CheckingCoordinator<B, C> {
                 WorkerRole::Run => PresentationKind::RunCompleted,
                 WorkerRole::Check => PresentationKind::CheckCompleted,
             },
-            TerminalState::Completed(CompletedOutcome::SemanticError(
-                SemanticError::CheckerRejected,
-            )) => PresentationKind::CheckRejected,
-            TerminalState::Completed(CompletedOutcome::SemanticError(
-                SemanticError::ElaborationError,
-            )) => PresentationKind::CompileError,
-            TerminalState::Completed(CompletedOutcome::SemanticError(
-                SemanticError::NonZeroExit(_),
-            )) => PresentationKind::RunNonZeroExit,
+            TerminalState::Completed(CompletedOutcome::SemanticError(err)) => match (role, err) {
+                (
+                    WorkerRole::Compile,
+                    SemanticError::ElaborationError | SemanticError::NonZeroExit(_),
+                ) => PresentationKind::CompileError,
+                (WorkerRole::Run, SemanticError::NonZeroExit(_)) => {
+                    PresentationKind::RunNonZeroExit
+                }
+                (WorkerRole::Check, SemanticError::CheckerRejected) => {
+                    PresentationKind::CheckRejected
+                }
+                _ => PresentationKind::Failed,
+            },
             TerminalState::Completed(CompletedOutcome::NeedsExecRight) => {
                 PresentationKind::NeedsExecRight
             }

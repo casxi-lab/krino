@@ -5,7 +5,9 @@
 
 use std::fs;
 
-use krino_job::host::report::{ProcessExitStatus, poll_stage_reports, resolve_final_report};
+use krino_job::host::report::{
+    ProcessExitStatus, poll_stage_reports, resolve_final_report, validate_export_artifact,
+};
 use krino_job::host::scratch::{cleanup_job_scratch, create_private_job_scratch};
 use krino_job::{
     BoundedReadError, BudgetError, CompletedOutcome, CompletionKind, DEFAULT_MAX_EXPORT_BYTES,
@@ -234,7 +236,7 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
         digest,
         None,
         DEFAULT_MAX_EXPORT_BYTES,
-        0,
+        &[],
     );
     assert!(stages.is_empty());
     assert_eq!(
@@ -251,7 +253,7 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
         format!("stage 1 ok\nfinal check_accepted digest={hex}"),
     )
     .expect("write");
-    let polled = poll_stage_reports(&report_path, 0).expect("poll");
+    let polled = poll_stage_reports(&report_path, WorkerRole::Check, &[]).expect("poll");
     assert_eq!(
         polled,
         vec![(1, CompletedOutcome::Succeeded(CompletionKind::Standard))]
@@ -265,7 +267,7 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
         digest,
         None,
         DEFAULT_MAX_EXPORT_BYTES,
-        1,
+        &polled,
     );
     assert_eq!(rep, FinishReport::Failed(FailureReason::ProtocolError));
     assert!(hr2.and_then(|h| h.protocol_error).is_some());
@@ -280,7 +282,7 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
         digest,
         Some(dir.path()),
         DEFAULT_MAX_EXPORT_BYTES,
-        0,
+        &[],
     );
     assert_eq!(rep2, FinishReport::Failed(FailureReason::ProtocolError));
 
@@ -295,7 +297,7 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
         digest,
         None,
         DEFAULT_MAX_EXPORT_BYTES,
-        0,
+        &[],
     );
     assert_eq!(
         rep_missing_check,
@@ -312,7 +314,7 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
         digest,
         None,
         DEFAULT_MAX_EXPORT_BYTES,
-        0,
+        &[],
     );
     assert_eq!(
         rep_check_ok,
@@ -329,7 +331,7 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
         digest,
         None,
         DEFAULT_MAX_EXPORT_BYTES,
-        0,
+        &[],
     );
     assert_eq!(
         rep_compile_chk,
@@ -346,7 +348,7 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
         digest,
         None,
         DEFAULT_MAX_EXPORT_BYTES,
-        0,
+        &[],
     );
     assert_eq!(
         rep_run_elab,
@@ -364,7 +366,7 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
         digest,
         None,
         DEFAULT_MAX_EXPORT_BYTES,
-        0,
+        &[],
     );
     assert_eq!(
         rep_unconf_chk,
@@ -392,7 +394,7 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
         digest,
         Some(dir.path()),
         DEFAULT_MAX_EXPORT_BYTES,
-        0,
+        &[],
     );
     assert_eq!(
         rep_unconf_exp,
@@ -403,6 +405,325 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
             .and_then(|h| h.protocol_error)
             .is_some_and(|m| m.contains("unconfirmed teardown"))
     );
+
+    dir.cleanup().expect("cleanup");
+}
+
+#[test]
+fn validate_export_artifact_rejects_symlinks_and_size_mismatch() {
+    let mut handoff = HandoffDir::new("val-export").expect("handoff");
+    let mut outside = HandoffDir::new("val-outside").expect("outside");
+
+    let real_file = handoff.path().join("real.export");
+    fs::write(&real_file, b"12345").expect("write real");
+    assert_eq!(
+        validate_export_artifact(Some(handoff.path()), "real.export", Some(5), 64),
+        Ok(5)
+    );
+
+    // Declared size mismatch rejected.
+    let mismatch = validate_export_artifact(Some(handoff.path()), "real.export", Some(6), 64)
+        .expect_err("size mismatch must fail");
+    assert!(mismatch.contains("!= declared 6"), "got '{mismatch}'");
+
+    #[cfg(unix)]
+    {
+        // Leaf symlink pointing to existing regular file with matching size.
+        let leaf_link = handoff.path().join("leaf.export");
+        std::os::unix::fs::symlink(&real_file, &leaf_link).expect("leaf symlink");
+        let leaf_err = validate_export_artifact(Some(handoff.path()), "leaf.export", Some(5), 64)
+            .expect_err("leaf symlink must fail");
+        assert!(leaf_err.contains("symlink"), "got '{leaf_err}'");
+
+        // Intermediate-directory symlink pointing outside handoff_root with matching size.
+        let outside_proof = outside.path().join("proof.export");
+        fs::write(&outside_proof, b"12345").expect("write outside");
+        let dir_link = handoff.path().join("dirlink");
+        std::os::unix::fs::symlink(outside.path(), &dir_link).expect("dir symlink");
+        let dir_err =
+            validate_export_artifact(Some(handoff.path()), "dirlink/proof.export", Some(5), 64)
+                .expect_err("intermediate dir symlink must fail");
+        assert!(dir_err.contains("symlink"), "got '{dir_err}'");
+    }
+
+    handoff.cleanup().expect("cleanup handoff");
+    outside.cleanup().expect("cleanup outside");
+}
+
+#[test]
+fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_stages() {
+    let mut dir = HandoffDir::new("report-table").expect("dir");
+    let report_path = dir.path().join("table.report");
+    let export_file = dir.path().join("ok.export");
+    fs::write(&export_file, b"12345").expect("write export");
+    let digest = SnapshotDigest::new([0x22u8; 32]);
+    let hex = format_digest_hex(digest);
+    let ok_stage = CompletedOutcome::Succeeded(CompletionKind::Standard);
+    let elab_stage = CompletedOutcome::SemanticError(SemanticError::ElaborationError);
+
+    let proto = FinishReport::Failed(FailureReason::ProtocolError);
+    let crash = FinishReport::Failed(FailureReason::WorkerCrash);
+
+    let cases: Vec<(
+        &str,
+        WorkerRole,
+        ProcessExitStatus,
+        Vec<u8>,
+        Vec<(u32, CompletedOutcome)>,
+        FinishReport,
+    )> = vec![
+        (
+            "duplicate final",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            b"final ok\nfinal ok\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "stage after final",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            b"final ok\nstage 1 ok\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "NUL byte",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            b"final ok\0\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "non-ASCII byte",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            vec![b'f', b'i', b'n', b'a', b'l', b' ', 0x80, b'\n'],
+            vec![],
+            proto,
+        ),
+        (
+            "ESC control byte",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            b"final ok\x1b\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "TAB control byte",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            b"final\tok\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "report shrank",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            b"stage 1 ok\nfinal ok\n".to_vec(),
+            vec![(1, ok_stage), (2, ok_stage)],
+            proto,
+        ),
+        (
+            "emitted stage prefix rewritten",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            b"stage 1 semantic_error elaboration\nfinal ok\n".to_vec(),
+            vec![(1, ok_stage)],
+            proto,
+        ),
+        (
+            "final ok with non-zero exit",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(1),
+            b"final ok\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "final check_accepted with non-zero exit",
+            WorkerRole::Check,
+            ProcessExitStatus::Exited(1),
+            format!("final check_accepted digest={hex}\n").into_bytes(),
+            vec![],
+            proto,
+        ),
+        (
+            "final ok with Signaled",
+            WorkerRole::Compile,
+            ProcessExitStatus::Signaled,
+            b"final ok\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "final check_accepted with Signaled",
+            WorkerRole::Check,
+            ProcessExitStatus::Signaled,
+            format!("final check_accepted digest={hex}\n").into_bytes(),
+            vec![],
+            proto,
+        ),
+        (
+            "final check_rejected with Signaled",
+            WorkerRole::Check,
+            ProcessExitStatus::Signaled,
+            format!("final check_rejected digest={hex}\n").into_bytes(),
+            vec![],
+            proto,
+        ),
+        (
+            "final elaboration_error with Signaled",
+            WorkerRole::Compile,
+            ProcessExitStatus::Signaled,
+            b"final elaboration_error\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "final needs_exec_right with Signaled",
+            WorkerRole::Compile,
+            ProcessExitStatus::Signaled,
+            b"final needs_exec_right\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "stage only no final with Signaled -> WorkerCrash",
+            WorkerRole::Compile,
+            ProcessExitStatus::Signaled,
+            b"stage 1 ok\n".to_vec(),
+            vec![],
+            crash,
+        ),
+        (
+            "partial unterminated line with Signaled -> WorkerCrash",
+            WorkerRole::Compile,
+            ProcessExitStatus::Signaled,
+            b"stage 1 ok\nfinal o".to_vec(),
+            vec![(1, ok_stage)],
+            crash,
+        ),
+        (
+            "leading plus in stage index",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            b"stage +1 ok\nfinal ok\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "leading plus in export size",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            b"final ok export=ok.export size=+5\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "Compile stage check_rejected forbidden",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            b"stage 1 semantic_error check_rejected\nfinal ok\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "Compile stage non_zero_exit forbidden",
+            WorkerRole::Compile,
+            ProcessExitStatus::Exited(0),
+            b"stage 1 semantic_error non_zero_exit:1\nfinal ok\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "Run stage elaboration forbidden",
+            WorkerRole::Run,
+            ProcessExitStatus::Exited(0),
+            b"stage 1 semantic_error elaboration\nfinal ok\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "Run stage check_rejected forbidden",
+            WorkerRole::Run,
+            ProcessExitStatus::Exited(0),
+            b"stage 1 semantic_error check_rejected\nfinal ok\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "Run stage needs_exec_right forbidden",
+            WorkerRole::Run,
+            ProcessExitStatus::Exited(0),
+            b"stage 1 needs_exec_right\nfinal ok\n".to_vec(),
+            vec![],
+            proto,
+        ),
+        (
+            "Check stage check_rejected forbidden",
+            WorkerRole::Check,
+            ProcessExitStatus::Exited(0),
+            format!("stage 1 semantic_error check_rejected\nfinal check_accepted digest={hex}\n")
+                .into_bytes(),
+            vec![],
+            proto,
+        ),
+        (
+            "Check stage elaboration forbidden",
+            WorkerRole::Check,
+            ProcessExitStatus::Exited(0),
+            format!("stage 1 semantic_error elaboration\nfinal check_accepted digest={hex}\n")
+                .into_bytes(),
+            vec![],
+            proto,
+        ),
+        (
+            "Check stage non_zero_exit forbidden",
+            WorkerRole::Check,
+            ProcessExitStatus::Exited(0),
+            format!("stage 1 semantic_error non_zero_exit:1\nfinal check_accepted digest={hex}\n")
+                .into_bytes(),
+            vec![],
+            proto,
+        ),
+        (
+            "Check stage needs_exec_right forbidden",
+            WorkerRole::Check,
+            ProcessExitStatus::Exited(0),
+            format!("stage 1 needs_exec_right\nfinal check_accepted digest={hex}\n").into_bytes(),
+            vec![],
+            proto,
+        ),
+    ];
+
+    // Also verify poll_stage_reports catches prefix rewrite directly.
+    fs::write(&report_path, b"stage 1 semantic_error elaboration\n").expect("write");
+    assert!(
+        poll_stage_reports(&report_path, WorkerRole::Compile, &[(1, ok_stage)])
+            .is_err_and(|e| e.contains("rewrote"))
+    );
+    assert!(poll_stage_reports(&report_path, WorkerRole::Compile, &[(1, elab_stage)]).is_ok());
+
+    for (label, role, exit_status, content, emitted, expected) in cases {
+        fs::write(&report_path, &content).expect("write case");
+        let (_, actual, _) = resolve_final_report(
+            &report_path,
+            role,
+            true,
+            true,
+            exit_status,
+            digest,
+            Some(dir.path()),
+            DEFAULT_MAX_EXPORT_BYTES,
+            &emitted,
+        );
+        assert_eq!(actual, expected, "case '{label}' failed");
+    }
 
     dir.cleanup().expect("cleanup");
 }

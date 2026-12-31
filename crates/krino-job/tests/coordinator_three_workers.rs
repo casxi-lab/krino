@@ -373,7 +373,7 @@ fn shared_coordinator_contract_passes_on_controllable_backend() {
 mod linux_three_workers {
     use std::collections::BTreeSet;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -530,6 +530,8 @@ mod linux_three_workers {
         script: &str,
         require_structured_on_check_spec: bool,
         expected_parent_terminal: TerminalState,
+        expected_parent_presentation: PresentationKind,
+        expected_err_substr: Option<&str>,
         expect_commit: bool,
     ) {
         let mut handoff = HandoffDir::new("pipe-script").expect("handoff");
@@ -637,6 +639,19 @@ mod linux_three_workers {
             c.terminal(check).is_some()
         });
 
+        if let Some(substr) = expected_err_substr {
+            let err = coord
+                .backend()
+                .record(check)
+                .and_then(|r| r.handoff_report.as_ref())
+                .and_then(|h| h.protocol_error.as_deref())
+                .unwrap_or("");
+            assert!(
+                err.contains(substr),
+                "script '{script}' expected protocol_error containing '{substr}', got '{err}'"
+            );
+        }
+
         if expect_commit {
             let receipt = coord.try_commit(parent).expect("commit");
             assert_eq!(receipt.digest, exp_digest);
@@ -653,6 +668,11 @@ mod linux_three_workers {
             );
         }
 
+        assert_eq!(
+            coord.presentation_for(parent),
+            Some(expected_parent_presentation),
+            "unexpected parent presentation for script '{script}'"
+        );
         assert_eq!(
             coord.take_terminal(parent),
             Some(expected_parent_terminal),
@@ -836,29 +856,38 @@ mod linux_three_workers {
             "accept",
             true,
             TerminalState::Completed(CompletedOutcome::Succeeded(CompletionKind::CheckCommitted)),
+            PresentationKind::CheckCompleted,
+            None,
             true,
         );
-        run_pipeline_with_check_script(
-            "exit0-reject",
-            true,
-            TerminalState::Completed(CompletedOutcome::SemanticError(
-                SemanticError::CheckerRejected,
-            )),
-            false,
-        );
-        for proto_script in [
-            "missing-report",
-            "malformed-report",
-            "oversized-report",
-            "unterminated-line",
-            "fifo-report",
-            "bad-digest",
-            "final-ok",
+        for rej_script in ["reject", "exit0-reject"] {
+            run_pipeline_with_check_script(
+                rej_script,
+                true,
+                TerminalState::Completed(CompletedOutcome::SemanticError(
+                    SemanticError::CheckerRejected,
+                )),
+                PresentationKind::CheckRejected,
+                None,
+                false,
+            );
+        }
+        for (proto_script, err_substr) in [
+            ("missing-report", "missing required"),
+            ("malformed-report", "unknown final tag"),
+            ("oversized-report", "exceeds maximum"),
+            ("unterminated-line", "unterminated"),
+            ("fifo-report", "not a regular file"),
+            ("bad-digest", "digest mismatch"),
+            ("final-ok", "not permitted"),
+            ("stage-elaboration", "not permitted"),
         ] {
             run_pipeline_with_check_script(
                 proto_script,
                 true,
                 TerminalState::Failed(FailureReason::ProtocolError),
+                PresentationKind::Failed,
+                Some(err_substr),
                 false,
             );
         }
@@ -867,54 +896,198 @@ mod linux_three_workers {
             "missing-report",
             false,
             TerminalState::Failed(FailureReason::ProtocolError),
+            PresentationKind::Failed,
+            Some("missing required"),
             false,
         );
         run_pipeline_with_check_script(
             "crash",
             true,
             TerminalState::Failed(FailureReason::WorkerCrash),
+            PresentationKind::Failed,
+            None,
             false,
         );
 
-        // Compile role forging `final check_accepted` must fail with ProtocolError and zero commits.
-        let digest = sample_digest(0x56);
-        let d_hex = format_digest_hex(digest);
-        let clock = ManualClock::new(10);
-        let backend = require_cgroup_backend(&clock, move |_| {
-            HostCommandSpec::new(compile_bin())
-                .with_args(["--mode", "check-accepted-forgery", "--digest", &d_hex])
+        // Compile role forging `final check_accepted` or disallowed `stage check_rejected`
+        // must fail with ProtocolError and Failed presentation (never CheckRejected).
+        for (mode, err_substr) in [
+            ("check-accepted-forgery", "not permitted"),
+            ("stage-check-rejected", "not permitted"),
+        ] {
+            let digest = sample_digest(0x56);
+            let d_hex = format_digest_hex(digest);
+            let mode_owned = mode.to_owned();
+            let clock = ManualClock::new(10);
+            let backend = require_cgroup_backend(&clock, move |_| {
+                HostCommandSpec::new(compile_bin())
+                    .with_args(["--mode", &mode_owned, "--digest", &d_hex])
+                    .with_require_structured_report(true)
+            });
+            let mut coord = CheckingCoordinator::new(backend, clock);
+            let session = coord.open_session().expect("session");
+            let versions = Versions::new(1, 1, 1);
+            let parent = coord
+                .submit_check_pipeline(session, versions, cgroup_budget(), digest)
+                .expect("pipeline");
+            let elab = coord
+                .submit_stage(
+                    parent,
+                    CheckStage::Elaborate,
+                    WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+                    versions,
+                    cgroup_budget(),
+                    digest,
+                )
+                .expect("elab");
+            drain_until(&mut coord, Duration::from_secs(10), |c| {
+                c.terminal(parent).is_some()
+            });
+            assert_eq!(
+                coord.terminal(elab),
+                Some(TerminalState::Failed(FailureReason::ProtocolError))
+            );
+            assert_eq!(coord.presentation_for(elab), Some(PresentationKind::Failed));
+            assert_eq!(
+                coord.presentation_for(parent),
+                Some(PresentationKind::Failed)
+            );
+            let err = coord
+                .backend()
+                .record(elab)
+                .and_then(|r| r.handoff_report.as_ref())
+                .and_then(|h| h.protocol_error.as_deref())
+                .unwrap_or("");
+            assert!(
+                err.contains(err_substr),
+                "mode '{mode}' expected '{err_substr}' in '{err}'"
+            );
+            assert_eq!(
+                coord.take_terminal(parent),
+                Some(TerminalState::Failed(FailureReason::ProtocolError))
+            );
+            assert_eq!(coord.take_terminal(parent), None);
+            assert!(coord.committed_conclusions().is_empty());
+            assert!(coord.shutdown().is_empty());
+        }
+
+        // Run role writing `stage 1 semantic_error check_rejected` -> ProtocolError + Failed.
+        let run_clock = ManualClock::new(10);
+        let run_backend = require_cgroup_backend(&run_clock, |_| {
+            HostCommandSpec::new(run_bin())
+                .with_args(["--mode", "stage-check-rejected"])
                 .with_require_structured_report(true)
         });
-        let mut coord = CheckingCoordinator::new(backend, clock);
-        let session = coord.open_session().expect("session");
-        let versions = Versions::new(1, 1, 1);
-        let parent = coord
-            .submit_check_pipeline(session, versions, cgroup_budget(), digest)
-            .expect("pipeline");
-        let elab = coord
-            .submit_stage(
-                parent,
-                CheckStage::Elaborate,
-                WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
-                versions,
+        let mut run_coord = CheckingCoordinator::new(run_backend, run_clock);
+        let run_sess = run_coord.open_session().expect("session");
+        let run_bad = run_coord
+            .submit_run(
+                run_sess,
+                Versions::new(1, 1, 1),
                 cgroup_budget(),
-                digest,
+                sample_digest(0x57),
             )
-            .expect("elab");
-        drain_until(&mut coord, Duration::from_secs(10), |c| {
-            c.terminal(parent).is_some()
+            .expect("submit run");
+        drain_until(&mut run_coord, Duration::from_secs(10), |c| {
+            c.terminal(run_bad).is_some()
         });
         assert_eq!(
-            coord.terminal(elab),
+            run_coord.terminal(run_bad),
             Some(TerminalState::Failed(FailureReason::ProtocolError))
         );
         assert_eq!(
-            coord.take_terminal(parent),
-            Some(TerminalState::Failed(FailureReason::ProtocolError))
+            run_coord.presentation_for(run_bad),
+            Some(PresentationKind::Failed)
         );
-        assert_eq!(coord.take_terminal(parent), None);
-        assert!(coord.committed_conclusions().is_empty());
-        assert!(coord.shutdown().is_empty());
+        assert!(run_coord.shutdown().is_empty());
+
+        // Compile job without structured report exiting 1 presents as CompileError
+        // (both standalone and when delegated by a checking pipeline parent).
+        let nr_clock = ManualClock::new(10);
+        let nr_backend = require_cgroup_backend(&nr_clock, |_| {
+            HostCommandSpec::new(compile_bin()).with_args(["--mode", "no-report-exit1"])
+        });
+        let mut nr_coord = CheckingCoordinator::new(nr_backend, nr_clock);
+        let nr_sess = nr_coord.open_session().expect("session");
+        let nr_ver = Versions::new(1, 1, 1);
+        let nr_dig = sample_digest(0x58);
+        let standalone_comp = nr_coord
+            .submit_compile(
+                nr_sess,
+                nr_ver,
+                CompileRoleConfig::document_default(),
+                cgroup_budget(),
+                nr_dig,
+            )
+            .expect("standalone compile");
+        drain_until(&mut nr_coord, Duration::from_secs(10), |c| {
+            c.terminal(standalone_comp).is_some()
+        });
+        assert_eq!(
+            nr_coord.terminal(standalone_comp),
+            Some(TerminalState::Completed(CompletedOutcome::SemanticError(
+                SemanticError::NonZeroExit(1)
+            )))
+        );
+        assert_eq!(
+            nr_coord.presentation_for(standalone_comp),
+            Some(PresentationKind::CompileError)
+        );
+
+        let nr_parent = nr_coord
+            .submit_check_pipeline(nr_sess, nr_ver, cgroup_budget(), nr_dig)
+            .expect("nr pipeline");
+        let nr_elab = nr_coord
+            .submit_stage(
+                nr_parent,
+                CheckStage::Elaborate,
+                WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+                nr_ver,
+                cgroup_budget(),
+                nr_dig,
+            )
+            .expect("nr elab");
+        drain_until(&mut nr_coord, Duration::from_secs(10), |c| {
+            c.terminal(nr_parent).is_some()
+        });
+        assert_eq!(
+            nr_coord.presentation_for(nr_elab),
+            Some(PresentationKind::CompileError)
+        );
+        assert_eq!(
+            nr_coord.presentation_for(nr_parent),
+            Some(PresentationKind::CompileError)
+        );
+        assert!(nr_coord.committed_conclusions().is_empty());
+        assert!(nr_coord.shutdown().is_empty());
+
+        // Signaled worker after writing only a `stage` line yields WorkerCrash (not ProtocolError).
+        let crash_clock = ManualClock::new(10);
+        let crash_backend = require_cgroup_backend(&crash_clock, |_| {
+            HostCommandSpec::new(compile_bin())
+                .with_args(["--mode", "stage-then-crash"])
+                .with_require_structured_report(true)
+        });
+        let mut crash_coord = CheckingCoordinator::new(crash_backend, crash_clock);
+        let crash_sess = crash_coord.open_session().expect("session");
+        let crash_job = crash_coord
+            .submit_compile_stages(
+                crash_sess,
+                Versions::new(1, 1, 1),
+                2,
+                CompileRoleConfig::document_default(),
+                cgroup_budget(),
+                sample_digest(0x59),
+            )
+            .expect("submit stage-then-crash");
+        drain_until(&mut crash_coord, Duration::from_secs(10), |c| {
+            c.terminal(crash_job).is_some()
+        });
+        assert_eq!(
+            crash_coord.terminal(crash_job),
+            Some(TerminalState::Failed(FailureReason::WorkerCrash))
+        );
+        assert!(crash_coord.shutdown().is_empty());
     }
 
     #[test]
@@ -1028,6 +1201,16 @@ mod linux_three_workers {
             coord.terminal(check),
             Some(TerminalState::Failed(FailureReason::ProtocolError))
         );
+        let tamper_err = coord
+            .backend()
+            .record(check)
+            .and_then(|r| r.handoff_report.as_ref())
+            .and_then(|h| h.protocol_error.as_deref())
+            .unwrap_or("");
+        assert!(
+            tamper_err.contains("digest mismatch"),
+            "tampered export expected 'digest mismatch', got '{tamper_err}'"
+        );
         assert_eq!(
             coord.take_terminal(parent),
             Some(TerminalState::Failed(FailureReason::ProtocolError))
@@ -1041,7 +1224,11 @@ mod linux_three_workers {
 
     #[test]
     fn export_artifact_missing_symlink_and_oversized_fail_protocol_before_check() {
-        for mode in ["missing-export", "symlink-export", "oversized-export"] {
+        for (mode, expected_err) in [
+            ("missing-export", "inaccessible"),
+            ("symlink-export", "traverses a symlink"),
+            ("oversized-export", "exceeds limit"),
+        ] {
             let mut handoff = HandoffDir::new("export-neg").expect("handoff");
             let h_root = handoff.path().to_path_buf();
             let export_rel = format!("{mode}.bin");
@@ -1133,6 +1320,16 @@ mod linux_three_workers {
                 coord.terminal(export),
                 Some(TerminalState::Failed(FailureReason::ProtocolError)),
                 "mode '{mode}' must fail with ProtocolError"
+            );
+            let exp_err = coord
+                .backend()
+                .record(export)
+                .and_then(|r| r.handoff_report.as_ref())
+                .and_then(|h| h.protocol_error.as_deref())
+                .unwrap_or("");
+            assert!(
+                exp_err.contains(expected_err),
+                "mode '{mode}' expected '{expected_err}' in '{exp_err}'"
             );
             assert_eq!(
                 coord.take_terminal(parent),
@@ -1450,13 +1647,25 @@ mod linux_three_workers {
     #[test]
     fn clean_check_prelaunch_rejects_plugins_olean_prefixes_and_deep_dirs_without_spawning() {
         let mut olean_dir = HandoffDir::new("olean-cwd").expect("olean dir");
-        fs::write(olean_dir.path().join("Fake.olean"), b"not-allowed").expect("write olean");
+        let evil_olean = olean_dir.path().join("Fake.olean");
+        fs::write(&evil_olean, b"not-allowed").expect("write olean");
         let olean_path = olean_dir.path().to_path_buf();
 
         let mut deep_dir = HandoffDir::new("deep-cwd").expect("deep dir");
         let nested = deep_dir.path().join("a/b/c/d/e/f");
         fs::create_dir_all(&nested).expect("nested dirs");
         let deep_path = deep_dir.path().to_path_buf();
+
+        let mut sym_dir_cwd = HandoffDir::new("symdir-cwd").expect("symdir");
+        symlink(&olean_path, sym_dir_cwd.path().join("ext")).expect("symlink external dir");
+
+        let mut sym_file_cwd = HandoffDir::new("symfile-cwd").expect("symfile");
+        symlink(&evil_olean, sym_file_cwd.path().join("benign.txt")).expect("symlink file");
+
+        let mut crowded_dir = HandoffDir::new("crowded-cwd").expect("crowded");
+        for i in 0..1030usize {
+            fs::write(crowded_dir.path().join(format!("f-{i}.txt")), b"").expect("write file");
+        }
 
         let bad_specs: Vec<(&str, HostCommandSpec)> = vec![
             (
@@ -1512,6 +1721,18 @@ mod linux_three_workers {
                 "exceeded scan depth in working_dir",
                 HostCommandSpec::new(check_bin()).with_working_dir(&deep_path),
             ),
+            (
+                "symlink to external olean dir in working_dir",
+                HostCommandSpec::new(check_bin()).with_working_dir(sym_dir_cwd.path()),
+            ),
+            (
+                "benign-named symlink to olean file in working_dir",
+                HostCommandSpec::new(check_bin()).with_working_dir(sym_file_cwd.path()),
+            ),
+            (
+                "exceeded entry count in working_dir",
+                HostCommandSpec::new(check_bin()).with_working_dir(crowded_dir.path()),
+            ),
         ];
 
         for (label, spec) in bad_specs {
@@ -1549,6 +1770,67 @@ mod linux_three_workers {
             assert!(layer.shutdown().is_empty());
         }
         olean_dir.cleanup().expect("cleanup");
+        deep_dir.cleanup().expect("cleanup");
+        sym_dir_cwd.cleanup().expect("cleanup");
+        sym_file_cwd.cleanup().expect("cleanup");
+        crowded_dir.cleanup().expect("cleanup");
+    }
+
+    #[test]
+    fn direct_check_worker_self_check_covers_all_five_exit_codes() {
+        let mut clean_dir = HandoffDir::new("direct-clean").expect("clean dir");
+        let mut olean_dir = HandoffDir::new("direct-olean").expect("olean dir");
+        fs::write(olean_dir.path().join("Hidden.olean"), b"x").expect("write olean");
+        let mut sym_dir = HandoffDir::new("direct-sym").expect("sym dir");
+        let target = clean_dir.path().join("plain.txt");
+        fs::write(&target, b"ok").expect("write target");
+        symlink(&target, sym_dir.path().join("link.txt")).expect("symlink");
+        let mut deep_dir = HandoffDir::new("direct-deep").expect("deep dir");
+        fs::create_dir_all(deep_dir.path().join("a/b/c/d/e/f")).expect("deep");
+
+        let base_cmd = |cwd: &Path| {
+            let mut c = Command::new(check_bin());
+            c.env_clear().env("PATH", "/usr/bin:/bin").current_dir(cwd);
+            c
+        };
+
+        // Exit 71: forbidden LEAN_PATH and LD_AUDIT.
+        for (k, v) in [("LEAN_PATH", "/p"), ("LD_AUDIT", "/a.so")] {
+            let st = base_cmd(clean_dir.path())
+                .env(k, v)
+                .status()
+                .expect("spawn 71");
+            assert_eq!(st.code(), Some(71), "expected exit 71 for {k}");
+        }
+
+        // Exit 72: --assert-no-systemd-env with XDG_RUNTIME_DIR.
+        let st72 = base_cmd(clean_dir.path())
+            .env("XDG_RUNTIME_DIR", "/run/user/1000")
+            .arg("--assert-no-systemd-env")
+            .status()
+            .expect("spawn 72");
+        assert_eq!(st72.code(), Some(72));
+
+        // Exit 73: --plugin argument.
+        let st73 = base_cmd(clean_dir.path())
+            .args(["--plugin", "evil.so"])
+            .status()
+            .expect("spawn 73");
+        assert_eq!(st73.code(), Some(73));
+
+        // Exit 74: .olean file in current_dir.
+        let st74 = base_cmd(olean_dir.path()).status().expect("spawn 74");
+        assert_eq!(st74.code(), Some(74));
+
+        // Exit 75: symlink in current_dir and depth overflow.
+        let st75_sym = base_cmd(sym_dir.path()).status().expect("spawn 75 sym");
+        assert_eq!(st75_sym.code(), Some(75));
+        let st75_deep = base_cmd(deep_dir.path()).status().expect("spawn 75 deep");
+        assert_eq!(st75_deep.code(), Some(75));
+
+        clean_dir.cleanup().expect("cleanup");
+        olean_dir.cleanup().expect("cleanup");
+        sym_dir.cleanup().expect("cleanup");
         deep_dir.cleanup().expect("cleanup");
     }
 
@@ -1608,6 +1890,128 @@ mod linux_three_workers {
             ));
             assert!(coord.committed_conclusions().is_empty());
             assert!(coord.shutdown().is_empty());
+        }
+
+        // Check-stage digest binding: passing a different digest to CheckStage::Check
+        // than the exported artifact's on-disk digest fails with ProtocolError ("digest mismatch").
+        let mut handoff = HandoffDir::new("digest-bind").expect("handoff");
+        let h_root = handoff.path().to_path_buf();
+        let export_rel = "bound.export".to_owned();
+        let export_full = h_root.join(&export_rel);
+        let export_digest = sample_digest(0x82);
+        let wrong_check_digest = sample_digest(0x83);
+        let export_hex = format_digest_hex(export_digest);
+
+        let clock = ManualClock::new(10);
+        let h_clone = h_root.clone();
+        let e_full = export_full.clone();
+        let e_rel = export_rel.clone();
+        let backend = require_cgroup_backend(&clock, move |req| match req.role.role() {
+            WorkerRole::Compile => HostCommandSpec::new(compile_bin())
+                .with_args([
+                    "--mode",
+                    "ok",
+                    "--export-out",
+                    &e_full.to_string_lossy(),
+                    "--export-rel",
+                    &e_rel,
+                    "--digest",
+                    &export_hex,
+                ])
+                .with_require_structured_report(true)
+                .with_handoff_root(&h_clone),
+            WorkerRole::Check => HostCommandSpec::new(check_bin())
+                .with_args([
+                    "--export-in",
+                    &e_full.to_string_lossy(),
+                    "--script",
+                    "accept",
+                    "--assert-no-systemd-env",
+                ])
+                .with_require_structured_report(true),
+            WorkerRole::Run => HostCommandSpec::new(run_bin()),
+        });
+
+        let mut coord = CheckingCoordinator::new(backend, clock);
+        let session = coord.open_session().expect("session");
+        let ver = Versions::new(1, 1, 1);
+        let parent = coord
+            .submit_check_pipeline(session, ver, cgroup_budget(), export_digest)
+            .expect("pipeline");
+        let elab = coord
+            .submit_stage(
+                parent,
+                CheckStage::Elaborate,
+                WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+                ver,
+                cgroup_budget(),
+                export_digest,
+            )
+            .expect("elab");
+        drain_until(&mut coord, Duration::from_secs(10), |c| {
+            c.terminal(elab).is_some()
+        });
+        let export = coord
+            .submit_stage(
+                parent,
+                CheckStage::Export,
+                WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+                ver,
+                cgroup_budget(),
+                export_digest,
+            )
+            .expect("export");
+        drain_until(&mut coord, Duration::from_secs(10), |c| {
+            c.terminal(export).is_some()
+        });
+        let check = coord
+            .submit_stage(
+                parent,
+                CheckStage::Check,
+                WorkerRoleConfig::Check(CheckRoleConfig::new()),
+                ver,
+                cgroup_budget(),
+                wrong_check_digest,
+            )
+            .expect("check");
+        drain_until(&mut coord, Duration::from_secs(10), |c| {
+            c.terminal(parent).is_some()
+        });
+        assert_eq!(
+            coord.terminal(check),
+            Some(TerminalState::Failed(FailureReason::ProtocolError))
+        );
+        let err = coord
+            .backend()
+            .record(check)
+            .and_then(|r| r.handoff_report.as_ref())
+            .and_then(|h| h.protocol_error.as_deref())
+            .unwrap_or("");
+        assert!(
+            err.contains("digest mismatch"),
+            "expected 'digest mismatch', got '{err}'"
+        );
+        assert_eq!(
+            coord.take_terminal(parent),
+            Some(TerminalState::Failed(FailureReason::ProtocolError))
+        );
+        assert_eq!(coord.take_terminal(parent), None);
+        assert!(coord.committed_conclusions().is_empty());
+        assert!(coord.shutdown().is_empty());
+        handoff.cleanup().expect("cleanup");
+    }
+
+    struct RestorePermsGuard {
+        root: PathBuf,
+        subdir: PathBuf,
+    }
+
+    impl Drop for RestorePermsGuard {
+        fn drop(&mut self) {
+            if self.subdir.exists() {
+                let _ = fs::set_permissions(&self.subdir, fs::Permissions::from_mode(0o700));
+            }
+            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
@@ -1751,18 +2155,17 @@ mod linux_three_workers {
             }
             other => panic!("expected CleanupFailed for 0o500 subdir, got {other:?}"),
         };
+        let _restore_guard = RestorePermsGuard {
+            root: PathBuf::from(&failed_path),
+            subdir: Path::new(&failed_path).join("locked-subdir"),
+        };
         assert!(
             chmod_rec
                 .teardown_note
                 .as_deref()
                 .is_some_and(|n| n.contains("scratch cleanup failed"))
         );
-        let locked = Path::new(&failed_path).join("locked-subdir");
-        if locked.exists() {
-            fs::set_permissions(&locked, fs::Permissions::from_mode(0o700))
-                .expect("restore subdir perms");
-        }
-        let _ = fs::remove_dir_all(&failed_path);
+        drop(_restore_guard);
 
         // 6. Active job cleaned on shutdown().
         let j_shut = coord
