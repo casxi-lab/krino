@@ -199,11 +199,7 @@ fn run_flood(stderr_too: bool) -> ExitCode {
 fn run_silent_stdout_stderr() -> ExitCode {
     {
         let mut stderr = io::stderr().lock();
-        for idx in 0..4 {
-            if writeln!(stderr, "stderr-line-{idx}").is_err() {
-                break;
-            }
-        }
+        let _ = stderr.write_all(b"stderr-line-0\nstderr-line-1\nstderr-line-2\nstderr-line-3\n");
         let _ = stderr.flush();
     }
     run_spin_until(None)
