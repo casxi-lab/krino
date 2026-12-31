@@ -60,9 +60,9 @@ relies on from the other parts of casξ.
 
 krino is under early development. The repository holds documentation, the krino
 logo, a commit hook, the repository checks in `xtask/`, and the initial
-`krino-job` package skeleton in `crates/`, all checked by CI on every pull
-request to `main` and every push to `main`. None of the workbench features
-above work today.
+`krino-job` package skeleton in `crates/`. CI runs the repository checks, which
+cover both Cargo workspaces, on every pull request to `main` and every push to
+`main`. None of the workbench features above work today.
 
 The repository checks run from the repository root:
 

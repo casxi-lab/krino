@@ -618,7 +618,8 @@ fn the_user_is_in_the_entry_of_the_version_that_it_inherits() {
 #[test]
 fn two_workspace_roots_offer_different_versions_of_a_package() {
     let old_locked = "\n[[package]]\nname = \"toml\"\nversion = \"0.9.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
-    let mut fixture = two_versions_of_a_package()
+    let old_entry = "\n[[crate]]\nname = \"toml\"\nversion = \"0.9.0\"\nlicense = \"MIT\"\npurpose = \"For another package.\"\nused-by = [\"app\"]\n";
+    let mut fixture = Fixture::new()
         .append(
             "xtask/Cargo.toml",
             "\n[workspace.dependencies]\ntoml = \"=1.2.0\"\n",
@@ -645,7 +646,7 @@ fn two_workspace_roots_offer_different_versions_of_a_package() {
             "purpose = \"Reads TOML.\"\nused-by = [\"xtask\"]",
             "purpose = \"Reads TOML.\"\nused-by = [\"xtask\", \"xtask-member\"]",
         )
-        .append("third-party.toml", "used-by = [\"app\"]\n");
+        .append("third-party.toml", old_entry);
     let mut xtask_member = package("xtask-member", "0.0.0", &["lib"]);
     xtask_member["source"] = json!(null);
     xtask_member["manifest_path"] = json!("/repository/xtask/member/Cargo.toml");
@@ -682,6 +683,19 @@ fn two_workspace_roots_offer_different_versions_of_a_package() {
             "third-party.toml:21: toml: app does not declare version 1.2.0+spec-1.1.0",
             "third-party.toml:44: toml: xtask-member does not declare version 0.9.0",
             "xtask/member/Cargo.toml:5: toml: no entry of third-party.toml for version 1.2.0 names xtask-member in its `used-by`",
+        ]);
+}
+
+#[test]
+fn a_lock_file_cannot_use_a_package_name_of_another_workspace() {
+    Fixture::new()
+        .append(
+            "crates/Cargo.lock",
+            "\n[[package]]\nname = \"xtask\"\nversion = \"0.0.0\"\n",
+        )
+        .fails(&[
+            "crates/Cargo.lock:8: xtask 0.0.0 is not in third-party.toml",
+            "crates/Cargo.lock:8: xtask comes from a path",
         ]);
 }
 
