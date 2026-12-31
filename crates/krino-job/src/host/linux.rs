@@ -1201,8 +1201,8 @@ impl JobBackend for HostBackend {
         if let Some(ev) = self.try_next_event() {
             return Some(ev);
         }
-        let due = |c: &dyn JobClock| deadline_ns.is_some_and(|d| c.now_ns() >= d);
-        if due(&*self.clock) || self.active.is_empty() {
+        let due = |c: &mut dyn JobClock| deadline_ns.is_some_and(|d| c.now_ns() >= d);
+        if due(&mut *self.clock) || self.active.is_empty() {
             return None;
         }
         let slice_ms = self.config.poll_slice_ms.max(1);
@@ -1223,7 +1223,7 @@ impl JobBackend for HostBackend {
             if let Some(ev) = self.try_next_event() {
                 return Some(ev);
             }
-            if due(&*self.clock) || self.active.is_empty() || Instant::now() >= end {
+            if due(&mut *self.clock) || self.active.is_empty() || Instant::now() >= end {
                 return None;
             }
         }

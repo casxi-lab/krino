@@ -92,7 +92,7 @@ fn unverified(msg: impl Into<String>) -> HostError {
     HostError::UnverifiedScopePath(msg.into())
 }
 fn invalid_data(msg: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg)
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 fn read_cg_text(dir: &Path, name: &str) -> Result<String, HostError> {
     fs::read_to_string(dir.join(name)).map_err(|e| unverified(format!("{name}: {e}")))
