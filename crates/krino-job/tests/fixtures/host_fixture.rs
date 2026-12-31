@@ -289,6 +289,68 @@ fn run_bg_closed_stdio(pid_file: Option<&Path>) -> ExitCode {
     }
 }
 
+fn run_setsid_closed_stdio(pid_file: Option<&Path>, stop_file: Option<&Path>) -> ExitCode {
+    let Some(path) = pid_file else {
+        let _ = writeln!(io::stderr(), "setsid-closed-stdio requires --pid-file");
+        return ExitCode::from(2);
+    };
+    let Ok(self_exe) = env::current_exe() else {
+        let _ = writeln!(io::stderr(), "cannot locate current executable");
+        return ExitCode::from(2);
+    };
+    let mut cmd = Command::new("setsid");
+    cmd.arg(&self_exe)
+        .args(["--mode", "hold-pipe", "--pid-file"])
+        .arg(path);
+    if let Some(stop) = stop_file {
+        cmd.arg("--stop-file").arg(stop);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if let Err(err) = cmd.spawn() {
+        let _ = writeln!(
+            io::stderr(),
+            "failed to spawn setsid closed-stdio child: {err}"
+        );
+        return ExitCode::from(2);
+    }
+    if wait_for_pid_file(path) {
+        let _ = writeln!(io::stdout(), "ready");
+        let _ = io::stdout().flush();
+        return run_spin_until(None);
+    }
+    let _ = writeln!(
+        io::stderr(),
+        "timed out waiting for setsid closed-stdio pid file"
+    );
+    ExitCode::from(3)
+}
+
+fn run_kill_parent_then_spin(pid_file: Option<&Path>) -> ExitCode {
+    let Some(path) = pid_file else {
+        let _ = writeln!(io::stderr(), "kill-parent-then-spin requires --pid-file");
+        return ExitCode::from(2);
+    };
+    if let Err(err) = write_pid_atomically(path) {
+        let _ = writeln!(io::stderr(), "failed to write pid file: {err}");
+        return ExitCode::from(2);
+    }
+    // Allow the scope wrapper to publish `.start` before terminating it.
+    thread::sleep(Duration::from_millis(50));
+    let ppid = fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|raw| {
+            raw.lines()
+                .find_map(|line| line.strip_prefix("PPid:"))
+                .map(|val| val.trim().to_owned())
+        });
+    if let Some(ppid) = ppid {
+        let _ = Command::new("kill").args(["-9", &ppid]).status();
+    }
+    run_spin_until(None)
+}
+
 fn main() -> ExitCode {
     let cli = match parse_cli() {
         Ok(cli) => cli,
@@ -305,6 +367,10 @@ fn main() -> ExitCode {
         "slow-mem" => run_slow_mem(cli.step_ms),
         "sudden-oom" => run_sudden_oom(),
         "setsid-escape" => run_setsid_escape(cli.pid_file.as_deref(), cli.stop_file.as_deref()),
+        "setsid-closed-stdio" => {
+            run_setsid_closed_stdio(cli.pid_file.as_deref(), cli.stop_file.as_deref())
+        }
+        "kill-parent-then-spin" => run_kill_parent_then_spin(cli.pid_file.as_deref()),
         "bg-closed-stdio" => run_bg_closed_stdio(cli.pid_file.as_deref()),
         "hold-pipe" => run_hold_pipe(cli.pid_file.as_deref(), cli.stop_file.as_deref()),
         other => {

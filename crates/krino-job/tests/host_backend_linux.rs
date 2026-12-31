@@ -18,7 +18,7 @@ use krino_job::host::reap_adopted_child_if_owned;
 use krino_job::{
     BackendEvent, BackendJobRequest, BudgetKind, CancelAck, CancelCount, CancelDetail,
     CancelReason, CgroupPolicy, CompileRoleConfig, CompletedOutcome, CompletionKind,
-    ControllableBackend, ExecutionMode, ExhaustionDetail, FinishReport, HostBackend,
+    ControllableBackend, ExecutionMode, ExhaustionDetail, FailureReason, FinishReport, HostBackend,
     HostBackendConfig, HostCommandSpec, HostError, JobBackend, JobBudget, JobClock, JobId,
     JobLayer, JobPhase, JobSpec, ManualClock, MemoryEnforcement, OutputLimits, RunRoleConfig,
     SemanticError, SessionPort, SnapshotDigest, StopCause, StreamLimit, TerminalState, Versions,
@@ -125,6 +125,20 @@ fn is_pid_alive(pid: u32) -> bool {
             state != Some("Z")
         }
         Err(_) => false,
+    }
+}
+
+fn assert_no_zombie_for_pid(pid: u32) {
+    let stat_path = format!("/proc/{pid}/stat");
+    if let Ok(content) = fs::read_to_string(&stat_path) {
+        let state = content
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next());
+        assert_ne!(
+            state,
+            Some("Z"),
+            "unexpected zombie remained for pid {pid}: {content}"
+        );
     }
 }
 
@@ -991,17 +1005,11 @@ fn setsid_escape_killed_atomically_in_cgroup_and_non_hanging_in_fallback() {
     let cg_rec = cg_layer.backend().record(cg_job).expect("cg setsid record");
     assert!(cg_rec.stop_timeline.last_worker_stopped_ns.is_some());
     assert_scope_empty_on_os(cg_rec.scope_path.as_deref());
-
-    let reap_deadline = Instant::now() + Duration::from_secs(3);
-    while is_pid_alive(cg_grandchild_pid) && Instant::now() < reap_deadline {
-        let _ = reap_adopted_child_if_owned(cg_grandchild_pid);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let _ = reap_adopted_child_if_owned(cg_grandchild_pid);
     assert!(
         !is_pid_alive(cg_grandchild_pid),
         "cgroup.kill must terminate escaped setsid grandchild {cg_grandchild_pid}"
     );
+    assert_no_zombie_for_pid(cg_grandchild_pid);
     assert!(cg_layer.shutdown().is_empty());
     let _ = fs::remove_file(&cg_pid_file);
 
@@ -1164,14 +1172,195 @@ fn bg_closed_stdio_descendant_is_swept_on_normal_exit_in_both_modes() {
             assert_scope_empty_on_os(rec.scope_path.as_deref());
         }
         let bg_pid = read_pid_file(&pid_file);
-        let _ = reap_adopted_child_if_owned(bg_pid);
         assert!(
             !is_pid_alive(bg_pid),
             "background child {bg_pid} must be terminated on normal exit under {policy:?}"
         );
+        assert_no_zombie_for_pid(bg_pid);
         assert!(layer.shutdown().is_empty());
         let _ = fs::remove_file(&pid_file);
     }
+}
+
+#[test]
+fn setsid_closed_stdio_killed_in_cgroup_and_documented_in_fallback() {
+    // A. Cgroup v2 mode kills setsid + closed-stdio grandchild and leaves zero zombie.
+    let cg_pid_file = unique_temp_path("setsid-closed-cg.pid");
+    let cg_stop_file = unique_temp_path("setsid-closed-cg.stop");
+    let _ = fs::remove_file(&cg_pid_file);
+    let _ = fs::remove_file(&cg_stop_file);
+    let cg_pid_str = cg_pid_file.to_string_lossy().into_owned();
+    let cg_stop_str = cg_stop_file.to_string_lossy().into_owned();
+    let cg_clock = ManualClock::new(10);
+    let cg_backend = require_cgroup_backend(
+        &cg_clock,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        move |_| {
+            trap_term_cmd(&[
+                "--mode",
+                "setsid-closed-stdio",
+                "--pid-file",
+                &cg_pid_str,
+                "--stop-file",
+                &cg_stop_str,
+            ])
+        },
+    );
+    let mut cg_layer = JobLayer::new(cg_backend, cg_clock.clone());
+    let cg_session = cg_layer.open_session().expect("session");
+    let cg_job = cg_layer
+        .submit_single(
+            JobSpec::single(cg_session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 200).with_memory_limits(None, Some(64 * 1024 * 1024)),
+            sample_digest(0x89),
+        )
+        .expect("submit cg setsid-closed-stdio");
+
+    let mut cg_ready = Vec::new();
+    drain_until(&mut cg_layer, Duration::from_secs(10), |l| {
+        collect_channel_text(l.backend_mut(), &mut cg_ready);
+        l.machine().phase(cg_job) == Some(JobPhase::Running)
+            && String::from_utf8_lossy(&cg_ready).contains("ready")
+            && cg_pid_file.exists()
+    });
+    let cg_gc_pid = read_pid_file(&cg_pid_file);
+    assert!(is_pid_alive(cg_gc_pid));
+
+    assert_eq!(
+        cg_layer.cancel(cg_job, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    cg_clock.advance_ns(200);
+    cg_layer.tick_clock();
+    drain_until(&mut cg_layer, Duration::from_secs(10), |l| {
+        l.terminal(cg_job).is_some()
+    });
+    let cg_rec = cg_layer.backend().record(cg_job).expect("cg record");
+    assert!(cg_rec.stop_timeline.last_worker_stopped_ns.is_some());
+    assert_scope_empty_on_os(cg_rec.scope_path.as_deref());
+    assert!(!is_pid_alive(cg_gc_pid));
+    assert_no_zombie_for_pid(cg_gc_pid);
+    assert!(cg_layer.shutdown().is_empty());
+    let _ = fs::remove_file(&cg_pid_file);
+    let _ = fs::remove_file(&cg_stop_file);
+
+    // B. Fallback mode terminates and explicitly documents the setsid + closed-stdio limit.
+    let fb_pid_file = unique_temp_path("setsid-closed-fb.pid");
+    let fb_stop_file = unique_temp_path("setsid-closed-fb.stop");
+    let _ = fs::remove_file(&fb_pid_file);
+    let _ = fs::remove_file(&fb_stop_file);
+    let fb_pid_str = fb_pid_file.to_string_lossy().into_owned();
+    let fb_stop_str = fb_stop_file.to_string_lossy().into_owned();
+    let fb_clock = ManualClock::new(10);
+    let fb_backend = HostBackend::new(
+        fb_clock.fork(),
+        HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
+        move |_| {
+            trap_term_cmd(&[
+                "--mode",
+                "setsid-closed-stdio",
+                "--pid-file",
+                &fb_pid_str,
+                "--stop-file",
+                &fb_stop_str,
+            ])
+        },
+    )
+    .expect("fallback backend");
+    let mut fb_layer = JobLayer::new(fb_backend, fb_clock.clone());
+    let fb_session = fb_layer.open_session().expect("session");
+    let fb_job = fb_layer
+        .submit_single(
+            JobSpec::single(fb_session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 200).with_memory_limits(None, Some(64 * 1024 * 1024)),
+            sample_digest(0x8a),
+        )
+        .expect("submit fb setsid-closed-stdio");
+
+    let mut fb_ready = Vec::new();
+    drain_until(&mut fb_layer, Duration::from_secs(10), |l| {
+        collect_channel_text(l.backend_mut(), &mut fb_ready);
+        l.machine().phase(fb_job) == Some(JobPhase::Running)
+            && String::from_utf8_lossy(&fb_ready).contains("ready")
+            && fb_pid_file.exists()
+    });
+    let fb_gc_pid = read_pid_file(&fb_pid_file);
+
+    assert_eq!(
+        fb_layer.cancel(fb_job, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    fb_clock.advance_ns(200);
+    fb_layer.tick_clock();
+    drain_until(&mut fb_layer, Duration::from_secs(10), |l| {
+        l.terminal(fb_job).is_some()
+    });
+    let fb_rec = fb_layer.backend().record(fb_job).expect("fb record");
+    let note = fb_rec
+        .teardown_note
+        .as_deref()
+        .expect("fallback mode must document setsid closed-stdio limit");
+    assert!(
+        note.contains("setsid") && note.contains("closed stdio"),
+        "unexpected fallback teardown_note: '{note}'"
+    );
+    assert!(fb_layer.shutdown().is_empty());
+
+    // Stop grandchild cleanly via --stop-file and reap via owned-child helper.
+    fs::write(&fb_stop_file, b"stop\n").expect("write stop file");
+    let clean_dl = Instant::now() + Duration::from_secs(3);
+    while is_pid_alive(fb_gc_pid) && Instant::now() < clean_dl {
+        let _ = reap_adopted_child_if_owned(fb_gc_pid);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = reap_adopted_child_if_owned(fb_gc_pid);
+    assert!(!is_pid_alive(fb_gc_pid));
+    assert_no_zombie_for_pid(fb_gc_pid);
+    let _ = fs::remove_file(&fb_pid_file);
+    let _ = fs::remove_file(&fb_stop_file);
+}
+
+#[test]
+fn cgroup_wrapper_killed_without_done_file_yields_internal_error_and_sweeps_worker() {
+    let pid_file = unique_temp_path("kill-parent.pid");
+    let _ = fs::remove_file(&pid_file);
+    let pid_str = pid_file.to_string_lossy().into_owned();
+    let clock = ManualClock::new(10);
+    let backend = require_cgroup_backend(
+        &clock,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        move |_| fixture_cmd(&["--mode", "kill-parent-then-spin", "--pid-file", &pid_str]),
+    );
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 500).with_memory_limits(None, Some(64 * 1024 * 1024)),
+            sample_digest(0x8b),
+        )
+        .expect("submit kill-parent-then-spin");
+
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(job),
+        Some(TerminalState::Failed(FailureReason::InternalError))
+    );
+    let rec = layer.backend().record(job).expect("kill-parent record");
+    assert_scope_empty_on_os(rec.scope_path.as_deref());
+    let worker_pid = read_pid_file(&pid_file);
+    assert!(
+        !is_pid_alive(worker_pid),
+        "lingering worker {worker_pid} must be swept after wrapper crash"
+    );
+    assert_no_zombie_for_pid(worker_pid);
+    assert!(layer.shutdown().is_empty());
+    let _ = fs::remove_file(&pid_file);
 }
 
 // ---------------------------------------------------------------------------

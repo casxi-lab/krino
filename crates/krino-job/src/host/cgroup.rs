@@ -263,16 +263,21 @@ impl VerifiedScope {
         Ok(0)
     }
 
-    /// Returns `true` if `pid` appears in `cgroup.procs`.
-    pub fn contains_pid(&self, pid: u32) -> io::Result<bool> {
+    /// Reads all process IDs currently listed in `cgroup.procs`.
+    pub fn read_pids(&self) -> io::Result<Vec<u32>> {
         match fs::read_to_string(self.scope_dir.join("cgroup.procs")) {
             Ok(raw) => Ok(raw
                 .lines()
                 .filter_map(|l| l.trim().parse::<u32>().ok())
-                .any(|p| p == pid)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                .collect()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(e),
         }
+    }
+
+    /// Returns `true` if `pid` appears in `cgroup.procs`.
+    pub fn contains_pid(&self, pid: u32) -> io::Result<bool> {
+        Ok(self.read_pids()?.contains(&pid))
     }
 
     /// Returns `true` when `cgroup.procs` is empty or reaped (`ENOENT`).

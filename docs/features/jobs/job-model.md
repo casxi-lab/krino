@@ -472,8 +472,14 @@ process runner ([host/mod.rs](../../../crates/krino-job/src/host/mod.rs),
   with `killed` and `worker_reused` flags enforcing that any killed worker is
   never reused (`killed => !worker_reused`). `publishing_stopped_ns` is stamped
   when pipe draining stops, `stop_flag` is set, pending chunks are discarded,
-  and the job is marked finished; `last_worker_stopped_ns` and `reusable_ns`
-  are stamped only when process emptiness is actually confirmed.
+  and the job is marked finished. In cgroup v2 mode, `last_worker_stopped_ns`
+  and `reusable_ns` are stamped only once `cgroup.procs` is verified empty (or
+  the scope directory is reaped with `ENOENT`), covering `setsid` and
+  closed-stdio descendants. In fallback mode, they are stamped only when both
+  the worker process group is empty (`killpg(pgid, 0) == ESRCH`) and inherited
+  pipes have reached `EOF`, and `teardown_note` explicitly records that
+  `setsid` descendants with closed stdio cannot be observed or proven stopped
+  without cgroup v2.
 - **Worker budget propagation.** `WorkerBudgetEnv::from_budget` validates
   `JobBudget` without reading host CPU counts, injects `LEAN_NUM_THREADS` from
   `budget.parallelism` (`>= 1`), derives `--memory <MiB>` from
