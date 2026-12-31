@@ -2256,6 +2256,93 @@ fn portable_elab_shutdown_restarting_close_and_begin_incarnation_failures() {
         );
         assert!(layer.shutdown().is_empty());
     }
+
+    // 6. Hung restart with max_restarts = 0 interrupted by layer.shutdown() closes as Shutdown
+    //    (not RestartLimitExceeded) with only SessionClosed { Shutdown } notice.
+    {
+        let clock = ManualClock::new(0);
+        let mut layer = JobLayer::new(ControllableBackend::new(), clock.clone());
+        let us = layer.open_session().expect("us");
+        let zero_restart_cfg =
+            ElabSessionConfig::new(JobBudget::new(1, 500), 200, 0, sample_digest(0x8f));
+        let mut elab = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            zero_restart_cfg,
+            FaultInjectTransport::new(None),
+        )
+        .expect("open");
+        let w1 = elab.current_worker_job().expect("w1");
+        layer.backend_mut().push_event(BackendEvent::Started(w1));
+        layer.poll_backend();
+
+        let r_hang = elab.submit_request(&mut layer, "hang").expect("hang");
+        elab.cancel_request(&mut layer, r_hang)
+            .expect("cancel hang");
+        clock.advance_ns(200);
+        elab.poll(&mut layer).expect("poll hang");
+        assert!(layer.shutdown().is_empty());
+        elab.poll(&mut layer).expect("poll shutdown");
+        assert_eq!(elab.close_reason(), Some(SessionCloseReason::Shutdown));
+        assert_eq!(
+            elab.drain_notices(),
+            vec![ElabSessionNotice::SessionClosed {
+                reason: SessionCloseReason::Shutdown,
+            }]
+        );
+    }
+}
+
+#[test]
+fn portable_ready_response_preserved_when_submit_observes_worker_terminal() {
+    let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+    let us = layer.open_session().expect("us");
+    let cfg = ElabSessionConfig::new(JobBudget::new(1, 500), 200, 1, sample_digest(0x90));
+    let transport = HostElabTransport::new("ready-resp-crash").expect("transport");
+    let mut elab =
+        InteractiveElabSession::open(&mut layer, us, Versions::new(1, 1, 1), cfg, transport)
+            .expect("open");
+    let w1 = elab.current_worker_job().expect("w1");
+    layer.backend_mut().push_event(BackendEvent::Started(w1));
+    layer.poll_backend();
+
+    let req_a = elab.submit_request(&mut layer, "elab:a").expect("req_a");
+    let inc_dir = elab.transport().active_dir().expect("inc").to_path_buf();
+    fs::write(
+        inc_dir.join(format!("resp-{}.txt", req_a.get())),
+        format!(
+            "id={}\nsource=1\npid=5150\nseq=1\nstatus=ok\npayload=elab:a:seq=1\n",
+            req_a.get()
+        ),
+    )
+    .expect("write resp_a");
+
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: w1,
+        report: FinishReport::Failed(FailureReason::WorkerCrash),
+    });
+    layer.poll_backend();
+
+    // Calling submit_request before poll drains resp-A before finish_incarnation deletes inc_dir.
+    assert_eq!(
+        elab.submit_request(&mut layer, "next"),
+        Err(ElabSessionError::Closed(
+            SessionCloseReason::FatalWorkerExit(TerminalState::Failed(FailureReason::WorkerCrash))
+        ))
+    );
+    assert!(elab.is_closed());
+    assert_eq!(elab.terminated_workers().len(), 1);
+    assert_eq!(
+        elab.take_request_outcome(req_a),
+        Some(ElabRequestOutcome::Completed {
+            source_version: 1,
+            payload: "elab:a:seq=1".to_owned(),
+            worker_pid: Some(5150),
+            incremental_seq: 1,
+        })
+    );
+    assert!(layer.shutdown().is_empty());
 }
 
 #[test]

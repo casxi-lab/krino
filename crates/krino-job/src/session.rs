@@ -48,6 +48,13 @@ pub const MAX_ELAB_REQUEST_PAYLOAD_BYTES: usize = 64 * 1024;
 /// `MAX_ELAB_SCAN_ENTRIES` (256): at most 64 `req-*.txt`, 64 `cancel-*.txt`,
 /// and 64 `resp-*.txt` files (192 final files) plus `shutdown.txt` and
 /// transient `.tmp` staging files.
+///
+/// Cancelling and superseded requests remain counted against this cap until
+/// they settle. When the worker job is `Queued`, rapid edits that reach 64
+/// unresolved requests cause further submissions to return
+/// [`ElabSessionError::InFlightLimitReached`] until the worker starts and
+/// settles cancellations (or the incarnation restarts/closes); callers should
+/// coalesce edits while queued.
 pub const MAX_ELAB_IN_FLIGHT_REQUESTS: usize = 64;
 
 /// Monotonic per-session identifier for an interactive elaboration request.
@@ -174,11 +181,16 @@ pub enum SessionCloseReason {
 /// Lifecycle notice emitted by [`InteractiveElabSession`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ElabSessionNotice {
-    /// Worker incarnation restarted (or stopped at cap), resetting in-worker state.
+    /// Worker incarnation restarted (or could not be replaced because the
+    /// restart cap was reached or launching the replacement failed), resetting
+    /// in-worker state.
     IncrementalStateLost {
         /// Terminated worker job identifier.
         old_job: JobId,
-        /// Replacement worker job identifier, or `None` if restart limit was reached.
+        /// Replacement worker job identifier, or `None` when the restart limit
+        /// was reached ([`SessionCloseReason::RestartLimitExceeded`]) or
+        /// launching/preparing the replacement failed
+        /// ([`SessionCloseReason::LaunchFailed`]).
         new_job: Option<JobId>,
         /// Cause of the incarnation loss.
         reason: RestartReason,
@@ -244,8 +256,10 @@ pub enum ElabSessionError {
     Restarting,
     /// Caller supplied an invalid request payload; the session remains active.
     InvalidRequest(String),
-    /// Active in-flight request count reached [`MAX_ELAB_IN_FLIGHT_REQUESTS`];
-    /// the session remains active and callers may retry once requests settle.
+    /// Active in-flight request count (including cancelling and superseded
+    /// requests not yet settled) reached [`MAX_ELAB_IN_FLIGHT_REQUESTS`]; the
+    /// session remains active and callers may retry once requests settle (or
+    /// coalesce edits while the worker is `Queued`).
     InFlightLimitReached {
         /// Maximum allowed concurrently in-flight requests.
         limit: usize,
@@ -491,10 +505,14 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
     /// Invalid payloads (containing `\n`, `\r`, `\0`, or exceeding
     /// [`MAX_ELAB_REQUEST_PAYLOAD_BYTES`]) return
     /// [`ElabSessionError::InvalidRequest`], and reaching
-    /// [`MAX_ELAB_IN_FLIGHT_REQUESTS`] concurrent in-flight requests returns
+    /// [`MAX_ELAB_IN_FLIGHT_REQUESTS`] concurrent in-flight requests (including
+    /// cancelling and superseded requests until they settle) returns
     /// [`ElabSessionError::InFlightLimitReached`]; both are non-fatal caller
-    /// rejections that leave the active session unharmed. Underlying transport
-    /// I/O failures trigger fatal protocol teardown.
+    /// rejections that leave the active session unharmed. When the worker is
+    /// `Queued`, callers reaching 64 unresolved requests will see
+    /// `InFlightLimitReached` until the worker starts and answers cancellations
+    /// (or the incarnation restarts/closes) and should coalesce edits while
+    /// queued. Underlying transport I/O failures trigger fatal protocol teardown.
     pub fn submit_request<B: JobBackend, C: JobClock>(
         &mut self,
         layer: &mut JobLayer<B, C>,
@@ -601,7 +619,11 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
     /// `env` or `settings` change.
     ///
     /// Also permitted while restarting so user-session jobs are superseded and
-    /// the replacement worker spawns with the latest merged versions.
+    /// the replacement worker spawns with the latest merged versions. If this
+    /// returns `Err(ElabSessionError::Closed(_))`, `user_session` versions were
+    /// not advanced on `layer` (callers may invoke `layer.advance_versions`
+    /// directly); if this returns `Err(ElabSessionError::Transport(_))`,
+    /// `user_session` versions were already advanced on `layer`.
     pub fn advance_versions<B: JobBackend, C: JobClock>(
         &mut self,
         layer: &mut JobLayer<B, C>,
@@ -803,6 +825,7 @@ impl<T: ElabTransport> InteractiveElabSession<T> {
         if let SessionPhase::Active { worker_job } = self.phase
             && layer.terminal(worker_job).is_some()
         {
+            self.poll_responses_step(layer);
             let _ = self.check_worker_terminal_step(layer);
         }
     }

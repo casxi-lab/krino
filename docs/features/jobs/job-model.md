@@ -807,13 +807,22 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     `ElabSessionError::InFlightLimitReached` when full, paired with
     `MAX_ELAB_RESPONSES_PER_POLL = 64` and `MAX_ELAB_SCAN_ENTRIES = 256` so
     compliant sessions never exceed host directory scan or response bounds);
-    neither caller rejection harms the active session. `submit_request`,
-    `cancel_request`, and `advance_versions` first observe any already-terminal
-    active worker so an unexpectedly exited worker closes instead of restarting
-    on `advance_versions`. `advance_versions` computes component-wise merged
-    monotonic versions, passes those merged versions to
+    neither caller rejection harms the active session. Cancelling and
+    superseded requests remain counted against the 64 in-flight slots until
+    they settle, so rapid edits while the worker is `Queued` return
+    `InFlightLimitReached` once 64 requests are unresolved until the worker
+    starts and answers cancellations (callers should coalesce edits while
+    queued). `submit_request`, `cancel_request`, and `advance_versions` first
+    observe any already-terminal active worker (draining ready responses before
+    consuming the terminal state) so an unexpectedly exited worker closes
+    instead of restarting on `advance_versions`. `advance_versions` computes
+    component-wise merged monotonic versions, passes those merged versions to
     `layer.advance_versions` (including while `Restarting`, so the replacement
-    worker spawns with the latest versions), keeps the interactive worker alive
+    worker spawns with the latest versions; if `advance_versions` returns
+    `Err(ElabSessionError::Closed(_))`, `user_session` versions were not
+    advanced on `layer` and callers may call `layer.advance_versions` directly,
+    whereas on `Err(ElabSessionError::Transport(_))` `user_session` versions
+    were already advanced), keeps the interactive worker alive
     on source-only changes while cancelling stale in-flight requests and
     dropping late stale responses (`StaleResponseDropped`), and recycles the
     worker incarnation on `env` or `settings` changes after consuming its exact
@@ -859,16 +868,22 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     and Linux `HostBackend` with simultaneously alive OS PIDs checked across
     all known PIDs and 6 distinct `0o700` cleaned `TMPDIR`s, queued
     cancel/supersede/time-limit/shutdown with zero spawns including batch
-    `stop_queued` non-backfill, and `max_live == 1` vs `max_live == 2`
-    interactive session quota policy) and `InteractiveElabSession` +
-    `HostElabTransport` (multi-request PID reuse, per-request cancel,
-    queued-worker grace deferral, source-only vs env/settings/merged/restarting
-    version policy, late stale-response dropping, hung-request forced kill and
-    fresh-PID restart up to `max_restarts`, user close, fatal crash, invalid
-    caller payloads, `create_new(true)` symlink/FIFO write hardening, framing
-    and scan/count bounds, `chmod 000`/`0500` I/O failure teardown, request
-    file cleanup on cancel-vs-response races, and incarnation cleanup error
-    recording).
+    `stop_queued` non-backfill, post-`stop_queued` FIFO ordering, direct
+    `QuotaBackend` contract covering `wait_next_event`, `force_kill`,
+    `shutdown`, and post-shutdown `submit`, and `max_live == 1` vs
+    `max_live == 2` interactive session quota policy) and
+    `InteractiveElabSession` + `HostElabTransport` (multi-request PID reuse,
+    per-request cancel, queued-worker grace deferral, in-flight cap and
+    64-response bursts, source-only vs env/settings/merged/restarting version
+    policy, late stale-response dropping, settlement consistency across
+    restarts/close/crash/shutdown, `JobLayer::shutdown` coverage including
+    interrupted `max_restarts = 0` restarts, pre-poll terminal observation
+    preserving ready responses, hung-request forced kill and fresh-PID restart
+    up to `max_restarts`, user close, fatal crash, invalid caller payloads,
+    `create_new(true)` symlink/FIFO write hardening, framing and scan/count
+    bounds, `chmod 000`/`0500` and deleted-directory I/O failure teardown,
+    request file cleanup on cancel-vs-response races, and incarnation cleanup
+    error recording).
 
 Run the full test suite for `crates/` with:
 
