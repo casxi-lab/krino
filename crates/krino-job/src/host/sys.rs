@@ -10,6 +10,7 @@ use std::{fs, io};
 pub const SIGNAL_TERM: i32 = libc::SIGTERM;
 pub const SIGNAL_KILL: i32 = libc::SIGKILL;
 pub const O_NOFOLLOW_FLAG: i32 = libc::O_NOFOLLOW;
+pub const O_NONBLOCK_FLAG: i32 = libc::O_NONBLOCK;
 pub const ELOOP_ERRNO: i32 = libc::ELOOP;
 
 fn invalid(msg: &'static str) -> io::Error {

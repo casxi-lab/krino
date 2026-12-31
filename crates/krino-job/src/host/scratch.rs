@@ -81,7 +81,7 @@ pub fn read_regular_file_bounded(
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(target_os = "linux")]
-    opts.custom_flags(sys::O_NOFOLLOW_FLAG);
+    opts.custom_flags(sys::O_NOFOLLOW_FLAG | sys::O_NONBLOCK_FLAG);
     let file = match opts.open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

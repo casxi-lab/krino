@@ -78,6 +78,11 @@ fn contains_olean_token(text: &str) -> bool {
     text.to_ascii_lowercase().contains(".olean")
 }
 
+fn is_forbidden_check_env_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    upper.starts_with("LD_") || (upper.starts_with("LEAN_") && key != "LEAN_NUM_THREADS")
+}
+
 fn dir_contains_olean_bounded(
     root: &Path,
     max_depth: usize,
@@ -105,7 +110,13 @@ fn dir_contains_olean_bounded(
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)
                 .map_err(|e| format!("metadata error for '{}': {e}", path.display()))?;
-            if meta.is_dir() && depth < max_depth {
+            if meta.is_dir() {
+                if depth >= max_depth {
+                    return Err(format!(
+                        "check working_dir '{}' exceeded scan depth limit ({max_depth})",
+                        root.display()
+                    ));
+                }
                 stack.push((path, depth + 1));
             }
         }
@@ -114,8 +125,8 @@ fn dir_contains_olean_bounded(
 }
 
 /// Validates that a check-worker launch specification carries no dynamic
-/// plugin flags, `.olean` paths, poisoned loader environment variables, or
-/// `.olean` files inside its working directory.
+/// plugin flags, `.olean` paths, poisoned loader/Lean environment variables,
+/// or `.olean` files inside its working directory.
 pub(crate) fn validate_clean_check_launch(spec: &HostCommandSpec) -> Result<(), String> {
     let prog = spec.program.to_string_lossy();
     if contains_olean_token(&prog) || prog.contains('=') {
@@ -135,10 +146,7 @@ pub(crate) fn validate_clean_check_launch(spec: &HostCommandSpec) -> Result<(), 
         if k.is_empty() || k.starts_with('-') || k.contains('=') || k.contains('\0') {
             return Err(format!("invalid check worker env key '{k}'"));
         }
-        if k.eq_ignore_ascii_case("LEAN_PATH")
-            || k.eq_ignore_ascii_case("LD_PRELOAD")
-            || k.eq_ignore_ascii_case("LD_LIBRARY_PATH")
-        {
+        if is_forbidden_check_env_key(k) {
             return Err(format!("forbidden check worker env key '{k}'"));
         }
         if v.contains('\0') || contains_olean_token(v) {
@@ -289,8 +297,8 @@ enum ReapedExit {
     MissingEchild,
 }
 
-#[derive(Default)]
 struct JobState {
+    role: WorkerRole,
     launcher_pidfd: Option<sys::PidFd>,
     launcher_exit: Option<ReapedExit>,
     exit_observed_at: Option<Instant>,
@@ -330,6 +338,51 @@ struct JobState {
     unverified_reason: Option<String>,
 }
 
+impl JobState {
+    fn new(role: WorkerRole) -> Self {
+        Self {
+            role,
+            launcher_pidfd: None,
+            launcher_exit: None,
+            exit_observed_at: None,
+            kill_requested_at: None,
+            worker_pidfd: None,
+            unit_name: None,
+            state_prefix: None,
+            scratch_dir: None,
+            report_path: None,
+            require_structured_report: false,
+            handoff_root: None,
+            max_export_bytes: 0,
+            expected_digest: SnapshotDigest::zero(),
+            parsed_report_lines: 0,
+            report_protocol_error: None,
+            scope: None,
+            known_scope_pids: Vec::new(),
+            owned_pgid: None,
+            stdout: None,
+            stderr: None,
+            stop_flag: AtomicBool::new(false),
+            saved_done: None,
+            kill_retry_count: 0,
+            teardown_note: None,
+            start_seen: false,
+            started_emitted: false,
+            scope_closed: false,
+            coop_req: false,
+            coop_sent: false,
+            kill_req: false,
+            kill_issued: false,
+            kill_fallback_direct: false,
+            sweep_issued: false,
+            soft_mem_sent: false,
+            saw_oom: false,
+            unverified_scope: false,
+            unverified_reason: None,
+        }
+    }
+}
+
 struct ActiveHostJob {
     id: JobId,
     budget: JobBudget,
@@ -339,13 +392,19 @@ struct ActiveHostJob {
 }
 
 impl ActiveHostJob {
-    fn new(id: JobId, budget: JobBudget, launcher_pid: u32, pipeline: OutputPipeline) -> Self {
+    fn new(
+        id: JobId,
+        role: WorkerRole,
+        budget: JobBudget,
+        launcher_pid: u32,
+        pipeline: OutputPipeline,
+    ) -> Self {
         Self {
             id,
             budget,
             launcher_pid,
             pipeline,
-            st: JobState::default(),
+            st: JobState::new(role),
         }
     }
 
@@ -820,6 +879,17 @@ impl HostBackend {
         }
     }
 
+    fn proc_cgroup_override(&self) -> Option<String> {
+        #[cfg(test)]
+        {
+            self.proc_cgroup_override.clone()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
     fn read_launcher_cgroup(pid: u32, override_cg: Option<&str>) -> io::Result<String> {
         if let Some(cg) = override_cg {
             return Ok(cg.to_owned());
@@ -1070,13 +1140,21 @@ impl HostBackend {
             } else if let Some(report_path) = job.st.report_path.as_deref() {
                 let (stages, final_report, hr) = report::resolve_final_report(
                     report_path,
+                    job.st.role,
                     job.st.require_structured_report,
+                    ok,
                     status,
                     job.st.expected_digest,
                     job.st.handoff_root.as_deref(),
                     job.st.max_export_bytes,
                     job.st.parsed_report_lines,
                 );
+                if !ok
+                    && let Some(err_msg) = hr.as_ref().and_then(|h| h.protocol_error.as_deref())
+                    && err_msg.contains("unconfirmed teardown")
+                {
+                    append_note(&mut note, err_msg.to_owned());
+                }
                 if job.st.started_emitted {
                     remaining_stages = stages;
                 }
@@ -1167,15 +1245,12 @@ impl HostBackend {
                             reason: format!("{UNENFORCED_MEMORY_PHRASE}: {detail}"),
                         };
                     }
-                    #[cfg(test)]
-                    let ov = self.proc_cgroup_override.as_deref();
-                    #[cfg(not(test))]
-                    let ov: Option<&str> = None;
+                    let ov = self.proc_cgroup_override();
                     let (ok, note) = if Self::attach_from_proc(
                         &mut self.records,
                         &self.cgroup_root,
                         &self.self_cgroup,
-                        ov,
+                        ov.as_deref(),
                         &mut job,
                         false,
                     ) {
@@ -1205,14 +1280,11 @@ impl HostBackend {
 
     fn step_force_kill(&mut self, id: JobId) {
         let uses_cg = self.uses_cgroup_v2;
-        #[cfg(test)]
-        let ov = self.proc_cgroup_override.as_deref();
-        #[cfg(not(test))]
-        let ov: Option<&str> = None;
+        let ov = self.proc_cgroup_override();
         let (cg_root, self_cg, records) = (&self.cgroup_root, &self.self_cgroup, &mut self.records);
         let outcome = self.active.get_mut(&id).and_then(|j| {
             if uses_cg && j.st.scope.is_none() && !j.st.scope_closed {
-                let _ = Self::attach_from_proc(records, cg_root, self_cg, ov, j, false);
+                let _ = Self::attach_from_proc(records, cg_root, self_cg, ov.as_deref(), j, false);
             }
             j.issue_kill(uses_cg);
             if j.st.kill_fallback_direct {
@@ -1356,15 +1428,12 @@ impl HostBackend {
         {
             return true;
         }
-        #[cfg(test)]
-        let ov = self.proc_cgroup_override.as_deref();
-        #[cfg(not(test))]
-        let ov: Option<&str> = None;
+        let ov = self.proc_cgroup_override();
         Self::attach_from_proc(
             &mut self.records,
             &self.cgroup_root,
             &self.self_cgroup,
-            ov,
+            ov.as_deref(),
             job,
             require_mem,
         )
@@ -1532,6 +1601,8 @@ impl HostBackend {
         }
         if let Some(dir) = &spec.working_dir {
             cmd.current_dir(dir);
+        } else if is_check {
+            cmd.current_dir(scratch_dir);
         }
         if !is_check || !self.uses_cgroup_v2 {
             cmd.envs(spec.extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
@@ -1644,12 +1715,19 @@ impl JobBackend for HostBackend {
                     .as_ref()
                     .map_or(Ok(()), |fd| sys::set_nonblocking(fd.as_fd()))
             });
-        let mut job = ActiveHostJob::new(request.id, request.budget, pid, pipeline);
+        let mut job = ActiveHostJob::new(
+            request.id,
+            request.role.role(),
+            request.budget,
+            pid,
+            pipeline,
+        );
         (job.st.launcher_pidfd, job.st.unit_name, job.st.state_prefix) =
             (Some(launcher_pidfd), unit_name, state_prefix);
         job.st.scratch_dir = Some(scratch_dir);
         job.st.report_path = Some(report_path);
-        job.st.require_structured_report = spec.require_structured_report;
+        job.st.require_structured_report =
+            spec.require_structured_report || request.role.role() == WorkerRole::Check;
         job.st.handoff_root = spec.handoff_root;
         job.st.max_export_bytes = spec.max_export_bytes;
         job.st.expected_digest = request.snapshot_digest;
@@ -1819,7 +1897,7 @@ mod tests {
     fn sleep_job(id: JobId, unit: &str, pfx: Option<PathBuf>) -> (u32, ActiveHostJob) {
         let (pid, b) = (spawn_sleep(), JobBudget::new(1, 500));
         let pipe = OutputPipeline::for_budget(test_lim(), &b).expect("pipe");
-        let mut job = ActiveHostJob::new(id, b, pid, pipe);
+        let mut job = ActiveHostJob::new(id, WorkerRole::Run, b, pid, pipe);
         (job.st.launcher_pidfd, job.st.unit_name, job.st.state_prefix) =
             (sys::PidFd::open(pid).ok(), Some(unit.to_owned()), pfx);
         (pid, job)
@@ -1935,7 +2013,7 @@ mod tests {
         let pid = Command::new("/bin/true").spawn().expect("true").id();
         reap_bounded(pid);
         let pipe = OutputPipeline::for_budget(test_lim(), &budget).expect("pipe");
-        let mut job = ActiveHostJob::new(id, budget, pid, pipe);
+        let mut job = ActiveHostJob::new(id, WorkerRole::Run, budget, pid, pipe);
         job.st.unit_name = Some("krino-job-1-903-1.scope".to_owned());
         job.st.state_prefix = Some(pfx);
         b.active.insert(id, job);
@@ -1996,7 +2074,7 @@ mod tests {
             b.records.insert(id, HostJobRecord::new(id, enf, env));
             let pid = spawn_sleep();
             let pipe = OutputPipeline::for_budget(test_lim(), &budget).expect("pipe");
-            let mut job = ActiveHostJob::new(id, budget, pid, pipe);
+            let mut job = ActiveHostJob::new(id, WorkerRole::Run, budget, pid, pipe);
             job.st.launcher_pidfd = sys::PidFd::open(pid).ok();
             job.st.unit_name = Some(unit.to_owned());
             job.st.state_prefix = Some(pfx);
@@ -2040,7 +2118,7 @@ mod tests {
 
         let pid = spawn_exit_on_nonempty_file(&scope_dir.join("cgroup.kill"));
         let pipe = OutputPipeline::for_budget(test_lim(), &budget).expect("pipe");
-        let mut job = ActiveHostJob::new(id, budget, pid, pipe);
+        let mut job = ActiveHostJob::new(id, WorkerRole::Run, budget, pid, pipe);
         job.st.launcher_pidfd = sys::PidFd::open(pid).ok();
         job.st.unit_name = Some(unit.to_owned());
         job.st.state_prefix = Some(pfx);
@@ -2123,7 +2201,7 @@ mod tests {
 
         let pid = spawn_exit_on_nonempty_file(&scope_dir.join("cgroup.kill"));
         let pipe = OutputPipeline::for_budget(test_lim(), &budget).expect("pipe");
-        let mut job = ActiveHostJob::new(id, budget, pid, pipe);
+        let mut job = ActiveHostJob::new(id, WorkerRole::Run, budget, pid, pipe);
         job.st.launcher_pidfd = sys::PidFd::open(pid).ok();
         job.st.unit_name = Some(unit.to_owned());
         job.st.state_prefix = Some(pfx);

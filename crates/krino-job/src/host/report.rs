@@ -12,6 +12,7 @@ use std::path::{Component, Path};
 
 use crate::host::scratch::read_regular_file_bounded;
 use crate::port::SnapshotDigest;
+use crate::role::WorkerRole;
 use crate::types::{CompletedOutcome, CompletionKind, FailureReason, FinishReport, SemanticError};
 
 /// Environment variable pointing a worker to its dedicated structured report file.
@@ -86,7 +87,7 @@ pub fn parse_digest_hex(text: &str) -> Result<SnapshotDigest, String> {
         ));
     }
     let mut out = [0u8; 32];
-    for (i, pair) in bytes.chunks_exact(2).enumerate() {
+    for (i, pair) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let hi = decode_hex_nibble(pair[0]).ok_or("invalid hex digit in digest")?;
         let lo = decode_hex_nibble(pair[1]).ok_or("invalid hex digit in digest")?;
         out[i] = (hi << 4) | lo;
@@ -364,9 +365,16 @@ pub fn poll_stage_reports(
 /// timeout) and maps the worker's structured report + OS exit status into
 /// remaining `StageDone` events, the final [`FinishReport`], and an optional
 /// [`HandoffReport`] for [`crate::HostJobRecord`].
+///
+/// Enforces strict per-role final-tag whitelists, unconditional structured
+/// reporting for [`WorkerRole::Check`], and rejection of `check_accepted` or
+/// exported artifacts whenever `teardown_confirmed` is `false`.
+#[allow(clippy::too_many_arguments)]
 pub fn resolve_final_report(
     report_path: &Path,
+    role: WorkerRole,
     require_structured: bool,
+    teardown_confirmed: bool,
     exit_status: ProcessExitStatus,
     expected_digest: SnapshotDigest,
     handoff_root: Option<&Path>,
@@ -377,6 +385,7 @@ pub fn resolve_final_report(
     FinishReport,
     Option<HandoffReport>,
 ) {
+    let must_have_report = require_structured || role == WorkerRole::Check;
     let read_res = read_regular_file_bounded(report_path, MAX_REPORT_BYTES);
     let bytes = match read_res {
         Ok(Some(b)) => b,
@@ -388,7 +397,7 @@ pub fn resolve_final_report(
                     None,
                 );
             }
-            if require_structured {
+            if must_have_report {
                 return (
                     Vec::new(),
                     FinishReport::Failed(FailureReason::ProtocolError),
@@ -460,6 +469,23 @@ pub fn resolve_final_report(
         )
     };
 
+    let role_allowed = matches!(
+        (role, &final_entry),
+        (
+            WorkerRole::Compile,
+            ParsedFinal::Ok { .. } | ParsedFinal::ElaborationError | ParsedFinal::NeedsExecRight
+        ) | (WorkerRole::Run, ParsedFinal::Ok { .. })
+            | (
+                WorkerRole::Check,
+                ParsedFinal::CheckAccepted { .. } | ParsedFinal::CheckRejected { .. }
+            )
+    );
+    if !role_allowed {
+        return fail(format!(
+            "final report tag is not permitted for {role} worker role"
+        ));
+    }
+
     match final_entry {
         ParsedFinal::Ok {
             digest,
@@ -473,6 +499,11 @@ pub fn resolve_final_report(
             }
             if export.is_none() && size.is_some() {
                 return fail("size declared without export path in final ok".to_owned());
+            }
+            if export.is_some() && !teardown_confirmed {
+                return fail(
+                    "unconfirmed teardown: exported artifact result is untrusted".to_owned(),
+                );
             }
             let validated_size = match export.as_deref() {
                 Some(rel) => {
@@ -497,6 +528,9 @@ pub fn resolve_final_report(
             )
         }
         ParsedFinal::CheckAccepted { digest } => {
+            if !teardown_confirmed {
+                return fail("unconfirmed teardown: check_accepted result is untrusted".to_owned());
+            }
             if exit_status != ProcessExitStatus::Exited(0) {
                 return fail(format!(
                     "final check_accepted requires exit 0, got {exit_status:?}"

@@ -11,7 +11,8 @@ use krino_job::{
     BoundedReadError, BudgetError, CompletedOutcome, CompletionKind, DEFAULT_MAX_EXPORT_BYTES,
     ExecutionMode, FailureReason, FinalReportKind, FinishReport, HandoffDir, HostJobRecord,
     JobBudget, JobId, MemoryEnforcement, ScratchCleanup, SemanticError, SnapshotDigest,
-    StopTimeline, TeardownScope, WorkerBudgetEnv, format_digest_hex, read_regular_file_bounded,
+    StopTimeline, TeardownScope, WorkerBudgetEnv, WorkerRole, format_digest_hex,
+    read_regular_file_bounded,
 };
 
 #[test]
@@ -226,6 +227,8 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
     fs::write(&report_path, format!("final check_rejected digest={hex}\n")).expect("write");
     let (stages, report, handoff) = resolve_final_report(
         &report_path,
+        WorkerRole::Check,
+        true,
         true,
         ProcessExitStatus::Exited(0),
         digest,
@@ -255,6 +258,8 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
     );
     let (_, rep, hr2) = resolve_final_report(
         &report_path,
+        WorkerRole::Check,
+        true,
         true,
         ProcessExitStatus::Exited(0),
         digest,
@@ -268,6 +273,8 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
     fs::write(&report_path, "final ok export=../escape.bin size=4\n").expect("write");
     let (_, rep2, _) = resolve_final_report(
         &report_path,
+        WorkerRole::Compile,
+        true,
         true,
         ProcessExitStatus::Exited(0),
         digest,
@@ -276,5 +283,126 @@ fn sideband_report_parser_maps_exit0_reject_and_rejects_protocol_violations() {
         0,
     );
     assert_eq!(rep2, FinishReport::Failed(FailureReason::ProtocolError));
+
+    // Role whitelists and unconditional structured report requirement for Check.
+    let missing_report = dir.path().join("absent.report");
+    let (_, rep_missing_check, _) = resolve_final_report(
+        &missing_report,
+        WorkerRole::Check,
+        false,
+        true,
+        ProcessExitStatus::Exited(0),
+        digest,
+        None,
+        DEFAULT_MAX_EXPORT_BYTES,
+        0,
+    );
+    assert_eq!(
+        rep_missing_check,
+        FinishReport::Failed(FailureReason::ProtocolError)
+    );
+
+    fs::write(&report_path, "final ok\n").expect("write");
+    let (_, rep_check_ok, _) = resolve_final_report(
+        &report_path,
+        WorkerRole::Check,
+        true,
+        true,
+        ProcessExitStatus::Exited(0),
+        digest,
+        None,
+        DEFAULT_MAX_EXPORT_BYTES,
+        0,
+    );
+    assert_eq!(
+        rep_check_ok,
+        FinishReport::Failed(FailureReason::ProtocolError)
+    );
+
+    fs::write(&report_path, format!("final check_accepted digest={hex}\n")).expect("write");
+    let (_, rep_compile_chk, _) = resolve_final_report(
+        &report_path,
+        WorkerRole::Compile,
+        true,
+        true,
+        ProcessExitStatus::Exited(0),
+        digest,
+        None,
+        DEFAULT_MAX_EXPORT_BYTES,
+        0,
+    );
+    assert_eq!(
+        rep_compile_chk,
+        FinishReport::Failed(FailureReason::ProtocolError)
+    );
+
+    fs::write(&report_path, "final elaboration_error\n").expect("write");
+    let (_, rep_run_elab, _) = resolve_final_report(
+        &report_path,
+        WorkerRole::Run,
+        true,
+        true,
+        ProcessExitStatus::Exited(1),
+        digest,
+        None,
+        DEFAULT_MAX_EXPORT_BYTES,
+        0,
+    );
+    assert_eq!(
+        rep_run_elab,
+        FinishReport::Failed(FailureReason::ProtocolError)
+    );
+
+    // Unconfirmed teardown rejects check_accepted and exported artifacts.
+    fs::write(&report_path, format!("final check_accepted digest={hex}\n")).expect("write");
+    let (_, rep_unconf_chk, hr_unconf_chk) = resolve_final_report(
+        &report_path,
+        WorkerRole::Check,
+        true,
+        false,
+        ProcessExitStatus::Exited(0),
+        digest,
+        None,
+        DEFAULT_MAX_EXPORT_BYTES,
+        0,
+    );
+    assert_eq!(
+        rep_unconf_chk,
+        FinishReport::Failed(FailureReason::ProtocolError)
+    );
+    assert!(
+        hr_unconf_chk
+            .and_then(|h| h.protocol_error)
+            .is_some_and(|m| m.contains("unconfirmed teardown"))
+    );
+
+    let export_file = dir.path().join("ok.export");
+    fs::write(&export_file, b"payload").expect("write export");
+    fs::write(
+        &report_path,
+        format!("final ok digest={hex} export=ok.export size=7\n"),
+    )
+    .expect("write");
+    let (_, rep_unconf_exp, hr_unconf_exp) = resolve_final_report(
+        &report_path,
+        WorkerRole::Compile,
+        true,
+        false,
+        ProcessExitStatus::Exited(0),
+        digest,
+        Some(dir.path()),
+        DEFAULT_MAX_EXPORT_BYTES,
+        0,
+    );
+    assert_eq!(
+        rep_unconf_exp,
+        FinishReport::Failed(FailureReason::ProtocolError)
+    );
+    assert!(
+        hr_unconf_exp
+            .and_then(|h| h.protocol_error)
+            .is_some_and(|m| m.contains("unconfirmed teardown"))
+    );
+
     dir.cleanup().expect("cleanup");
 }

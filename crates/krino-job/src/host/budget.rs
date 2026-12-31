@@ -207,7 +207,9 @@ pub enum ScratchCleanup {
     Pending,
     /// Private scratch directory was deleted after confirmed teardown.
     Cleaned,
-    /// Teardown was unconfirmed, so the scratch directory was retained.
+    /// Teardown was unconfirmed, so the scratch directory is retained for
+    /// inspection until [`crate::HostBackend::shutdown`] or `Drop` removes the
+    /// backend runtime directory.
     RetainedUnconfirmedTeardown { path: String },
     /// Scratch removal failed after confirmed teardown; reported honestly.
     CleanupFailed { path: String, error: String },

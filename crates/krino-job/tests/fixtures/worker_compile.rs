@@ -174,15 +174,27 @@ fn main() -> ExitCode {
     match cli.mode.as_str() {
         "ok" => {
             let mut size = None;
+            let mut reported_digest = cli.digest.clone();
             if let Some(out_path) = &cli.export_out {
-                if let Err(err) = fs::write(out_path, cli.export_payload.as_bytes()) {
+                // Test-only marker line carried in the exported file for
+                // fixture handoff checks; not a cryptographic hash.
+                let tag = cli.digest.as_deref().unwrap_or(DEFAULT_DIGEST);
+                let content = format!("test-digest={tag}\n{}", cli.export_payload);
+                if let Err(err) = fs::write(out_path, content.as_bytes()) {
                     let _ = writeln!(io::stderr(), "failed to write export: {err}");
                     return ExitCode::from(3);
                 }
-                size = Some(cli.export_payload.len() as u64);
+                size = Some(content.len() as u64);
+                reported_digest = Some(tag.to_owned());
             }
-            let line = build_final_ok_line(cli.digest.as_deref(), cli.export_rel.as_deref(), size);
+            let line =
+                build_final_ok_line(reported_digest.as_deref(), cli.export_rel.as_deref(), size);
             let _ = append_report_line(&line);
+            ExitCode::SUCCESS
+        }
+        "check-accepted-forgery" => {
+            let d = cli.digest.as_deref().unwrap_or(DEFAULT_DIGEST);
+            let _ = append_report_line(&format!("final check_accepted digest={d}\n"));
             ExitCode::SUCCESS
         }
         "elaboration-error" => {

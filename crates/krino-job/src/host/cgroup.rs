@@ -42,7 +42,7 @@ exit \"$rc\"\n";
 pub const CLEAN_CHECK_WRAPPER_SCRIPT: &str = "\
 cg=$(sed -n 's/^0:://p' /proc/self/cgroup)\n\
 sf=\"$1\"; shift\n\
-(echo 500 > /proc/self/oom_score_adj 2>/dev/null || true; exec /usr/bin/env -i \"$@\") &\n\
+(echo 500 > /proc/self/oom_score_adj 2>/dev/null || true; exec /usr/bin/env -i -- \"$@\") &\n\
 wpid=$!\n\
 printf 'pid=%s\\ncgroup=%s\\n' \"$wpid\" \"$cg\" > \"$sf.start.tmp\" && mv \"$sf.start.tmp\" \"$sf.start\"\n\
 wait \"$wpid\"\n\

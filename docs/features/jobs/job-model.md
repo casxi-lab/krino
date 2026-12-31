@@ -692,41 +692,54 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     `Elaborate -> Export -> Check -> Commit` stage order (rejecting
     out-of-order stages, wrong roles, version mismatches, or incomplete
     predecessors with zero child jobs, zero launches, and zero commits),
-    checks digest equality before `JobLayer::commit_gate`, and never parses
+    commits via `try_commit(parent)` using the check child's recorded digest
+    metadata (already bound and verified by the backend), and never parses
     exported proof bytes.
-  - `PresentationKind` keeps compile (`"compile completed (host simulated)"`),
-    run (`"run completed (host simulated)"`), and check
-    (`"check completed (host simulated)"` / `"check rejected (host simulated)"`)
-    strictly distinct; host simulated executions never render `"Proof passed"`
-    or `"policy satisfied"`.
+  - `PresentationKind` keeps compile (`"compile completed (host simulated)"`,
+    `"compile finished with errors (host simulated)"`), run
+    (`"run completed (host simulated)"`, `"run exited non-zero (host simulated)"`),
+    check (`"check completed (host simulated)"`,
+    `"check rejected (host simulated)"`), and infrastructure failures
+    (`"job failed (host simulated)"`) strictly distinct; host simulated
+    executions never render `"Proof passed"` or `"policy satisfied"`.
   - Sideband structured reports are passed via per-job `KRINO_REPORT_FILE`
     (never parsed from truncatable stdout/stderr), read safely with
-    `read_regular_file_bounded` (`symlink_metadata` + `O_NOFOLLOW`, `16 KiB`
-    ceiling, non-blocking on FIFOs/symlinks). Incremental `\n`-terminated
-    `stage` lines emit `BackendEvent::StageDone`; after teardown confirmation
-    or timeout and before `BackendEvent::Finished`, the final bounded read
-    maps `final` lines into `FinishReport` (including `final check_rejected`
-    mapping to `CheckerRejected` even on exit status `0`, and strict
-    `ProtocolError` on missing, malformed, oversized, unterminated,
-    non-regular, digest-mismatched, exit-contradicting, or invalid-export
-    reports). Digests in sideband reports are self-reported by test workers
-    for equality binding only; `krino-job` does not compute cryptographic
-    hashes over exported proof bytes.
+    `read_regular_file_bounded` (`symlink_metadata` + `O_NOFOLLOW | O_NONBLOCK`,
+    `16 KiB` ceiling, never blocking on FIFOs or symlinks). Structured
+    reporting is unconditionally mandatory for `WorkerRole::Check`, and final
+    report tags are strictly whitelisted per worker role (`Compile`:
+    `ok`/`elaboration_error`/`needs_exec_right`; `Run`: `ok`; `Check`:
+    `check_accepted`/`check_rejected`). Incremental `\n`-terminated `stage`
+    lines emit `BackendEvent::StageDone`; after teardown confirmation or
+    timeout and before `BackendEvent::Finished`, the final bounded read maps
+    `final` lines into `FinishReport` (mapping `final check_rejected` to
+    `CheckerRejected` even on exit status `0`, rejecting `check_accepted` and
+    exported artifacts as `ProtocolError` whenever teardown is unconfirmed, and
+    enforcing `ProtocolError` on missing, malformed, oversized, unterminated,
+    non-regular, role-forbidden, digest-mismatched, exit-contradicting, or
+    invalid-export reports). Digests in sideband reports and export fixture
+    first-line markers (`test-digest=<64hex>`) are test-only fingerprints for
+    equality binding; `krino-job` does not compute cryptographic hashes over
+    exported proof bytes.
   - Check workers have a two-line clean-environment defense: pre-launch
     `validate_clean_check_launch` rejects `--plugin`, `--load-dynlib`,
-    `.olean` arguments or working-directory entries, and `LEAN_PATH` /
-    `LD_PRELOAD` / `LD_LIBRARY_PATH` overrides with `InvalidRoleDeclaration`
-    and zero process spawns; at launch time `HostBackend` clears the inherited
-    environment (`env_clear()` in fallback mode and `env_clear()` plus
-    `/usr/bin/env -i` via `CLEAN_CHECK_WRAPPER_SCRIPT` in cgroup v2 mode) so
-    neither poisoned loader variables nor systemd bus variables
-    (`XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`, `HOME`) leak into the
-    check worker, and `krino-worker-check` enforces a second self-check before
+    `.olean` arguments or working-directory entries, directories exceeding the
+    bounded scan depth, any `LD_*` environment key, and any `LEAN_*` key other
+    than exact `LEAN_NUM_THREADS` with `InvalidRoleDeclaration` and zero
+    process spawns; at launch time `HostBackend` defaults `working_dir` to the
+    job's private `scratch_dir` (never inheriting the coordinator's working
+    directory) and clears the inherited environment (`env_clear()` in fallback
+    mode and `env_clear()` plus `/usr/bin/env -i --` via
+    `CLEAN_CHECK_WRAPPER_SCRIPT` in cgroup v2 mode) so neither poisoned loader
+    variables nor systemd bus variables (`XDG_RUNTIME_DIR`,
+    `DBUS_SESSION_BUS_ADDRESS`, `HOME`) leak into the check worker, and
+    `krino-worker-check` enforces a matching second-line self-check before
     reading the export file.
   - Each job receives a private `0o700` scratch directory exported via
     `TMPDIR`, independent of the coordinator's `HandoffDir`. Scratch cleanup
     runs only after confirmed teardown (`ScratchCleanup::Cleaned`);
-    unconfirmed teardowns retain scratch
+    unconfirmed teardowns retain scratch for inspection only until
+    `HostBackend::shutdown()` or `Drop` removes the backend `runtime_dir`
     (`ScratchCleanup::RetainedUnconfirmedTeardown`), and removal failures (such
     as read-only subdirectories) are never silenced and are reported via
     `ScratchCleanup::CleanupFailed` and `HostJobRecord::teardown_note`.

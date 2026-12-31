@@ -28,7 +28,9 @@ use crate::types::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PresentationKind {
     CompileCompleted,
+    CompileError,
     RunCompleted,
+    RunNonZeroExit,
     CheckCompleted,
     CheckRejected,
     NeedsExecRight,
@@ -42,7 +44,9 @@ impl PresentationKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::CompileCompleted => "compile completed (host simulated)",
+            Self::CompileError => "compile finished with errors (host simulated)",
             Self::RunCompleted => "run completed (host simulated)",
+            Self::RunNonZeroExit => "run exited non-zero (host simulated)",
             Self::CheckCompleted => "check completed (host simulated)",
             Self::CheckRejected => "check rejected (host simulated)",
             Self::NeedsExecRight => "execution right required (host simulated)",
@@ -93,11 +97,6 @@ pub enum CoordinatorError {
     PipelineNotActive(JobId),
     /// Not all three checking stages have terminated with succeeded outcomes.
     StagesIncomplete(JobId),
-    /// Exported digest did not match the digest reported by the check worker.
-    DigestMismatch {
-        exported: SnapshotDigest,
-        checked: SnapshotDigest,
-    },
     /// Atomic commit gate on the checking parent did not apply.
     CommitRejected(JobId),
 }
@@ -140,9 +139,6 @@ impl fmt::Display for CoordinatorError {
                     f,
                     "checking pipeline {id} does not have all stages succeeded"
                 )
-            }
-            Self::DigestMismatch { .. } => {
-                f.write_str("exported digest does not match checked digest")
             }
             Self::CommitRejected(id) => write!(f, "commit gate rejected checking pipeline {id}"),
         }
@@ -370,13 +366,10 @@ impl<B: JobBackend, C: JobClock> CheckingCoordinator<B, C> {
     }
 
     /// Attempts atomic commit of a checking pipeline after all three stages
-    /// succeed and the exported digest matches the checked digest.
-    pub fn try_commit(
-        &mut self,
-        parent: JobId,
-        export_digest: SnapshotDigest,
-        checked_digest: SnapshotDigest,
-    ) -> Result<CommitReceipt, CoordinatorError> {
+    /// succeed. The committed digest is read from the check child's recorded
+    /// metadata (already verified against the check worker's sideband report by
+    /// the backend).
+    pub fn try_commit(&mut self, parent: JobId) -> Result<CommitReceipt, CoordinatorError> {
         let state = self
             .pipelines
             .get(&parent)
@@ -391,12 +384,13 @@ impl<B: JobBackend, C: JobClock> CheckingCoordinator<B, C> {
         if !all_succeeded {
             return Err(CoordinatorError::StagesIncomplete(parent));
         }
-        if export_digest != checked_digest {
-            return Err(CoordinatorError::DigestMismatch {
-                exported: export_digest,
-                checked: checked_digest,
-            });
-        }
+        let check_child = state.stages[stage_index(CheckStage::Check)]
+            .ok_or(CoordinatorError::StagesIncomplete(parent))?;
+        let digest = self
+            .layer
+            .metadata(check_child)
+            .ok_or(CoordinatorError::StagesIncomplete(parent))?
+            .snapshot_digest();
         let session = state.session;
         let versions = state.versions;
         let outcome = self.layer.commit_gate(parent);
@@ -415,14 +409,15 @@ impl<B: JobBackend, C: JobClock> CheckingCoordinator<B, C> {
             parent,
             session,
             versions,
-            digest: checked_digest,
+            digest,
             execution_mode: self.layer.backend().execution_mode(),
             presentation: PresentationKind::CheckCompleted,
         })
     }
 
     /// Returns the presentation category for a terminal job, keeping compile,
-    /// run, and check completion categories strictly separate.
+    /// run, and check completion and semantic-error categories strictly
+    /// separate from infrastructure failures.
     pub fn presentation_for(&self, job: JobId) -> Option<PresentationKind> {
         let terminal = self.layer.terminal(job)?;
         let role = self.layer.metadata(job)?.manifest().role();
@@ -436,8 +431,11 @@ impl<B: JobBackend, C: JobClock> CheckingCoordinator<B, C> {
                 SemanticError::CheckerRejected,
             )) => PresentationKind::CheckRejected,
             TerminalState::Completed(CompletedOutcome::SemanticError(
-                SemanticError::ElaborationError | SemanticError::NonZeroExit(_),
-            )) => PresentationKind::Failed,
+                SemanticError::ElaborationError,
+            )) => PresentationKind::CompileError,
+            TerminalState::Completed(CompletedOutcome::SemanticError(
+                SemanticError::NonZeroExit(_),
+            )) => PresentationKind::RunNonZeroExit,
             TerminalState::Completed(CompletedOutcome::NeedsExecRight) => {
                 PresentationKind::NeedsExecRight
             }
