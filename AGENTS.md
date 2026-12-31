@@ -87,11 +87,11 @@
 - Use English Conventional Commit subjects of at most 72 characters and the
   local `.githooks/commit-msg` hook. Preserve history. Do not create remotes,
   tags or releases without authorization.
-- krino itself has no code yet; the only Cargo package is the repository-task
-  workspace in `xtask/`. CI runs `cargo xtask check` on every pull request to
-  `main` and every push to `main`, and its result decides: do not run it
-  locally first. When it fails, fix the change from the log, and reproduce the
-  failing step locally only when the log does not show the cause. Before
-  committing, run `git diff --check` and `git diff --cached --check` and
-  review the staged diff. The change that adds the first krino code also adds
-  it to the check and updates `CONTRIBUTING.md` and these instructions.
+- The krino packages live in the Cargo workspace in `crates/` (starting with
+  `krino-job`), alongside the repository-task workspace in `xtask/`. CI runs
+  `cargo xtask check` on every pull request to `main` and every push to `main`,
+  covering both workspaces, and its result decides: do not run it locally
+  first. When it fails, fix the change from the log, and reproduce the failing
+  step locally only when the log does not show the cause. Before committing,
+  run `git diff --check` and `git diff --cached --check` and review the staged
+  diff.

@@ -58,10 +58,11 @@ relies on from the other parts of casξ.
 
 ## Status
 
-krino is newly initialized. The repository holds documentation, the krino
-logo, a commit hook and the repository checks, which CI runs on every pull
-request to `main` and every push to `main`. krino itself has no code yet, so
-there is nothing to build or run, and none of the features above work today.
+krino is under early development. The repository holds documentation, the krino
+logo, a commit hook, the repository checks in `xtask/`, and the initial
+`krino-job` package skeleton in `crates/`, all checked by CI on every pull
+request to `main` and every push to `main`. None of the workbench features
+above work today.
 
 The repository checks run from the repository root:
 

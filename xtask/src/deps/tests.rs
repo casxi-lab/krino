@@ -81,10 +81,21 @@ purpose = "Symbols."
 
 const CONFIGURATION: &str = "[alias]\nxtask = \"run\"\n";
 
-/// The tracked files, and what `cargo metadata` says of `xtask/`.
+const CRATES_MANIFEST: &str = "[workspace]\nmembers = [\"app\"]\n";
+
+const CRATES_MEMBER: &str = "[package]\nname = \"app\"\nversion = \"0.0.0\"\n";
+
+const CRATES_LOCK: &str = r#"version = 4
+
+[[package]]
+name = "app"
+version = "0.0.0"
+"#;
+
+/// The tracked files, and what `cargo metadata` says of each workspace.
 struct Fixture {
     files: BTreeMap<String, String>,
-    metadata: Value,
+    metadata: BTreeMap<String, Value>,
 }
 
 fn package(name: &str, version: &str, kinds: &[&str]) -> Value {
@@ -105,6 +116,9 @@ impl Fixture {
     fn new() -> Fixture {
         let files = [
             (".cargo/config.toml", CONFIGURATION),
+            ("crates/Cargo.lock", CRATES_LOCK),
+            ("crates/Cargo.toml", CRATES_MANIFEST),
+            ("crates/app/Cargo.toml", CRATES_MEMBER),
             ("data/symbols/LICENSE", "Apache License\n"),
             ("data/symbols/table.json", "{}\n"),
             ("third-party.toml", LIST),
@@ -115,20 +129,33 @@ impl Fixture {
         own["source"] = json!(null);
         own["license"] = json!("MIT");
         own["manifest_path"] = json!("/repository/xtask/Cargo.toml");
+        let mut app = package("app", "0.0.0", &["lib"]);
+        app["source"] = json!(null);
+        app["license"] = json!("MIT");
+        app["manifest_path"] = json!("/repository/crates/app/Cargo.toml");
+        let xtask_metadata = json!({
+            "packages": [
+                own,
+                package("serde", "1.0.229", &["lib", "custom-build"]),
+                package("serde_derive", "1.0.229", &["proc-macro"]),
+                package("toml", "1.2.0+spec-1.1.0", &["lib"]),
+            ],
+            "workspace_members": ["xtask@0.0.0"],
+            "workspace_root": "/repository/xtask",
+        });
+        let crates_metadata = json!({
+            "packages": [app],
+            "workspace_members": ["app@0.0.0"],
+            "workspace_root": "/repository/crates",
+        });
         Fixture {
             files: files
                 .map(|(path, text)| (path.to_string(), text.to_string()))
                 .into(),
-            metadata: json!({
-                "packages": [
-                    own,
-                    package("serde", "1.0.229", &["lib", "custom-build"]),
-                    package("serde_derive", "1.0.229", &["proc-macro"]),
-                    package("toml", "1.2.0+spec-1.1.0", &["lib"]),
-                ],
-                "workspace_members": ["xtask@0.0.0"],
-                "workspace_root": "/repository/xtask",
-            }),
+            metadata: BTreeMap::from([
+                ("crates".to_string(), crates_metadata),
+                ("xtask".to_string(), xtask_metadata),
+            ]),
         }
     }
 
@@ -159,10 +186,18 @@ impl Fixture {
     }
 
     fn package(mut self, name: &str, field: &str, value: Value) -> Fixture {
-        let packages = self.metadata["packages"].as_array_mut().unwrap();
+        let packages = self.metadata_mut("xtask")["packages"]
+            .as_array_mut()
+            .unwrap();
         let package = packages.iter_mut().find(|package| package["name"] == name);
         package.expect("the package exists")[field] = value;
         self
+    }
+
+    fn metadata_mut(&mut self, dir: &str) -> &mut Value {
+        self.metadata
+            .get_mut(dir)
+            .unwrap_or_else(|| panic!("no metadata for {dir}"))
     }
 
     fn tree(&self) -> Tree {
@@ -181,8 +216,11 @@ impl Fixture {
     fn check_tree(&self, tree: &Tree) -> (Result<(), String>, Facts) {
         let mut facts = Facts::new();
         let metadata = |dir: &str| {
-            assert_eq!(dir, "xtask");
-            Ok(serde_json::from_value(self.metadata.clone()).unwrap())
+            let value = self
+                .metadata
+                .get(dir)
+                .unwrap_or_else(|| panic!("no metadata for {dir}"));
+            Ok(serde_json::from_value(value.clone()).unwrap())
         };
         let result = check(tree, &metadata, &mut facts);
         (result, facts)
@@ -202,7 +240,11 @@ fn files_that_agree_pass() {
     let fact = |key: &str, value: &str| (key.to_string(), value.to_string());
     assert_eq!(
         facts,
-        [fact("xtask_packages", "3"), fact("data_directories", "1")]
+        [
+            fact("xtask_packages", "3"),
+            fact("crates_packages", "0"),
+            fact("data_directories", "1"),
+        ]
     );
 }
 
@@ -489,9 +531,11 @@ fn a_member_inherits_the_version_of_the_root() {
     let mut member = package("member", "0.0.0", &["lib"]);
     member["source"] = json!(null);
     member["manifest_path"] = json!("/repository/xtask/member/Cargo.toml");
-    let packages = fixture.metadata["packages"].as_array_mut().unwrap();
+    let packages = fixture.metadata_mut("xtask")["packages"]
+        .as_array_mut()
+        .unwrap();
     packages.push(member);
-    let members = fixture.metadata["workspace_members"]
+    let members = fixture.metadata_mut("xtask")["workspace_members"]
         .as_array_mut()
         .unwrap();
     members.push(json!("member@0.0.0"));
@@ -527,7 +571,10 @@ fn two_versions_of_a_package() -> Fixture {
         .append("third-party.toml", entry);
     let mut other = package("toml", "0.9.0", &["lib"]);
     other["license"] = json!("MIT");
-    two.metadata["packages"].as_array_mut().unwrap().push(other);
+    two.metadata_mut("xtask")["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(other);
     two
 }
 
@@ -565,6 +612,76 @@ fn the_user_is_in_the_entry_of_the_version_that_it_inherits() {
         .fails(&[
             "third-party.toml:44: toml: member does not declare version 0.9.0",
             "xtask/member/Cargo.toml:5: toml: no entry of third-party.toml for version 1.2.0 names member in its `used-by`",
+        ]);
+}
+
+#[test]
+fn two_workspace_roots_offer_different_versions_of_a_package() {
+    let old_locked = "\n[[package]]\nname = \"toml\"\nversion = \"0.9.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n";
+    let mut fixture = two_versions_of_a_package()
+        .append(
+            "xtask/Cargo.toml",
+            "\n[workspace.dependencies]\ntoml = \"=1.2.0\"\n",
+        )
+        .append(
+            "xtask/Cargo.lock",
+            "\n[[package]]\nname = \"xtask-member\"\nversion = \"0.0.0\"\n",
+        )
+        .file(
+            "xtask/member/Cargo.toml",
+            "[package]\nname = \"xtask-member\"\n\n[dependencies]\ntoml.workspace = true\n",
+        )
+        .append(
+            "crates/Cargo.toml",
+            "\n[workspace.dependencies]\ntoml = \"=0.9.0\"\n",
+        )
+        .append(
+            "crates/app/Cargo.toml",
+            "\n[dependencies]\ntoml.workspace = true\n",
+        )
+        .append("crates/Cargo.lock", old_locked)
+        .change(
+            "third-party.toml",
+            "purpose = \"Reads TOML.\"\nused-by = [\"xtask\"]",
+            "purpose = \"Reads TOML.\"\nused-by = [\"xtask\", \"xtask-member\"]",
+        )
+        .append("third-party.toml", "used-by = [\"app\"]\n");
+    let mut xtask_member = package("xtask-member", "0.0.0", &["lib"]);
+    xtask_member["source"] = json!(null);
+    xtask_member["manifest_path"] = json!("/repository/xtask/member/Cargo.toml");
+    fixture.metadata_mut("xtask")["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(xtask_member);
+    fixture.metadata_mut("xtask")["workspace_members"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!("xtask-member@0.0.0"));
+    let mut old_toml = package("toml", "0.9.0", &["lib"]);
+    old_toml["license"] = json!("MIT");
+    fixture.metadata_mut("crates")["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(old_toml);
+
+    assert_eq!(fixture.check().0, Ok(()));
+
+    fixture
+        .change(
+            "third-party.toml",
+            "used-by = [\"xtask\", \"xtask-member\"]",
+            "used-by = [\"xtask\", \"app\"]",
+        )
+        .change(
+            "third-party.toml",
+            "used-by = [\"app\"]\n",
+            "used-by = [\"xtask-member\"]\n",
+        )
+        .fails(&[
+            "crates/app/Cargo.toml:6: toml: no entry of third-party.toml for version 0.9.0 names app in its `used-by`",
+            "third-party.toml:21: toml: app does not declare version 1.2.0+spec-1.1.0",
+            "third-party.toml:44: toml: xtask-member does not declare version 0.9.0",
+            "xtask/member/Cargo.toml:5: toml: no entry of third-party.toml for version 1.2.0 names xtask-member in its `used-by`",
         ]);
 }
 
@@ -667,11 +784,14 @@ fn a_package_that_the_computer_takes_from_elsewhere_is_refused() {
 #[test]
 fn cargo_metadata_lists_the_packages_of_the_lock_file() {
     let mut fixture = Fixture::new();
-    fixture.metadata["packages"].as_array_mut().unwrap().pop();
+    fixture.metadata_mut("xtask")["packages"]
+        .as_array_mut()
+        .unwrap()
+        .pop();
     fixture.fails(&["xtask/Cargo.lock: cargo metadata does not list toml 1.2.0+spec-1.1.0"]);
     let mut fixture = Fixture::new();
     let more = package("syn", "3.0.9", &["lib"]);
-    fixture.metadata["packages"]
+    fixture.metadata_mut("xtask")["packages"]
         .as_array_mut()
         .unwrap()
         .push(more);
@@ -856,11 +976,19 @@ fn a_file_that_is_missing_or_broken_is_reported() {
 #[test]
 fn cargo_is_asked_only_when_the_files_agree() {
     let mut fixture = Fixture::new().change("xtask/Cargo.toml", "=1.2.0", "1.2.0");
-    fixture.metadata = json!("not read");
+    fixture
+        .metadata
+        .insert("xtask".to_string(), json!("not read"));
+    fixture
+        .metadata
+        .insert("crates".to_string(), json!("not read"));
     assert!(fixture.check().0.is_err());
     let failing = |_: &str| Err("cargo metadata failed: offline".to_string());
     assert_eq!(
         check(&Fixture::new().tree(), &failing, &mut Facts::new()),
-        Err("xtask/Cargo.toml: cargo metadata failed: offline".to_string())
+        Err(
+            "crates/Cargo.toml: cargo metadata failed: offline\nxtask/Cargo.toml: cargo metadata failed: offline"
+                .to_string()
+        )
     );
 }
