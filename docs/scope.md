@@ -2,8 +2,9 @@
 
 This page describes the complete target scope of krino: what it will provide,
 which other parts of casξ it builds on, and the status of each capability.
-The `crates/` workspace now holds the initial `krino-job` package skeleton, but
-no capability is implemented yet, so every capability has the status `planned`.
+The `crates/` workspace now holds `krino-job` with its pure job state machine,
+so `Host checking bench` has the status `partial`; every device capability
+remains `planned`.
 
 | Status | Meaning |
 | --- | --- |
@@ -78,7 +79,7 @@ Other parts of casξ will provide what krino builds on:
 | Lean and Lake projects | Working on Lake projects in the workbench: their builds, runs and checks run as proof jobs, and their diagnostics, output and check records are reported like those of any other proof job. The build runs natively on the device from fixed source and dependencies, with the C compiling and linking it needs; downloaded prebuilt results never replace it, dependency sources are checked against locked digests, and plugins are isolated by process permissions. The on-device build, run, check and reproducible offline rebuild of Lake projects, with library imports, external git dependencies, external C libraries, shared-library targets, dynamic plugins, Lake scripts that call subprocesses and shell tools, and network and TLS errors, are part of krepi's joint tests | Lean and Lake port, krepi shell, native C and C++ toolchain, dynamic linking and plugins, networking and TLS | `planned` |
 | Proof jobs in documents | Proof jobs started from a document, for example with the check proof command delivered to the focused region; a check is a service request, not a system call of its own. Each job carries its document scope, source, environment and settings versions and a resource budget. Output is bounded; stop first requests cancellation and ends the isolated worker when the job exceeds its limit; cancelled, failed or stale jobs publish no further updates; each job publishes exactly one final state, and the document keeps the source and reports that state | krepi job service and document service, kosmo command dispatch and stop control | `planned` |
 | Parallel jobs | Proof jobs running on their own cores at the same time as computer algebra, plotting and Python jobs, within the budget of their parent scope. Independent compilation units are one kind of work that can be split; krino states which work it splits and tests that the split results are correct | krepi parallel jobs | `planned` |
-| Host checking bench | The steps of a proof job on an AArch64 Linux host, without the casξ device: elaborating, checking, recording, compiling, running and stopping, used through a line-mode front end. A host run does not test isolation, device memory or power loss, and it never shows "Proof passed". It is for development and does not replace the chain on the device. Every other row describes the device, so its status does not change when the capability works on a host | Lean and Lake on Linux | `planned` |
+| Host checking bench | The steps of a proof job on an AArch64 Linux host, without the casξ device: elaborating, checking, recording, compiling, running and stopping, used through a line-mode front end. A host run does not test isolation, device memory or power loss, and it never shows "Proof passed". It is for development and does not replace the chain on the device. Every other row describes the device, so its status does not change when the capability works on a host | Lean and Lake on Linux | `partial` ([Job model](features/jobs/job-model.md)) |
 
 ## Rules every proof job follows
 
