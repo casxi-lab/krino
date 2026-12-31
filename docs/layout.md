@@ -31,7 +31,7 @@ The names are working names; a package may get another one when it is added.
 | Package | Role | Status |
 | --- | --- | --- |
 | `krino-check` | Reads exported proofs, compares statements, lists axioms and unfinished items, applies the acceptance policy and writes the check record | planned |
-| `krino-job` | Runs elaboration, compiling, running and checking as jobs with budgets, cancellation and one final state | present; pure job state machine implemented, host runner planned |
+| `krino-job` | Runs elaboration, compiling, running and checking as jobs with budgets, cancellation and one final state | present; pure state machine, backend-independent ports, and role/execution-right model implemented; host runner planned |
 | `krino-source` | Holds versions of the source, with the goals and diagnostics that belong to each version | planned |
 | `krino-build` | Compiles and runs programs written in Lean | planned |
 | `krino-lake` | Opens and builds Lake projects from fixed sources | planned |

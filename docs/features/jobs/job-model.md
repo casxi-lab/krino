@@ -107,7 +107,7 @@ Key single-job and race rules:
 
 ### Phase × Event summary
 
-`ForcedKill` is accepted in any `Stopping` phase (outer runners normally
+`ForcedKill` is accepted in any single-job `Stopping` phase (outer runners normally
 deliver it only after receiving `Effect::ForceKill`); unexpected external
 termination of a `Running` worker enters as `Finished(Failed(WorkerCrash))` or
 `KernelOomKilled`. `LateMessage` always returns `EventOutcome::Drop`
@@ -187,6 +187,54 @@ Every transition and bounded exhaustive test enforces five invariants:
    state (`terminal_seq(child) < terminal_seq(parent)`), transitively across
    arbitrary tree depths.
 
+## Ports, roles, and execution rights
+
+`krino-job` isolates its core job lifecycle from host operating-system details
+through backend-independent ports ([port.rs](../../../crates/krino-job/src/port.rs)),
+typed worker roles ([role.rs](../../../crates/krino-job/src/role.rs)),
+deterministic test doubles ([controllable.rs](../../../crates/krino-job/src/controllable.rs)),
+and the `JobLayer` coordinator ([layer.rs](../../../crates/krino-job/src/layer.rs)).
+
+- **Backend-independent ports.** `JobBackend`, `JobClock`, and `SessionPort`
+  carry only pure domain values (`JobId`, `SessionId`, `Versions`,
+  `WorkerRoleConfig`, `JobBudget`, `SnapshotDigest`, and `BackendEvent`) with
+  no host filesystem paths, OS processes, threads, signals, or wall-clock
+  types. `ControllableBackend` and `ManualClock` implement these ports
+  deterministically for shared backend contract tests.
+- **Host execution mode.** Every job record stores a `RoleManifest` whose
+  `execution_mode` is set from `JobBackend::execution_mode()`. On host,
+  backends report `ExecutionMode::HostSimulated`.
+- **Compile two-tier execution rights and `NeedsExecRight`.** Compile workers
+  use a two-tier `ExecRight`:
+  - `ExecRight::None` is the default for document proof units
+    (`CompileRoleConfig::document_default()`).
+  - `ExecRight::Workspace` is granted for Lake workspace projects
+    (`CompileRoleConfig::lake_workspace()`).
+  - Both entry points for missing execution rights map to
+    `TerminalState::Completed(CompletedOutcome::NeedsExecRight)` unless a
+    cancellation or resource-budget exhaustion was accepted first:
+    1. *Static pre-start short-circuit:* when
+       `needs_exec_right_before_start()` is `true`, `JobLayer::submit_single`
+       does not invoke `JobBackend::submit` and transitions the job directly
+       from `Queued` to `Completed(NeedsExecRight)` (also short-circuiting any
+       checking parent with zero check-conclusion submissions).
+    2. *Dynamic runtime discovery:* a running compile worker that discovers
+       a workspace execution requirement reports
+       `FinishReport::NeedsExecRight`.
+- **Check workers never receive execution rights.** Only `WorkerRole::Check`
+  has `may_submit_conclusion == true`. `CheckRoleConfig` omits any
+  execution-right field or setter so granting execution rights to a check
+  worker is unrepresentable in the Rust type system (verified by
+  `compile_fail` doctests on `CheckRoleConfig`). External textual or DTO role
+  declarations requesting or requiring execution rights for `check` are
+  rejected by `parse_role_declaration`, `validate_role_declaration`, and
+  `JobLayer::submit_declared` with `RoleDeclarationError::CheckExecRightForbidden`
+  before creating any job or calling `JobBackend::submit`.
+- **Host honesty boundary.** On host, execution-right and role checks only
+  declare, validate, and report typed errors. They do not block host execution,
+  do not claim OS or hardware isolation, and never certify an independently
+  verified proof outcome.
+
 ## Verification
 
 Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
@@ -243,6 +291,19 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     orders, 1,470 composite parent budget/grace/cancel orders, 228 depth-2 tree
     orders, and 44 depth-3 chain orders).
 
+- **Backend contract and role-policy suite**
+  (`crates/krino-job/tests/backend_contract.rs` and `CheckRoleConfig`
+  doctests): verifies shared backend contracts on `ControllableBackend` and
+  `ManualClock` (completion, `ExecutionMode::HostSimulated`, queued/running
+  cancel, injected grace-period escalation, time-budget expiry, and
+  `SessionPort` isolation), compile two-tier execution rights (`ExecRight::None`
+  vs `ExecRight::Workspace`, static pre-start zero-launch short-circuit,
+  dynamic discovery, prior-cancel precedence, and checking-parent
+  short-circuit), budget validation, external role-declaration rejection with
+  zero job creation and zero backend launches, and compile-time
+  unrepresentability of check-role execution rights (`E0560` and `E0599`
+  doctests).
+
 Run the full test suite for `crates/` with:
 
 ```sh
@@ -251,9 +312,10 @@ cargo test --workspace --locked --manifest-path crates/Cargo.toml
 
 ## Limits and planned work
 
-- Only the pure job state machine is implemented. The host process runner,
-  budget enforcement adapter, bounded output pipeline, and worker-role
-  separation are planned in `crates/krino-job/`.
+- Only the pure job state machine, backend-independent ports, deterministic
+  controllable backend, and typed worker-role/execution-right model are
+  implemented. The host process runner, budget enforcement adapter, and bounded
+  output pipeline are planned in `crates/krino-job/`.
 - Device-side execution, hardware isolation, and integration with krepi's job
   and document services are planned; see [Scope](../../scope.md) and
   [Repository layout](../../layout.md).

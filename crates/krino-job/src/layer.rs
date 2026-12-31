@@ -1,0 +1,419 @@
+//! Coordinator layer binding [`JobMachine`] to backend-independent [`JobBackend`]
+//! and [`JobClock`] ports.
+
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt;
+
+use crate::machine::JobMachine;
+use crate::port::{
+    BackendEvent, BackendJobRequest, BudgetError, JobBackend, JobBudget, JobClock, SessionPort,
+    SnapshotDigest,
+};
+use crate::role::{RoleDeclarationError, RoleManifest, WorkerRoleConfig, parse_role_declaration};
+use crate::types::{
+    BudgetKind, CancelAck, CancelCount, CancelReason, Effect, EventOutcome, FinishReport, JobId,
+    JobKind, JobSpec, SessionId, SingleEvent, SubmitError, TerminalState, Versions,
+};
+
+/// Recorded role manifest, budget, snapshot digest, and submission timestamp.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobMetadata {
+    /// Validated role manifest including backend execution mode.
+    pub manifest: RoleManifest,
+    /// Validated resource budget.
+    pub budget: JobBudget,
+    /// Input snapshot digest bound at submission.
+    pub snapshot_digest: SnapshotDigest,
+    /// Logical timestamp when the job was submitted.
+    pub submitted_at_ns: u64,
+}
+
+/// Error returned when submitting a job through [`JobLayer`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LayerSubmitError {
+    /// Rejection from the underlying [`JobMachine`].
+    Machine(SubmitError),
+    /// Rejection from [`JobBudget::validate`].
+    Budget(BudgetError),
+    /// Rejection from external role declaration parsing or validation.
+    Role(RoleDeclarationError),
+    /// Job specification structural kind did not match the submission method.
+    WrongJobKind {
+        /// Expected structural kind (`"single"` or `"composite"`).
+        expected: &'static str,
+    },
+}
+
+impl fmt::Display for LayerSubmitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Machine(err) => write!(f, "{err}"),
+            Self::Budget(err) => write!(f, "{err}"),
+            Self::Role(err) => write!(f, "{err}"),
+            Self::WrongJobKind { expected } => write!(f, "expected a {expected} job specification"),
+        }
+    }
+}
+
+impl Error for LayerSubmitError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Machine(err) => Some(err),
+            Self::Budget(err) => Some(err),
+            Self::Role(err) => Some(err),
+            Self::WrongJobKind { .. } => None,
+        }
+    }
+}
+
+impl From<SubmitError> for LayerSubmitError {
+    fn from(err: SubmitError) -> Self {
+        Self::Machine(err)
+    }
+}
+
+impl From<BudgetError> for LayerSubmitError {
+    fn from(err: BudgetError) -> Self {
+        Self::Budget(err)
+    }
+}
+
+impl From<RoleDeclarationError> for LayerSubmitError {
+    fn from(err: RoleDeclarationError) -> Self {
+        Self::Role(err)
+    }
+}
+
+/// Coordinator pairing [`JobMachine`] with a [`JobBackend`] and [`JobClock`].
+#[derive(Debug)]
+pub struct JobLayer<B: JobBackend, C: JobClock> {
+    machine: JobMachine,
+    backend: B,
+    clock: C,
+    metadata: BTreeMap<JobId, JobMetadata>,
+    time_deadlines: BTreeMap<JobId, u64>,
+    grace_deadlines: BTreeMap<JobId, u64>,
+    committed_conclusions: Vec<JobId>,
+}
+
+impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
+    /// Creates a new coordinator layer wrapping `backend` and `clock`.
+    pub fn new(backend: B, clock: C) -> Self {
+        Self {
+            machine: JobMachine::new(),
+            backend,
+            clock,
+            metadata: BTreeMap::new(),
+            time_deadlines: BTreeMap::new(),
+            grace_deadlines: BTreeMap::new(),
+            committed_conclusions: Vec::new(),
+        }
+    }
+
+    /// Opens a new logical session in the underlying [`JobMachine`].
+    pub fn open_session(&mut self) -> Result<SessionId, SubmitError> {
+        self.machine.open_session()
+    }
+
+    /// Submits a single leaf job, short-circuiting static `NeedsExecRight`
+    /// requirements without invoking [`JobBackend::submit`].
+    pub fn submit_single(
+        &mut self,
+        spec: JobSpec,
+        role: WorkerRoleConfig,
+        budget: JobBudget,
+        snapshot_digest: SnapshotDigest,
+    ) -> Result<JobId, LayerSubmitError> {
+        if !matches!(spec.kind, JobKind::Single { .. }) {
+            return Err(LayerSubmitError::WrongJobKind { expected: "single" });
+        }
+        budget.validate()?;
+        let (id, _) = self.machine.submit(spec)?;
+        let submitted_at_ns = self.record_metadata(id, &role, budget, snapshot_digest);
+
+        if role.needs_exec_right_before_start() {
+            let (_, effects) = self
+                .machine
+                .apply_event(id, SingleEvent::Finished(FinishReport::NeedsExecRight));
+            self.dispatch_effects(&effects);
+            return Ok(id);
+        }
+
+        self.backend.submit(BackendJobRequest::new(
+            id,
+            spec.session,
+            spec.versions,
+            role,
+            budget,
+            snapshot_digest,
+        ));
+        self.register_time_deadline(id, submitted_at_ns, budget.time_limit_ns);
+        Ok(id)
+    }
+
+    /// Parses an external role declaration before submitting a leaf job.
+    /// Invalid declarations create zero jobs and make zero backend calls.
+    pub fn submit_declared(
+        &mut self,
+        spec: JobSpec,
+        declaration: &str,
+        budget: JobBudget,
+        snapshot_digest: SnapshotDigest,
+    ) -> Result<JobId, LayerSubmitError> {
+        let role = parse_role_declaration(declaration)?;
+        self.submit_single(spec, role, budget, snapshot_digest)
+    }
+
+    /// Submits a composite parent job after validating its budget.
+    pub fn submit_composite(
+        &mut self,
+        spec: JobSpec,
+        role: WorkerRoleConfig,
+        budget: JobBudget,
+        snapshot_digest: SnapshotDigest,
+    ) -> Result<JobId, LayerSubmitError> {
+        let JobKind::Composite {
+            has_commit_gate, ..
+        } = spec.kind
+        else {
+            return Err(LayerSubmitError::WrongJobKind {
+                expected: "composite",
+            });
+        };
+        if has_commit_gate && !role.may_submit_conclusion() {
+            return Err(LayerSubmitError::Role(
+                RoleDeclarationError::ForbiddenConclusionSubmission(role.role()),
+            ));
+        }
+        budget.validate()?;
+        let (id, effects) = self.machine.submit(spec)?;
+        let submitted_at_ns = self.record_metadata(id, &role, budget, snapshot_digest);
+        self.register_time_deadline(id, submitted_at_ns, budget.time_limit_ns);
+        self.dispatch_effects(&effects);
+        Ok(id)
+    }
+
+    /// Requests cancellation of `id` and dispatches resulting effects.
+    pub fn cancel(&mut self, id: JobId, reason: CancelReason) -> CancelAck {
+        let (ack, effects) = self.machine.cancel(id, reason);
+        self.dispatch_effects(&effects);
+        ack
+    }
+
+    /// Executes the atomic check-conclusion commit gate on `id`.
+    pub fn commit_gate(&mut self, id: JobId) -> EventOutcome {
+        let (outcome, effects) = self.machine.commit_gate(id);
+        self.dispatch_effects(&effects);
+        outcome
+    }
+
+    /// Evaluates due time budgets and expired grace windows against [`JobClock`].
+    pub fn tick_clock(&mut self) {
+        let now = self.clock.now_ns();
+        for id in take_due(&mut self.time_deadlines, now) {
+            if !self.machine.is_terminal(id) {
+                let (_, effects) = self
+                    .machine
+                    .apply_event(id, SingleEvent::BudgetExceeded(BudgetKind::Time));
+                self.dispatch_effects(&effects);
+            }
+        }
+        for id in take_due(&mut self.grace_deadlines, now) {
+            if !self.machine.is_terminal(id) {
+                let (_, effects) = self.machine.apply_event(id, SingleEvent::GraceExpired);
+                self.dispatch_effects(&effects);
+            }
+        }
+    }
+
+    /// Drains all queued backend events and returns how many were processed.
+    pub fn poll_backend(&mut self) -> usize {
+        let mut processed = 0usize;
+        while let Some(event) = self.backend.try_next_event() {
+            self.apply_backend_event(event);
+            processed += 1;
+        }
+        processed
+    }
+
+    /// Waits for one backend event and applies it. Returns `true` if delivered.
+    pub fn wait_one_event(&mut self) -> bool {
+        match self.backend.wait_next_event() {
+            Some(event) => {
+                self.apply_backend_event(event);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Cancels all non-terminal jobs, shuts down the backend, and drains events.
+    pub fn shutdown(&mut self) {
+        for id in self.machine.job_ids() {
+            if !self.machine.is_terminal(id) {
+                let (_, effects) = self.machine.cancel(id, CancelReason::SessionClosed);
+                self.dispatch_effects(&effects);
+            }
+        }
+        self.backend.shutdown();
+        self.poll_backend();
+    }
+
+    /// Returns a shared reference to the underlying [`JobMachine`].
+    pub fn machine(&self) -> &JobMachine {
+        &self.machine
+    }
+
+    /// Returns a shared reference to the backend.
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Returns a mutable reference to the backend.
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    /// Returns a shared reference to the injected clock.
+    pub fn clock(&self) -> &C {
+        &self.clock
+    }
+
+    /// Returns a mutable reference to the injected clock.
+    pub fn clock_mut(&mut self) -> &mut C {
+        &mut self.clock
+    }
+
+    /// Returns the recorded [`JobMetadata`] for `id`, if present.
+    pub fn metadata(&self, id: JobId) -> Option<&JobMetadata> {
+        self.metadata.get(&id)
+    }
+
+    /// Returns the ordered list of jobs whose check conclusions were committed.
+    pub fn committed_conclusions(&self) -> &[JobId] {
+        &self.committed_conclusions
+    }
+
+    /// Takes the terminal state of `id` at most once.
+    pub fn take_terminal(&mut self, id: JobId) -> Option<TerminalState> {
+        self.machine.take_terminal(id)
+    }
+
+    /// Returns the terminal state of `id`, if it has reached one.
+    pub fn terminal(&self, id: JobId) -> Option<TerminalState> {
+        self.machine.terminal(id)
+    }
+
+    fn record_metadata(
+        &mut self,
+        id: JobId,
+        role: &WorkerRoleConfig,
+        budget: JobBudget,
+        snapshot_digest: SnapshotDigest,
+    ) -> u64 {
+        let submitted_at_ns = self.clock.now_ns();
+        let manifest = RoleManifest::from_config(role, self.backend.execution_mode());
+        self.metadata.insert(
+            id,
+            JobMetadata {
+                manifest,
+                budget,
+                snapshot_digest,
+                submitted_at_ns,
+            },
+        );
+        submitted_at_ns
+    }
+
+    fn register_time_deadline(&mut self, id: JobId, start_ns: u64, limit_ns: Option<u64>) {
+        if let Some(limit) = limit_ns {
+            self.time_deadlines
+                .insert(id, start_ns.saturating_add(limit));
+        }
+    }
+
+    fn apply_backend_event(&mut self, event: BackendEvent) {
+        let (id, single_event) = match event {
+            BackendEvent::Started(id) => (id, SingleEvent::Started),
+            BackendEvent::StageDone {
+                job,
+                stage,
+                outcome,
+            } => (job, SingleEvent::StageDone { stage, outcome }),
+            BackendEvent::BudgetExceeded { job, kind } => {
+                if kind == BudgetKind::Time {
+                    self.time_deadlines.remove(&job);
+                }
+                (job, SingleEvent::BudgetExceeded(kind))
+            }
+            BackendEvent::GraceExpired(id) => (id, SingleEvent::GraceExpired),
+            BackendEvent::ForcedKill(id) => (id, SingleEvent::ForcedKill),
+            BackendEvent::KernelOomKilled(id) => (id, SingleEvent::KernelOomKilled),
+            BackendEvent::Finished { job, report } => (job, SingleEvent::Finished(report)),
+            BackendEvent::LateMessage(id) => (id, SingleEvent::LateMessage),
+        };
+        let (_, effects) = self.machine.apply_event(id, single_event);
+        self.dispatch_effects(&effects);
+    }
+
+    fn dispatch_effects(&mut self, effects: &[Effect]) {
+        for effect in self.machine.dispatch_tree_effects(effects) {
+            match effect {
+                Effect::StartWorker(_)
+                | Effect::CancelChild { .. }
+                | Effect::ForceKillChild { .. } => {}
+                Effect::StopWorker(id) => {
+                    self.backend.stop_queued(id);
+                    self.time_deadlines.remove(&id);
+                    self.grace_deadlines.remove(&id);
+                }
+                Effect::RequestCooperativeStop(id) => self.backend.request_cooperative_stop(id),
+                Effect::StartGracePeriod { job, .. } => {
+                    let grace_ns = self
+                        .metadata
+                        .get(&job)
+                        .map_or(0, |meta| meta.budget.grace_period_ns);
+                    let deadline = self.clock.now_ns().saturating_add(grace_ns);
+                    self.grace_deadlines.insert(job, deadline);
+                }
+                Effect::ForceKill(id) => {
+                    self.backend.force_kill(id);
+                    self.grace_deadlines.remove(&id);
+                }
+                Effect::SubmitCheckConclusion(id) => self.committed_conclusions.push(id),
+            }
+        }
+        self.time_deadlines
+            .retain(|&id, _| !self.machine.is_terminal(id));
+        self.grace_deadlines
+            .retain(|&id, _| !self.machine.is_terminal(id));
+    }
+}
+
+impl<B: JobBackend, C: JobClock> SessionPort for JobLayer<B, C> {
+    fn cancel_session(&mut self, session: SessionId) -> CancelCount {
+        let (count, effects) = self.machine.cancel_session(session);
+        self.dispatch_effects(&effects);
+        count
+    }
+
+    fn advance_versions(&mut self, session: SessionId, newer: Versions) -> CancelCount {
+        let (count, effects) = self.machine.advance_versions(session, newer);
+        self.dispatch_effects(&effects);
+        count
+    }
+}
+
+fn take_due(deadlines: &mut BTreeMap<JobId, u64>, now: u64) -> Vec<JobId> {
+    let due: Vec<JobId> = deadlines
+        .iter()
+        .filter_map(|(&id, &deadline)| (deadline <= now).then_some(id))
+        .collect();
+    for &id in &due {
+        deadlines.remove(&id);
+    }
+    due
+}
