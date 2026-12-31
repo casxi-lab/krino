@@ -444,6 +444,20 @@ fn validate_export_artifact_rejects_symlinks_and_size_mismatch() {
             validate_export_artifact(Some(handoff.path()), "dirlink/proof.export", Some(5), 64)
                 .expect_err("intermediate dir symlink must fail");
         assert!(dir_err.contains("symlink"), "got '{dir_err}'");
+
+        // Real parent traversal (`../<outside_name>/proof.export`) to an existing file with matching size.
+        let outside_name = outside
+            .path()
+            .file_name()
+            .expect("outside dir basename")
+            .to_string_lossy();
+        let traversal_rel = format!("../{outside_name}/proof.export");
+        let trav_err = validate_export_artifact(Some(handoff.path()), &traversal_rel, Some(5), 64)
+            .expect_err("parent traversal must fail");
+        assert!(
+            trav_err.contains("unsafe export path component"),
+            "got '{trav_err}'"
+        );
     }
 
     handoff.cleanup().expect("cleanup handoff");
@@ -458,6 +472,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
     fs::write(&export_file, b"12345").expect("write export");
     let digest = SnapshotDigest::new([0x22u8; 32]);
     let hex = format_digest_hex(digest);
+    let wrong_hex = format_digest_hex(SnapshotDigest::new([0x99u8; 32]));
     let ok_stage = CompletedOutcome::Succeeded(CompletionKind::Standard);
     let elab_stage = CompletedOutcome::SemanticError(SemanticError::ElaborationError);
 
@@ -629,6 +644,69 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             "worker signaled with incomplete report: unterminated trailing report line",
         ),
         (
+            "Check empty report + Exited(0) -> ProtocolError",
+            WorkerRole::Check,
+            ProcessExitStatus::Exited(0),
+            b"".to_vec(),
+            vec![],
+            proto,
+            "missing final line",
+        ),
+        (
+            "Check stage-only no final + Exited(0) -> ProtocolError",
+            WorkerRole::Check,
+            ProcessExitStatus::Exited(0),
+            b"stage 1 ok\n".to_vec(),
+            vec![],
+            proto,
+            "missing final line",
+        ),
+        (
+            "Check check_rejected digest mismatch + Exited(1) -> ProtocolError",
+            WorkerRole::Check,
+            ProcessExitStatus::Exited(1),
+            format!("final check_rejected digest={wrong_hex}\n").into_bytes(),
+            vec![],
+            proto,
+            "final check_rejected digest mismatch",
+        ),
+        (
+            "Compile forbidden stage + Signaled -> ProtocolError",
+            WorkerRole::Compile,
+            ProcessExitStatus::Signaled,
+            b"stage 1 semantic_error check_rejected\n".to_vec(),
+            vec![],
+            proto,
+            "stage outcome is not permitted for ",
+        ),
+        (
+            "Compile duplicate final + Signaled -> ProtocolError",
+            WorkerRole::Compile,
+            ProcessExitStatus::Signaled,
+            b"final ok\nfinal ok\n".to_vec(),
+            vec![],
+            proto,
+            "duplicate final line in report",
+        ),
+        (
+            "Run stage non_zero_exit:0 rejected",
+            WorkerRole::Run,
+            ProcessExitStatus::Exited(0),
+            b"stage 1 semantic_error non_zero_exit:0\nfinal ok\n".to_vec(),
+            vec![],
+            proto,
+            "must be non-zero",
+        ),
+        (
+            "Run stage non_zero_exit:+5 rejected",
+            WorkerRole::Run,
+            ProcessExitStatus::Exited(0),
+            b"stage 1 semantic_error non_zero_exit:+5\nfinal ok\n".to_vec(),
+            vec![],
+            proto,
+            "invalid non_zero_exit code",
+        ),
+        (
             "leading plus in stage index",
             WorkerRole::Compile,
             ProcessExitStatus::Exited(0),
@@ -732,13 +810,47 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
         ),
     ];
 
-    // Also verify poll_stage_reports catches prefix rewrite directly.
+    // Also verify poll_stage_reports catches prefix rewrite directly and accepts valid Run non_zero_exit stages.
     fs::write(&report_path, b"stage 1 semantic_error elaboration\n").expect("write");
     assert!(
         poll_stage_reports(&report_path, WorkerRole::Compile, &[(1, ok_stage)])
             .is_err_and(|e| e.contains("rewrote"))
     );
     assert!(poll_stage_reports(&report_path, WorkerRole::Compile, &[(1, elab_stage)]).is_ok());
+
+    fs::write(
+        &report_path,
+        b"stage 1 semantic_error non_zero_exit:5\nstage 2 semantic_error non_zero_exit:-1\nfinal ok\n",
+    )
+    .expect("write run stages");
+    let run_stages = poll_stage_reports(&report_path, WorkerRole::Run, &[]).expect("run poll");
+    assert_eq!(
+        run_stages,
+        vec![
+            (
+                1,
+                CompletedOutcome::SemanticError(SemanticError::NonZeroExit(5))
+            ),
+            (
+                2,
+                CompletedOutcome::SemanticError(SemanticError::NonZeroExit(-1))
+            ),
+        ]
+    );
+    let (rem_run, fin_run, hr_run) = resolve_final_report(
+        &report_path,
+        WorkerRole::Run,
+        true,
+        true,
+        ProcessExitStatus::Exited(0),
+        digest,
+        Some(dir.path()),
+        DEFAULT_MAX_EXPORT_BYTES,
+        &[],
+    );
+    assert_eq!(rem_run, run_stages);
+    assert_eq!(fin_run, FinishReport::CompletedOk);
+    assert_eq!(hr_run.and_then(|h| h.protocol_error), None);
 
     for (label, role, exit_status, content, emitted, expected, expected_reason) in cases {
         fs::write(&report_path, &content).expect("write case");

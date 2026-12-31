@@ -369,6 +369,30 @@ fn shared_coordinator_contract_passes_on_controllable_backend() {
     );
 }
 
+#[test]
+fn compile_cross_role_checker_rejected_presents_as_failed() {
+    let clock = ManualClock::new(10);
+    let mut coord = CheckingCoordinator::new(ControllableBackend::new(), clock);
+    let session = coord.open_session().expect("session");
+    let job = coord
+        .submit_compile(
+            session,
+            Versions::new(1, 1, 1),
+            CompileRoleConfig::document_default(),
+            JobBudget::new(1, 500),
+            sample_digest(0x43),
+        )
+        .expect("submit compile");
+    coord.backend_mut().push_event(BackendEvent::Started(job));
+    coord.backend_mut().push_event(BackendEvent::Finished {
+        job,
+        report: FinishReport::SemanticError(SemanticError::CheckerRejected),
+    });
+    let _ = coord.poll_backend();
+    assert_eq!(coord.presentation_for(job), Some(PresentationKind::Failed));
+    assert!(coord.shutdown().is_empty());
+}
+
 #[cfg(target_os = "linux")]
 mod linux_three_workers {
     use std::collections::BTreeSet;
@@ -999,6 +1023,16 @@ mod linux_three_workers {
             run_coord.presentation_for(run_bad),
             Some(PresentationKind::Failed)
         );
+        let run_err = run_coord
+            .backend()
+            .record(run_bad)
+            .and_then(|r| r.handoff_report.as_ref())
+            .and_then(|h| h.protocol_error.as_deref())
+            .unwrap_or("");
+        assert!(
+            run_err.contains("not permitted"),
+            "Run stage-check-rejected expected 'not permitted', got '{run_err}'"
+        );
         assert!(run_coord.shutdown().is_empty());
 
         // Compile job without structured report exiting 1 presents as CompileError
@@ -1050,6 +1084,18 @@ mod linux_three_workers {
         drain_until(&mut nr_coord, Duration::from_secs(10), |c| {
             c.terminal(nr_parent).is_some()
         });
+        assert_eq!(
+            nr_coord.terminal(nr_elab),
+            Some(TerminalState::Completed(CompletedOutcome::SemanticError(
+                SemanticError::NonZeroExit(1)
+            )))
+        );
+        assert_eq!(
+            nr_coord.terminal(nr_parent),
+            Some(TerminalState::Completed(CompletedOutcome::SemanticError(
+                SemanticError::NonZeroExit(1)
+            )))
+        );
         assert_eq!(
             nr_coord.presentation_for(nr_elab),
             Some(PresentationKind::CompileError)
@@ -1667,6 +1713,12 @@ mod linux_three_workers {
             fs::write(crowded_dir.path().join(format!("f-{i}.txt")), b"").expect("write file");
         }
 
+        let mut clean_target_dir = HandoffDir::new("clean-target").expect("clean target");
+        let mut root_link_holder = HandoffDir::new("root-link-holder").expect("root link holder");
+        let root_link = root_link_holder.path().join("root-symlink");
+        symlink(clean_target_dir.path(), &root_link).expect("create root symlink");
+        let root_link_trailing_slash = PathBuf::from(format!("{}/", root_link.display()));
+
         let bad_specs: Vec<(&str, HostCommandSpec)> = vec![
             (
                 "--plugin flag",
@@ -1733,6 +1785,14 @@ mod linux_three_workers {
                 "exceeded entry count in working_dir",
                 HostCommandSpec::new(check_bin()).with_working_dir(crowded_dir.path()),
             ),
+            (
+                "working_dir itself is a symlink",
+                HostCommandSpec::new(check_bin()).with_working_dir(&root_link),
+            ),
+            (
+                "working_dir symlink with trailing slash",
+                HostCommandSpec::new(check_bin()).with_working_dir(&root_link_trailing_slash),
+            ),
         ];
 
         for (label, spec) in bad_specs {
@@ -1774,6 +1834,8 @@ mod linux_three_workers {
         sym_dir_cwd.cleanup().expect("cleanup");
         sym_file_cwd.cleanup().expect("cleanup");
         crowded_dir.cleanup().expect("cleanup");
+        root_link_holder.cleanup().expect("cleanup");
+        clean_target_dir.cleanup().expect("cleanup");
     }
 
     #[test]

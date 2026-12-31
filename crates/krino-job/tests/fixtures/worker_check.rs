@@ -42,12 +42,13 @@ fn is_forbidden_env_key(key: &str) -> bool {
 }
 
 fn scan_dir_for_olean(root: &Path) -> Result<bool, String> {
-    let root_meta = fs::symlink_metadata(root)
-        .map_err(|e| format!("unable to stat directory '{}': {e}", root.display()))?;
+    let norm_root: PathBuf = root.components().collect();
+    let root_meta = fs::symlink_metadata(&norm_root)
+        .map_err(|e| format!("unable to stat directory '{}': {e}", norm_root.display()))?;
     if root_meta.file_type().is_symlink() {
-        return Err(format!("directory '{}' is a symlink", root.display()));
+        return Err(format!("directory '{}' is a symlink", norm_root.display()));
     }
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut stack = vec![(norm_root, 0usize)];
     let mut visited = 0usize;
     while let Some((dir, depth)) = stack.pop() {
         let entries = fs::read_dir(&dir)

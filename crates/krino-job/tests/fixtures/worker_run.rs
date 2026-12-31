@@ -113,10 +113,8 @@ fn main() -> ExitCode {
 
     match cli.mode.as_str() {
         "ok" => {
-            if cli.exit_code == 0 {
-                write_report("final ok\n");
-            }
-            ExitCode::from(cli.exit_code)
+            write_report("final ok\n");
+            ExitCode::SUCCESS
         }
         "stage-check-rejected" => {
             write_report("stage 1 semantic_error check_rejected\nfinal ok\n");

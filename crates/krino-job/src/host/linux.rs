@@ -91,16 +91,21 @@ fn dir_contains_olean_bounded(
     max_depth: usize,
     max_entries: usize,
 ) -> Result<bool, String> {
-    let root_meta = fs::symlink_metadata(root)
-        .map_err(|e| format!("unable to stat check working_dir '{}': {e}", root.display()))?;
+    let norm_root: PathBuf = root.components().collect();
+    let root_meta = fs::symlink_metadata(&norm_root).map_err(|e| {
+        format!(
+            "unable to stat check working_dir '{}': {e}",
+            norm_root.display()
+        )
+    })?;
     if root_meta.file_type().is_symlink() {
         return Err(format!(
             "check working_dir '{}' is a symlink",
-            root.display()
+            norm_root.display()
         ));
     }
     let mut visited = 0usize;
-    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    let mut stack = vec![(norm_root, 0usize)];
     while let Some((dir, depth)) = stack.pop() {
         let entries = fs::read_dir(&dir)
             .map_err(|e| format!("unable to scan check working_dir '{}': {e}", dir.display()))?;
@@ -1867,6 +1872,8 @@ impl JobBackend for HostBackend {
                 "failed to remove runtime_dir '{}': {e}",
                 self.runtime_dir.display()
             ));
+        } else {
+            self.runtime_dir_cleanup_error = None;
         }
     }
 }
@@ -2412,5 +2419,42 @@ mod tests {
         assert!(!run_probe(), "non-zero memory.swap.max=max must fail probe");
         fs::write(dir.join("memory.swap.max"), "0\n").expect("swap 0");
         assert!(run_probe(), "valid memory.swap.max=0 must pass probe");
+    }
+
+    #[test]
+    fn shutdown_records_and_clears_runtime_dir_cleanup_error() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreDirPerms(PathBuf);
+        impl Drop for RestoreDirPerms {
+            fn drop(&mut self) {
+                if self.0.exists() {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+
+        let clock = ManualClock::new(10);
+        let mut b = test_backend(&clock);
+        let locked = b.runtime_dir.join("locked-runtime-subdir");
+        fs::create_dir_all(&locked).expect("create locked subdir");
+        fs::write(locked.join("pinned.txt"), b"x").expect("write pinned");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).expect("chmod 0500");
+        let _guard = RestoreDirPerms(locked.clone());
+
+        assert_eq!(b.runtime_dir_cleanup_error(), None);
+        b.shutdown();
+        let rt_str = b.runtime_dir.display().to_string();
+        assert!(
+            b.runtime_dir_cleanup_error()
+                .is_some_and(|e| e.contains(&rt_str)),
+            "expected runtime_dir cleanup error mentioning '{rt_str}', got {:?}",
+            b.runtime_dir_cleanup_error()
+        );
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        b.shutdown();
+        assert_eq!(b.runtime_dir_cleanup_error(), None);
+        assert!(!b.runtime_dir.exists());
     }
 }

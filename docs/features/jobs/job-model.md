@@ -714,23 +714,27 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     per-role whitelists apply to both `stage` and `final` lines (`Compile`:
     `stage` allows `ok`/`needs_exec_right`/`semantic_error elaboration` and
     `final` allows `ok`/`elaboration_error`/`needs_exec_right`; `Run`: `stage`
-    allows `ok`/`semantic_error non_zero_exit:N` and `final` allows `ok`;
+    allows `ok`/`semantic_error non_zero_exit:N` where `N != 0` records a
+    non-zero sub-step exit code and `final` allows `ok`;
     `Check`: `stage` allows only `ok` and `final` allows
     `check_accepted`/`check_rejected`). Incremental `\n`-terminated `stage`
     lines emit `BackendEvent::StageDone` while verifying previously emitted
     stage lines are never truncated or rewritten; after teardown confirmation
     or timeout and before `BackendEvent::Finished`, the final bounded read maps
     `final` lines into `FinishReport` (mapping `final check_rejected` to
-    `CheckerRejected` even on exit status `0`, preserving `WorkerCrash` when a
-    worker is signaled before writing a `final` line, rejecting
-    `check_accepted` and exported artifacts as `ProtocolError` whenever
-    teardown is unconfirmed, and enforcing `ProtocolError` on missing,
-    malformed, oversized, unterminated, non-regular, non-printable/control,
-    role-forbidden, digest-mismatched, exit-contradicting, or invalid-export
-    reports). Digests in sideband reports and export fixture first-line markers
-    (`test-digest=<64hex>`) are test-only fingerprints for equality binding;
-    `krino-job` does not compute cryptographic hashes over exported proof
-    bytes.
+    `CheckerRejected` even on exit status `0`, enforcing deterministic
+    precedence where observed protocol violations — forbidden or malformed
+    complete lines, shrink/rewrite, or oversized/non-regular files — always
+    yield `ProtocolError` while a worker signaled before writing a `final` line
+    with only valid `stage` lines or an unterminated trailing fragment is
+    classified as `WorkerCrash`, rejecting `check_accepted` and exported
+    artifacts as `ProtocolError` whenever teardown is unconfirmed, and
+    enforcing `ProtocolError` on missing, malformed, oversized, unterminated,
+    non-regular, non-printable/control, role-forbidden, digest-mismatched,
+    exit-contradicting, or invalid-export reports). Digests in sideband reports
+    and export fixture first-line markers (`test-digest=<64hex>`) are test-only
+    fingerprints for equality binding; `krino-job` does not compute
+    cryptographic hashes over exported proof bytes.
   - Check workers have a two-line clean-environment defense: pre-launch
     `validate_clean_check_launch` rejects `--plugin`, `--load-dynlib`,
     `.olean` arguments or working-directory entries, symlinks or directories
