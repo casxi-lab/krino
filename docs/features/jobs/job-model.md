@@ -275,6 +275,65 @@ and the `JobLayer` coordinator ([layer.rs](../../../crates/krino-job/src/layer.r
   do not claim OS or hardware isolation, and never certify an independently
   verified proof outcome.
 
+## Bounded output, diagnostics, and control channel
+
+`krino-job` enforces dual-cap output retention, structured diagnostic/goal/progress
+bounds, and non-blocking flood isolation in
+[output.rs](../../../crates/krino-job/src/output.rs) and
+[channel.rs](../../../crates/krino-job/src/channel.rs) without wall-clock calls
+or unbounded buffering:
+
+- **Dual caps: per-stream retention vs job-level output byte budget.**
+  - Each text stream (`StreamKind::Stdout`, `StreamKind::Stderr`,
+    `StreamKind::CheckerLog`) uses a `StreamLimit` (`max_bytes`, `head_bytes <=
+    max_bytes`, `tail_bytes = max_bytes - head_bytes`, and optional
+    `max_line_bytes`). While retained bytes stay within `max_bytes` (and no line
+    exceeds `max_line_bytes`), content is preserved verbatim with zero marker;
+    exceeding `max_bytes` freezes `head` on a UTF-8 codepoint boundary, retains
+    the tail in a fixed-capacity ring buffer (`O(max_bytes)` memory), tracks
+    exact `dropped_bytes` and `dropped_lines`, and inserts a middle drop marker
+    when rendered. Exceeding per-stream retention limits never terminates a job.
+  - The optional job-level raw byte ceiling (`OutputLimits::max_total_output_bytes`)
+    accounts total raw output bytes across streams, diagnostics, and goals.
+    Crossing it returns a one-shot `OutputBudgetCrossing::NewlyExceeded` so an
+    outer runner emits `BackendEvent::BudgetExceeded { job, kind: BudgetKind::Output }`
+    once, driving cooperative stop and injected-clock grace escalation to
+    `TerminalState::ResourceExhausted` (or preserving a prior user cancel with
+    `budget_note: Some(BudgetKind::Output)`).
+- **UTF-8 and invalid-UTF-8 streaming safety.** `BoundedStreamBuffer` handles
+  multi-byte UTF-8 codepoints split across arbitrary chunk boundaries (holding
+  at most 3 incomplete trailing bytes until the next chunk or `finish()`) and
+  replaces invalid byte sequences with `U+FFFD` without panicking, keeping both
+  `head` and `tail` strictly valid UTF-8 on codepoint boundaries while recording
+  exact raw `total_bytes`.
+- **Diagnostics, goals, and logical-clock progress coalescing.**
+  - `DiagnosticLog` always maintains exact `SeverityCounts` (`error`, `warning`,
+    `info`) across every diagnostic, truncates oversized messages at UTF-8
+    codepoint boundaries, and retains at most `max_diagnostics` earliest
+    source-ordered entries in `O(max_diagnostics)` memory.
+  - `GoalSnapshotLog` truncates goal text at UTF-8 codepoint boundaries, retains
+    at most `max_goals` snapshots in `O(max_goals)` memory, and tracks exact
+    `total_goals`, `dropped_goals`, and `dropped_bytes`.
+  - `ProgressTracker` coalesces updates arriving within
+    `progress_min_interval_ns` using injected logical nanosecond timestamps
+    (zero wall clock), retaining only the latest update in `O(1)` memory and
+    counting `coalesced` updates.
+- **Checker log independence from structured verdicts.** Captured stream text is
+  explicitly marked non-terminal (`non_terminal_output == true`), preserving raw
+  bytes such as ANSI escape sequences verbatim without interpreting them as
+  control signals. Structured proof-checker conclusions (`CheckerVerdict`) map
+  independently to `FinishReport::CompletedOk` or
+  `FinishReport::SemanticError(SemanticError::CheckerRejected)`, unaffected by
+  `checker_log` truncation.
+- **Reserved control channel and non-blocking flood drain.** `OutputChannel`
+  isolates a bounded data queue (`try_send_data` drops excess chunks
+  non-blockingly and counts `dropped_data_chunks` and `dropped_data_bytes`) from
+  a reserved control lane (`send_control` never drops `BackendEvent` or final
+  `OutputSummary` messages, and `recv_next` always prioritizes control ahead of
+  data). `drain_reader_bounded` and `drain_reader_to_channel` read streams in
+  fixed-size chunks, honoring `stop_flag` before every read and stopping
+  immediately on `OutputBudgetExceeded`.
+
 ## Verification
 
 Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
@@ -350,6 +409,22 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
   unrepresentability of invalid check-role configs and forged manifests
   (expected error codes `E0609`, `E0599`, and `E0451` in `compile_fail`
   doctests; stable rustdoc verifies compilation failure).
+- **Bounded output, diagnostics, and control-channel suite**
+  (`crates/krino-job/tests/bounded_output.rs`): verifies `StreamLimit` and
+  `OutputLimits` validation, exact-at-limit and `+1` behavior across `Stdout`,
+  `Stderr`, `CheckerLog`, and `max_line_bytes`, head+tail retention and drop
+  markers (including zero, head-only, and tail-only capacities), UTF-8
+  multi-byte boundary and cross-chunk split safety plus invalid-UTF-8 resilience,
+  5,000-diagnostic floods with exact `SeverityCounts` and deterministic
+  source-position retention, oversized single-diagnostic truncation, goal
+  snapshot count/byte limits, `ManualClock` progress coalescing, checker
+  free-text/ANSI independence from structured `CheckerVerdict` and
+  `CheckCommitted`/`CheckerRejected` outcomes, end-to-end `JobLayer` dual-limit
+  retention vs `BudgetKind::Output` escalation (forced, cooperative, and
+  prior-cancel races), reserved control-lane priority under slow-consumer data
+  floods, and `drain_reader_bounded`/`drain_reader_to_channel` over 16 MiB
+  synthetic flood readers with `OutputBudgetExceeded`, `StopRequested`,
+  `Interrupted` retry, and I/O error handling.
 
 Run the full test suite for `crates/` with:
 
@@ -360,9 +435,9 @@ cargo test --workspace --locked --manifest-path crates/Cargo.toml
 ## Limits and planned work
 
 - Only the pure job state machine, backend-independent ports, deterministic
-  controllable backend, and typed worker-role/execution-right model are
-  implemented. The host process runner, budget enforcement adapter, and bounded
-  output pipeline are planned in `crates/krino-job/`.
+  controllable backend, typed worker-role/execution-right model, and bounded
+  output/diagnostics/control-channel pipeline are implemented. The host process
+  runner and budget enforcement adapter are planned in `crates/krino-job/`.
 - Device-side execution, hardware isolation, and integration with krepi's job
   and document services are planned; see [Scope](../../scope.md) and
   [Repository layout](../../layout.md).
