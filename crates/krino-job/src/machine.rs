@@ -5,10 +5,10 @@
 
 use std::collections::{BTreeMap, VecDeque};
 
-use crate::transition::{self, CompositeChildInput};
+use crate::transition::{self, CompositeChildInput, SingleStageProgress};
 use crate::types::{
-    CancelAck, CancelCount, CancelReason, Effect, EventOutcome, JobId, JobKind, JobPhase, JobSpec,
-    SessionId, SingleEvent, SubmitError, TerminalState, Versions,
+    CancelAck, CancelCount, CancelReason, CompletedOutcome, Effect, EventOutcome, JobId, JobKind,
+    JobPhase, JobSpec, SessionId, SingleEvent, SubmitError, TerminalState, Versions,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +20,7 @@ struct JobRecord {
     children: Vec<JobId>,
     phase: JobPhase,
     completed_stages: u32,
+    first_non_succeeded: Option<CompletedOutcome>,
     first_halt: Option<TerminalState>,
     any_child_forced: bool,
     taken: bool,
@@ -125,6 +126,7 @@ impl JobMachine {
                 children: Vec::new(),
                 phase: JobPhase::Queued,
                 completed_stages: 0,
+                first_non_succeeded: None,
                 first_halt: None,
                 any_child_forced: false,
                 taken: false,
@@ -139,6 +141,7 @@ impl JobMachine {
             JobKind::Single { .. } => vec![Effect::StartWorker(id)],
             JobKind::Composite { .. } => Vec::new(),
         };
+        self.record_submit_effects(&effects);
 
         Ok((id, effects))
     }
@@ -151,6 +154,8 @@ impl JobMachine {
         let was_terminal = record.phase.is_terminal();
         let kind = record.kind;
         let phase = record.phase;
+        let completed_stages = record.completed_stages;
+        let first_non_succeeded = record.first_non_succeeded;
         let any_child_forced = record.any_child_forced;
         let non_terminal_children = match kind {
             JobKind::Composite { .. } => self.non_terminal_children(id),
@@ -158,7 +163,16 @@ impl JobMachine {
         };
 
         let trans = match kind {
-            JobKind::Single { .. } => transition::apply_single_event(id, phase, event),
+            JobKind::Single { stages } => transition::apply_single_event(
+                id,
+                phase,
+                SingleStageProgress {
+                    expected_stages: stages,
+                    completed_stages,
+                    first_non_succeeded,
+                },
+                event,
+            ),
             JobKind::Composite { .. } => transition::apply_composite_event(
                 id,
                 phase,
@@ -174,13 +188,10 @@ impl JobMachine {
 
         if let Some(record) = self.jobs.get_mut(&id) {
             record.phase = trans.next_phase;
+            record.completed_stages = trans.next_completed_stages;
+            record.first_non_succeeded = trans.next_first_non_succeeded;
             if trans.increment_late_dropped {
                 record.late_dropped = record.late_dropped.saturating_add(1);
-            }
-            if trans.outcome == EventOutcome::Applied
-                && matches!(event, SingleEvent::StageDone { .. })
-            {
-                record.completed_stages = record.completed_stages.saturating_add(1);
             }
             if !was_terminal && let Some(terminal) = trans.next_phase.terminal() {
                 self.terminal_clock = self.terminal_clock.saturating_add(1);
@@ -194,6 +205,7 @@ impl JobMachine {
             effects.extend(self.propagate_child_terminal(parent_id, child_terminal));
         }
 
+        self.record_submit_effects(&effects);
         (trans.outcome, effects)
     }
 
@@ -243,6 +255,7 @@ impl JobMachine {
             effects.extend(self.propagate_child_terminal(parent_id, child_terminal));
         }
 
+        self.record_submit_effects(&effects);
         (trans.ack, effects)
     }
 
@@ -309,11 +322,6 @@ impl JobMachine {
             if trans.increment_late_dropped {
                 record.late_dropped = record.late_dropped.saturating_add(1);
             }
-            let submitted = effects
-                .iter()
-                .filter(|e| matches!(e, Effect::SubmitCheckConclusion(job) if *job == id))
-                .count() as u64;
-            record.submit_effects = record.submit_effects.saturating_add(submitted);
             if !was_terminal && let Some(terminal) = trans.next_phase.terminal() {
                 self.terminal_clock = self.terminal_clock.saturating_add(1);
                 record.terminal_seq = Some(self.terminal_clock);
@@ -326,13 +334,15 @@ impl JobMachine {
             effects.extend(self.propagate_child_terminal(parent_id, child_terminal));
         }
 
+        self.record_submit_effects(&effects);
         (trans.outcome, effects)
     }
 
-    /// Delivers any [`Effect::CancelChild`] effects in `effects` through
-    /// [`Self::cancel`], continuing down arbitrarily deep composite trees and
-    /// returning all resulting non-child effects.
-    pub fn dispatch_cancel_effects(&mut self, effects: &[Effect]) -> Vec<Effect> {
+    /// Delivers tree-propagation effects ([`Effect::CancelChild`] and
+    /// [`Effect::ForceKillChild`]) in `effects` through [`Self::cancel`] and
+    /// [`Self::apply_event`], continuing down arbitrarily deep composite trees
+    /// and returning all resulting non-tree effects.
+    pub fn dispatch_tree_effects(&mut self, effects: &[Effect]) -> Vec<Effect> {
         let mut queue: VecDeque<Effect> = effects.iter().copied().collect();
         let mut forwarded = Vec::new();
         while let Some(effect) = queue.pop_front() {
@@ -341,10 +351,51 @@ impl JobMachine {
                     let (_, more) = self.cancel(child, reason);
                     queue.extend(more);
                 }
+                Effect::ForceKillChild { child, .. } => match self.phase(child) {
+                    Some(JobPhase::Queued | JobPhase::AwaitingCommitGate) => {
+                        let (_, more) = self.cancel(child, CancelReason::ParentCancelled);
+                        queue.extend(more);
+                    }
+                    Some(JobPhase::Running) => {
+                        let (_, more) = self.cancel(child, CancelReason::ParentCancelled);
+                        queue.extend(more);
+                        if matches!(
+                            self.phase(child),
+                            Some(JobPhase::Stopping {
+                                grace_expired: false,
+                                ..
+                            })
+                        ) {
+                            let (_, more2) = self.apply_event(child, SingleEvent::GraceExpired);
+                            queue.extend(more2);
+                        }
+                    }
+                    Some(JobPhase::Stopping {
+                        grace_expired: false,
+                        ..
+                    }) => {
+                        let (_, more) = self.apply_event(child, SingleEvent::GraceExpired);
+                        queue.extend(more);
+                    }
+                    Some(
+                        JobPhase::Stopping {
+                            grace_expired: true,
+                            ..
+                        }
+                        | JobPhase::Terminal(_),
+                    )
+                    | None => {}
+                },
                 other => forwarded.push(other),
             }
         }
         forwarded
+    }
+
+    /// Delivers tree-cancellation and escalation effects in `effects`,
+    /// delegating to [`Self::dispatch_tree_effects`].
+    pub fn dispatch_cancel_effects(&mut self, effects: &[Effect]) -> Vec<Effect> {
+        self.dispatch_tree_effects(effects)
     }
 
     /// Takes the terminal state of `id` at most once.
@@ -427,6 +478,16 @@ impl JobMachine {
     /// All job identifiers registered in the machine in ascending order.
     pub fn job_ids(&self) -> Vec<JobId> {
         self.jobs.keys().copied().collect()
+    }
+
+    fn record_submit_effects(&mut self, effects: &[Effect]) {
+        for effect in effects {
+            if let Effect::SubmitCheckConclusion(job_id) = *effect
+                && let Some(record) = self.jobs.get_mut(&job_id)
+            {
+                record.submit_effects = record.submit_effects.saturating_add(1);
+            }
+        }
     }
 
     fn cancel_batch(

@@ -8,15 +8,48 @@
 
 use crate::types::{
     BudgetKind, CancelAck, CancelDetail, CancelReason, CompletedOutcome, CompletionKind, Effect,
-    EventOutcome, ExhaustionDetail, FinishReport, JobId, JobPhase, SingleEvent, StopCause,
-    TerminalState,
+    EventOutcome, ExhaustionDetail, FailureReason, FinishReport, GraceTrigger, JobId, JobPhase,
+    SingleEvent, StopCause, TerminalState,
 };
+
+/// Multi-stage progress tracked for a single job.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SingleStageProgress {
+    /// Total number of logical stages declared at submission time.
+    pub expected_stages: u32,
+    /// Number of sequential stages completed so far.
+    pub completed_stages: u32,
+    /// First non-succeeded stage outcome reported so far, if any.
+    pub first_non_succeeded: Option<CompletedOutcome>,
+}
+
+impl SingleStageProgress {
+    /// Zeroed progress used for composite jobs that have no single-job stages.
+    pub const COMPOSITE: Self = Self {
+        expected_stages: 0,
+        completed_stages: 0,
+        first_non_succeeded: None,
+    };
+
+    /// Initial progress for a single job expecting `expected_stages`.
+    pub const fn new(expected_stages: u32) -> Self {
+        Self {
+            expected_stages,
+            completed_stages: 0,
+            first_non_succeeded: None,
+        }
+    }
+}
 
 /// Result of applying a non-cancel event to a job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SingleTransition {
     /// Next lifecycle phase of the job.
     pub next_phase: JobPhase,
+    /// Updated count of sequential stages completed on a single job.
+    pub next_completed_stages: u32,
+    /// Updated first non-succeeded stage outcome on a single job.
+    pub next_first_non_succeeded: Option<CompletedOutcome>,
     /// Whether the event was applied or dropped.
     pub outcome: EventOutcome,
     /// Whether `late_dropped` should be incremented (always `true` when dropped
@@ -81,28 +114,64 @@ pub struct CompositeTransition {
     pub effects: Vec<Effect>,
 }
 
-const fn drop_unchanged(phase: JobPhase) -> SingleTransition {
+const fn drop_unchanged(phase: JobPhase, progress: SingleStageProgress) -> SingleTransition {
     SingleTransition {
         next_phase: phase,
+        next_completed_stages: progress.completed_stages,
+        next_first_non_succeeded: progress.first_non_succeeded,
         outcome: EventOutcome::Drop,
         increment_late_dropped: phase.is_terminal(),
         effects: Vec::new(),
     }
 }
 
+const fn applied_single(
+    next_phase: JobPhase,
+    progress: SingleStageProgress,
+    effects: Vec<Effect>,
+) -> SingleTransition {
+    SingleTransition {
+        next_phase,
+        next_completed_stages: progress.completed_stages,
+        next_first_non_succeeded: progress.first_non_succeeded,
+        outcome: EventOutcome::Applied,
+        increment_late_dropped: false,
+        effects,
+    }
+}
+
 /// Maps a worker's [`FinishReport`] to a [`TerminalState`] when no cancellation
-/// or budget stop was previously accepted.
-const fn finish_report_to_terminal(report: FinishReport) -> TerminalState {
+/// or budget stop was previously accepted, enforcing multi-stage completion
+/// protocol rules.
+const fn finish_report_to_terminal(
+    report: FinishReport,
+    progress: SingleStageProgress,
+) -> TerminalState {
     match report {
         FinishReport::CompletedOk => {
-            TerminalState::Completed(CompletedOutcome::Succeeded(CompletionKind::Standard))
+            if progress.expected_stages > 1 && progress.completed_stages < progress.expected_stages
+            {
+                TerminalState::Failed(FailureReason::ProtocolError)
+            } else if let Some(non_ok) = progress.first_non_succeeded {
+                TerminalState::Completed(non_ok)
+            } else {
+                TerminalState::Completed(CompletedOutcome::Succeeded(CompletionKind::Standard))
+            }
         }
         FinishReport::SemanticError(err) => {
-            TerminalState::Completed(CompletedOutcome::SemanticError(err))
+            TerminalState::Completed(match progress.first_non_succeeded {
+                Some(non_ok) => non_ok,
+                None => CompletedOutcome::SemanticError(err),
+            })
         }
-        FinishReport::NeedsExecRight => TerminalState::Completed(CompletedOutcome::NeedsExecRight),
+        FinishReport::NeedsExecRight => {
+            TerminalState::Completed(match progress.first_non_succeeded {
+                Some(non_ok) => non_ok,
+                None => CompletedOutcome::NeedsExecRight,
+            })
+        }
         FinishReport::Cancelled => TerminalState::Cancelled(CancelDetail {
-            reason: CancelReason::UserStop,
+            reason: CancelReason::WorkerCancelled,
             forced: false,
             budget_note: None,
         }),
@@ -114,47 +183,69 @@ const fn finish_report_to_terminal(report: FinishReport) -> TerminalState {
     }
 }
 
-/// Pure single-job transition table for worker, budget, grace, kill, OOM, and
-/// late-message events.
-pub fn apply_single_event(job: JobId, phase: JobPhase, event: SingleEvent) -> SingleTransition {
+/// Pure single-job transition table for worker, multi-stage, budget, grace,
+/// kill, OOM, and late-message events.
+pub fn apply_single_event(
+    job: JobId,
+    phase: JobPhase,
+    progress: SingleStageProgress,
+    event: SingleEvent,
+) -> SingleTransition {
     if phase.is_terminal() {
-        return drop_unchanged(phase);
+        return drop_unchanged(phase, progress);
     }
 
     match (phase, event) {
-        (JobPhase::Queued, SingleEvent::Started) => SingleTransition {
-            next_phase: JobPhase::Running,
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: Vec::new(),
-        },
-        (JobPhase::Running, SingleEvent::StageDone { .. }) => SingleTransition {
-            next_phase: JobPhase::Running,
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: Vec::new(),
-        },
-        (JobPhase::Queued, SingleEvent::BudgetExceeded(kind)) => SingleTransition {
-            next_phase: JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
+        (JobPhase::Queued, SingleEvent::Started) => {
+            applied_single(JobPhase::Running, progress, Vec::new())
+        }
+        (JobPhase::Running, SingleEvent::StageDone { stage, outcome }) => {
+            let expected_next = progress.completed_stages.saturating_add(1);
+            if stage != expected_next || stage > progress.expected_stages {
+                applied_single(
+                    JobPhase::Terminal(TerminalState::Failed(FailureReason::ProtocolError)),
+                    progress,
+                    Vec::new(),
+                )
+            } else {
+                let next_first_non_succeeded = if matches!(outcome, CompletedOutcome::Succeeded(_))
+                {
+                    progress.first_non_succeeded
+                } else {
+                    progress.first_non_succeeded.or(Some(outcome))
+                };
+                SingleTransition {
+                    next_phase: JobPhase::Running,
+                    next_completed_stages: stage,
+                    next_first_non_succeeded,
+                    outcome: EventOutcome::Applied,
+                    increment_late_dropped: false,
+                    effects: Vec::new(),
+                }
+            }
+        }
+        (JobPhase::Queued, SingleEvent::BudgetExceeded(kind)) => applied_single(
+            JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
                 kind,
                 forced: false,
             })),
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: vec![Effect::StopWorker(job)],
-        },
-        (JobPhase::Running, SingleEvent::BudgetExceeded(kind)) => SingleTransition {
-            next_phase: JobPhase::Stopping {
+            progress,
+            vec![Effect::StopWorker(job)],
+        ),
+        (JobPhase::Running, SingleEvent::BudgetExceeded(kind)) => applied_single(
+            JobPhase::Stopping {
                 cause: StopCause::Budget(kind),
                 grace_expired: false,
             },
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: vec![
+            progress,
+            vec![
                 Effect::RequestCooperativeStop(job),
-                Effect::StartGracePeriod { job, kind },
+                Effect::StartGracePeriod {
+                    job,
+                    trigger: GraceTrigger::Budget(kind),
+                },
             ],
-        },
+        ),
         (
             JobPhase::Stopping {
                 cause:
@@ -165,40 +256,31 @@ pub fn apply_single_event(job: JobId, phase: JobPhase, event: SingleEvent) -> Si
                 grace_expired,
             },
             SingleEvent::BudgetExceeded(kind),
-        ) => {
-            let effects = if grace_expired {
-                Vec::new()
-            } else {
-                vec![Effect::StartGracePeriod { job, kind }]
-            };
-            SingleTransition {
-                next_phase: JobPhase::Stopping {
-                    cause: StopCause::Cancel {
-                        reason,
-                        budget_note: budget_note.or(Some(kind)),
-                    },
-                    grace_expired,
+        ) => applied_single(
+            JobPhase::Stopping {
+                cause: StopCause::Cancel {
+                    reason,
+                    budget_note: budget_note.or(Some(kind)),
                 },
-                outcome: EventOutcome::Applied,
-                increment_late_dropped: false,
-                effects,
-            }
-        }
+                grace_expired,
+            },
+            progress,
+            Vec::new(),
+        ),
         (
             JobPhase::Stopping {
                 cause,
                 grace_expired: false,
             },
             SingleEvent::GraceExpired,
-        ) => SingleTransition {
-            next_phase: JobPhase::Stopping {
+        ) => applied_single(
+            JobPhase::Stopping {
                 cause,
                 grace_expired: true,
             },
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: vec![Effect::ForceKill(job)],
-        },
+            progress,
+            vec![Effect::ForceKill(job)],
+        ),
         (
             JobPhase::Stopping {
                 cause:
@@ -209,40 +291,37 @@ pub fn apply_single_event(job: JobId, phase: JobPhase, event: SingleEvent) -> Si
                 ..
             },
             SingleEvent::ForcedKill,
-        ) => SingleTransition {
-            next_phase: JobPhase::Terminal(TerminalState::Cancelled(CancelDetail {
+        ) => applied_single(
+            JobPhase::Terminal(TerminalState::Cancelled(CancelDetail {
                 reason,
                 forced: true,
                 budget_note,
             })),
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: Vec::new(),
-        },
+            progress,
+            Vec::new(),
+        ),
         (
             JobPhase::Stopping {
                 cause: StopCause::Budget(kind),
                 ..
             },
             SingleEvent::ForcedKill,
-        ) => SingleTransition {
-            next_phase: JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
+        ) => applied_single(
+            JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
                 kind,
                 forced: true,
             })),
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: Vec::new(),
-        },
-        (JobPhase::Queued | JobPhase::Running, SingleEvent::KernelOomKilled) => SingleTransition {
-            next_phase: JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
+            progress,
+            Vec::new(),
+        ),
+        (JobPhase::Queued | JobPhase::Running, SingleEvent::KernelOomKilled) => applied_single(
+            JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
                 kind: BudgetKind::Memory,
                 forced: true,
             })),
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: Vec::new(),
-        },
+            progress,
+            Vec::new(),
+        ),
         (
             JobPhase::Stopping {
                 cause:
@@ -253,37 +332,34 @@ pub fn apply_single_event(job: JobId, phase: JobPhase, event: SingleEvent) -> Si
                 ..
             },
             SingleEvent::KernelOomKilled,
-        ) => SingleTransition {
-            next_phase: JobPhase::Terminal(TerminalState::Cancelled(CancelDetail {
+        ) => applied_single(
+            JobPhase::Terminal(TerminalState::Cancelled(CancelDetail {
                 reason,
                 forced: true,
                 budget_note: budget_note.or(Some(BudgetKind::Memory)),
             })),
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: Vec::new(),
-        },
+            progress,
+            Vec::new(),
+        ),
         (
             JobPhase::Stopping {
                 cause: StopCause::Budget(kind),
                 ..
             },
             SingleEvent::KernelOomKilled,
-        ) => SingleTransition {
-            next_phase: JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
+        ) => applied_single(
+            JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
                 kind,
                 forced: true,
             })),
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: Vec::new(),
-        },
-        (JobPhase::Queued | JobPhase::Running, SingleEvent::Finished(report)) => SingleTransition {
-            next_phase: JobPhase::Terminal(finish_report_to_terminal(report)),
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: Vec::new(),
-        },
+            progress,
+            Vec::new(),
+        ),
+        (JobPhase::Queued | JobPhase::Running, SingleEvent::Finished(report)) => applied_single(
+            JobPhase::Terminal(finish_report_to_terminal(report, progress)),
+            progress,
+            Vec::new(),
+        ),
         (
             JobPhase::Stopping {
                 cause:
@@ -299,16 +375,15 @@ pub fn apply_single_event(job: JobId, phase: JobPhase, event: SingleEvent) -> Si
                 FinishReport::BudgetStop(kind) => budget_note.or(Some(kind)),
                 _ => budget_note,
             };
-            SingleTransition {
-                next_phase: JobPhase::Terminal(TerminalState::Cancelled(CancelDetail {
+            applied_single(
+                JobPhase::Terminal(TerminalState::Cancelled(CancelDetail {
                     reason,
                     forced: false,
                     budget_note: final_note,
                 })),
-                outcome: EventOutcome::Applied,
-                increment_late_dropped: false,
-                effects: Vec::new(),
-            }
+                progress,
+                Vec::new(),
+            )
         }
         (
             JobPhase::Stopping {
@@ -316,16 +391,15 @@ pub fn apply_single_event(job: JobId, phase: JobPhase, event: SingleEvent) -> Si
                 ..
             },
             SingleEvent::Finished(_),
-        ) => SingleTransition {
-            next_phase: JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
+        ) => applied_single(
+            JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
                 kind,
                 forced: false,
             })),
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: Vec::new(),
-        },
-        _ => drop_unchanged(phase),
+            progress,
+            Vec::new(),
+        ),
+        _ => drop_unchanged(phase, progress),
     }
 }
 
@@ -350,7 +424,13 @@ pub fn apply_single_cancel(job: JobId, phase: JobPhase, reason: CancelReason) ->
                 grace_expired: false,
             },
             ack: CancelAck::Requested,
-            effects: vec![Effect::RequestCooperativeStop(job)],
+            effects: vec![
+                Effect::RequestCooperativeStop(job),
+                Effect::StartGracePeriod {
+                    job,
+                    trigger: GraceTrigger::Cancel,
+                },
+            ],
         },
         JobPhase::Stopping {
             cause: StopCause::Budget(kind),
@@ -413,29 +493,25 @@ pub fn apply_composite_event(
     any_child_forced: bool,
 ) -> SingleTransition {
     if phase.is_terminal() {
-        return drop_unchanged(phase);
+        return drop_unchanged(phase, SingleStageProgress::COMPOSITE);
     }
 
     match (phase, event) {
-        (JobPhase::Queued, SingleEvent::Started) => SingleTransition {
-            next_phase: JobPhase::Running,
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: Vec::new(),
-        },
+        (JobPhase::Queued, SingleEvent::Started) => applied_single(
+            JobPhase::Running,
+            SingleStageProgress::COMPOSITE,
+            Vec::new(),
+        ),
         (JobPhase::Queued | JobPhase::Running, SingleEvent::BudgetExceeded(kind)) => {
             if non_terminal_children.is_empty() {
-                SingleTransition {
-                    next_phase: JobPhase::Terminal(TerminalState::ResourceExhausted(
-                        ExhaustionDetail {
-                            kind,
-                            forced: any_child_forced,
-                        },
-                    )),
-                    outcome: EventOutcome::Applied,
-                    increment_late_dropped: false,
-                    effects: Vec::new(),
-                }
+                applied_single(
+                    JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
+                        kind,
+                        forced: any_child_forced,
+                    })),
+                    SingleStageProgress::COMPOSITE,
+                    Vec::new(),
+                )
             } else {
                 let mut effects = Vec::with_capacity(non_terminal_children.len() + 1);
                 for &child in non_terminal_children {
@@ -445,18 +521,35 @@ pub fn apply_composite_event(
                         reason: CancelReason::ParentCancelled,
                     });
                 }
-                effects.push(Effect::StartGracePeriod { job: parent, kind });
-                SingleTransition {
-                    next_phase: JobPhase::Stopping {
+                effects.push(Effect::StartGracePeriod {
+                    job: parent,
+                    trigger: GraceTrigger::Budget(kind),
+                });
+                applied_single(
+                    JobPhase::Stopping {
                         cause: StopCause::Budget(kind),
                         grace_expired: false,
                     },
-                    outcome: EventOutcome::Applied,
-                    increment_late_dropped: false,
+                    SingleStageProgress::COMPOSITE,
                     effects,
-                }
+                )
             }
         }
+        (JobPhase::AwaitingCommitGate, SingleEvent::BudgetExceeded(kind)) => applied_single(
+            JobPhase::Terminal(TerminalState::ResourceExhausted(ExhaustionDetail {
+                kind,
+                forced: any_child_forced,
+            })),
+            SingleStageProgress::COMPOSITE,
+            Vec::new(),
+        ),
+        (
+            JobPhase::Stopping {
+                cause: StopCause::ChildHalted,
+                ..
+            },
+            SingleEvent::BudgetExceeded(_),
+        ) => drop_unchanged(phase, SingleStageProgress::COMPOSITE),
         (
             JobPhase::Stopping {
                 cause:
@@ -467,19 +560,38 @@ pub fn apply_composite_event(
                 grace_expired,
             },
             SingleEvent::BudgetExceeded(kind),
-        ) => SingleTransition {
-            next_phase: JobPhase::Stopping {
+        ) => applied_single(
+            JobPhase::Stopping {
                 cause: StopCause::Cancel {
                     reason,
                     budget_note: budget_note.or(Some(kind)),
                 },
                 grace_expired,
             },
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: Vec::new(),
-        },
-        _ => drop_unchanged(phase),
+            SingleStageProgress::COMPOSITE,
+            Vec::new(),
+        ),
+        (
+            JobPhase::Stopping {
+                cause,
+                grace_expired: false,
+            },
+            SingleEvent::GraceExpired,
+        ) => {
+            let effects = non_terminal_children
+                .iter()
+                .map(|&child| Effect::ForceKillChild { parent, child })
+                .collect();
+            applied_single(
+                JobPhase::Stopping {
+                    cause,
+                    grace_expired: true,
+                },
+                SingleStageProgress::COMPOSITE,
+                effects,
+            )
+        }
+        _ => drop_unchanged(phase, SingleStageProgress::COMPOSITE),
     }
 }
 
@@ -542,16 +654,30 @@ pub fn apply_composite_cancel(
                     effects: Vec::new(),
                 }
             } else {
+                let grace_expired = matches!(
+                    phase,
+                    JobPhase::Stopping {
+                        grace_expired: true,
+                        ..
+                    }
+                );
+                let mut effects = child_cancels(non_terminal_children);
+                if !grace_expired {
+                    effects.push(Effect::StartGracePeriod {
+                        job: parent,
+                        trigger: GraceTrigger::Cancel,
+                    });
+                }
                 CancelTransition {
                     next_phase: JobPhase::Stopping {
                         cause: StopCause::Cancel {
                             reason,
                             budget_note: None,
                         },
-                        grace_expired: false,
+                        grace_expired,
                     },
                     ack: CancelAck::Requested,
-                    effects: child_cancels(non_terminal_children),
+                    effects,
                 }
             }
         }
@@ -594,6 +720,8 @@ pub fn apply_composite_cancel(
 ///   child has reached a terminal state.
 /// - If the parent already accepted cancellation, its terminal state is always
 ///   `Cancelled` (with `forced` set if any child required forced termination).
+/// - Otherwise, if the parent accepted its own `BudgetExceeded(kind)`, its
+///   terminal state is `ResourceExhausted { kind, forced }`.
 /// - Otherwise, the first halting child outcome (`Failed`, `ResourceExhausted`,
 ///   `Cancelled`, `Completed(SemanticError)`, or `Completed(NeedsExecRight)`)
 ///   fixes the parent's terminal state, halts subsequent stages, and requests
@@ -771,15 +899,14 @@ pub fn apply_composite_child_terminal(input: CompositeChildInput<'_>) -> Composi
 /// [`Effect::SubmitCheckConclusion`].
 pub fn apply_commit_gate(job: JobId, phase: JobPhase, has_commit_gate: bool) -> SingleTransition {
     if phase == JobPhase::AwaitingCommitGate && has_commit_gate {
-        SingleTransition {
-            next_phase: JobPhase::Terminal(TerminalState::Completed(CompletedOutcome::Succeeded(
+        applied_single(
+            JobPhase::Terminal(TerminalState::Completed(CompletedOutcome::Succeeded(
                 CompletionKind::CheckCommitted,
             ))),
-            outcome: EventOutcome::Applied,
-            increment_late_dropped: false,
-            effects: vec![Effect::SubmitCheckConclusion(job)],
-        }
+            SingleStageProgress::COMPOSITE,
+            vec![Effect::SubmitCheckConclusion(job)],
+        )
     } else {
-        drop_unchanged(phase)
+        drop_unchanged(phase, SingleStageProgress::COMPOSITE)
     }
 }

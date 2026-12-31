@@ -20,7 +20,7 @@ states (`TerminalState`):
 | --- | --- | --- |
 | `Completed` | `Succeeded(Standard \| CheckCommitted)`, `SemanticError(ElaborationError \| CheckerRejected \| NonZeroExit(code))`, or `NeedsExecRight` | The job ran to a typed outcome. Elaboration errors, checker rejections, non-zero user program exits, and missing workspace execution rights are typed `Completed` outcomes and never become `Failed`. |
 | `Failed` | `WorkerCrash`, `ProtocolError`, `InvalidRoleDeclaration`, or `InternalError` | Strictly an infrastructure, worker, protocol, or role-declaration fault. |
-| `Cancelled` | `reason` (`UserStop`, `Superseded`, `ParentCancelled`, `SessionClosed`), `forced`, and optional `budget_note` | The job was cancelled or superseded by a newer source, environment, or settings version. Superseded jobs do not introduce a fifth terminal state. |
+| `Cancelled` | `reason` (`UserStop`, `Superseded`, `ParentCancelled`, `SessionClosed`, `WorkerCancelled`), `forced`, and optional `budget_note` | The job was cancelled or superseded by a newer source, environment, or settings version (`WorkerCancelled` marks a worker that reported cancellation without a prior coordinator cancel request). Superseded jobs do not introduce a fifth terminal state. |
 | `ResourceExhausted` | `kind` (`Time`, `Memory`, `Output`) and `forced` | The job exceeded a resource budget without a prior accepted cancellation. |
 
 ## Centralized transition table
@@ -33,20 +33,27 @@ Key single-job and race rules:
 
 - **Queued cancellation or superseding.** Accepting `Cancel` or `Supersede`
   while `Queued` immediately transitions the job to `Terminal(Cancelled)`
-  (`CancelAck::Cancelled`). Any subsequent `Started` or `Finished` report
-  returns `EventOutcome::Drop` and increments `late_dropped`.
+  (`CancelAck::Cancelled`) and emits `Effect::StopWorker`. Any subsequent
+  `Started` or `Finished` report returns `EventOutcome::Drop` and increments
+  `late_dropped`.
 - **Running cancellation or superseding.** Accepting `Cancel` or `Supersede`
   while `Running` moves the job to `Stopping(Cancel)` (`CancelAck::Requested`)
-  and emits `Effect::RequestCooperativeStop`. A duplicate cancel returns
-  `CancelAck::AlreadyRequested`. Any subsequent `Finished` report
-  (`CompletedOk`, `SemanticError`, `NeedsExecRight`, `Cancelled`, `BudgetStop`,
-  or `Failed`) yields `Terminal(Cancelled)` and discards worker output.
+  and emits both `Effect::RequestCooperativeStop` and
+  `Effect::StartGracePeriod { job, trigger: GraceTrigger::Cancel }`. A
+  duplicate cancel returns `CancelAck::AlreadyRequested`. Any subsequent
+  `Finished` report (`CompletedOk`, `SemanticError`, `NeedsExecRight`,
+  `Cancelled`, `BudgetStop`, or `Failed`) yields `Terminal(Cancelled)` and
+  discards worker output.
 - **Budget exceeded and cancellation races.**
   - `Running` + `BudgetExceeded(kind)` enters `Stopping(Budget(kind))`, emits
-    cooperative stop and grace-period effects, and does not become `Cancelled`.
-  - If `Cancel(UserStop)` or `Supersede` arrives before the job reaches a
-    terminal state, the stop cause upgrades to `Stopping(Cancel)` while
-    retaining `budget_note: Some(kind)`. A subsequent `ForcedKill` yields
+    `Effect::RequestCooperativeStop` and
+    `Effect::StartGracePeriod { job, trigger: GraceTrigger::Budget(kind) }`,
+    and does not become `Cancelled`.
+  - If `Cancel(UserStop)` or `Supersede` arrives while in `Stopping(Budget(kind))`,
+    the stop cause upgrades to `Stopping(Cancel)` while retaining
+    `budget_note: Some(kind)` and keeping the existing grace state (emitting
+    `Effect::RequestCooperativeStop` without starting a duplicate grace timer).
+    A subsequent `ForcedKill` yields
     `Cancelled { reason, forced: true, budget_note: Some(kind) }`.
   - If `Finished(CompletedOk)` arrives in `Stopping(Budget(kind))` without a
     prior cancellation, the over-budget output is discarded and the job ends in
@@ -55,13 +62,27 @@ Key single-job and race rules:
     without a prior cancellation, the job ends in
     `ResourceExhausted { kind, forced: true }`.
   - If `BudgetExceeded(kind)` arrives while already in `Stopping(Cancel)`, the
-    job remains in `Stopping(Cancel)` with `budget_note: Some(kind)` and yields
-    `Cancelled { reason, forced: true, budget_note: Some(kind) }` after
-    `GraceExpired` and `ForcedKill`.
-- **Kernel out-of-memory kills.** `KernelOomKilled` on a non-cancelled job
-  yields `ResourceExhausted { kind: Memory, forced: true }` and never `Failed`.
-  If cancellation was already accepted (`Stopping(Cancel)`), `KernelOomKilled`
-  yields `Cancelled { reason, forced: true, budget_note: Some(Memory) }`.
+    job stays in `Stopping(Cancel)` without starting a duplicate grace timer
+    and retains the first observed budget dimension
+    (`budget_note.or(Some(kind))`).
+- **Kernel out-of-memory kills.**
+  - `Queued | Running` + `KernelOomKilled` yields
+    `ResourceExhausted { kind: Memory, forced: true }` and never `Failed`.
+  - `Stopping(Budget(kind))` + `KernelOomKilled` yields
+    `ResourceExhausted { kind, forced: true }`, retaining the first-accepted
+    budget dimension `kind`.
+  - `Stopping(Cancel { reason, budget_note })` + `KernelOomKilled` yields
+    `Cancelled { reason, forced: true, budget_note: budget_note.or(Some(BudgetKind::Memory)) }`,
+    retaining the first observed budget dimension.
+- **Multi-stage single-job protocol.** A single job submitted with `stages > 1`
+  expects sequential 1-based `StageDone { stage, outcome }` events from `1`
+  through `stages` before `Finished(CompletedOk)`. Any out-of-order, duplicate,
+  or overflow `StageDone` immediately transitions the job to
+  `Terminal(Failed(ProtocolError))`; arriving at `Finished(CompletedOk)` with
+  missing stages also yields `Terminal(Failed(ProtocolError))`. If any
+  completed stage reported a non-succeeded outcome (`SemanticError` or
+  `NeedsExecRight`), the first such outcome is preserved and prevents
+  `Finished(CompletedOk)` from reporting `Succeeded`.
 - **Execution-right short-circuit.** Both pre-start static rejection (directly
   from `Queued`) and dynamic discovery (from `Running`) produce
   `Completed(NeedsExecRight)` unless cancellation was accepted first.
@@ -76,34 +97,63 @@ Key single-job and race rules:
   to `Stopping(Cancel(SessionClosed))`; jobs already in `Stopping(Cancel)` or
   `Terminal` and jobs in other sessions are unchanged).
 
+### Phase × Event summary
+
+`ForcedKill` is only valid in `Stopping` after a `ForceKill` effect; unexpected
+external termination of a `Running` worker enters as
+`Finished(Failed(WorkerCrash))` or `KernelOomKilled`. `LateMessage` always
+returns `EventOutcome::Drop` (incrementing `late_dropped` only in `Terminal`).
+
+| Phase | `Started` | `StageDone` | `BudgetExceeded(k)` | `GraceExpired` | `ForcedKill` | `KernelOomKilled` | `Finished(r)` | `Cancel(reason)` | `CommitGate` |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Single `Queued` | `Running` | `Drop` | `Terminal(ResourceExhausted(k, false))` | `Drop` | `Drop` | `Terminal(ResourceExhausted(Memory, true))` | `Terminal(report)` | `Terminal(Cancelled)` (`Cancelled`) | `Drop` |
+| Single `Running` | `Drop` | Sequential `1..=N` stays `Running`; violation -> `Failed(ProtocolError)` | `Stopping(Budget(k))` + `StartGracePeriod(Budget(k))` | `Drop` | `Drop` | `Terminal(ResourceExhausted(Memory, true))` | `Terminal(report)` | `Stopping(Cancel)` + `StartGracePeriod(Cancel)` (`Requested`) | `Drop` |
+| Single `Stopping(Cancel)` | `Drop` | `Drop` | Keeps `Stopping(Cancel)`, `budget_note.or(Some(k))` | `grace_expired = true` + `ForceKill` (once) | `Terminal(Cancelled(forced=true))` | `Terminal(Cancelled(forced=true, note.or(Memory)))` | `Terminal(Cancelled(forced=false))` | `AlreadyRequested` | `Drop` |
+| Single `Stopping(Budget(k))` | `Drop` | `Drop` | `Drop` (preserves first `k`) | `grace_expired = true` + `ForceKill` (once) | `Terminal(ResourceExhausted(k, true))` | `Terminal(ResourceExhausted(k, true))` | `Terminal(ResourceExhausted(k, false))` | Upgrades to `Stopping(Cancel, Some(k))` (`Requested`) | `Drop` |
+| Composite `Queued` / `Running` | `Queued -> Running`; else `Drop` | `Drop` | Empty children -> `ResourceExhausted(k)`; else `Stopping(Budget(k))` + `CancelChild` + `StartGracePeriod(Budget(k))` | `Drop` | `Drop` | `Drop` | `Drop` | Empty -> `Cancelled`; else `Stopping(Cancel)` + `CancelChild` + `StartGracePeriod(Cancel)` | `Drop` |
+| Composite `Stopping(Budget \| Cancel \| ChildHalted)` | `Drop` | `Drop` | `Cancel`: updates `budget_note`; `ChildHalted` / `Budget`: `Drop` (preserves cause) | `grace_expired = true` + `ForceKillChild` (once) | `Drop` | `Drop` | `Drop` | `Cancel`: `AlreadyRequested`; `Budget` / `ChildHalted`: upgrades to `Stopping(Cancel)` | `Drop` |
+| Composite `AwaitingCommitGate` | `Drop` | `Drop` | `Terminal(ResourceExhausted(k))` | `Drop` | `Drop` | `Drop` | `Drop` | `Terminal(Cancelled)` (`Cancelled`) | `Terminal(CheckCommitted)` + `SubmitCheckConclusion` |
+| Any `Terminal` | `Drop` (`late_dropped += 1`) | `Drop` (`late_dropped += 1`) | `Drop` (`late_dropped += 1`) | `Drop` (`late_dropped += 1`) | `Drop` (`late_dropped += 1`) | `Drop` (`late_dropped += 1`) | `Drop` (`late_dropped += 1`) | `AlreadyTerminal` | `Drop` (`late_dropped += 1`) |
+
 ## Parent-child composition
 
 Composite parents coordinate arbitrary-depth trees of child jobs (verified
-exhaustively up to depth 2 and explicitly on depth-3 chains). Every cell of the
-composition table specifies a unique parent terminal state:
+exhaustively up to depth 2 and explicitly on depth-3 chains). When a parent in
+`Stopping(Budget)`, `Stopping(Cancel)`, or `Stopping(ChildHalted)` receives
+`GraceExpired`, it emits `Effect::ForceKillChild` for every non-terminal child;
+`dispatch_tree_effects` escalates those effects recursively down composite
+subtrees to leaf `Effect::ForceKill` effects. A parent in
+`Stopping(ChildHalted)` preserves its first halting child cause and drops
+parent-level `BudgetExceeded`.
+
+Every cell of the composition table specifies a unique parent terminal state:
 
 | Parent state or trigger | Child outcomes (once every created child is terminal) | Parent terminal state | Check conclusion submitted |
 | --- | --- | --- | --- |
 | Parent accepted `Cancel(reason)` before becoming terminal (while `Queued`, `Running`, `Stopping(ChildHalted)`, `Stopping(Budget)`, or `AwaitingCommitGate`) | Any; parent emits `Effect::CancelChild` with `ParentCancelled` for every non-terminal child and waits until all created children terminate | `Cancelled { reason, forced, budget_note }` (`forced` is `true` if any child required forced termination) | No (`0`) |
-| No parent cancel; checking parent (`has_commit_gate = true`) | Every expected child reached `Completed(Succeeded)` and `commit_gate` ran before any cancel | `Completed(Succeeded(CheckCommitted))` | Yes (`1`, atomically inside `commit_gate`) |
-| No parent cancel; non-checking parent (`has_commit_gate = false`) | Every expected child reached `Completed(Succeeded)` | `Completed(Succeeded(Standard))` | No (`0`) |
-| No parent cancel | First halting child outcome is `Completed(SemanticError(err))`; subsequent stages halt, active siblings are cancelled and drained, and later child terminals during drain do not overwrite the cause | `Completed(SemanticError(err))` | No (`0`) |
-| No parent cancel | First halting child outcome is `Completed(NeedsExecRight)`; subsequent stages halt, active siblings are cancelled and drained, and later child terminals during drain do not overwrite the cause | `Completed(NeedsExecRight)` | No (`0`) |
-| No parent cancel | First halting child outcome is `Failed(reason)`; subsequent stages halt, active siblings are cancelled and drained, and sibling teardown `Cancelled` or later non-`Completed` terminals during drain do not overwrite the cause | `Failed(reason)` | No (`0`) |
-| No parent cancel | First halting child outcome is `ResourceExhausted(detail)`; subsequent stages halt, active siblings are cancelled and drained, and sibling teardown `Cancelled` or later non-`Completed` terminals during drain do not overwrite the cause (including `BudgetKind`) | `ResourceExhausted(detail)` | No (`0`) |
-| No parent cancel | First halting child outcome is `Cancelled(detail)`; subsequent stages halt, active siblings are cancelled and drained, and later child terminals during drain do not overwrite the cause | `Cancelled(detail)` | No (`0`) |
+| No parent cancel; parent accepted its own `BudgetExceeded(kind)` before becoming terminal (while `Queued`, `Running`, or `AwaitingCommitGate`) | Any; parent emits `Effect::CancelChild` and `StartGracePeriod(Budget(kind))` for active children (escalating via `GraceExpired -> ForceKillChild`) and waits until all created children terminate | `ResourceExhausted { kind, forced }` (`forced` is `true` if any child required forced termination) | No (`0`) |
+| No parent cancel and no prior parent `BudgetExceeded`; checking parent (`has_commit_gate = true`) | Every expected child reached `Completed(Succeeded)` and `commit_gate` ran before any cancel or parent budget exhaustion | `Completed(Succeeded(CheckCommitted))` | Yes (`1`, atomically inside `commit_gate`) |
+| No parent cancel and no prior parent `BudgetExceeded`; non-checking parent (`has_commit_gate = false`) | Every expected child reached `Completed(Succeeded)` | `Completed(Succeeded(Standard))` | No (`0`) |
+| No parent cancel and no prior parent `BudgetExceeded` | First halting child outcome is `Completed(SemanticError(err))`; subsequent stages halt, active siblings are cancelled and drained, and later child terminals during drain do not overwrite the cause | `Completed(SemanticError(err))` | No (`0`) |
+| No parent cancel and no prior parent `BudgetExceeded` | First halting child outcome is `Completed(NeedsExecRight)`; subsequent stages halt, active siblings are cancelled and drained, and later child terminals during drain do not overwrite the cause | `Completed(NeedsExecRight)` | No (`0`) |
+| No parent cancel and no prior parent `BudgetExceeded` | First halting child outcome is `Failed(reason)`; subsequent stages halt, active siblings are cancelled and drained, and later child terminals during drain do not overwrite the cause | `Failed(reason)` | No (`0`) |
+| No parent cancel and no prior parent `BudgetExceeded` | First halting child outcome is `ResourceExhausted(detail)`; subsequent stages halt, active siblings are cancelled and drained, and later child terminals during drain do not overwrite the cause (including `BudgetKind`) | `ResourceExhausted(detail)` | No (`0`) |
+| No parent cancel and no prior parent `BudgetExceeded` | First halting child outcome is `Cancelled(detail)`; subsequent stages halt, active siblings are cancelled and drained, and later child terminals during drain do not overwrite the cause | `Cancelled(detail)` | No (`0`) |
 
 ### Atomic check-conclusion commit gate
 
 A checking parent coordinates three sequential stages (`Elaborate`, `Export`,
-`Check`) via `CheckPipeline` and enters `AwaitingCommitGate` only when all
-three stages reach `Completed(Succeeded)` without cancellation or halt. Calling
-`commit_gate` while in `AwaitingCommitGate` atomically transitions the parent
-to `Terminal(Completed(Succeeded(CheckCommitted)))` and emits
-`Effect::SubmitCheckConclusion` once. If `Cancel` is accepted between the last
-stage completing and `commit_gate`, the parent immediately terminates as
-`Cancelled`, and the subsequent `commit_gate` call returns `EventOutcome::Drop`
-with zero check submissions.
+`Check`) via `CheckPipeline` (enforcing that each stage spawns only after the
+prior stage terminated with `Completed(Succeeded)`) and enters
+`AwaitingCommitGate` only when all three stages reach `Completed(Succeeded)`
+without cancellation, parent budget exhaustion, or halt. Calling `commit_gate`
+while in `AwaitingCommitGate` atomically transitions the parent to
+`Terminal(Completed(Succeeded(CheckCommitted)))` and emits
+`Effect::SubmitCheckConclusion` once. If `Cancel` or parent `BudgetExceeded` is
+accepted between the last stage completing and `commit_gate`, the parent
+immediately terminates as `Cancelled` or `ResourceExhausted`, and the
+subsequent `commit_gate` call returns `EventOutcome::Drop` with zero check
+submissions.
 
 ## Invariants
 
@@ -129,33 +179,49 @@ Every transition and bounded exhaustive test enforces five invariants:
 Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
 
 - **Invariant and race suite** (`crates/krino-job/tests/invariants.rs`): tests
-  all five invariants individually, `BudgetExceeded -> Cancel -> ForcedKill`
-  and `BudgetExceeded -> Finished(CompletedOk)` races across all three budget
-  kinds, static and dynamic `NeedsExecRight` with checking-parent
-  short-circuiting, multi-child first-cause tie-breaking, depth-3 transitive
-  parent-child chains, and session cancellation.
+  all five invariants individually, single-job cancel grace escalation,
+  `BudgetExceeded -> Cancel -> ForcedKill` and
+  `BudgetExceeded -> Finished(CompletedOk)` races across all three budget
+  kinds, `KernelOomKilled` and `budget_note` preservation, unrequested worker
+  cancellation (`WorkerCancelled`), multi-stage protocol and non-succeeded
+  stage adjudication, `CheckPipeline` sequential stage enforcement, composite
+  parent budget/grace escalation and `AwaitingCommitGate` races, static and
+  dynamic `NeedsExecRight` with checking-parent short-circuiting, multi-child
+  first-cause tie-breaking, depth-3 transitive parent-child chains, version
+  superseding across all three components, and session cancellation.
 - **Canonical reference sequences**
-  (`crates/krino-job/tests/reference_sequences.rs`): replays all 22 canonical
-  single-job, budget, kernel OOM, supersede, session-cancel, and commit-gate
-  event sequences and checks exact terminal states and submission counts.
+  (`crates/krino-job/tests/reference_sequences.rs`): 22 standalone tests
+  replaying all 22 canonical single-job, multi-stage, budget, kernel OOM,
+  supersede, session-cancel, and commit-gate event sequences and verifying
+  exact terminal states, effect lists, and submission counts.
 - **Bounded exhaustive interleaving**
-  (`crates/krino-job/tests/bounded_exhaustive.rs`): exhaustively explores event
-  orders under the following named bounds and asserts exact deterministic
-  explored order counts:
+  (`crates/krino-job/tests/bounded_exhaustive.rs`): wraps `JobMachine` in an
+  independent per-transition five-invariant verifier (`TrackedMachine`), checks
+  exact phases and terminal states against independent test oracles, verifies
+  leaf absorption and single `take_terminal` on every job, and asserts exact
+  deterministic counts under the named bounds:
   - `SINGLE_RACE_JOBS = 2`, `SINGLE_MAX_CANCELS_PER_JOB = 1`,
-    `SINGLE_MAX_VERSION_CHANGES = 1`: covers `Started`,
-    `Finished(CompletedOk | SemanticError | WorkerCrash)`, `Cancel(UserStop)`,
-    `Supersede`, `BudgetExceeded(Time | Memory | Output)`, `GraceExpired`,
-    `ForcedKill`, `KernelOomKilled`, and `LateMessage` (11,292 single/two-job
-    cancel and supersede orders plus 305 single-job budget, grace, forced-kill,
-    and kernel OOM orders).
+    `SINGLE_MAX_VERSION_CHANGES = 1`: full non-sampled 9-event interleaving DAG
+    over `Started`, `Finished(CompletedOk | SemanticError | WorkerCrash)`,
+    `Cancel(UserStop)`, `Supersede`, `BudgetExceeded(Time | Memory | Output)`,
+    `GraceExpired`, `ForcedKill`, `KernelOomKilled`, and `LateMessage` explored
+    via state-deduplicated memoized dynamic programming (executing and checking
+    every distinct state and outgoing transition directly on `JobMachine`):
+    - 1-job DAG: 752 unique reachable states, 66 unique leaves, 2,250 checked
+      transitions, and **10,422** exact DP-counted orders (all four terminal
+      buckets non-zero).
+    - 2-job DAG: 257,408 unique reachable states, 3,303 unique leaves,
+      1,448,256 checked transitions, and **14,722,508,708** exact DP-counted
+      orders (all four terminal buckets non-zero).
   - `COMPOSITE_MAX_DEPTH = 2`, `COMPOSITE_MAX_CHILDREN = 3` (plus an explicit
-    depth-3 chain): covers `ChildStarted`,
+    depth-3 chain): explicit DFS exploration covering `ChildStarted`,
     `ChildTerminal(CompletedOk | SemanticError | NeedsExecRight | Failed | Cancelled | ResourceExhausted)`,
-    `ParentCancel(UserStop | Superseded)`, and `CommitGate` (125 checking
-    pipeline commit-gate orders, 2,478 two-child and 4,718 three-child
-    first-cause tie-breaking orders, 228 depth-2 tree orders, and 44 depth-3
-    chain orders).
+    `ParentCancel(UserStop | Superseded)`, parent `BudgetExceeded` +
+    `GraceExpired` -> `ForceKillChild` escalation, and `CommitGate` (**9,063**
+    explicitly enumerated composite orders: 125 checking-pipeline commit-gate
+    orders, 2,478 two-child and 4,718 three-child first-cause tie-breaking
+    orders, 1,470 composite parent budget/grace/cancel orders, 228 depth-2 tree
+    orders, and 44 depth-3 chain orders).
 
 Run the full test suite for `crates/` with:
 

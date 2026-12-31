@@ -188,6 +188,15 @@ pub enum BudgetKind {
     Output,
 }
 
+/// What triggered a cooperative stop grace period.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum GraceTrigger {
+    /// Cancellation (user stop, superseding, parent cancellation, or session close).
+    Cancel,
+    /// Exceeding a resource budget dimension.
+    Budget(BudgetKind),
+}
+
 /// Reason why a job was cancelled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CancelReason {
@@ -199,6 +208,8 @@ pub enum CancelReason {
     ParentCancelled,
     /// Cancelled because its owning session was closed or cancelled.
     SessionClosed,
+    /// Worker reported cancellation without a prior coordinator cancel request.
+    WorkerCancelled,
 }
 
 /// Details attached to [`TerminalState::Cancelled`].
@@ -469,12 +480,12 @@ pub enum Effect {
     StopWorker(JobId),
     /// Request cooperative cancellation of a running worker.
     RequestCooperativeStop(JobId),
-    /// Start the cooperative grace timer for a budget-exceeded job.
+    /// Start the cooperative grace timer for a stopping job.
     StartGracePeriod {
         /// Target job.
         job: JobId,
-        /// Budget dimension that triggered the grace window.
-        kind: BudgetKind,
+        /// Trigger that started the grace window.
+        trigger: GraceTrigger,
     },
     /// Forcefully terminate a worker whose grace period expired.
     ForceKill(JobId),
@@ -486,6 +497,14 @@ pub enum Effect {
         child: JobId,
         /// Cancellation reason delivered to the child.
         reason: CancelReason,
+    },
+    /// Escalate a parent's expired grace window to force-terminate an active
+    /// child job.
+    ForceKillChild {
+        /// Parent whose grace period expired.
+        parent: JobId,
+        /// Active child to force-terminate.
+        child: JobId,
     },
     /// Atomically submit the check conclusion for a checking parent.
     SubmitCheckConclusion(JobId),

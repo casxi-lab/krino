@@ -26,7 +26,10 @@
 //! let (job, _) = machine.submit(JobSpec::single(session, Versions::new(1, 0, 0)))?;
 //!
 //! machine.apply_event(job, SingleEvent::Started);
-//! assert_eq!(machine.cancel(job, CancelReason::UserStop).0, CancelAck::Requested);
+//! assert_eq!(
+//!     machine.cancel(job, CancelReason::UserStop).0,
+//!     CancelAck::Requested
+//! );
 //! machine.apply_event(job, SingleEvent::Finished(FinishReport::CompletedOk));
 //!
 //! let terminal = machine.take_terminal(job).expect("job is terminal");
@@ -45,11 +48,12 @@ pub mod types;
 pub use composite::{CheckPipeline, CheckStage, depth, is_descendant_of};
 pub use machine::JobMachine;
 pub use transition::{
-    CancelTransition, CompositeChildInput, CompositeTransition, SingleTransition,
+    CancelTransition, CompositeChildInput, CompositeTransition, SingleStageProgress,
+    SingleTransition,
 };
 pub use types::{
     BudgetKind, CancelAck, CancelCount, CancelDetail, CancelReason, CompletedOutcome,
-    CompletionKind, Effect, EventOutcome, ExhaustionDetail, FailureReason, FinishReport, JobId,
-    JobKind, JobPhase, JobSpec, SemanticError, SessionId, SingleEvent, StopCause, SubmitError,
-    TerminalState, Versions,
+    CompletionKind, Effect, EventOutcome, ExhaustionDetail, FailureReason, FinishReport,
+    GraceTrigger, JobId, JobKind, JobPhase, JobSpec, SemanticError, SessionId, SingleEvent,
+    StopCause, SubmitError, TerminalState, Versions,
 };

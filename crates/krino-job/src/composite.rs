@@ -5,7 +5,7 @@
 
 use crate::machine::JobMachine;
 use crate::types::{
-    Effect, EventOutcome, JobId, JobPhase, JobSpec, SessionId, SubmitError, Versions,
+    Effect, EventOutcome, JobId, JobPhase, JobSpec, SessionId, SubmitError, TerminalState, Versions,
 };
 
 /// Stages of a checking parent job before its atomic commit gate.
@@ -75,11 +75,13 @@ impl CheckPipeline {
         self.stages[stage.index()]
     }
 
-    /// Spawns the next stage child if the parent is still active and stages
+    /// Spawns the next stage child if the parent is still active, the previous
+    /// stage (if any) has terminated with a succeeded outcome, and stages
     /// remain.
     ///
-    /// Returns `Ok(None)` when all stages have already been spawned or when the
-    /// parent has halted, entered cancellation, awaited commit, or terminated.
+    /// Returns `Ok(None)` when all stages have already been spawned, when the
+    /// previous stage has not yet succeeded, or when the parent has halted,
+    /// entered cancellation, awaited commit, or terminated.
     pub fn spawn_next_stage(
         &mut self,
         machine: &mut JobMachine,
@@ -92,6 +94,14 @@ impl CheckPipeline {
             Some(JobPhase::Queued | JobPhase::Running)
         ) {
             return Ok(None);
+        }
+        if self.next_stage > 0 {
+            let prev_succeeded = self.stages[self.next_stage - 1]
+                .and_then(|prev_id| machine.terminal(prev_id))
+                .is_some_and(TerminalState::is_succeeded);
+            if !prev_succeeded {
+                return Ok(None);
+            }
         }
         let stage = CheckStage::ALL[self.next_stage];
         let spec = JobSpec::single(self.session, self.versions).with_parent(self.parent);
