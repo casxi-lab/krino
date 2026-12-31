@@ -471,6 +471,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
         Vec<u8>,
         Vec<(u32, CompletedOutcome)>,
         FinishReport,
+        &str,
     )> = vec![
         (
             "duplicate final",
@@ -479,6 +480,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"final ok\nfinal ok\n".to_vec(),
             vec![],
             proto,
+            "duplicate final line in report",
         ),
         (
             "stage after final",
@@ -487,6 +489,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"final ok\nstage 1 ok\n".to_vec(),
             vec![],
             proto,
+            "stage line appeared after final line",
         ),
         (
             "NUL byte",
@@ -495,6 +498,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"final ok\0\n".to_vec(),
             vec![],
             proto,
+            "non-printable",
         ),
         (
             "non-ASCII byte",
@@ -503,6 +507,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             vec![b'f', b'i', b'n', b'a', b'l', b' ', 0x80, b'\n'],
             vec![],
             proto,
+            "non-printable",
         ),
         (
             "ESC control byte",
@@ -511,6 +516,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"final ok\x1b\n".to_vec(),
             vec![],
             proto,
+            "non-printable",
         ),
         (
             "TAB control byte",
@@ -519,6 +525,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"final\tok\n".to_vec(),
             vec![],
             proto,
+            "non-printable",
         ),
         (
             "report shrank",
@@ -527,6 +534,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"stage 1 ok\nfinal ok\n".to_vec(),
             vec![(1, ok_stage), (2, ok_stage)],
             proto,
+            "shrank before finalization",
         ),
         (
             "emitted stage prefix rewritten",
@@ -535,6 +543,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"stage 1 semantic_error elaboration\nfinal ok\n".to_vec(),
             vec![(1, ok_stage)],
             proto,
+            "rewrote previously emitted stage lines",
         ),
         (
             "final ok with non-zero exit",
@@ -543,6 +552,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"final ok\n".to_vec(),
             vec![],
             proto,
+            "final ok contradicts",
         ),
         (
             "final check_accepted with non-zero exit",
@@ -551,6 +561,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             format!("final check_accepted digest={hex}\n").into_bytes(),
             vec![],
             proto,
+            "final check_accepted requires exit 0",
         ),
         (
             "final ok with Signaled",
@@ -559,6 +570,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"final ok\n".to_vec(),
             vec![],
             proto,
+            "final ok contradicts",
         ),
         (
             "final check_accepted with Signaled",
@@ -567,6 +579,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             format!("final check_accepted digest={hex}\n").into_bytes(),
             vec![],
             proto,
+            "final check_accepted requires exit 0",
         ),
         (
             "final check_rejected with Signaled",
@@ -575,6 +588,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             format!("final check_rejected digest={hex}\n").into_bytes(),
             vec![],
             proto,
+            "final check_rejected contradicted by signal exit",
         ),
         (
             "final elaboration_error with Signaled",
@@ -583,6 +597,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"final elaboration_error\n".to_vec(),
             vec![],
             proto,
+            "final elaboration_error contradicted by signal exit",
         ),
         (
             "final needs_exec_right with Signaled",
@@ -591,6 +606,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"final needs_exec_right\n".to_vec(),
             vec![],
             proto,
+            "final needs_exec_right contradicted by signal exit",
         ),
         (
             "stage only no final with Signaled -> WorkerCrash",
@@ -599,6 +615,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"stage 1 ok\n".to_vec(),
             vec![],
             crash,
+            "worker signaled before writing final report line",
         ),
         (
             "partial unterminated line with Signaled -> WorkerCrash",
@@ -607,6 +624,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"stage 1 ok\nfinal o".to_vec(),
             vec![(1, ok_stage)],
             crash,
+            "worker signaled with incomplete report: unterminated trailing report line",
         ),
         (
             "leading plus in stage index",
@@ -615,6 +633,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"stage +1 ok\nfinal ok\n".to_vec(),
             vec![],
             proto,
+            "invalid stage index '+1'",
         ),
         (
             "leading plus in export size",
@@ -623,6 +642,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"final ok export=ok.export size=+5\n".to_vec(),
             vec![],
             proto,
+            "invalid export size '+5'",
         ),
         (
             "Compile stage check_rejected forbidden",
@@ -631,6 +651,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"stage 1 semantic_error check_rejected\nfinal ok\n".to_vec(),
             vec![],
             proto,
+            "stage outcome is not permitted for ",
         ),
         (
             "Compile stage non_zero_exit forbidden",
@@ -639,6 +660,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"stage 1 semantic_error non_zero_exit:1\nfinal ok\n".to_vec(),
             vec![],
             proto,
+            "stage outcome is not permitted for ",
         ),
         (
             "Run stage elaboration forbidden",
@@ -647,6 +669,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"stage 1 semantic_error elaboration\nfinal ok\n".to_vec(),
             vec![],
             proto,
+            "stage outcome is not permitted for ",
         ),
         (
             "Run stage check_rejected forbidden",
@@ -655,6 +678,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"stage 1 semantic_error check_rejected\nfinal ok\n".to_vec(),
             vec![],
             proto,
+            "stage outcome is not permitted for ",
         ),
         (
             "Run stage needs_exec_right forbidden",
@@ -663,6 +687,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             b"stage 1 needs_exec_right\nfinal ok\n".to_vec(),
             vec![],
             proto,
+            "stage outcome is not permitted for ",
         ),
         (
             "Check stage check_rejected forbidden",
@@ -672,6 +697,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
                 .into_bytes(),
             vec![],
             proto,
+            "stage outcome is not permitted for ",
         ),
         (
             "Check stage elaboration forbidden",
@@ -681,6 +707,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
                 .into_bytes(),
             vec![],
             proto,
+            "stage outcome is not permitted for ",
         ),
         (
             "Check stage non_zero_exit forbidden",
@@ -690,6 +717,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
                 .into_bytes(),
             vec![],
             proto,
+            "stage outcome is not permitted for ",
         ),
         (
             "Check stage needs_exec_right forbidden",
@@ -698,6 +726,7 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             format!("stage 1 needs_exec_right\nfinal check_accepted digest={hex}\n").into_bytes(),
             vec![],
             proto,
+            "stage outcome is not permitted for ",
         ),
     ];
 
@@ -709,9 +738,9 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
     );
     assert!(poll_stage_reports(&report_path, WorkerRole::Compile, &[(1, elab_stage)]).is_ok());
 
-    for (label, role, exit_status, content, emitted, expected) in cases {
+    for (label, role, exit_status, content, emitted, expected, expected_reason) in cases {
         fs::write(&report_path, &content).expect("write case");
-        let (_, actual, _) = resolve_final_report(
+        let (_, actual, handoff) = resolve_final_report(
             &report_path,
             role,
             true,
@@ -723,6 +752,14 @@ fn resolve_final_report_table_covers_protocol_signaled_strict_digits_and_role_st
             &emitted,
         );
         assert_eq!(actual, expected, "case '{label}' failed");
+        let reason = handoff
+            .as_ref()
+            .and_then(|h| h.protocol_error.as_deref())
+            .unwrap_or("");
+        assert!(
+            reason.contains(expected_reason),
+            "case '{label}' expected protocol_error containing '{expected_reason}', got '{reason}'"
+        );
     }
 
     dir.cleanup().expect("cleanup");
