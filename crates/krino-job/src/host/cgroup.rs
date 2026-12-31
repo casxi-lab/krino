@@ -365,9 +365,11 @@ impl VerifiedScope {
     }
 
     pub fn read_pids(&self) -> io::Result<Vec<u32>> {
-        Ok(read_optional_file(&self.scope_dir.join("cgroup.procs"))?
-            .map(|r| r.lines().filter_map(|l| l.trim().parse().ok()).collect())
-            .unwrap_or_default())
+        Ok(
+            read_cgroup_optional_file(&self.scope_dir.join("cgroup.procs"))?
+                .map(|r| r.lines().filter_map(|l| l.trim().parse().ok()).collect())
+                .unwrap_or_default(),
+        )
     }
 
     pub fn contains_pid(&self, pid: u32) -> io::Result<bool> {
@@ -376,18 +378,20 @@ impl VerifiedScope {
 
     /// Returns `true` when `cgroup.procs` is empty and `cgroup.events` reports `populated 0`.
     pub fn is_procs_empty(&self) -> io::Result<bool> {
-        let Some(procs) = read_optional_file(&self.scope_dir.join("cgroup.procs"))? else {
+        let Some(procs) = read_cgroup_optional_file(&self.scope_dir.join("cgroup.procs"))? else {
             return Ok(true);
         };
         if procs.lines().any(|l| !l.trim().is_empty()) {
             return Ok(false);
         }
-        Ok(read_optional_file(&self.scope_dir.join("cgroup.events"))?
-            .and_then(|r| {
-                r.lines()
-                    .find_map(|l| l.strip_prefix("populated ").map(str::to_owned))
-            })
-            .is_none_or(|v| v.trim() == "0"))
+        Ok(
+            read_cgroup_optional_file(&self.scope_dir.join("cgroup.events"))?
+                .and_then(|r| {
+                    r.lines()
+                        .find_map(|l| l.strip_prefix("populated ").map(str::to_owned))
+                })
+                .is_none_or(|v| v.trim() == "0"),
+        )
     }
 
     /// Re-verifies basename and UID ownership, then writes `"1"` to `cgroup.kill`.
@@ -398,12 +402,12 @@ impl VerifiedScope {
         match fs::symlink_metadata(&self.scope_dir) {
             Ok(m) if m.is_dir() && m.uid() == sys::current_uid() => {}
             Ok(_) => return Err(unverified("refusing cgroup.kill: ownership/type mismatch")),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if is_cgroup_gone(&e) => return Ok(()),
             Err(e) => return Err(HostError::Io(e)),
         }
         match fs::write(self.scope_dir.join("cgroup.kill"), b"1") {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) if is_cgroup_gone(&e) => Ok(()),
             Err(e) => Err(HostError::Io(e)),
         }
     }
@@ -420,6 +424,18 @@ pub struct DoneInfo {
     pub exit_code: i32,
     pub killed_by_signal: bool,
     pub oom_kill: u64,
+}
+
+fn is_cgroup_gone(e: &io::Error) -> bool {
+    e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENODEV)
+}
+
+fn read_cgroup_optional_file(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(content)),
+        Err(e) if is_cgroup_gone(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn read_optional_file(path: &Path) -> io::Result<Option<String>> {

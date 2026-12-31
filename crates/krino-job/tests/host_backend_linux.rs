@@ -159,9 +159,8 @@ fn assert_scope_empty_on_os(scope_path: Option<&str>) {
             "expected empty cgroup.procs at '{}', found: {content:?}",
             procs.display()
         ),
-        Err(e) => assert_eq!(
-            e.kind(),
-            std::io::ErrorKind::NotFound,
+        Err(e) => assert!(
+            e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ENODEV),
             "unexpected error reading '{}': {e}",
             procs.display()
         ),
