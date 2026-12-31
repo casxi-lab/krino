@@ -78,10 +78,11 @@ Key single-job and race rules:
   expects sequential 1-based `StageDone { stage, outcome }` events from `1`
   through `stages` before `Finished(CompletedOk)`. Any out-of-order, duplicate,
   or overflow `StageDone` immediately transitions the job to
-  `Terminal(Failed(ProtocolError))` with empty effects (an outer runner must
-  stop any still-running worker whenever a job enters a terminal state;
-  explicit kill-effect integration with the host runner is planned alongside
-  the host runner). On `Finished(CompletedOk)`, missing stages yield
+  `Terminal(Failed(ProtocolError))` with empty effects in `JobMachine`;
+  `JobLayer` immediately invokes `JobBackend::force_kill` whenever a
+  `StageDone` protocol error terminates a running job (and any subsequent
+  `ForcedKill` event is dropped and counted in `late_dropped`). On
+  `Finished(CompletedOk)`, missing stages yield
   `Terminal(Failed(ProtocolError))` before any non-succeeded stage outcome is
   surfaced; otherwise any prior non-succeeded stage outcome (`SemanticError` or
   `NeedsExecRight`) is preserved across `Finished(CompletedOk)`,
@@ -197,19 +198,25 @@ and the `JobLayer` coordinator ([layer.rs](../../../crates/krino-job/src/layer.r
 
 - **Backend-independent ports.** `JobBackend`, `JobClock`, and `SessionPort`
   carry only pure domain values (`JobId`, `SessionId`, `Versions`,
-  `WorkerRoleConfig`, `JobBudget`, `SnapshotDigest`, and `BackendEvent`) with
-  no host filesystem paths, OS processes, threads, signals, or wall-clock
-  types. `ControllableBackend` and `ManualClock` implement these ports
-  deterministically for shared backend contract tests.
+  `WorkerRoleConfig`, `JobBudget`, `SnapshotDigest`, `stages`, and
+  `BackendEvent`) with no host filesystem paths, OS processes, threads,
+  signals, or wall-clock types. `JobBudget::time_limit_ns` is measured as
+  elapsed time from job submission (including queued time), and
+  `JobBackend::wait_next_event(deadline_ns)` receives the earliest pending
+  deadline from `JobLayer::next_deadline_ns()` so blocking backends wake in
+  time for `JobLayer::tick_clock()`. `ControllableBackend` and `ManualClock`
+  implement these ports deterministically for shared backend contract tests.
 - **Host execution mode and unforgeable manifests.** Every job record stores a
   `RoleManifest` whose fields are private with read-only accessors and can only
   be constructed from a validated `WorkerRoleConfig` (`RoleManifest::from_config`)
-  or composite `WorkerRole` (`RoleManifest::for_composite`), making invalid
-  role, execution-right, or conclusion-permission combinations unrepresentable
-  in both configuration and manifest (verified by a `compile_fail,E0451`
-  doctest on `RoleManifest`). `execution_mode()` is populated from
-  `JobBackend::execution_mode()`; on host, backends report
-  `ExecutionMode::HostSimulated`.
+  or composite `WorkerRole` (`RoleManifest::for_composite`, which enables
+  `may_submit_conclusion()` only when both `WorkerRole::Check` and
+  `has_commit_gate` hold), making invalid role, execution-right, or
+  conclusion-permission combinations unrepresentable in both configuration and
+  manifest (checked by `compile_fail` doctests with expected error code `E0451`
+  on `RoleManifest`; stable rustdoc verifies compilation failure).
+  `execution_mode()` is populated from `JobBackend::execution_mode()`; on host,
+  backends report `ExecutionMode::HostSimulated`.
 - **Compile two-tier execution rights and `NeedsExecRight`.** Compile workers
   use a two-tier `ExecRight`:
   - `ExecRight::None` is the default for document proof units
@@ -230,21 +237,36 @@ and the `JobLayer` coordinator ([layer.rs](../../../crates/krino-job/src/layer.r
        checking parent with zero check-conclusion submissions).
     2. *Dynamic runtime discovery:* a running compile worker with
        `ExecRight::None` that discovers a workspace execution requirement
-       reports `FinishReport::NeedsExecRight`.
+       reports `FinishReport::NeedsExecRight`, or reports an intermediate
+       `StageDone` with `CompletedOutcome::NeedsExecRight` (which is retained
+       and surfaces as `Completed(NeedsExecRight)` on final completion unless
+       superseded by prior cancellation, budget exhaustion, or failure).
   - Any `NeedsExecRight` report (`FinishReport::NeedsExecRight` or a running
     `StageDone` with `CompletedOutcome::NeedsExecRight`) emitted by a `Check`,
     `Run`, or already-granted `Compile(ExecRight::Workspace)` worker is mapped
     to `TerminalState::Failed(FailureReason::ProtocolError)` (preserving prior
-    cancellation or resource-budget precedence if the job is already stopping).
+    cancellation or resource-budget precedence if the job is already stopping),
+    with immediate `JobBackend::force_kill` when a `StageDone` protocol error
+    terminates a running worker.
 - **Check workers never receive execution rights.** Only `WorkerRole::Check`
-  has `may_submit_conclusion == true`. `CheckRoleConfig` omits any
-  execution-right field or setter so granting execution rights to a check
-  worker is unrepresentable in the Rust type system (verified by
-  `compile_fail` doctests on `CheckRoleConfig`). External textual or DTO role
-  declarations requesting or requiring execution rights for `check` are
-  rejected by `parse_role_declaration`, `validate_role_declaration`, and
-  `JobLayer::submit_declared` with `RoleDeclarationError::CheckExecRightForbidden`
-  before creating any job or calling `JobBackend::submit`.
+  has `may_submit_conclusion() == true` (and for composite parents only when
+  `has_commit_gate` is also `true`). `CheckRoleConfig` keeps its clean-env flag
+  private (always `true`) and omits any execution-right field or setter so
+  granting execution rights to a check worker is unrepresentable in the Rust
+  type system (checked by `compile_fail` doctests with expected error codes
+  `E0560` and `E0599`; stable rustdoc verifies compilation failure). External
+  textual or DTO role declarations requesting or requiring execution rights for
+  `check` are rejected by `parse_role_declaration`, `validate_role_declaration`,
+  and `JobLayer::submit_declared` with
+  `RoleDeclarationError::CheckExecRightForbidden` before creating any job or
+  calling `JobBackend::submit`.
+- **Checking-parent leaf-check requirement.** `JobLayer` requires every
+  checking parent (`has_commit_gate == true`) to include at least one direct
+  leaf `WorkerRole::Check` child (enforced before filling the final child slot
+  with `LayerSubmitError::MissingCheckChild` and re-verified as defense in
+  depth at `JobLayer::commit_gate`), while full three-stage
+  `Elaborate -> Export -> Check` sequencing is enforced via `CheckPipeline`
+  (and the multi-process coordinator planned next).
 - **Host honesty boundary.** On host, execution-right and role checks only
   declare, validate, and report typed errors. They do not block host execution,
   do not claim OS or hardware isolation, and never certify an independently
@@ -319,8 +341,12 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
   workers report `NeedsExecRight`), composite parent budget/grace escalation
   and `shutdown()` teardown, misbehaving-backend resilience, budget validation,
   external role-declaration rejection with zero job creation and zero backend
-  launches, and compile-time unrepresentability of invalid check-role configs
-  and forged manifests (`E0560`, `E0599`, and `E0451` doctests).
+  launches, checking-parent leaf-check enforcement (`MissingCheckChild`),
+  post-`shutdown()` rejection (`LayerShutdown`), deadline-aware
+  `wait_next_event`, unknown/composite backend-event safety, and compile-time
+  unrepresentability of invalid check-role configs and forged manifests
+  (expected error codes `E0560`, `E0599`, and `E0451` in `compile_fail`
+  doctests; stable rustdoc verifies compilation failure).
 
 Run the full test suite for `crates/` with:
 

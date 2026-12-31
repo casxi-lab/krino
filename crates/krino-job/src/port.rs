@@ -63,7 +63,8 @@ impl Error for BudgetError {}
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct JobBudget {
-    /// Optional execution time limit in nanoseconds.
+    /// Optional elapsed execution time limit in nanoseconds measured from job
+    /// submission (including queued time).
     pub time_limit_ns: Option<u64>,
     /// Cooperative stop grace period in nanoseconds before forced kill.
     pub grace_period_ns: u64,
@@ -93,7 +94,8 @@ impl JobBudget {
         }
     }
 
-    /// Sets the optional execution time limit in nanoseconds.
+    /// Sets the optional elapsed execution time limit in nanoseconds measured
+    /// from job submission (including queued time).
     pub const fn with_time_limit_ns(mut self, time_limit_ns: Option<u64>) -> Self {
         self.time_limit_ns = time_limit_ns;
         self
@@ -148,6 +150,8 @@ pub struct BackendJobRequest {
     pub budget: JobBudget,
     /// Digest of the immutable input snapshot.
     pub snapshot_digest: SnapshotDigest,
+    /// Number of logical stages declared for the single job (at least 1).
+    pub stages: u32,
 }
 
 impl BackendJobRequest {
@@ -159,6 +163,7 @@ impl BackendJobRequest {
         role: WorkerRoleConfig,
         budget: JobBudget,
         snapshot_digest: SnapshotDigest,
+        stages: u32,
     ) -> Self {
         Self {
             id,
@@ -167,6 +172,7 @@ impl BackendJobRequest {
             role,
             budget,
             snapshot_digest,
+            stages,
         }
     }
 }
@@ -243,15 +249,23 @@ pub trait JobBackend {
     fn submit(&mut self, request: BackendJobRequest);
     /// Requests cooperative cancellation of a running job.
     fn request_cooperative_stop(&mut self, id: JobId);
-    /// Forcefully terminates a job whose grace window expired.
+    /// Forcefully terminates a worker whose grace window expired or that
+    /// violated protocol during an intermediate stage.
     fn force_kill(&mut self, id: JobId);
-    /// Stops a queued job before it starts executing.
+    /// Stops a queued job before it starts executing. If the backend already
+    /// spawned the worker while `Started` was still buffered or unobserved,
+    /// `stop_queued` must still stop that worker.
     fn stop_queued(&mut self, id: JobId);
     /// Polls for the next ready backend event without blocking.
     fn try_next_event(&mut self) -> Option<BackendEvent>;
-    /// Waits for and returns the next backend event, or `None` when none remain.
-    fn wait_next_event(&mut self) -> Option<BackendEvent>;
-    /// Shuts down the backend and releases execution resources.
+    /// Waits for and returns the next backend event, or `None` when none
+    /// remain. Blocking backends must wake up and return `None` once the
+    /// injected clock reaches `deadline_ns` so [`crate::JobLayer::tick_clock`]
+    /// can fire due deadlines.
+    fn wait_next_event(&mut self, deadline_ns: Option<u64>) -> Option<BackendEvent>;
+    /// Shuts down the backend, stopping all remaining non-terminal submitted
+    /// jobs and enqueuing a final `ForcedKill` or `Finished` event for each so
+    /// [`crate::JobLayer::poll_backend`] drives every job to a terminal state.
     fn shutdown(&mut self);
 }
 

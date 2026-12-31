@@ -109,28 +109,35 @@ impl RunRoleConfig {
 /// check worker is unrepresentable in the type system.
 ///
 /// ```
-/// use krino_job::{CheckRoleConfig, ExecutionMode, RoleManifest, WorkerRoleConfig};
+/// use krino_job::{
+///     CheckRoleConfig, CompileRoleConfig, ExecRight, ExecutionMode, RoleManifest,
+///     WorkerRoleConfig,
+/// };
 ///
 /// let cfg = CheckRoleConfig::new();
-/// assert_eq!(cfg, CheckRoleConfig { strict_clean_env: true });
+/// assert!(cfg.strict_clean_env());
 /// let manifest = RoleManifest::from_config(
 ///     &WorkerRoleConfig::Check(cfg),
 ///     ExecutionMode::HostSimulated,
 /// );
 /// assert!(manifest.may_submit_conclusion());
 /// assert_eq!(manifest.exec_right(), None);
+///
+/// let compile = CompileRoleConfig::document_default().with_exec_right(ExecRight::Workspace);
+/// assert_eq!(compile.exec_right, ExecRight::Workspace);
 /// ```
 ///
-/// Specifying an execution-right field on `CheckRoleConfig` fails with `E0560`:
+/// Specifying an execution-right field on `CheckRoleConfig` fails to compile
+/// (expected error code `E0560`):
 ///
 /// ```compile_fail,E0560
 /// let _ = krino_job::CheckRoleConfig {
-///     strict_clean_env: true,
 ///     exec_right: krino_job::ExecRight::Workspace,
 /// };
 /// ```
 ///
-/// Calling an execution-right setter on `CheckRoleConfig` fails with `E0599`:
+/// Calling an execution-right setter on `CheckRoleConfig` fails to compile
+/// (expected error code `E0599`):
 ///
 /// ```compile_fail,E0599
 /// let _ = krino_job::CheckRoleConfig::new()
@@ -138,8 +145,7 @@ impl RunRoleConfig {
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CheckRoleConfig {
-    /// Whether the check worker requires a clean verification environment.
-    pub strict_clean_env: bool,
+    strict_clean_env: bool,
 }
 
 impl Default for CheckRoleConfig {
@@ -149,11 +155,18 @@ impl Default for CheckRoleConfig {
 }
 
 impl CheckRoleConfig {
-    /// Creates a check worker configuration with `strict_clean_env: true`.
+    /// Creates a check worker configuration with strict clean-environment
+    /// enforcement always enabled.
     pub const fn new() -> Self {
         Self {
             strict_clean_env: true,
         }
+    }
+
+    /// Returns whether the check worker requires a clean verification
+    /// environment (always `true`).
+    pub const fn strict_clean_env(&self) -> bool {
+        self.strict_clean_env
     }
 }
 
@@ -220,13 +233,31 @@ impl WorkerRoleConfig {
 /// assert!(leaf.may_submit_conclusion());
 /// assert_eq!(leaf.execution_mode(), ExecutionMode::HostSimulated);
 ///
-/// let parent = RoleManifest::for_composite(WorkerRole::Compile, ExecutionMode::HostSimulated);
+/// let parent = RoleManifest::for_composite(
+///     WorkerRole::Compile,
+///     false,
+///     ExecutionMode::HostSimulated,
+/// );
 /// assert_eq!(parent.role(), WorkerRole::Compile);
 /// assert_eq!(parent.exec_right(), None);
 /// assert!(!parent.may_submit_conclusion());
+///
+/// let check_parent = RoleManifest::for_composite(
+///     WorkerRole::Check,
+///     true,
+///     ExecutionMode::HostSimulated,
+/// );
+/// assert!(check_parent.may_submit_conclusion());
+/// let non_gated_check = RoleManifest::for_composite(
+///     WorkerRole::Check,
+///     false,
+///     ExecutionMode::HostSimulated,
+/// );
+/// assert!(!non_gated_check.may_submit_conclusion());
 /// ```
 ///
-/// External callers cannot construct a `RoleManifest` directly (`E0451`):
+/// External callers cannot construct a `RoleManifest` directly (expected error
+/// code `E0451`):
 ///
 /// ```compile_fail,E0451
 /// use krino_job::{ExecRight, ExecutionMode, RoleManifest, WorkerRole};
@@ -258,11 +289,15 @@ impl RoleManifest {
     }
 
     /// Builds a [`RoleManifest`] for a composite parent job.
-    pub const fn for_composite(role: WorkerRole, execution_mode: ExecutionMode) -> Self {
+    pub const fn for_composite(
+        role: WorkerRole,
+        has_commit_gate: bool,
+        execution_mode: ExecutionMode,
+    ) -> Self {
         Self {
             role,
             exec_right: None,
-            may_submit_conclusion: matches!(role, WorkerRole::Check),
+            may_submit_conclusion: has_commit_gate && matches!(role, WorkerRole::Check),
             execution_mode,
         }
     }
@@ -278,7 +313,11 @@ impl RoleManifest {
         self.exec_right
     }
 
-    /// Returns `true` if this role may submit a proof check conclusion.
+    /// Returns `true` if this job may submit a proof check conclusion.
+    ///
+    /// For leaf configurations this reflects role permission
+    /// (`WorkerRole::Check`); for composite jobs it requires both
+    /// `WorkerRole::Check` and `has_commit_gate`.
     pub const fn may_submit_conclusion(&self) -> bool {
         self.may_submit_conclusion
     }

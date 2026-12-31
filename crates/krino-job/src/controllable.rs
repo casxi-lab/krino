@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -63,6 +63,8 @@ pub struct ControllableBackend {
     cooperative_stops: Vec<JobId>,
     force_kills: Vec<JobId>,
     stopped_queued: Vec<JobId>,
+    active_jobs: BTreeSet<JobId>,
+    last_wait_deadline: Option<Option<u64>>,
     shutdown_called: bool,
     events: VecDeque<BackendEvent>,
 }
@@ -75,6 +77,18 @@ impl ControllableBackend {
 
     /// Enqueues a backend event to be delivered on the next poll or wait.
     pub fn push_event(&mut self, event: BackendEvent) {
+        match event {
+            BackendEvent::Finished { job, .. }
+            | BackendEvent::ForcedKill(job)
+            | BackendEvent::KernelOomKilled(job) => {
+                self.active_jobs.remove(&job);
+            }
+            BackendEvent::Started(_)
+            | BackendEvent::StageDone { .. }
+            | BackendEvent::BudgetExceeded { .. }
+            | BackendEvent::GraceExpired(_)
+            | BackendEvent::LateMessage(_) => {}
+        }
         self.events.push_back(event);
     }
 
@@ -98,6 +112,12 @@ impl ControllableBackend {
         &self.stopped_queued
     }
 
+    /// Returns the deadline passed to the most recent
+    /// [`JobBackend::wait_next_event`] call, if any.
+    pub const fn last_wait_deadline(&self) -> Option<Option<u64>> {
+        self.last_wait_deadline
+    }
+
     /// Returns `true` if [`JobBackend::shutdown`] has been called.
     pub const fn is_shutdown(&self) -> bool {
         self.shutdown_called
@@ -110,6 +130,7 @@ impl JobBackend for ControllableBackend {
     }
 
     fn submit(&mut self, request: BackendJobRequest) {
+        self.active_jobs.insert(request.id);
         self.submitted.push(request);
     }
 
@@ -122,6 +143,7 @@ impl JobBackend for ControllableBackend {
     }
 
     fn stop_queued(&mut self, id: JobId) {
+        self.active_jobs.remove(&id);
         self.stopped_queued.push(id);
     }
 
@@ -129,11 +151,16 @@ impl JobBackend for ControllableBackend {
         self.events.pop_front()
     }
 
-    fn wait_next_event(&mut self) -> Option<BackendEvent> {
+    fn wait_next_event(&mut self, deadline_ns: Option<u64>) -> Option<BackendEvent> {
+        self.last_wait_deadline = Some(deadline_ns);
         self.events.pop_front()
     }
 
     fn shutdown(&mut self) {
         self.shutdown_called = true;
+        let remaining = std::mem::take(&mut self.active_jobs);
+        for id in remaining {
+            self.events.push_back(BackendEvent::ForcedKill(id));
+        }
     }
 }

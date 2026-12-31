@@ -68,6 +68,11 @@ pub enum LayerSubmitError {
         /// Expected structural kind (`"single"` or `"composite"`).
         expected: &'static str,
     },
+    /// Exhausting a checking parent's child slots without any direct leaf
+    /// [`WorkerRole::Check`] child.
+    MissingCheckChild(JobId),
+    /// Submission attempted after [`JobLayer::shutdown`] was called.
+    LayerShutdown,
 }
 
 impl fmt::Display for LayerSubmitError {
@@ -77,6 +82,13 @@ impl fmt::Display for LayerSubmitError {
             Self::Budget(err) => write!(f, "{err}"),
             Self::Role(err) => write!(f, "{err}"),
             Self::WrongJobKind { expected } => write!(f, "expected a {expected} job specification"),
+            Self::MissingCheckChild(parent) => {
+                write!(
+                    f,
+                    "checking parent job {parent} requires at least one leaf check child"
+                )
+            }
+            Self::LayerShutdown => f.write_str("job layer has been shut down"),
         }
     }
 }
@@ -87,7 +99,7 @@ impl Error for LayerSubmitError {
             Self::Machine(err) => Some(err),
             Self::Budget(err) => Some(err),
             Self::Role(err) => Some(err),
-            Self::WrongJobKind { .. } => None,
+            Self::WrongJobKind { .. } | Self::MissingCheckChild(_) | Self::LayerShutdown => None,
         }
     }
 }
@@ -110,6 +122,13 @@ impl From<RoleDeclarationError> for LayerSubmitError {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CheckingParentState {
+    expected_children: usize,
+    spawned_children: usize,
+    check_children: Vec<JobId>,
+}
+
 /// Coordinator pairing [`JobMachine`] with a [`JobBackend`] and [`JobClock`].
 #[derive(Debug)]
 pub struct JobLayer<B: JobBackend, C: JobClock> {
@@ -119,7 +138,9 @@ pub struct JobLayer<B: JobBackend, C: JobClock> {
     metadata: BTreeMap<JobId, JobMetadata>,
     time_deadlines: BTreeMap<JobId, u64>,
     grace_deadlines: BTreeMap<JobId, u64>,
+    checking_parents: BTreeMap<JobId, CheckingParentState>,
     committed_conclusions: Vec<JobId>,
+    shutdown: bool,
 }
 
 impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
@@ -132,7 +153,9 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
             metadata: BTreeMap::new(),
             time_deadlines: BTreeMap::new(),
             grace_deadlines: BTreeMap::new(),
+            checking_parents: BTreeMap::new(),
             committed_conclusions: Vec::new(),
+            shutdown: false,
         }
     }
 
@@ -150,11 +173,23 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         budget: JobBudget,
         snapshot_digest: SnapshotDigest,
     ) -> Result<JobId, LayerSubmitError> {
-        if !matches!(spec.kind, JobKind::Single { .. }) {
-            return Err(LayerSubmitError::WrongJobKind { expected: "single" });
+        if self.shutdown {
+            return Err(LayerSubmitError::LayerShutdown);
         }
+        let JobKind::Single { stages } = spec.kind else {
+            return Err(LayerSubmitError::WrongJobKind { expected: "single" });
+        };
         budget.validate()?;
+        self.ensure_checking_parent_allows_child(spec.parent, role.role() == WorkerRole::Check)?;
         let (id, _) = self.machine.submit(spec)?;
+        if let Some(parent_id) = spec.parent
+            && let Some(state) = self.checking_parents.get_mut(&parent_id)
+        {
+            state.spawned_children += 1;
+            if role.role() == WorkerRole::Check {
+                state.check_children.push(id);
+            }
+        }
         let manifest = RoleManifest::from_config(&role, self.backend.execution_mode());
         let submitted_at_ns = self.record_metadata(id, manifest, budget, snapshot_digest);
 
@@ -173,6 +208,7 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
             role,
             budget,
             snapshot_digest,
+            stages,
         ));
         self.register_time_deadline(id, submitted_at_ns, budget.time_limit_ns);
         Ok(id)
@@ -187,6 +223,9 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         budget: JobBudget,
         snapshot_digest: SnapshotDigest,
     ) -> Result<JobId, LayerSubmitError> {
+        if self.shutdown {
+            return Err(LayerSubmitError::LayerShutdown);
+        }
         let role = parse_role_declaration(declaration)?;
         self.submit_single(spec, role, budget, snapshot_digest)
     }
@@ -206,8 +245,12 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         budget: JobBudget,
         snapshot_digest: SnapshotDigest,
     ) -> Result<JobId, LayerSubmitError> {
+        if self.shutdown {
+            return Err(LayerSubmitError::LayerShutdown);
+        }
         let JobKind::Composite {
-            has_commit_gate, ..
+            expected_children,
+            has_commit_gate,
         } = spec.kind
         else {
             return Err(LayerSubmitError::WrongJobKind {
@@ -220,8 +263,25 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
             ));
         }
         budget.validate()?;
+        self.ensure_checking_parent_allows_child(spec.parent, false)?;
         let (id, effects) = self.machine.submit(spec)?;
-        let manifest = RoleManifest::for_composite(role, self.backend.execution_mode());
+        if let Some(parent_id) = spec.parent
+            && let Some(state) = self.checking_parents.get_mut(&parent_id)
+        {
+            state.spawned_children += 1;
+        }
+        if has_commit_gate {
+            self.checking_parents.insert(
+                id,
+                CheckingParentState {
+                    expected_children,
+                    spawned_children: 0,
+                    check_children: Vec::new(),
+                },
+            );
+        }
+        let manifest =
+            RoleManifest::for_composite(role, has_commit_gate, self.backend.execution_mode());
         let submitted_at_ns = self.record_metadata(id, manifest, budget, snapshot_digest);
         self.register_time_deadline(id, submitted_at_ns, budget.time_limit_ns);
         self.dispatch_effects(&effects);
@@ -237,6 +297,16 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
 
     /// Executes the atomic check-conclusion commit gate on `id`.
     pub fn commit_gate(&mut self, id: JobId) -> EventOutcome {
+        if let Some(state) = self.checking_parents.get(&id) {
+            let has_succeeded_check = state.check_children.iter().any(|&child| {
+                self.machine
+                    .terminal(child)
+                    .is_some_and(TerminalState::is_succeeded)
+            });
+            if !has_succeeded_check {
+                return EventOutcome::Drop;
+            }
+        }
         let (outcome, effects) = self.machine.commit_gate(id);
         self.dispatch_effects(&effects);
         outcome
@@ -271,9 +341,25 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         processed
     }
 
-    /// Waits for one backend event and applies it. Returns `true` if delivered.
+    /// Returns the earliest pending time or grace deadline, if any.
+    pub fn next_deadline_ns(&self) -> Option<u64> {
+        self.time_deadlines
+            .values()
+            .chain(self.grace_deadlines.values())
+            .copied()
+            .min()
+    }
+
+    /// Returns `true` after [`Self::shutdown`] has been invoked.
+    pub const fn is_shutdown(&self) -> bool {
+        self.shutdown
+    }
+
+    /// Waits for one backend event (passing [`Self::next_deadline_ns`]) and
+    /// applies it. Returns `true` if an event was delivered.
     pub fn wait_one_event(&mut self) -> bool {
-        match self.backend.wait_next_event() {
+        let deadline_ns = self.next_deadline_ns();
+        match self.backend.wait_next_event(deadline_ns) {
             Some(event) => {
                 self.apply_backend_event(event);
                 true
@@ -284,6 +370,7 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
 
     /// Cancels all non-terminal jobs, shuts down the backend, and drains events.
     pub fn shutdown(&mut self) {
+        self.shutdown = true;
         for id in self.machine.job_ids() {
             if !self.machine.is_terminal(id) {
                 let (_, effects) = self.machine.cancel(id, CancelReason::SessionClosed);
@@ -359,6 +446,22 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         submitted_at_ns
     }
 
+    fn ensure_checking_parent_allows_child(
+        &self,
+        parent: Option<JobId>,
+        is_leaf_check: bool,
+    ) -> Result<(), LayerSubmitError> {
+        if let Some(parent_id) = parent
+            && let Some(state) = self.checking_parents.get(&parent_id)
+            && state.spawned_children + 1 == state.expected_children
+            && state.check_children.is_empty()
+            && !is_leaf_check
+        {
+            return Err(LayerSubmitError::MissingCheckChild(parent_id));
+        }
+        Ok(())
+    }
+
     fn may_report_needs_exec_right(&self, job: JobId) -> bool {
         self.metadata.get(&job).is_some_and(|meta| {
             meta.manifest().role() == WorkerRole::Compile
@@ -375,6 +478,7 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
 
     fn apply_backend_event(&mut self, event: BackendEvent) {
         let is_grace_expired = matches!(event, BackendEvent::GraceExpired(_));
+        let is_stage_done = matches!(event, BackendEvent::StageDone { .. });
         let (id, single_event) = match event {
             BackendEvent::Started(id) => (id, SingleEvent::Started),
             BackendEvent::StageDone {
@@ -427,11 +531,19 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
             BackendEvent::Finished { job, report } => (job, SingleEvent::Finished(report)),
             BackendEvent::LateMessage(id) => (id, SingleEvent::LateMessage),
         };
+        let was_terminal = self.machine.is_terminal(id);
         let (outcome, effects) = self.machine.apply_event(id, single_event);
         if is_grace_expired && outcome == EventOutcome::Applied {
             self.grace_deadlines.remove(&id);
         }
         self.dispatch_effects(&effects);
+        if is_stage_done
+            && !was_terminal
+            && self.machine.is_terminal(id)
+            && !effects.contains(&Effect::ForceKill(id))
+        {
+            self.backend.force_kill(id);
+        }
     }
 
     fn dispatch_effects(&mut self, effects: &[Effect]) {
