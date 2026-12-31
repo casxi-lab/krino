@@ -117,8 +117,8 @@ impl RunRoleConfig {
 ///     &WorkerRoleConfig::Check(cfg),
 ///     ExecutionMode::HostSimulated,
 /// );
-/// assert!(manifest.may_submit_conclusion);
-/// assert_eq!(manifest.exec_right, None);
+/// assert!(manifest.may_submit_conclusion());
+/// assert_eq!(manifest.exec_right(), None);
 /// ```
 ///
 /// Specifying an execution-right field on `CheckRoleConfig` fails with `E0560`:
@@ -200,18 +200,50 @@ impl WorkerRoleConfig {
     }
 }
 
-/// Summary of a job's validated role, execution right, conclusion permission,
-/// and backend execution mode.
+/// Unforgeable summary of a job's validated role, execution right, conclusion
+/// permission, and backend execution mode.
+///
+/// All fields are private and can only be constructed from a validated
+/// [`WorkerRoleConfig`] or composite [`WorkerRole`].
+///
+/// ```
+/// use krino_job::{
+///     CheckRoleConfig, ExecutionMode, RoleManifest, WorkerRole, WorkerRoleConfig,
+/// };
+///
+/// let leaf = RoleManifest::from_config(
+///     &WorkerRoleConfig::Check(CheckRoleConfig::new()),
+///     ExecutionMode::HostSimulated,
+/// );
+/// assert_eq!(leaf.role(), WorkerRole::Check);
+/// assert_eq!(leaf.exec_right(), None);
+/// assert!(leaf.may_submit_conclusion());
+/// assert_eq!(leaf.execution_mode(), ExecutionMode::HostSimulated);
+///
+/// let parent = RoleManifest::for_composite(WorkerRole::Compile, ExecutionMode::HostSimulated);
+/// assert_eq!(parent.role(), WorkerRole::Compile);
+/// assert_eq!(parent.exec_right(), None);
+/// assert!(!parent.may_submit_conclusion());
+/// ```
+///
+/// External callers cannot construct a `RoleManifest` directly (`E0451`):
+///
+/// ```compile_fail,E0451
+/// use krino_job::{ExecRight, ExecutionMode, RoleManifest, WorkerRole};
+///
+/// let _ = RoleManifest {
+///     role: WorkerRole::Check,
+///     exec_right: Some(ExecRight::Workspace),
+///     may_submit_conclusion: true,
+///     execution_mode: ExecutionMode::HostSimulated,
+/// };
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct RoleManifest {
-    /// Logical worker role.
-    pub role: WorkerRole,
-    /// Compile execution right tier, or `None` for non-compile roles.
-    pub exec_right: Option<ExecRight>,
-    /// Whether this role may submit a proof check conclusion.
-    pub may_submit_conclusion: bool,
-    /// Execution mode reported by the backend.
-    pub execution_mode: ExecutionMode,
+    role: WorkerRole,
+    exec_right: Option<ExecRight>,
+    may_submit_conclusion: bool,
+    execution_mode: ExecutionMode,
 }
 
 impl RoleManifest {
@@ -223,6 +255,37 @@ impl RoleManifest {
             may_submit_conclusion: config.may_submit_conclusion(),
             execution_mode,
         }
+    }
+
+    /// Builds a [`RoleManifest`] for a composite parent job.
+    pub const fn for_composite(role: WorkerRole, execution_mode: ExecutionMode) -> Self {
+        Self {
+            role,
+            exec_right: None,
+            may_submit_conclusion: matches!(role, WorkerRole::Check),
+            execution_mode,
+        }
+    }
+
+    /// Returns the logical worker role.
+    pub const fn role(&self) -> WorkerRole {
+        self.role
+    }
+
+    /// Returns the compile execution right tier, or `None` for non-compile and
+    /// composite roles.
+    pub const fn exec_right(&self) -> Option<ExecRight> {
+        self.exec_right
+    }
+
+    /// Returns `true` if this role may submit a proof check conclusion.
+    pub const fn may_submit_conclusion(&self) -> bool {
+        self.may_submit_conclusion
+    }
+
+    /// Returns the execution mode reported by the backend.
+    pub const fn execution_mode(&self) -> ExecutionMode {
+        self.execution_mode
     }
 }
 

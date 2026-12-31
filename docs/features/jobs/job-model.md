@@ -201,15 +201,25 @@ and the `JobLayer` coordinator ([layer.rs](../../../crates/krino-job/src/layer.r
   no host filesystem paths, OS processes, threads, signals, or wall-clock
   types. `ControllableBackend` and `ManualClock` implement these ports
   deterministically for shared backend contract tests.
-- **Host execution mode.** Every job record stores a `RoleManifest` whose
-  `execution_mode` is set from `JobBackend::execution_mode()`. On host,
-  backends report `ExecutionMode::HostSimulated`.
+- **Host execution mode and unforgeable manifests.** Every job record stores a
+  `RoleManifest` whose fields are private with read-only accessors and can only
+  be constructed from a validated `WorkerRoleConfig` (`RoleManifest::from_config`)
+  or composite `WorkerRole` (`RoleManifest::for_composite`), making invalid
+  role, execution-right, or conclusion-permission combinations unrepresentable
+  in both configuration and manifest (verified by a `compile_fail,E0451`
+  doctest on `RoleManifest`). `execution_mode()` is populated from
+  `JobBackend::execution_mode()`; on host, backends report
+  `ExecutionMode::HostSimulated`.
 - **Compile two-tier execution rights and `NeedsExecRight`.** Compile workers
   use a two-tier `ExecRight`:
   - `ExecRight::None` is the default for document proof units
     (`CompileRoleConfig::document_default()`).
   - `ExecRight::Workspace` is granted for Lake workspace projects
     (`CompileRoleConfig::lake_workspace()`).
+  - Both static pre-start and dynamic `NeedsExecRight` paths apply strictly to
+    leaf compile workers running with `ExecRight::None`. Composite parents
+    accept only `WorkerRole` (`JobLayer::submit_composite`) and receive
+    `NeedsExecRight` exclusively through child propagation.
   - Both entry points for missing execution rights map to
     `TerminalState::Completed(CompletedOutcome::NeedsExecRight)` unless a
     cancellation or resource-budget exhaustion was accepted first:
@@ -218,9 +228,14 @@ and the `JobLayer` coordinator ([layer.rs](../../../crates/krino-job/src/layer.r
        does not invoke `JobBackend::submit` and transitions the job directly
        from `Queued` to `Completed(NeedsExecRight)` (also short-circuiting any
        checking parent with zero check-conclusion submissions).
-    2. *Dynamic runtime discovery:* a running compile worker that discovers
-       a workspace execution requirement reports
-       `FinishReport::NeedsExecRight`.
+    2. *Dynamic runtime discovery:* a running compile worker with
+       `ExecRight::None` that discovers a workspace execution requirement
+       reports `FinishReport::NeedsExecRight`.
+  - Any `NeedsExecRight` report (`FinishReport::NeedsExecRight` or a running
+    `StageDone` with `CompletedOutcome::NeedsExecRight`) emitted by a `Check`,
+    `Run`, or already-granted `Compile(ExecRight::Workspace)` worker is mapped
+    to `TerminalState::Failed(FailureReason::ProtocolError)` (preserving prior
+    cancellation or resource-budget precedence if the job is already stopping).
 - **Check workers never receive execution rights.** Only `WorkerRole::Check`
   has `may_submit_conclusion == true`. `CheckRoleConfig` omits any
   execution-right field or setter so granting execution rights to a check
@@ -292,17 +307,20 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     orders, and 44 depth-3 chain orders).
 
 - **Backend contract and role-policy suite**
-  (`crates/krino-job/tests/backend_contract.rs` and `CheckRoleConfig`
-  doctests): verifies shared backend contracts on `ControllableBackend` and
-  `ManualClock` (completion, `ExecutionMode::HostSimulated`, queued/running
-  cancel, injected grace-period escalation, time-budget expiry, and
-  `SessionPort` isolation), compile two-tier execution rights (`ExecRight::None`
-  vs `ExecRight::Workspace`, static pre-start zero-launch short-circuit,
-  dynamic discovery, prior-cancel precedence, and checking-parent
-  short-circuit), budget validation, external role-declaration rejection with
-  zero job creation and zero backend launches, and compile-time
-  unrepresentability of check-role execution rights (`E0560` and `E0599`
-  doctests).
+  (`crates/krino-job/tests/backend_contract.rs` plus `CheckRoleConfig` and
+  `RoleManifest` doctests): verifies all four reusable backend contract helpers
+  on `ControllableBackend` and `ManualClock` (completion and
+  `ExecutionMode::HostSimulated`, queued/running cancel with injected
+  grace-period escalation, time-budget expiry, and `SessionPort` isolation),
+  compile two-tier execution rights (`ExecRight::None` vs
+  `ExecRight::Workspace`, static pre-start zero-launch short-circuit, dynamic
+  discovery, prior-cancel precedence, checking-parent short-circuit, and
+  `ProtocolError` enforcement when `Check`, `Run`, or `Compile(Workspace)`
+  workers report `NeedsExecRight`), composite parent budget/grace escalation
+  and `shutdown()` teardown, misbehaving-backend resilience, budget validation,
+  external role-declaration rejection with zero job creation and zero backend
+  launches, and compile-time unrepresentability of invalid check-role configs
+  and forged manifests (`E0560`, `E0599`, and `E0451` doctests).
 
 Run the full test suite for `crates/` with:
 

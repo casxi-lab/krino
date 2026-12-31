@@ -33,7 +33,7 @@ impl ManualClock {
     /// Advances the clock monotonically by `delta_ns` and returns the new value.
     pub fn advance_ns(&self, delta_ns: u64) -> u64 {
         self.now
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
                 Some(cur.saturating_add(delta_ns))
             })
             .map_or_else(|v| v, |prev| prev.saturating_add(delta_ns))

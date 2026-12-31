@@ -12,23 +12,46 @@ use crate::port::{
     BackendEvent, BackendJobRequest, BudgetError, JobBackend, JobBudget, JobClock, SessionPort,
     SnapshotDigest,
 };
-use crate::role::{RoleDeclarationError, RoleManifest, WorkerRoleConfig, parse_role_declaration};
+use crate::role::{
+    ExecRight, RoleDeclarationError, RoleManifest, WorkerRole, WorkerRoleConfig,
+    parse_role_declaration,
+};
 use crate::types::{
-    BudgetKind, CancelAck, CancelCount, CancelReason, Effect, EventOutcome, FinishReport, JobId,
-    JobKind, JobSpec, SessionId, SingleEvent, SubmitError, TerminalState, Versions,
+    BudgetKind, CancelAck, CancelCount, CancelReason, CompletedOutcome, Effect, EventOutcome,
+    FailureReason, FinishReport, JobId, JobKind, JobPhase, JobSpec, SessionId, SingleEvent,
+    SubmitError, TerminalState, Versions,
 };
 
-/// Recorded role manifest, budget, snapshot digest, and submission timestamp.
+/// Unforgeable recorded role manifest, budget, snapshot digest, and submission
+/// timestamp for a job managed by [`JobLayer`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JobMetadata {
-    /// Validated role manifest including backend execution mode.
-    pub manifest: RoleManifest,
-    /// Validated resource budget.
-    pub budget: JobBudget,
-    /// Input snapshot digest bound at submission.
-    pub snapshot_digest: SnapshotDigest,
-    /// Logical timestamp when the job was submitted.
-    pub submitted_at_ns: u64,
+    manifest: RoleManifest,
+    budget: JobBudget,
+    snapshot_digest: SnapshotDigest,
+    submitted_at_ns: u64,
+}
+
+impl JobMetadata {
+    /// Returns the validated role manifest including backend execution mode.
+    pub const fn manifest(&self) -> RoleManifest {
+        self.manifest
+    }
+
+    /// Returns the validated resource budget.
+    pub const fn budget(&self) -> JobBudget {
+        self.budget
+    }
+
+    /// Returns the input snapshot digest bound at submission.
+    pub const fn snapshot_digest(&self) -> SnapshotDigest {
+        self.snapshot_digest
+    }
+
+    /// Returns the logical timestamp in nanoseconds when the job was submitted.
+    pub const fn submitted_at_ns(&self) -> u64 {
+        self.submitted_at_ns
+    }
 }
 
 /// Error returned when submitting a job through [`JobLayer`].
@@ -132,7 +155,8 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         }
         budget.validate()?;
         let (id, _) = self.machine.submit(spec)?;
-        let submitted_at_ns = self.record_metadata(id, &role, budget, snapshot_digest);
+        let manifest = RoleManifest::from_config(&role, self.backend.execution_mode());
+        let submitted_at_ns = self.record_metadata(id, manifest, budget, snapshot_digest);
 
         if role.needs_exec_right_before_start() {
             let (_, effects) = self
@@ -167,11 +191,18 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         self.submit_single(spec, role, budget, snapshot_digest)
     }
 
-    /// Submits a composite parent job after validating its budget.
+    /// Submits a composite parent job after validating its structural kind,
+    /// role authority, and budget.
+    ///
+    /// Composite parents coordinate child jobs and never execute a worker
+    /// directly; per-worker execution rights (`ExecRight`) and pre-start static
+    /// `NeedsExecRight` short-circuiting belong strictly to leaf compile jobs
+    /// submitted via [`Self::submit_single`] and propagate to parents through
+    /// the parent-child composition table.
     pub fn submit_composite(
         &mut self,
         spec: JobSpec,
-        role: WorkerRoleConfig,
+        role: WorkerRole,
         budget: JobBudget,
         snapshot_digest: SnapshotDigest,
     ) -> Result<JobId, LayerSubmitError> {
@@ -183,14 +214,15 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
                 expected: "composite",
             });
         };
-        if has_commit_gate && !role.may_submit_conclusion() {
+        if has_commit_gate && role != WorkerRole::Check {
             return Err(LayerSubmitError::Role(
-                RoleDeclarationError::ForbiddenConclusionSubmission(role.role()),
+                RoleDeclarationError::ForbiddenConclusionSubmission(role),
             ));
         }
         budget.validate()?;
         let (id, effects) = self.machine.submit(spec)?;
-        let submitted_at_ns = self.record_metadata(id, &role, budget, snapshot_digest);
+        let manifest = RoleManifest::for_composite(role, self.backend.execution_mode());
+        let submitted_at_ns = self.record_metadata(id, manifest, budget, snapshot_digest);
         self.register_time_deadline(id, submitted_at_ns, budget.time_limit_ns);
         self.dispatch_effects(&effects);
         Ok(id)
@@ -310,12 +342,11 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
     fn record_metadata(
         &mut self,
         id: JobId,
-        role: &WorkerRoleConfig,
+        manifest: RoleManifest,
         budget: JobBudget,
         snapshot_digest: SnapshotDigest,
     ) -> u64 {
         let submitted_at_ns = self.clock.now_ns();
-        let manifest = RoleManifest::from_config(role, self.backend.execution_mode());
         self.metadata.insert(
             id,
             JobMetadata {
@@ -328,6 +359,13 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
         submitted_at_ns
     }
 
+    fn may_report_needs_exec_right(&self, job: JobId) -> bool {
+        self.metadata.get(&job).is_some_and(|meta| {
+            meta.manifest().role() == WorkerRole::Compile
+                && meta.manifest().exec_right() == Some(ExecRight::None)
+        })
+    }
+
     fn register_time_deadline(&mut self, id: JobId, start_ns: u64, limit_ns: Option<u64>) {
         if let Some(limit) = limit_ns {
             self.time_deadlines
@@ -336,8 +374,31 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
     }
 
     fn apply_backend_event(&mut self, event: BackendEvent) {
+        let is_grace_expired = matches!(event, BackendEvent::GraceExpired(_));
         let (id, single_event) = match event {
             BackendEvent::Started(id) => (id, SingleEvent::Started),
+            BackendEvent::StageDone {
+                job,
+                stage,
+                outcome: CompletedOutcome::NeedsExecRight,
+            } => {
+                if !self.may_report_needs_exec_right(job)
+                    && self.machine.phase(job) == Some(JobPhase::Running)
+                {
+                    (
+                        job,
+                        SingleEvent::Finished(FinishReport::Failed(FailureReason::ProtocolError)),
+                    )
+                } else {
+                    (
+                        job,
+                        SingleEvent::StageDone {
+                            stage,
+                            outcome: CompletedOutcome::NeedsExecRight,
+                        },
+                    )
+                }
+            }
             BackendEvent::StageDone {
                 job,
                 stage,
@@ -352,10 +413,24 @@ impl<B: JobBackend, C: JobClock> JobLayer<B, C> {
             BackendEvent::GraceExpired(id) => (id, SingleEvent::GraceExpired),
             BackendEvent::ForcedKill(id) => (id, SingleEvent::ForcedKill),
             BackendEvent::KernelOomKilled(id) => (id, SingleEvent::KernelOomKilled),
+            BackendEvent::Finished {
+                job,
+                report: FinishReport::NeedsExecRight,
+            } => {
+                let report = if self.may_report_needs_exec_right(job) {
+                    FinishReport::NeedsExecRight
+                } else {
+                    FinishReport::Failed(FailureReason::ProtocolError)
+                };
+                (job, SingleEvent::Finished(report))
+            }
             BackendEvent::Finished { job, report } => (job, SingleEvent::Finished(report)),
             BackendEvent::LateMessage(id) => (id, SingleEvent::LateMessage),
         };
-        let (_, effects) = self.machine.apply_event(id, single_event);
+        let (outcome, effects) = self.machine.apply_event(id, single_event);
+        if is_grace_expired && outcome == EventOutcome::Applied {
+            self.grace_deadlines.remove(&id);
+        }
         self.dispatch_effects(&effects);
     }
 

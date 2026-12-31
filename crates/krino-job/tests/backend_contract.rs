@@ -1,16 +1,17 @@
 //! Shared backend contract tests, two-tier compile execution-right tests, and
-//! check-role unrepresentability and external declaration rejection tests.
+//! check-role unrepresentability, manifest unforgeability, and external
+//! declaration rejection tests.
 
 #![forbid(unsafe_code)]
 
 use krino_job::{
     BackendEvent, BudgetError, BudgetKind, CancelAck, CancelCount, CancelDetail, CancelReason,
     CheckRoleConfig, CompileRoleConfig, CompletedOutcome, CompletionKind, ControllableBackend,
-    EventOutcome, ExecRight, ExecutionMode, ExhaustionDetail, FinishReport, JobBackend, JobBudget,
-    JobClock, JobId, JobLayer, JobSpec, LayerSubmitError, ManualClock, RawRoleDeclaration,
-    RoleDeclarationError, RoleManifest, RunRoleConfig, SessionPort, SnapshotDigest, SubmitError,
-    TerminalState, Versions, WorkerRole, WorkerRoleConfig, parse_role_declaration,
-    validate_role_declaration,
+    EventOutcome, ExecRight, ExecutionMode, ExhaustionDetail, FailureReason, FinishReport,
+    JobBackend, JobBudget, JobClock, JobId, JobLayer, JobPhase, JobSpec, LayerSubmitError,
+    ManualClock, RawRoleDeclaration, RoleDeclarationError, RoleManifest, RunRoleConfig,
+    SessionPort, SnapshotDigest, StopCause, SubmitError, TerminalState, Versions, WorkerRole,
+    WorkerRoleConfig, parse_role_declaration, validate_role_declaration,
 };
 
 fn default_budget() -> JobBudget {
@@ -42,12 +43,15 @@ pub fn assert_basic_completion_and_host_simulated<B, F>(
         .expect("submit single job");
 
     let meta = layer.metadata(job).expect("metadata recorded");
-    assert_eq!(meta.manifest.execution_mode, ExecutionMode::HostSimulated);
-    assert_eq!(meta.manifest.role, WorkerRole::Compile);
-    assert_eq!(meta.manifest.exec_right, Some(ExecRight::None));
-    assert!(!meta.manifest.may_submit_conclusion);
-    assert_eq!(meta.snapshot_digest, digest);
-    assert_eq!(meta.submitted_at_ns, 50);
+    assert_eq!(
+        meta.manifest().execution_mode(),
+        ExecutionMode::HostSimulated
+    );
+    assert_eq!(meta.manifest().role(), WorkerRole::Compile);
+    assert_eq!(meta.manifest().exec_right(), Some(ExecRight::None));
+    assert!(!meta.manifest().may_submit_conclusion());
+    assert_eq!(meta.snapshot_digest(), digest);
+    assert_eq!(meta.submitted_at_ns(), 50);
 
     drive_completion(layer.backend_mut(), job);
     assert!(layer.poll_backend() >= 2);
@@ -79,7 +83,6 @@ where
     let session = layer.open_session().expect("open session");
     let role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
 
-    // 1. Queued job cancelled immediately.
     let queued_job = layer
         .submit_single(
             JobSpec::single(session, Versions::new(1, 0, 0)),
@@ -101,7 +104,6 @@ where
         }))
     );
 
-    // 2. Running job stops cooperatively before grace expires.
     let coop_job = layer
         .submit_single(
             JobSpec::single(session, Versions::new(2, 0, 0)),
@@ -127,7 +129,6 @@ where
         }))
     );
 
-    // 3. Running job ignores cooperative stop and hits grace expiry -> forced kill.
     let forced_job = layer
         .submit_single(
             JobSpec::single(session, Versions::new(3, 0, 0)),
@@ -160,6 +161,211 @@ where
     );
 
     layer
+}
+
+/// Shared contract check verifying time-budget expiry and grace escalation via
+/// an injected [`ManualClock`] for any [`JobBackend`].
+pub fn assert_time_budget_contract<B, FStart, FKill>(
+    backend: B,
+    clock: ManualClock,
+    mut emit_started: FStart,
+    mut emit_forced_kill: FKill,
+) -> (JobLayer<B, ManualClock>, JobId)
+where
+    B: JobBackend,
+    FStart: FnMut(&mut B, JobId),
+    FKill: FnMut(&mut B, JobId),
+{
+    let mut forked = clock.fork();
+    let initial = forked.now_ns();
+
+    let mut layer = JobLayer::new(backend, clock.clone());
+    let session = layer.open_session().expect("open session");
+    let budget = JobBudget::new(1, 250).with_time_limit_ns(Some(1_000));
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+            budget,
+            sample_digest(0x22),
+        )
+        .expect("submit timed job");
+
+    emit_started(layer.backend_mut(), job);
+    assert_eq!(layer.poll_backend(), 1);
+
+    clock.advance_ns(999);
+    layer.tick_clock();
+    assert_eq!(layer.machine().phase(job), Some(JobPhase::Running));
+
+    clock.advance_ns(1);
+    assert_eq!(forked.now_ns(), initial + 1_000);
+    layer.tick_clock();
+    assert_eq!(
+        layer.machine().phase(job),
+        Some(JobPhase::Stopping {
+            cause: StopCause::Budget(BudgetKind::Time),
+            grace_expired: false,
+        })
+    );
+
+    clock.advance_ns(249);
+    layer.tick_clock();
+    assert_eq!(
+        layer.machine().phase(job),
+        Some(JobPhase::Stopping {
+            cause: StopCause::Budget(BudgetKind::Time),
+            grace_expired: false,
+        })
+    );
+
+    clock.advance_ns(1);
+    layer.tick_clock();
+    assert_eq!(
+        layer.machine().phase(job),
+        Some(JobPhase::Stopping {
+            cause: StopCause::Budget(BudgetKind::Time),
+            grace_expired: true,
+        })
+    );
+
+    emit_forced_kill(layer.backend_mut(), job);
+    assert!(layer.wait_one_event());
+    assert!(!layer.wait_one_event());
+    assert_eq!(
+        layer.terminal(job),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Time,
+            forced: true,
+        }))
+    );
+
+    (layer, job)
+}
+
+/// Shared contract check verifying [`SessionPort::advance_versions`] and
+/// [`SessionPort::cancel_session`] isolation across sessions for any [`JobBackend`].
+pub fn assert_session_port_contract<B, FStart, FFinish>(
+    backend: B,
+    clock: ManualClock,
+    mut emit_started: FStart,
+    mut emit_completed: FFinish,
+) -> (JobLayer<B, ManualClock>, [JobId; 5])
+where
+    B: JobBackend,
+    FStart: FnMut(&mut B, JobId),
+    FFinish: FnMut(&mut B, JobId),
+{
+    let mut layer = JobLayer::new(backend, clock);
+    let session_a = layer.open_session().expect("session a");
+    let session_b = layer.open_session().expect("session b");
+    let role = WorkerRoleConfig::Run(RunRoleConfig::new());
+
+    let a_v1_queued = layer
+        .submit_single(
+            JobSpec::single(session_a, Versions::new(1, 0, 0)),
+            role,
+            default_budget(),
+            sample_digest(1),
+        )
+        .expect("a_v1_queued");
+    let a_v1_running = layer
+        .submit_single(
+            JobSpec::single(session_a, Versions::new(1, 0, 0)),
+            role,
+            default_budget(),
+            sample_digest(2),
+        )
+        .expect("a_v1_running");
+    let a_v2_running = layer
+        .submit_single(
+            JobSpec::single(session_a, Versions::new(2, 0, 0)),
+            role,
+            default_budget(),
+            sample_digest(3),
+        )
+        .expect("a_v2_running");
+    let b_v1_queued = layer
+        .submit_single(
+            JobSpec::single(session_b, Versions::new(1, 0, 0)),
+            role,
+            default_budget(),
+            sample_digest(4),
+        )
+        .expect("b_v1_queued");
+    let b_v1_running = layer
+        .submit_single(
+            JobSpec::single(session_b, Versions::new(1, 0, 0)),
+            role,
+            default_budget(),
+            sample_digest(5),
+        )
+        .expect("b_v1_running");
+
+    emit_started(layer.backend_mut(), a_v1_running);
+    emit_started(layer.backend_mut(), a_v2_running);
+    emit_started(layer.backend_mut(), b_v1_running);
+    assert_eq!(layer.poll_backend(), 3);
+
+    let superseded = layer.advance_versions(session_a, Versions::new(2, 0, 0));
+    assert_eq!(
+        superseded,
+        CancelCount {
+            queued: 1,
+            requested: 1,
+        }
+    );
+    assert_eq!(
+        layer.terminal(a_v1_queued),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::Superseded,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+    assert_eq!(layer.terminal(a_v2_running), None);
+    assert_eq!(layer.terminal(b_v1_queued), None);
+    assert_eq!(layer.terminal(b_v1_running), None);
+
+    let closed = layer.cancel_session(session_a);
+    assert_eq!(
+        closed,
+        CancelCount {
+            queued: 0,
+            requested: 1,
+        }
+    );
+    assert_eq!(layer.terminal(b_v1_queued), None);
+    assert_eq!(layer.terminal(b_v1_running), None);
+
+    emit_started(layer.backend_mut(), b_v1_queued);
+    emit_completed(layer.backend_mut(), b_v1_queued);
+    emit_completed(layer.backend_mut(), b_v1_running);
+    assert_eq!(layer.poll_backend(), 3);
+    assert_eq!(
+        layer.terminal(b_v1_queued),
+        Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+            CompletionKind::Standard,
+        )))
+    );
+    assert_eq!(
+        layer.terminal(b_v1_running),
+        Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+            CompletionKind::Standard,
+        )))
+    );
+
+    layer.shutdown();
+    (
+        layer,
+        [
+            a_v1_queued,
+            a_v1_running,
+            a_v2_running,
+            b_v1_queued,
+            b_v1_running,
+        ],
+    )
 }
 
 #[test]
@@ -207,180 +413,36 @@ fn contract_cancel_queued_running_cooperative_and_forced_grace_expiry() {
 
 #[test]
 fn contract_time_budget_expiry_and_forced_kill_via_manual_clock() {
-    let clock = ManualClock::new(100);
-    let mut forked = clock.fork();
-    assert_eq!(forked.now_ns(), 100);
-
-    let mut layer = JobLayer::new(ControllableBackend::new(), clock.clone());
-    let session = layer.open_session().expect("open session");
-    let budget = JobBudget::new(1, 250).with_time_limit_ns(Some(1_000));
-    let job = layer
-        .submit_single(
-            JobSpec::single(session, Versions::new(1, 0, 0)),
-            WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
-            budget,
-            sample_digest(0x22),
-        )
-        .expect("submit timed job");
-
-    layer.backend_mut().push_event(BackendEvent::Started(job));
-    assert_eq!(layer.poll_backend(), 1);
-
-    clock.advance_ns(999);
-    layer.tick_clock();
-    assert!(layer.backend().cooperative_stops().is_empty());
-    assert!(layer.backend().force_kills().is_empty());
-
-    clock.advance_ns(1);
-    assert_eq!(forked.now_ns(), 1_100);
-    layer.tick_clock();
-    assert_eq!(layer.backend().cooperative_stops(), &[job]);
-    assert!(layer.backend().force_kills().is_empty());
-
-    clock.advance_ns(249);
-    layer.tick_clock();
-    assert!(layer.backend().force_kills().is_empty());
-
-    clock.advance_ns(1);
-    layer.tick_clock();
-    assert_eq!(layer.backend().force_kills(), &[job]);
-
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::ForcedKill(job));
-    assert!(layer.wait_one_event());
-    assert!(!layer.wait_one_event());
-    assert_eq!(
-        layer.terminal(job),
-        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
-            kind: BudgetKind::Time,
-            forced: true,
-        }))
+    let (layer, job) = assert_time_budget_contract(
+        ControllableBackend::new(),
+        ManualClock::new(100),
+        |backend, id| backend.push_event(BackendEvent::Started(id)),
+        |backend, id| backend.push_event(BackendEvent::ForcedKill(id)),
     );
+
+    assert_eq!(layer.backend().cooperative_stops(), &[job]);
+    assert_eq!(layer.backend().force_kills(), &[job]);
 }
 
 #[test]
 fn contract_session_port_cancel_and_advance_versions_isolation() {
-    let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
-    let session_a = layer.open_session().expect("session a");
-    let session_b = layer.open_session().expect("session b");
-    let role = WorkerRoleConfig::Run(RunRoleConfig::new());
-
-    let a_v1_queued = layer
-        .submit_single(
-            JobSpec::single(session_a, Versions::new(1, 0, 0)),
-            role,
-            default_budget(),
-            sample_digest(1),
-        )
-        .expect("a_v1_queued");
-    let a_v1_running = layer
-        .submit_single(
-            JobSpec::single(session_a, Versions::new(1, 0, 0)),
-            role,
-            default_budget(),
-            sample_digest(2),
-        )
-        .expect("a_v1_running");
-    let a_v2_running = layer
-        .submit_single(
-            JobSpec::single(session_a, Versions::new(2, 0, 0)),
-            role,
-            default_budget(),
-            sample_digest(3),
-        )
-        .expect("a_v2_running");
-    let b_v1_queued = layer
-        .submit_single(
-            JobSpec::single(session_b, Versions::new(1, 0, 0)),
-            role,
-            default_budget(),
-            sample_digest(4),
-        )
-        .expect("b_v1_queued");
-    let b_v1_running = layer
-        .submit_single(
-            JobSpec::single(session_b, Versions::new(1, 0, 0)),
-            role,
-            default_budget(),
-            sample_digest(5),
-        )
-        .expect("b_v1_running");
-
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::Started(a_v1_running));
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::Started(a_v2_running));
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::Started(b_v1_running));
-    assert_eq!(layer.poll_backend(), 3);
-
-    let superseded = layer.advance_versions(session_a, Versions::new(2, 0, 0));
-    assert_eq!(
-        superseded,
-        CancelCount {
-            queued: 1,
-            requested: 1,
-        }
+    let (layer, [a_v1_queued, a_v1_running, a_v2_running, _, _]) = assert_session_port_contract(
+        ControllableBackend::new(),
+        ManualClock::new(0),
+        |backend, id| backend.push_event(BackendEvent::Started(id)),
+        |backend, id| {
+            backend.push_event(BackendEvent::Finished {
+                job: id,
+                report: FinishReport::CompletedOk,
+            });
+        },
     );
-    assert_eq!(
-        layer.terminal(a_v1_queued),
-        Some(TerminalState::Cancelled(CancelDetail {
-            reason: CancelReason::Superseded,
-            forced: false,
-            budget_note: None,
-        }))
-    );
+
     assert_eq!(layer.backend().stopped_queued(), &[a_v1_queued]);
-    assert_eq!(layer.backend().cooperative_stops(), &[a_v1_running]);
-    assert_eq!(layer.terminal(a_v2_running), None);
-    assert_eq!(layer.terminal(b_v1_queued), None);
-    assert_eq!(layer.terminal(b_v1_running), None);
-
-    let closed = layer.cancel_session(session_a);
-    assert_eq!(
-        closed,
-        CancelCount {
-            queued: 0,
-            requested: 1,
-        }
-    );
     assert_eq!(
         layer.backend().cooperative_stops(),
         &[a_v1_running, a_v2_running]
     );
-    assert_eq!(layer.terminal(b_v1_queued), None);
-    assert_eq!(layer.terminal(b_v1_running), None);
-
-    layer
-        .backend_mut()
-        .push_event(BackendEvent::Started(b_v1_queued));
-    layer.backend_mut().push_event(BackendEvent::Finished {
-        job: b_v1_queued,
-        report: FinishReport::CompletedOk,
-    });
-    layer.backend_mut().push_event(BackendEvent::Finished {
-        job: b_v1_running,
-        report: FinishReport::CompletedOk,
-    });
-    assert_eq!(layer.poll_backend(), 3);
-    assert_eq!(
-        layer.terminal(b_v1_queued),
-        Some(TerminalState::Completed(CompletedOutcome::Succeeded(
-            CompletionKind::Standard,
-        )))
-    );
-    assert_eq!(
-        layer.terminal(b_v1_running),
-        Some(TerminalState::Completed(CompletedOutcome::Succeeded(
-            CompletionKind::Standard,
-        )))
-    );
-
-    layer.shutdown();
     assert!(layer.backend().is_shutdown());
 }
 
@@ -407,16 +469,15 @@ fn compile_document_default_static_needs_exec_right_short_circuits_without_launc
         layer.terminal(job),
         Some(TerminalState::Completed(CompletedOutcome::NeedsExecRight))
     );
-    let meta = layer.metadata(job).expect("metadata");
+    let manifest = layer.metadata(job).expect("metadata").manifest();
     assert_eq!(
-        meta.manifest,
-        RoleManifest {
-            role: WorkerRole::Compile,
-            exec_right: Some(ExecRight::None),
-            may_submit_conclusion: false,
-            execution_mode: ExecutionMode::HostSimulated,
-        }
+        manifest,
+        RoleManifest::from_config(&role, ExecutionMode::HostSimulated)
     );
+    assert_eq!(manifest.role(), WorkerRole::Compile);
+    assert_eq!(manifest.exec_right(), Some(ExecRight::None));
+    assert!(!manifest.may_submit_conclusion());
+    assert_eq!(manifest.execution_mode(), ExecutionMode::HostSimulated);
 }
 
 #[test]
@@ -525,15 +586,15 @@ fn compile_lake_workspace_satisfies_exec_right_and_succeeds() {
 
 #[test]
 fn checking_parent_compile_child_needs_exec_right_static_and_dynamic() {
-    // Case A: static pre-start NeedsExecRight terminates checking parent with 0 launches.
     let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
     let session = layer.open_session().expect("open session");
     let versions = Versions::new(1, 0, 0);
 
+    // Case A: static pre-start NeedsExecRight terminates checking parent with 0 launches.
     let parent_static = layer
         .submit_composite(
             JobSpec::check_parent(session, versions, 3),
-            WorkerRoleConfig::Check(CheckRoleConfig::new()),
+            WorkerRole::Check,
             default_budget(),
             sample_digest(0x41),
         )
@@ -577,7 +638,7 @@ fn checking_parent_compile_child_needs_exec_right_static_and_dynamic() {
     let parent_dyn = layer
         .submit_composite(
             JobSpec::check_parent(session, versions, 3),
-            WorkerRoleConfig::Check(CheckRoleConfig::new()),
+            WorkerRole::Check,
             default_budget(),
             sample_digest(0x44),
         )
@@ -611,7 +672,7 @@ fn checking_parent_compile_child_needs_exec_right_static_and_dynamic() {
     let parent_ok = layer
         .submit_composite(
             JobSpec::check_parent(session, versions, 3),
-            WorkerRoleConfig::Check(CheckRoleConfig::new()),
+            WorkerRole::Check,
             default_budget(),
             sample_digest(0x46),
         )
@@ -806,15 +867,18 @@ fn submit_declared_rejects_check_exec_right_with_zero_jobs_and_zero_submits() {
         .expect("valid check role declaration");
     assert_eq!(layer.machine().job_ids(), vec![valid_check]);
     assert_eq!(layer.backend().submitted().len(), 1);
+    let manifest = layer.metadata(valid_check).expect("metadata").manifest();
     assert_eq!(
-        layer.metadata(valid_check).expect("metadata").manifest,
-        RoleManifest {
-            role: WorkerRole::Check,
-            exec_right: None,
-            may_submit_conclusion: true,
-            execution_mode: ExecutionMode::HostSimulated,
-        }
+        manifest,
+        RoleManifest::from_config(
+            &WorkerRoleConfig::Check(CheckRoleConfig::new()),
+            ExecutionMode::HostSimulated,
+        )
     );
+    assert_eq!(manifest.role(), WorkerRole::Check);
+    assert_eq!(manifest.exec_right(), None);
+    assert!(manifest.may_submit_conclusion());
+    assert_eq!(manifest.execution_mode(), ExecutionMode::HostSimulated);
 }
 
 #[test]
@@ -852,7 +916,10 @@ fn job_budget_validation_rejects_zero_parallelism_and_inverted_memory_bounds() {
         .submit_single(spec, role, equal_bounds, sample_digest(0x73))
         .expect("equal soft/hard bounds are valid");
     assert_eq!(layer.backend().submitted().len(), 1);
-    assert_eq!(layer.metadata(job).expect("metadata").budget, equal_bounds);
+    assert_eq!(
+        layer.metadata(job).expect("metadata").budget(),
+        equal_bounds
+    );
 }
 
 #[test]
@@ -862,7 +929,6 @@ fn layer_rejects_mismatched_job_kinds_and_non_check_commit_gate_parents() {
     let session = layer.open_session().expect("open session");
     let versions = Versions::new(1, 0, 0);
     let compile_role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
-    let run_role = WorkerRoleConfig::Run(RunRoleConfig::new());
 
     assert_eq!(
         layer.submit_single(
@@ -879,7 +945,7 @@ fn layer_rejects_mismatched_job_kinds_and_non_check_commit_gate_parents() {
     assert_eq!(
         layer.submit_composite(
             JobSpec::single(session, versions),
-            compile_role,
+            WorkerRole::Compile,
             default_budget(),
             sample_digest(0x82),
         ),
@@ -892,7 +958,7 @@ fn layer_rejects_mismatched_job_kinds_and_non_check_commit_gate_parents() {
     assert_eq!(
         layer.submit_composite(
             JobSpec::check_parent(session, versions, 3),
-            compile_role,
+            WorkerRole::Compile,
             default_budget(),
             sample_digest(0x83),
         ),
@@ -903,7 +969,7 @@ fn layer_rejects_mismatched_job_kinds_and_non_check_commit_gate_parents() {
     assert_eq!(
         layer.submit_composite(
             JobSpec::check_parent(session, versions, 3),
-            run_role,
+            WorkerRole::Run,
             default_budget(),
             sample_digest(0x84),
         ),
@@ -942,4 +1008,455 @@ fn layer_rejects_mismatched_job_kinds_and_non_check_commit_gate_parents() {
     layer.tick_clock();
     assert_eq!(layer.backend().cooperative_stops(), &[job]);
     assert!(layer.backend().force_kills().is_empty());
+}
+
+#[test]
+fn role_manifest_for_composite_has_no_exec_right_and_gates_conclusions() {
+    let compile = RoleManifest::for_composite(WorkerRole::Compile, ExecutionMode::HostSimulated);
+    assert_eq!(compile.role(), WorkerRole::Compile);
+    assert_eq!(compile.exec_right(), None);
+    assert!(!compile.may_submit_conclusion());
+    assert_eq!(compile.execution_mode(), ExecutionMode::HostSimulated);
+
+    let run = RoleManifest::for_composite(WorkerRole::Run, ExecutionMode::HostSimulated);
+    assert_eq!(run.role(), WorkerRole::Run);
+    assert_eq!(run.exec_right(), None);
+    assert!(!run.may_submit_conclusion());
+    assert_eq!(run.execution_mode(), ExecutionMode::HostSimulated);
+
+    let check = RoleManifest::for_composite(WorkerRole::Check, ExecutionMode::HostSimulated);
+    assert_eq!(check.role(), WorkerRole::Check);
+    assert_eq!(check.exec_right(), None);
+    assert!(check.may_submit_conclusion());
+    assert_eq!(check.execution_mode(), ExecutionMode::HostSimulated);
+}
+
+#[test]
+fn non_compile_or_workspace_compile_needs_exec_right_maps_to_protocol_error() {
+    let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+    let session = layer.open_session().expect("open session");
+    let versions = Versions::new(1, 0, 0);
+
+    let roles = [
+        WorkerRoleConfig::Check(CheckRoleConfig::new()),
+        WorkerRoleConfig::Run(RunRoleConfig::new()),
+        WorkerRoleConfig::Compile(CompileRoleConfig::lake_workspace()),
+    ];
+    for (idx, role) in roles.into_iter().enumerate() {
+        let job = layer
+            .submit_single(
+                JobSpec::single(session, versions),
+                role,
+                default_budget(),
+                sample_digest(0x90 + idx as u8),
+            )
+            .expect("submit job");
+        layer.backend_mut().push_event(BackendEvent::Started(job));
+        layer.backend_mut().push_event(BackendEvent::Finished {
+            job,
+            report: FinishReport::NeedsExecRight,
+        });
+        assert_eq!(layer.poll_backend(), 2);
+        assert_eq!(
+            layer.terminal(job),
+            Some(TerminalState::Failed(FailureReason::ProtocolError))
+        );
+    }
+
+    // Check child under a checking parent reporting NeedsExecRight fails the parent with ProtocolError.
+    let parent = layer
+        .submit_composite(
+            JobSpec::check_parent(session, versions, 1),
+            WorkerRole::Check,
+            default_budget(),
+            sample_digest(0x94),
+        )
+        .expect("submit checking parent");
+    let check_child = layer
+        .submit_single(
+            JobSpec::single(session, versions).with_parent(parent),
+            WorkerRoleConfig::Check(CheckRoleConfig::new()),
+            default_budget(),
+            sample_digest(0x95),
+        )
+        .expect("submit check child");
+
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(check_child));
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: check_child,
+        report: FinishReport::NeedsExecRight,
+    });
+    assert_eq!(layer.poll_backend(), 2);
+    assert_eq!(
+        layer.terminal(check_child),
+        Some(TerminalState::Failed(FailureReason::ProtocolError))
+    );
+    assert_eq!(
+        layer.terminal(parent),
+        Some(TerminalState::Failed(FailureReason::ProtocolError))
+    );
+    assert!(layer.committed_conclusions().is_empty());
+    assert_eq!(layer.commit_gate(parent), EventOutcome::Drop);
+}
+
+#[test]
+fn multi_stage_check_needs_exec_right_and_stopping_cancel_precedence() {
+    let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+    let session = layer.open_session().expect("open session");
+    let versions = Versions::new(1, 0, 0);
+    let check_role = WorkerRoleConfig::Check(CheckRoleConfig::new());
+
+    // Running multi-stage Check reporting StageDone(NeedsExecRight) -> Failed(ProtocolError).
+    let multi = layer
+        .submit_single(
+            JobSpec::multi_stage(session, versions, 2),
+            check_role,
+            default_budget(),
+            sample_digest(0xa1),
+        )
+        .expect("submit multi-stage check");
+    layer.backend_mut().push_event(BackendEvent::Started(multi));
+    layer.backend_mut().push_event(BackendEvent::StageDone {
+        job: multi,
+        stage: 1,
+        outcome: CompletedOutcome::NeedsExecRight,
+    });
+    assert_eq!(layer.poll_backend(), 2);
+    assert_eq!(
+        layer.terminal(multi),
+        Some(TerminalState::Failed(FailureReason::ProtocolError))
+    );
+
+    // Late StageDone(NeedsExecRight) on terminal job drops and increments late_dropped.
+    layer.backend_mut().push_event(BackendEvent::StageDone {
+        job: multi,
+        stage: 2,
+        outcome: CompletedOutcome::NeedsExecRight,
+    });
+    assert_eq!(layer.poll_backend(), 1);
+    assert_eq!(layer.machine().late_dropped(multi), Some(1));
+
+    // Stopping(Cancel) Check reporting Finished(NeedsExecRight) preserves Cancelled precedence.
+    let cancelled_check = layer
+        .submit_single(
+            JobSpec::single(session, versions),
+            check_role,
+            default_budget(),
+            sample_digest(0xa2),
+        )
+        .expect("submit cancelled check");
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(cancelled_check));
+    assert_eq!(layer.poll_backend(), 1);
+    assert_eq!(
+        layer.cancel(cancelled_check, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: cancelled_check,
+        report: FinishReport::NeedsExecRight,
+    });
+    assert_eq!(layer.poll_backend(), 1);
+    assert_eq!(
+        layer.terminal(cancelled_check),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+}
+
+#[test]
+fn composite_parent_time_budget_grace_escalation_and_shutdown() {
+    let clock = ManualClock::new(0);
+    let mut layer = JobLayer::new(ControllableBackend::new(), clock.clone());
+    let session = layer.open_session().expect("open session");
+    let versions = Versions::new(1, 0, 0);
+    let compile_role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
+
+    // Subcase A: parent time budget expiry -> child cancel -> parent grace expiry via tick_clock.
+    let parent_tick = layer
+        .submit_composite(
+            JobSpec::composite(session, versions, 1),
+            WorkerRole::Compile,
+            JobBudget::new(1, 300).with_time_limit_ns(Some(1_000)),
+            sample_digest(0xb1),
+        )
+        .expect("submit parent_tick");
+    let child_tick = layer
+        .submit_single(
+            JobSpec::single(session, versions).with_parent(parent_tick),
+            compile_role,
+            JobBudget::new(1, 10_000),
+            sample_digest(0xb2),
+        )
+        .expect("submit child_tick");
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(child_tick));
+    assert_eq!(layer.poll_backend(), 1);
+
+    clock.advance_ns(1_000);
+    layer.tick_clock();
+    assert_eq!(layer.backend().cooperative_stops(), &[child_tick]);
+    assert!(layer.backend().force_kills().is_empty());
+
+    clock.advance_ns(300);
+    layer.tick_clock();
+    assert_eq!(layer.backend().force_kills(), &[child_tick]);
+
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::ForcedKill(child_tick));
+    assert_eq!(layer.poll_backend(), 1);
+    assert_eq!(
+        layer.terminal(parent_tick),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Time,
+            forced: true,
+        }))
+    );
+
+    // Subcase B: early BackendEvent::GraceExpired on composite parent escalates ForceKillChild
+    // and clears parent's grace deadline so tick_clock does not fire a duplicate kill.
+    let parent_early = layer
+        .submit_composite(
+            JobSpec::composite(session, versions, 1),
+            WorkerRole::Compile,
+            JobBudget::new(1, 300).with_time_limit_ns(Some(1_000)),
+            sample_digest(0xb3),
+        )
+        .expect("submit parent_early");
+    let child_early = layer
+        .submit_single(
+            JobSpec::single(session, versions).with_parent(parent_early),
+            compile_role,
+            JobBudget::new(1, 10_000),
+            sample_digest(0xb4),
+        )
+        .expect("submit child_early");
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(child_early));
+    assert_eq!(layer.poll_backend(), 1);
+
+    clock.advance_ns(1_000);
+    layer.tick_clock();
+    assert_eq!(
+        layer.backend().cooperative_stops(),
+        &[child_tick, child_early]
+    );
+
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::GraceExpired(parent_early));
+    assert_eq!(layer.poll_backend(), 1);
+    assert_eq!(layer.backend().force_kills(), &[child_tick, child_early]);
+
+    clock.advance_ns(300);
+    layer.tick_clock();
+    assert_eq!(layer.backend().force_kills(), &[child_tick, child_early]);
+
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::ForcedKill(child_early));
+    assert_eq!(layer.poll_backend(), 1);
+    assert_eq!(
+        layer.terminal(parent_early),
+        Some(TerminalState::ResourceExhausted(ExhaustionDetail {
+            kind: BudgetKind::Time,
+            forced: true,
+        }))
+    );
+
+    // Subcase C: shutdown() cancels Queued, Running, Stopping(Budget), and AwaitingCommitGate jobs.
+    let queued_job = layer
+        .submit_single(
+            JobSpec::single(session, versions),
+            compile_role,
+            default_budget(),
+            sample_digest(0xb5),
+        )
+        .expect("queued_job");
+    let running_job = layer
+        .submit_single(
+            JobSpec::single(session, versions),
+            compile_role,
+            default_budget(),
+            sample_digest(0xb6),
+        )
+        .expect("running_job");
+    let budget_job = layer
+        .submit_single(
+            JobSpec::single(session, versions),
+            compile_role,
+            JobBudget::new(1, 5_000),
+            sample_digest(0xb7),
+        )
+        .expect("budget_job");
+    let awaiting_parent = layer
+        .submit_composite(
+            JobSpec::check_parent(session, versions, 1),
+            WorkerRole::Check,
+            default_budget(),
+            sample_digest(0xb8),
+        )
+        .expect("awaiting_parent");
+    let awaiting_child = layer
+        .submit_single(
+            JobSpec::single(session, versions).with_parent(awaiting_parent),
+            WorkerRoleConfig::Check(CheckRoleConfig::new()),
+            default_budget(),
+            sample_digest(0xb9),
+        )
+        .expect("awaiting_child");
+
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(running_job));
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(budget_job));
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::BudgetExceeded {
+            job: budget_job,
+            kind: BudgetKind::Memory,
+        });
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(awaiting_child));
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: awaiting_child,
+        report: FinishReport::CompletedOk,
+    });
+    assert_eq!(layer.poll_backend(), 5);
+    assert_eq!(
+        layer.machine().phase(awaiting_parent),
+        Some(JobPhase::AwaitingCommitGate)
+    );
+
+    layer.shutdown();
+    assert!(layer.backend().is_shutdown());
+    assert_eq!(
+        layer.terminal(queued_job),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::SessionClosed,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+    assert_eq!(
+        layer.machine().phase(running_job),
+        Some(JobPhase::Stopping {
+            cause: StopCause::Cancel {
+                reason: CancelReason::SessionClosed,
+                budget_note: None,
+            },
+            grace_expired: false,
+        })
+    );
+    assert_eq!(
+        layer.machine().phase(budget_job),
+        Some(JobPhase::Stopping {
+            cause: StopCause::Cancel {
+                reason: CancelReason::SessionClosed,
+                budget_note: Some(BudgetKind::Memory),
+            },
+            grace_expired: false,
+        })
+    );
+    assert_eq!(
+        layer.terminal(awaiting_parent),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::SessionClosed,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+    assert!(layer.committed_conclusions().is_empty());
+    assert_eq!(layer.commit_gate(awaiting_parent), EventOutcome::Drop);
+}
+
+#[test]
+fn misbehaving_backend_cannot_override_cancel_or_terminal() {
+    let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+    let session = layer.open_session().expect("open session");
+    let versions = Versions::new(1, 0, 0);
+    let role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
+
+    // 1. Backend ignores stop_queued and still emits Started + Finished(CompletedOk).
+    let queued = layer
+        .submit_single(
+            JobSpec::single(session, versions),
+            role,
+            default_budget(),
+            sample_digest(0xc1),
+        )
+        .expect("submit queued");
+    assert_eq!(
+        layer.cancel(queued, CancelReason::UserStop),
+        CancelAck::Cancelled
+    );
+    assert_eq!(layer.backend().stopped_queued(), &[queued]);
+
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(queued));
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: queued,
+        report: FinishReport::CompletedOk,
+    });
+    assert_eq!(layer.poll_backend(), 2);
+    assert_eq!(
+        layer.terminal(queued),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+    assert_eq!(layer.machine().late_dropped(queued), Some(2));
+
+    // 2. Backend ignores request_cooperative_stop and emits CompletedOk twice.
+    let running = layer
+        .submit_single(
+            JobSpec::single(session, versions),
+            role,
+            default_budget(),
+            sample_digest(0xc2),
+        )
+        .expect("submit running");
+    layer
+        .backend_mut()
+        .push_event(BackendEvent::Started(running));
+    assert_eq!(layer.poll_backend(), 1);
+    assert_eq!(
+        layer.cancel(running, CancelReason::UserStop),
+        CancelAck::Requested
+    );
+    assert_eq!(layer.backend().cooperative_stops(), &[running]);
+
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: running,
+        report: FinishReport::CompletedOk,
+    });
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: running,
+        report: FinishReport::CompletedOk,
+    });
+    assert_eq!(layer.poll_backend(), 2);
+    assert_eq!(
+        layer.terminal(running),
+        Some(TerminalState::Cancelled(CancelDetail {
+            reason: CancelReason::UserStop,
+            forced: false,
+            budget_note: None,
+        }))
+    );
+    assert_eq!(layer.machine().late_dropped(running), Some(1));
 }
