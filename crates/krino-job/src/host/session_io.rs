@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::host::scratch::read_regular_file_bounded;
 use crate::session::{
     ElabRequest, ElabRequestId, ElabResponse, ElabResponseKind, ElabTransport,
-    MAX_ELAB_REQUEST_PAYLOAD_BYTES,
+    MAX_ELAB_IN_FLIGHT_REQUESTS, MAX_ELAB_REQUEST_PAYLOAD_BYTES,
 };
 use crate::types::JobId;
 
@@ -30,10 +30,21 @@ static SESSION_ROOT_SEQ: AtomicU64 = AtomicU64::new(1);
 pub const MAX_ELAB_RESPONSE_BYTES: u64 = 64 * 1024;
 
 /// Maximum number of directory entries scanned during a single incarnation poll.
+///
+/// Sized above `MAX_ELAB_IN_FLIGHT_REQUESTS * 3 + 2` (up to 64 `req-*.txt`,
+/// 64 `cancel-*.txt`, and 64 `resp-*.txt` files plus `shutdown.txt` and
+/// transient `.tmp` staging files) so compliant sessions never trip the bound.
 pub const MAX_ELAB_SCAN_ENTRIES: usize = 256;
 
 /// Maximum number of response files accepted during a single incarnation poll.
+///
+/// Paired with [`MAX_ELAB_IN_FLIGHT_REQUESTS`] so a full burst of 64 settled
+/// requests drains in a single poll.
 pub const MAX_ELAB_RESPONSES_PER_POLL: usize = 64;
+
+// Keep host poll and directory-scan ceilings strictly aligned with the session in-flight cap.
+const _: () = assert!(MAX_ELAB_IN_FLIGHT_REQUESTS <= MAX_ELAB_RESPONSES_PER_POLL);
+const _: () = assert!(MAX_ELAB_IN_FLIGHT_REQUESTS * 3 + 2 <= MAX_ELAB_SCAN_ENTRIES);
 
 const MAX_ELAB_RESPONSE_USIZE: usize = 64 * 1024;
 
@@ -361,16 +372,8 @@ impl ElabTransport for HostElabTransport {
         let Some(dir) = self.active_dir.clone() else {
             return Ok(Vec::new());
         };
-        let entries = match fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(err) => {
-                return Err(format!(
-                    "failed reading incarnation dir '{}': {err}",
-                    dir.display()
-                ));
-            }
-        };
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| format!("failed reading incarnation dir '{}': {err}", dir.display()))?;
         let mut scanned = 0usize;
         let mut files: Vec<(String, PathBuf)> = Vec::new();
         for entry in entries {

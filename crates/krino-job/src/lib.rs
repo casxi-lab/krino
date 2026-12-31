@@ -105,7 +105,8 @@ pub use role::{
 pub use session::{
     ElabRequest, ElabRequestId, ElabRequestOutcome, ElabResponse, ElabResponseKind,
     ElabSessionConfig, ElabSessionError, ElabSessionNotice, ElabTransport, InMemoryElabTransport,
-    InteractiveElabSession, MAX_ELAB_REQUEST_PAYLOAD_BYTES, RestartReason, SessionCloseReason,
+    InteractiveElabSession, MAX_ELAB_IN_FLIGHT_REQUESTS, MAX_ELAB_REQUEST_PAYLOAD_BYTES,
+    RestartReason, SessionCloseReason,
 };
 pub use transition::{
     CancelTransition, CompositeChildInput, CompositeTransition, SingleStageProgress,

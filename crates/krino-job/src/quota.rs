@@ -77,7 +77,10 @@ impl QuotaConfig {
 /// (`TeardownScope::Unconfirmed`), `QuotaBackend` still releases the logical
 /// quota slot upon observing the terminal event. Live OS processes may
 /// therefore transiently exceed `max_live`; the host backend does not claim to
-/// prevent OS over-subscription after unconfirmed teardown.
+/// prevent OS over-subscription after unconfirmed teardown. Similarly, when
+/// `stop_queued` targets an already-dispatched job, the host backend emits no
+/// separate terminal event, so the logical quota slot is released immediately
+/// inside `stop_queued` even if host teardown was not confirmed.
 #[derive(Debug)]
 pub struct QuotaBackend<B: JobBackend> {
     inner: B,
@@ -196,7 +199,7 @@ impl<B: JobBackend> JobBackend for QuotaBackend<B> {
                 .push_back(BackendEvent::ForcedKill(request.id));
             return;
         }
-        if self.live.len() < self.max_live {
+        if self.live.len() < self.max_live && self.queued.is_empty() {
             self.live.insert(request.id);
             if self.live.len() > self.max_observed_live {
                 self.max_observed_live = self.live.len();

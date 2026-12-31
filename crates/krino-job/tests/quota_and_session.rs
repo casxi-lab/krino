@@ -16,15 +16,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use krino_job::{
-    BackendEvent, BudgetKind, CancelAck, CancelDetail, CancelReason, CompileRoleConfig,
-    CompletedOutcome, CompletionKind, ControllableBackend, ElabRequest, ElabRequestId,
-    ElabRequestOutcome, ElabResponse, ElabResponseKind, ElabSessionConfig, ElabSessionError,
-    ElabSessionNotice, ElabTransport, ExhaustionDetail, FailureReason, FinishReport,
-    HostElabTransport, InMemoryElabTransport, InteractiveElabSession, JobBudget, JobId, JobLayer,
-    JobPhase, JobSpec, MAX_ELAB_REQUEST_PAYLOAD_BYTES, MAX_ELAB_RESPONSE_BYTES,
-    MAX_ELAB_RESPONSES_PER_POLL, MAX_ELAB_SCAN_ENTRIES, ManualClock, QuotaBackend, QuotaConfig,
-    QuotaError, RestartReason, RunRoleConfig, SessionCloseReason, SessionPort, SnapshotDigest,
-    TerminalState, Versions, WorkerRoleConfig,
+    BackendEvent, BackendJobRequest, BudgetKind, CancelAck, CancelDetail, CancelReason,
+    CompileRoleConfig, CompletedOutcome, CompletionKind, ControllableBackend, ElabRequest,
+    ElabRequestId, ElabRequestOutcome, ElabResponse, ElabResponseKind, ElabSessionConfig,
+    ElabSessionError, ElabSessionNotice, ElabTransport, ExhaustionDetail, FailureReason,
+    FinishReport, HostElabTransport, InMemoryElabTransport, InteractiveElabSession, JobBackend,
+    JobBudget, JobId, JobLayer, JobPhase, JobSpec, MAX_ELAB_IN_FLIGHT_REQUESTS,
+    MAX_ELAB_REQUEST_PAYLOAD_BYTES, MAX_ELAB_RESPONSE_BYTES, MAX_ELAB_RESPONSES_PER_POLL,
+    MAX_ELAB_SCAN_ENTRIES, ManualClock, QuotaBackend, QuotaConfig, QuotaError, RestartReason,
+    RunRoleConfig, SessionCloseReason, SessionId, SessionPort, SnapshotDigest, TerminalState,
+    Versions, WorkerRoleConfig,
 };
 
 #[cfg(unix)]
@@ -1373,6 +1374,922 @@ fn unix_host_transport_write_atomic_chmod_and_incarnation_cleanup_errors() {
     }
 }
 
+#[test]
+fn portable_quota_submit_does_not_jump_fifo_after_stop_queued() {
+    let mut layer = JobLayer::new(
+        QuotaBackend::new(
+            ControllableBackend::new(),
+            QuotaConfig::new(1).expect("quota 1"),
+        ),
+        ManualClock::new(0),
+    );
+    let s1 = layer.open_session().expect("s1");
+    let s2 = layer.open_session().expect("s2");
+    let role = WorkerRoleConfig::Run(RunRoleConfig::new());
+    let budget = JobBudget::new(1, 200);
+
+    let job_a = layer
+        .submit_single(
+            JobSpec::single(s1, Versions::new(1, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x81),
+        )
+        .expect("a");
+    let job_b = layer
+        .submit_single(
+            JobSpec::single(s2, Versions::new(1, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x82),
+        )
+        .expect("b");
+    assert!(layer.backend().is_live(job_a));
+    assert!(layer.backend().is_queued(job_b));
+
+    // Cancel A before Started -> stop_queued frees slot without eager backfill.
+    assert_eq!(
+        layer.cancel(job_a, CancelReason::UserStop),
+        CancelAck::Cancelled
+    );
+    assert_eq!(layer.backend().live_count(), 0);
+    assert_eq!(layer.backend().queued_count(), 1);
+    assert!(layer.backend().is_queued(job_b));
+
+    // Submitting C before poll_backend must queue behind B instead of jumping FIFO.
+    let job_c = layer
+        .submit_single(
+            JobSpec::single(s1, Versions::new(1, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x83),
+        )
+        .expect("c");
+    assert_eq!(layer.backend().live_count(), 0);
+    assert_eq!(layer.backend().queued_count(), 2);
+    assert!(layer.backend().is_queued(job_b));
+    assert!(layer.backend().is_queued(job_c));
+    assert_eq!(layer.backend().inner().submitted().len(), 1);
+
+    // Poll backfills B first while C stays queued.
+    layer.poll_backend();
+    assert!(layer.backend().is_live(job_b));
+    assert!(layer.backend().is_queued(job_c));
+    assert_eq!(layer.backend().live_count(), 1);
+    assert_eq!(layer.backend().queued_count(), 1);
+    assert!(layer.shutdown().is_empty());
+}
+
+#[test]
+fn portable_session_env_restart_before_started_queues_behind_fifo_waiter() {
+    let mut layer = JobLayer::new(
+        QuotaBackend::new(
+            ControllableBackend::new(),
+            QuotaConfig::new(1).expect("quota 1"),
+        ),
+        ManualClock::new(0),
+    );
+    let user_s = layer.open_session().expect("user_s");
+    let other_s = layer.open_session().expect("other_s");
+    let cfg = ElabSessionConfig::new(JobBudget::new(1, 500), 200, 1, sample_digest(0x84));
+
+    let mut elab = InteractiveElabSession::open(
+        &mut layer,
+        user_s,
+        Versions::new(1, 1, 1),
+        cfg,
+        InMemoryElabTransport::new(),
+    )
+    .expect("open");
+    let worker_a = elab.current_worker_job().expect("worker_a");
+    let waiter_b = layer
+        .submit_single(
+            JobSpec::single(other_s, Versions::new(1, 1, 1)),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 500),
+            sample_digest(0x85),
+        )
+        .expect("waiter_b");
+    assert!(layer.backend().is_live(worker_a));
+    assert!(layer.backend().is_queued(waiter_b));
+
+    // Env change before Started cancels worker_a via stop_queued (immediately terminal).
+    elab.advance_versions(&mut layer, Versions::new(1, 2, 1))
+        .expect("env advance");
+    elab.poll(&mut layer).expect("poll spawns replacement");
+    let worker_a2 = elab.current_worker_job().expect("worker_a2");
+    assert_ne!(worker_a2, worker_a);
+    assert!(layer.backend().is_queued(worker_a2));
+    assert_eq!(layer.backend().live_count(), 0);
+    assert_eq!(layer.backend().queued_count(), 2);
+
+    // Next poll dispatches FIFO waiter B ahead of replacement worker A2.
+    layer.poll_backend();
+    assert!(layer.backend().is_live(waiter_b));
+    assert!(layer.backend().is_queued(worker_a2));
+    assert!(layer.shutdown().is_empty());
+}
+
+#[test]
+fn portable_quota_stop_queued_reclaims_slot_and_backfills_on_poll() {
+    let mut layer = JobLayer::new(
+        QuotaBackend::new(
+            ControllableBackend::new(),
+            QuotaConfig::new(1).expect("quota 1"),
+        ),
+        ManualClock::new(0),
+    );
+    let s1 = layer.open_session().expect("s1");
+    let s2 = layer.open_session().expect("s2");
+    let role = WorkerRoleConfig::Run(RunRoleConfig::new());
+    let budget = JobBudget::new(1, 200);
+
+    let job_a = layer
+        .submit_single(
+            JobSpec::single(s1, Versions::new(1, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x86),
+        )
+        .expect("a");
+    let job_b = layer
+        .submit_single(
+            JobSpec::single(s2, Versions::new(1, 0, 0)),
+            role,
+            budget,
+            sample_digest(0x87),
+        )
+        .expect("b");
+
+    assert_eq!(
+        layer.cancel(job_a, CancelReason::UserStop),
+        CancelAck::Cancelled
+    );
+    assert_eq!(layer.backend().live_count(), 0);
+    assert_eq!(layer.backend().queued_count(), 1);
+    assert_eq!(layer.backend().inner().submitted().len(), 1);
+    assert_eq!(layer.backend().inner().submitted()[0].id, job_a);
+
+    layer.poll_backend();
+    assert_eq!(layer.backend().live_count(), 1);
+    assert_eq!(layer.backend().queued_count(), 0);
+    assert!(layer.backend().is_live(job_b));
+    assert_eq!(layer.backend().inner().submitted().len(), 2);
+    assert_eq!(layer.backend().inner().submitted()[1].id, job_b);
+    assert!(layer.shutdown().is_empty());
+}
+
+#[test]
+fn portable_quota_backend_direct_contract_force_kill_wait_and_shutdown() {
+    let mk_req = |raw: u8| {
+        BackendJobRequest::new(
+            JobId::new(u64::from(raw)).expect("job id"),
+            SessionId::new(1).expect("session id"),
+            Versions::new(1, 0, 0),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 200),
+            sample_digest(raw),
+            1,
+        )
+    };
+
+    // 1. wait_next_event backfills after stop_queued frees the live slot.
+    let mut qb = QuotaBackend::new(
+        ControllableBackend::new(),
+        QuotaConfig::new(1).expect("quota 1"),
+    );
+    let a = mk_req(1);
+    let b = mk_req(2);
+    let c = mk_req(3);
+    let d = mk_req(4);
+    let e = mk_req(5);
+    qb.submit(a);
+    qb.submit(b);
+    qb.submit(c);
+    qb.stop_queued(a.id);
+    assert_eq!(qb.live_count(), 0);
+    assert_eq!(qb.queued_count(), 2);
+    assert_eq!(qb.wait_next_event(Some(0)), None);
+    assert!(qb.is_live(b.id));
+    assert!(qb.is_queued(c.id));
+    assert_eq!(qb.inner().submitted().len(), 2);
+
+    // 2. force_kill on queued job emits ForcedKill with zero inner submission.
+    qb.force_kill(c.id);
+    assert!(!qb.is_queued(c.id));
+    assert_eq!(qb.try_next_event(), Some(BackendEvent::ForcedKill(c.id)));
+    assert_eq!(qb.inner().submitted().len(), 2);
+
+    // 3. Direct shutdown drains all queued jobs in order with ForcedKill events.
+    qb.submit(d);
+    qb.submit(e);
+    assert_eq!(qb.queued_count(), 2);
+    qb.shutdown();
+    assert_eq!(qb.try_next_event(), Some(BackendEvent::ForcedKill(d.id)));
+    assert_eq!(qb.try_next_event(), Some(BackendEvent::ForcedKill(e.id)));
+    assert_eq!(qb.try_next_event(), Some(BackendEvent::ForcedKill(b.id)));
+    assert_eq!(qb.inner().submitted().len(), 2);
+
+    // 4. submit after shutdown emits ForcedKill with zero inner submission.
+    let late = mk_req(6);
+    qb.submit(late);
+    assert_eq!(qb.try_next_event(), Some(BackendEvent::ForcedKill(late.id)));
+    assert_eq!(qb.inner().submitted().len(), 2);
+}
+
+#[test]
+fn portable_in_flight_limit_is_non_fatal_and_recovers_after_settlement() {
+    let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+    let us = layer.open_session().expect("us");
+    let cfg = ElabSessionConfig::new(JobBudget::new(1, 500), 200, 1, sample_digest(0x88));
+    let mut elab = InteractiveElabSession::open(
+        &mut layer,
+        us,
+        Versions::new(1, 1, 1),
+        cfg,
+        InMemoryElabTransport::new(),
+    )
+    .expect("open");
+    let w1 = elab.current_worker_job().expect("w1");
+    layer.backend_mut().push_event(BackendEvent::Started(w1));
+    layer.poll_backend();
+
+    let mut ids = Vec::new();
+    for i in 0..MAX_ELAB_IN_FLIGHT_REQUESTS {
+        let id = elab
+            .submit_request(&mut layer, format!("req:{i}"))
+            .expect("within in-flight cap");
+        ids.push(id);
+    }
+    assert_eq!(elab.in_flight_count(), MAX_ELAB_IN_FLIGHT_REQUESTS);
+
+    // 65th request returns non-fatal InFlightLimitReached without touching transport.
+    assert_eq!(
+        elab.submit_request(&mut layer, "req:overflow"),
+        Err(ElabSessionError::InFlightLimitReached {
+            limit: MAX_ELAB_IN_FLIGHT_REQUESTS,
+        })
+    );
+    assert!(!elab.is_closed());
+    assert_eq!(elab.current_worker_job(), Some(w1));
+    assert_eq!(
+        elab.transport().sent_requests().len(),
+        MAX_ELAB_IN_FLIGHT_REQUESTS
+    );
+
+    // Settling 1 request drops in_flight_count to 63 and permits a new submission.
+    elab.transport_mut().push_response(ElabResponse {
+        id: ids[0],
+        source_version: 1,
+        kind: ElabResponseKind::Ok {
+            payload: "done".to_owned(),
+            worker_pid: None,
+            incremental_seq: 1,
+        },
+    });
+    elab.poll(&mut layer).expect("poll");
+    assert_eq!(elab.in_flight_count(), MAX_ELAB_IN_FLIGHT_REQUESTS - 1);
+    assert!(matches!(
+        elab.take_request_outcome(ids[0]),
+        Some(ElabRequestOutcome::Completed { .. })
+    ));
+    let next_id = elab
+        .submit_request(&mut layer, "req:recovered")
+        .expect("recovered submit");
+    assert_eq!(elab.in_flight_count(), MAX_ELAB_IN_FLIGHT_REQUESTS);
+    assert_ne!(next_id, ids[0]);
+    assert!(layer.shutdown().is_empty());
+}
+
+#[test]
+fn portable_host_transport_queued_worker_over_128_edits_and_full_64_burst() {
+    let clock = ManualClock::new(0);
+    let mut layer = JobLayer::new(
+        QuotaBackend::new(
+            ControllableBackend::new(),
+            QuotaConfig::new(1).expect("quota 1"),
+        ),
+        clock,
+    );
+    let blocker_s = layer.open_session().expect("blocker_s");
+    let user_s = layer.open_session().expect("user_s");
+
+    let blocker = layer
+        .submit_single(
+            JobSpec::single(blocker_s, Versions::new(1, 1, 1)),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 500),
+            sample_digest(0x89),
+        )
+        .expect("blocker");
+    layer
+        .backend_mut()
+        .inner_mut()
+        .push_event(BackendEvent::Started(blocker));
+    layer.poll_backend();
+
+    let transport = HostElabTransport::new("burst-64").expect("transport");
+    let cfg = ElabSessionConfig::new(JobBudget::new(1, 500), 200, 1, sample_digest(0x8a));
+    let mut elab =
+        InteractiveElabSession::open(&mut layer, user_s, Versions::new(1, 1, 1), cfg, transport)
+            .expect("open");
+    let w1 = elab.current_worker_job().expect("w1");
+    assert!(layer.backend().is_queued(w1));
+
+    // 130 rapid edits while queued: first 64 accepted, remaining 66 rejected non-fatally.
+    let mut accepted: Vec<(ElabRequestId, u64)> = Vec::new();
+    for step in 1..=130u64 {
+        let res = elab.submit_request(&mut layer, format!("edit:{step}"));
+        if step <= MAX_ELAB_IN_FLIGHT_REQUESTS as u64 {
+            let id = res.expect("first 64 accepted");
+            accepted.push((id, step));
+        } else {
+            assert_eq!(
+                res,
+                Err(ElabSessionError::InFlightLimitReached {
+                    limit: MAX_ELAB_IN_FLIGHT_REQUESTS,
+                })
+            );
+        }
+        elab.advance_versions(&mut layer, Versions::new(step + 1, 1, 1))
+            .expect("advance source");
+        elab.poll(&mut layer).expect("poll remains ok");
+        assert!(!elab.is_closed());
+    }
+    assert_eq!(accepted.len(), MAX_ELAB_IN_FLIGHT_REQUESTS);
+    assert_eq!(elab.in_flight_count(), MAX_ELAB_IN_FLIGHT_REQUESTS);
+
+    let inc_dir = elab
+        .transport()
+        .active_dir()
+        .expect("inc dir")
+        .to_path_buf();
+    let entry_count = fs::read_dir(&inc_dir).expect("read_dir").count();
+    assert!(
+        entry_count <= 128,
+        "expected <= 128 entries in incarnation dir, got {entry_count}"
+    );
+
+    // Release blocker so w1 starts, then deliver all 64 cancel responses in a single poll.
+    layer
+        .backend_mut()
+        .inner_mut()
+        .push_event(BackendEvent::Finished {
+            job: blocker,
+            report: FinishReport::CompletedOk,
+        });
+    layer.poll_backend();
+    layer
+        .backend_mut()
+        .inner_mut()
+        .push_event(BackendEvent::Started(w1));
+    layer.poll_backend();
+
+    for &(id, src) in &accepted {
+        fs::write(
+            inc_dir.join(format!("resp-{}.txt", id.get())),
+            format!("id={}\nsource={src}\nstatus=cancelled\n", id.get()),
+        )
+        .expect("write cancel resp");
+    }
+    elab.poll(&mut layer)
+        .expect("single poll drains 64 cancels");
+    assert!(!elab.is_closed());
+    assert_eq!(elab.in_flight_count(), 0);
+    for &(id, _) in &accepted {
+        assert_eq!(
+            elab.take_request_outcome(id),
+            Some(ElabRequestOutcome::Superseded)
+        );
+    }
+
+    // Submit a full 64-request burst at current source version and settle all in one poll.
+    let current_src = elab.versions().source;
+    let mut burst_ids = Vec::new();
+    for k in 1..=MAX_ELAB_IN_FLIGHT_REQUESTS {
+        let id = elab
+            .submit_request(&mut layer, format!("burst:{k}"))
+            .expect("burst submit");
+        burst_ids.push(id);
+    }
+    for (idx, &id) in burst_ids.iter().enumerate() {
+        fs::write(
+            inc_dir.join(format!("resp-{}.txt", id.get())),
+            format!(
+                "id={}\nsource={current_src}\npid=7777\nseq={}\nstatus=ok\npayload=ok:{idx}\n",
+                id.get(),
+                idx + 1
+            ),
+        )
+        .expect("write ok resp");
+    }
+    elab.poll(&mut layer).expect("single poll drains 64 ok");
+    assert!(!elab.is_closed());
+    assert_eq!(elab.in_flight_count(), 0);
+    for (idx, &id) in burst_ids.iter().enumerate() {
+        assert_eq!(
+            elab.take_request_outcome(id),
+            Some(ElabRequestOutcome::Completed {
+                source_version: current_src,
+                payload: format!("ok:{idx}"),
+                worker_pid: Some(7777),
+                incremental_seq: (idx + 1) as u64,
+            })
+        );
+    }
+    assert!(layer.shutdown().is_empty());
+}
+
+#[test]
+fn portable_crashed_worker_before_poll_closes_instead_of_restarting_on_advance_versions() {
+    let cfg = ElabSessionConfig::new(JobBudget::new(1, 500), 200, 1, sample_digest(0x8b));
+
+    // 1. advance_versions (env change) after worker crash before poll -> Closed, no restart.
+    {
+        let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+        let us = layer.open_session().expect("us");
+        let mut elab = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            cfg,
+            InMemoryElabTransport::new(),
+        )
+        .expect("open");
+        let w1 = elab.current_worker_job().expect("w1");
+        layer.backend_mut().push_event(BackendEvent::Started(w1));
+        layer.backend_mut().push_event(BackendEvent::Finished {
+            job: w1,
+            report: FinishReport::Failed(FailureReason::WorkerCrash),
+        });
+        layer.poll_backend();
+
+        assert_eq!(
+            elab.advance_versions(&mut layer, Versions::new(1, 2, 1)),
+            Err(ElabSessionError::Closed(
+                SessionCloseReason::FatalWorkerExit(TerminalState::Failed(
+                    FailureReason::WorkerCrash
+                ))
+            ))
+        );
+        assert!(elab.is_closed());
+        assert_eq!(elab.terminated_workers().len(), 1);
+        assert_eq!(elab.current_worker_job(), None);
+        assert_eq!(layer.backend().submitted().len(), 1);
+    }
+
+    // 2. submit_request and cancel_request after worker crash before poll -> Closed(FatalWorkerExit).
+    for op in ["submit", "cancel"] {
+        let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+        let us = layer.open_session().expect("us");
+        let mut elab = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            cfg,
+            InMemoryElabTransport::new(),
+        )
+        .expect("open");
+        let w1 = elab.current_worker_job().expect("w1");
+        layer.backend_mut().push_event(BackendEvent::Started(w1));
+        layer.poll_backend();
+        let req = elab.submit_request(&mut layer, "work").expect("req");
+
+        layer.backend_mut().push_event(BackendEvent::Finished {
+            job: w1,
+            report: FinishReport::Failed(FailureReason::WorkerCrash),
+        });
+        layer.poll_backend();
+
+        let expected_err = ElabSessionError::Closed(SessionCloseReason::FatalWorkerExit(
+            TerminalState::Failed(FailureReason::WorkerCrash),
+        ));
+        if op == "submit" {
+            assert_eq!(elab.submit_request(&mut layer, "more"), Err(expected_err));
+        } else {
+            assert_eq!(elab.cancel_request(&mut layer, req), Err(expected_err));
+        }
+        assert!(elab.is_closed());
+        assert!(matches!(
+            elab.take_request_outcome(req),
+            Some(ElabRequestOutcome::Failed(_))
+        ));
+    }
+}
+
+#[test]
+fn portable_consistent_settlement_lost_to_restart_and_graceful_shutdowns() {
+    let cfg = ElabSessionConfig::new(JobBudget::new(1, 500), 200, 1, sample_digest(0x8c));
+
+    // 1. Env/settings restart with InFlight, CancellingUser, and CancellingSuperseded.
+    {
+        let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+        let us = layer.open_session().expect("us");
+        let mut elab = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            cfg,
+            InMemoryElabTransport::new(),
+        )
+        .expect("open");
+        let w1 = elab.current_worker_job().expect("w1");
+        layer.backend_mut().push_event(BackendEvent::Started(w1));
+        layer.poll_backend();
+
+        let r_sup = elab.submit_request(&mut layer, "sup").expect("r_sup");
+        elab.advance_versions(&mut layer, Versions::new(2, 1, 1))
+            .expect("source advance");
+        let r_user = elab.submit_request(&mut layer, "user").expect("r_user");
+        elab.cancel_request(&mut layer, r_user)
+            .expect("cancel r_user");
+        let r_live = elab.submit_request(&mut layer, "live").expect("r_live");
+
+        elab.advance_versions(&mut layer, Versions::new(2, 2, 1))
+            .expect("env restart");
+        assert_eq!(
+            elab.take_request_outcome(r_live),
+            Some(ElabRequestOutcome::LostToRestart)
+        );
+        assert_eq!(
+            elab.take_request_outcome(r_user),
+            Some(ElabRequestOutcome::Cancelled)
+        );
+        assert_eq!(
+            elab.take_request_outcome(r_sup),
+            Some(ElabRequestOutcome::Superseded)
+        );
+        assert_eq!(elab.transport().graceful_shutdowns(), 1);
+        assert!(layer.shutdown().is_empty());
+    }
+
+    // 2. Hung restart settles sibling InFlight request as LostToRestart.
+    {
+        let clock = ManualClock::new(0);
+        let mut layer = JobLayer::new(ControllableBackend::new(), clock.clone());
+        let us = layer.open_session().expect("us");
+        let mut elab = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            cfg,
+            InMemoryElabTransport::new(),
+        )
+        .expect("open");
+        let w1 = elab.current_worker_job().expect("w1");
+        layer.backend_mut().push_event(BackendEvent::Started(w1));
+        layer.poll_backend();
+
+        let r_hung = elab.submit_request(&mut layer, "hung").expect("r_hung");
+        let r_sibling = elab.submit_request(&mut layer, "sib").expect("r_sib");
+        elab.cancel_request(&mut layer, r_hung)
+            .expect("cancel r_hung");
+        clock.advance_ns(200);
+        elab.poll(&mut layer).expect("poll hang");
+        assert_eq!(
+            elab.take_request_outcome(r_hung),
+            Some(ElabRequestOutcome::Cancelled)
+        );
+        assert_eq!(
+            elab.take_request_outcome(r_sibling),
+            Some(ElabRequestOutcome::LostToRestart)
+        );
+        assert!(layer.shutdown().is_empty());
+    }
+
+    // 3. close() preserves CancellingSuperseded as Superseded and increments graceful_shutdowns.
+    {
+        let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+        let us = layer.open_session().expect("us");
+        let mut elab = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            cfg,
+            InMemoryElabTransport::new(),
+        )
+        .expect("open");
+        let w1 = elab.current_worker_job().expect("w1");
+        layer.backend_mut().push_event(BackendEvent::Started(w1));
+        layer.poll_backend();
+
+        let r_sup = elab.submit_request(&mut layer, "sup").expect("r_sup");
+        elab.advance_versions(&mut layer, Versions::new(2, 1, 1))
+            .expect("source advance");
+        let r_live = elab.submit_request(&mut layer, "live").expect("r_live");
+
+        let before = elab.transport().graceful_shutdowns();
+        elab.close(&mut layer);
+        assert_eq!(elab.transport().graceful_shutdowns(), before + 1);
+        assert_eq!(
+            elab.take_request_outcome(r_live),
+            Some(ElabRequestOutcome::Cancelled)
+        );
+        assert_eq!(
+            elab.take_request_outcome(r_sup),
+            Some(ElabRequestOutcome::Superseded)
+        );
+        assert!(layer.shutdown().is_empty());
+    }
+
+    // 4. Fatal worker crash preserves Cancelled and Superseded while failing InFlight.
+    {
+        let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+        let us = layer.open_session().expect("us");
+        let mut elab = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            cfg,
+            InMemoryElabTransport::new(),
+        )
+        .expect("open");
+        let w1 = elab.current_worker_job().expect("w1");
+        layer.backend_mut().push_event(BackendEvent::Started(w1));
+        layer.poll_backend();
+
+        let r_sup = elab.submit_request(&mut layer, "sup").expect("r_sup");
+        elab.advance_versions(&mut layer, Versions::new(2, 1, 1))
+            .expect("source advance");
+        let r_user = elab.submit_request(&mut layer, "user").expect("r_user");
+        elab.cancel_request(&mut layer, r_user)
+            .expect("cancel r_user");
+        let r_live = elab.submit_request(&mut layer, "live").expect("r_live");
+
+        layer.backend_mut().push_event(BackendEvent::Finished {
+            job: w1,
+            report: FinishReport::Failed(FailureReason::WorkerCrash),
+        });
+        layer.poll_backend();
+        elab.poll(&mut layer).expect("poll crash");
+        assert!(matches!(
+            elab.take_request_outcome(r_live),
+            Some(ElabRequestOutcome::Failed(_))
+        ));
+        assert_eq!(
+            elab.take_request_outcome(r_user),
+            Some(ElabRequestOutcome::Cancelled)
+        );
+        assert_eq!(
+            elab.take_request_outcome(r_sup),
+            Some(ElabRequestOutcome::Superseded)
+        );
+        assert!(layer.shutdown().is_empty());
+    }
+}
+
+#[test]
+fn portable_elab_shutdown_restarting_close_and_begin_incarnation_failures() {
+    struct FaultInjectTransport {
+        inner: InMemoryElabTransport,
+        fail_begin_on_call: Option<usize>,
+        begin_calls: usize,
+    }
+
+    impl FaultInjectTransport {
+        fn new(fail_begin_on_call: Option<usize>) -> Self {
+            Self {
+                inner: InMemoryElabTransport::new(),
+                fail_begin_on_call,
+                begin_calls: 0,
+            }
+        }
+    }
+
+    impl ElabTransport for FaultInjectTransport {
+        fn begin_incarnation(&mut self, job: JobId) -> Result<(), String> {
+            self.begin_calls += 1;
+            if self.fail_begin_on_call == Some(self.begin_calls) {
+                return Err(format!("injected begin_incarnation error for {job}"));
+            }
+            self.inner.begin_incarnation(job)
+        }
+
+        fn finish_incarnation(&mut self, job: JobId) {
+            self.inner.finish_incarnation(job);
+        }
+
+        fn send_request(&mut self, req: &ElabRequest) -> Result<(), String> {
+            self.inner.send_request(req)
+        }
+
+        fn send_cancel(&mut self, id: ElabRequestId) -> Result<(), String> {
+            self.inner.send_cancel(id)
+        }
+
+        fn send_graceful_shutdown(&mut self) -> Result<(), String> {
+            self.inner.send_graceful_shutdown()
+        }
+
+        fn poll_responses(&mut self) -> Result<Vec<ElabResponse>, String> {
+            self.inner.poll_responses()
+        }
+    }
+
+    let cfg = ElabSessionConfig::new(JobBudget::new(1, 500), 200, 2, sample_digest(0x8d));
+
+    // 1. Active + layer.shutdown() -> Shutdown, InFlight -> Cancelled, CancellingSuperseded -> Superseded.
+    {
+        let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+        let us = layer.open_session().expect("us");
+        let mut elab = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            cfg,
+            FaultInjectTransport::new(None),
+        )
+        .expect("open");
+        let w1 = elab.current_worker_job().expect("w1");
+        layer.backend_mut().push_event(BackendEvent::Started(w1));
+        layer.poll_backend();
+
+        let r_sup = elab.submit_request(&mut layer, "sup").expect("r_sup");
+        elab.advance_versions(&mut layer, Versions::new(2, 1, 1))
+            .expect("source advance");
+        let r_live = elab.submit_request(&mut layer, "live").expect("r_live");
+
+        assert!(layer.shutdown().is_empty());
+        elab.poll(&mut layer).expect("poll shutdown");
+        assert_eq!(elab.close_reason(), Some(SessionCloseReason::Shutdown));
+        assert_eq!(
+            elab.drain_notices(),
+            vec![ElabSessionNotice::SessionClosed {
+                reason: SessionCloseReason::Shutdown,
+            }]
+        );
+        assert_eq!(
+            elab.take_request_outcome(r_live),
+            Some(ElabRequestOutcome::Cancelled)
+        );
+        assert_eq!(
+            elab.take_request_outcome(r_sup),
+            Some(ElabRequestOutcome::Superseded)
+        );
+    }
+
+    // 2. Restarting + layer.shutdown() -> Shutdown, no replacement spawned.
+    {
+        let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+        let us = layer.open_session().expect("us");
+        let mut elab = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            cfg,
+            FaultInjectTransport::new(None),
+        )
+        .expect("open");
+        let w1 = elab.current_worker_job().expect("w1");
+        layer.backend_mut().push_event(BackendEvent::Started(w1));
+        layer.poll_backend();
+
+        elab.advance_versions(&mut layer, Versions::new(1, 2, 1))
+            .expect("env restart");
+        assert!(layer.shutdown().is_empty());
+        elab.poll(&mut layer).expect("poll shutdown");
+        assert_eq!(elab.close_reason(), Some(SessionCloseReason::Shutdown));
+        assert_eq!(layer.backend().submitted().len(), 1);
+    }
+
+    // 3. Restarting + close() -> UserStopped, graceful_shutdowns increments, no replacement.
+    {
+        let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+        let us = layer.open_session().expect("us");
+        let mut elab = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            cfg,
+            FaultInjectTransport::new(None),
+        )
+        .expect("open");
+        let w1 = elab.current_worker_job().expect("w1");
+        layer.backend_mut().push_event(BackendEvent::Started(w1));
+        layer.poll_backend();
+
+        elab.advance_versions(&mut layer, Versions::new(1, 2, 1))
+            .expect("env restart");
+        let gs_before = elab.transport().inner.graceful_shutdowns();
+        elab.close(&mut layer);
+        assert_eq!(elab.transport().inner.graceful_shutdowns(), gs_before + 1);
+        layer.backend_mut().push_event(BackendEvent::Finished {
+            job: w1,
+            report: FinishReport::CompletedOk,
+        });
+        layer.poll_backend();
+        elab.poll(&mut layer).expect("poll close");
+        assert_eq!(elab.close_reason(), Some(SessionCloseReason::UserStopped));
+        assert_eq!(layer.backend().submitted().len(), 1);
+    }
+
+    // 4. open() begin_incarnation failure cancels initial worker job cleanly.
+    {
+        let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+        let us = layer.open_session().expect("us");
+        let err = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            cfg,
+            FaultInjectTransport::new(Some(1)),
+        )
+        .expect_err("open must fail");
+        assert!(matches!(err, ElabSessionError::Transport(_)));
+        layer.poll_backend();
+        let initial_job = layer.backend().submitted()[0].id;
+        assert!(matches!(
+            layer.terminal(initial_job),
+            Some(TerminalState::Cancelled(_))
+        ));
+    }
+
+    // 5. Restart begin_incarnation failure emits IncrementalStateLost(None) then SessionClosed(LaunchFailed)
+    //    without incrementing hang_restart_count.
+    {
+        let clock = ManualClock::new(0);
+        let mut layer = JobLayer::new(ControllableBackend::new(), clock.clone());
+        let us = layer.open_session().expect("us");
+        let mut elab = InteractiveElabSession::open(
+            &mut layer,
+            us,
+            Versions::new(1, 1, 1),
+            cfg,
+            FaultInjectTransport::new(Some(2)),
+        )
+        .expect("open");
+        let w1 = elab.current_worker_job().expect("w1");
+        layer.backend_mut().push_event(BackendEvent::Started(w1));
+        layer.poll_backend();
+
+        let r_hang = elab.submit_request(&mut layer, "hang").expect("hang");
+        elab.cancel_request(&mut layer, r_hang)
+            .expect("cancel hang");
+        clock.advance_ns(200);
+        elab.poll(&mut layer).expect("poll hang");
+        clock.advance_ns(500);
+        layer.tick_clock();
+        layer.backend_mut().push_event(BackendEvent::ForcedKill(w1));
+        layer.poll_backend();
+
+        assert!(matches!(
+            elab.poll(&mut layer),
+            Err(ElabSessionError::Transport(_))
+        ));
+        assert_eq!(elab.close_reason(), Some(SessionCloseReason::LaunchFailed));
+        assert_eq!(elab.hang_restart_count(), 0);
+        assert_eq!(elab.terminated_workers().len(), 2);
+        assert_eq!(
+            elab.drain_notices(),
+            vec![
+                ElabSessionNotice::IncrementalStateLost {
+                    old_job: w1,
+                    new_job: None,
+                    reason: RestartReason::HungRequest,
+                    restart_count: 0,
+                },
+                ElabSessionNotice::SessionClosed {
+                    reason: SessionCloseReason::LaunchFailed,
+                },
+            ]
+        );
+        assert!(layer.shutdown().is_empty());
+    }
+}
+
+#[test]
+fn portable_host_transport_deleted_incarnation_dir_closes_with_protocol_error() {
+    let mut layer = JobLayer::new(ControllableBackend::new(), ManualClock::new(0));
+    let us = layer.open_session().expect("us");
+    let cfg = ElabSessionConfig::new(JobBudget::new(1, 500), 200, 1, sample_digest(0x8e));
+    let transport = HostElabTransport::new("deleted-dir").expect("transport");
+    let mut elab =
+        InteractiveElabSession::open(&mut layer, us, Versions::new(1, 1, 1), cfg, transport)
+            .expect("open");
+    let w1 = elab.current_worker_job().expect("w1");
+    layer.backend_mut().push_event(BackendEvent::Started(w1));
+    layer.poll_backend();
+
+    let req = elab.submit_request(&mut layer, "work").expect("req");
+    let inc_dir = elab.transport().active_dir().expect("inc").to_path_buf();
+    fs::remove_dir_all(&inc_dir).expect("remove incarnation dir");
+
+    elab.poll(&mut layer).expect("poll observes missing dir");
+    assert!(matches!(
+        elab.take_request_outcome(req),
+        Some(ElabRequestOutcome::Failed(_))
+    ));
+    layer.backend_mut().push_event(BackendEvent::Finished {
+        job: w1,
+        report: FinishReport::CompletedOk,
+    });
+    layer.poll_backend();
+    elab.poll(&mut layer).expect("poll converges");
+    assert_eq!(elab.close_reason(), Some(SessionCloseReason::ProtocolError));
+    assert_eq!(elab.terminated_workers().len(), 1);
+    assert!(layer.shutdown().is_empty());
+}
+
 #[cfg(target_os = "linux")]
 mod linux_tests {
     use std::collections::{BTreeMap, BTreeSet};
@@ -1706,6 +2623,7 @@ mod linux_tests {
         assert_eq!(pids.len(), 6);
         assert_eq!(pids.values().copied().collect::<BTreeSet<_>>().len(), 6);
         assert_eq!(tmpdirs.len(), 6);
+        assert_eq!(checked_modes.len(), 6);
         assert_eq!(tmpdirs.values().cloned().collect::<BTreeSet<_>>().len(), 6);
 
         for &job in &jobs {

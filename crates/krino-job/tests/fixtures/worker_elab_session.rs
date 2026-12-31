@@ -1,10 +1,11 @@
 //! Test-only mock interactive elaboration worker binary for `krino-job`
 //! integration tests (not `lean --server`).
 //!
-//! Communicates with `HostElabTransport` through atomic files
-//! inside `--session-dir` to exercise long-lived worker reuse, per-request
+//! Communicates with `HostElabTransport` through atomic files inside
+//! `--session-dir` to exercise long-lived worker reuse, per-request
 //! cancellation, stale-response filtering, hung-request forced kill and
-//! restart, graceful shutdown, and fatal worker crashes.
+//! restart, fatal worker crashes, and polling for `shutdown.txt` when observed
+//! prior to stop signal.
 
 #![forbid(unsafe_code)]
 
@@ -164,9 +165,8 @@ fn main() -> ExitCode {
             let resp_name = format!("resp-{}.txt", req.id);
             let cancel_path = cli.session_dir.join(format!("cancel-{}.txt", req.id));
 
-            if req.payload == "elaborate" || req.payload.starts_with("elaborate:") {
+            if let Some(tag) = req.payload.strip_prefix("elaborate:") {
                 incremental_seq += 1;
-                let tag = req.payload.strip_prefix("elaborate:").unwrap_or("default");
                 let body = format!(
                     "id={}\nsource={}\npid={pid}\nseq={incremental_seq}\nstatus=ok\npayload=elab:{tag}:seq={incremental_seq}\n",
                     req.id, req.source
@@ -217,12 +217,12 @@ fn main() -> ExitCode {
                 }
                 return ExitCode::from(1);
             } else {
-                incremental_seq += 1;
-                let body = format!(
-                    "id={}\nsource={}\npid={pid}\nseq={incremental_seq}\nstatus=ok\npayload=echo:{}\n",
-                    req.id, req.source, req.payload
+                let _ = writeln!(
+                    io::stderr(),
+                    "unknown mock elaboration payload '{}'",
+                    req.payload
                 );
-                let _ = write_atomic(&cli.session_dir, &resp_name, &body);
+                return ExitCode::from(4);
             }
         }
     }
