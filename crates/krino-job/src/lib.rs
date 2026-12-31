@@ -16,9 +16,13 @@
 //!   ([`ControllableBackend`], [`ManualClock`]), typed worker roles with
 //!   two-tier compile execution rights ([`role`]), and the [`JobLayer`]
 //!   coordinator.
+//! - Bounded streaming output buffers, structured diagnostics, goal snapshots,
+//!   logical-clock progress coalescing, job-level output byte budget tracking
+//!   ([`output`]), and a split bounded data/control channel with non-blocking
+//!   stream draining ([`channel`]).
 //!
-//! The host process runner, budget enforcement adapter, and bounded output
-//! pipeline are planned in subsequent changes.
+//! The host process runner and budget enforcement adapter are planned in
+//! subsequent changes.
 //!
 //! ```
 //! use krino_job::{
@@ -45,19 +49,31 @@
 
 #![deny(unsafe_code)]
 
+pub mod channel;
 pub mod composite;
 pub mod controllable;
 pub mod layer;
 pub mod machine;
+pub mod output;
 pub mod port;
 pub mod role;
 pub mod transition;
 pub mod types;
 
+pub use channel::{
+    ChannelMessage, ControlMessage, DataChunk, DrainOptions, DrainPolicy, DrainReport,
+    DrainStopReason, OutputChannel, drain_reader_bounded, drain_reader_to_channel,
+};
 pub use composite::{CheckPipeline, CheckStage, depth, is_descendant_of};
 pub use controllable::{ControllableBackend, ManualClock};
 pub use layer::{JobLayer, JobMetadata, LayerSubmitError};
 pub use machine::JobMachine;
+pub use output::{
+    BoundedStreamBuffer, CheckerVerdict, Diagnostic, DiagnosticLog, DiagnosticSeverity,
+    GoalSnapshot, GoalSnapshotLog, OutputBudgetCrossing, OutputBudgetStatus, OutputLimitError,
+    OutputLimits, OutputPipeline, OutputSummary, ProgressTracker, ProgressUpdate, SeverityCounts,
+    SourcePosition, StreamKind, StreamLimit, StreamSnapshot, TruncationRecord,
+};
 pub use port::{
     BackendEvent, BackendJobRequest, BudgetError, JobBackend, JobBudget, JobClock, SessionPort,
     SnapshotDigest,
