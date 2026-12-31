@@ -354,9 +354,10 @@ or unbounded buffering:
   and `max_pending_data_bytes`; zero in either bound rejects all data chunks
   non-blockingly, accepted chunks shrink excess `Vec` capacity, and callers
   should keep `chunk_size <= max_pending_data_bytes`; consumers purge stale
-  data chunks on terminal control messages via `discard_pending_data_for_job`,
-  and channel drop counts can ride inside `ControlMessage::Summary` via
-  `OutputSummary::with_channel_drops`) from a reserved control lane
+  data chunks on terminal control messages via `discard_pending_data_for_job`
+  — which does not increment `dropped_data_*` — and per-job channel drop counts
+  from `take_job_drop_counts(job)` can ride inside `ControlMessage::Summary`
+  via `OutputSummary::with_channel_drops`) from a reserved control lane
   (`send_control` never drops `BackendEvent` or final `OutputSummary` messages,
   and `recv_next` always prioritizes control ahead of data). Under backend
   protocol compliance — where repeated `LateMessage` notifications are
@@ -367,19 +368,21 @@ or unbounded buffering:
   messages per job, independent of raw output volume). `drain_reader_bounded`
   and `drain_reader_to_channel` hold `&mut OutputPipeline` (and
   `&mut OutputChannel`) for the call duration; sharing one pipeline across
-  sibling streams (`stdout` and `stderr`) therefore uses non-blocking
-  descriptors (`DrainStopReason::WouldBlock`) and/or
-  `DrainOptions::max_chunks_per_call` (`DrainStopReason::Yielded`). Under
+  sibling streams (`stdout` and `stderr`) therefore requires **both**
+  non-blocking descriptors (`DrainStopReason::WouldBlock`, preventing
+  silent-stream stalls) **and** a finite `DrainOptions::max_chunks_per_call`
+  (`DrainStopReason::Yielded`, preventing continuous-flood starvation). Under
   `DrainPolicy::DiscardAfterBudgetUntilEof`, the first budget crossing enqueues
   `BudgetExceeded(Output)` and immediately yields (`DrainStopReason::Yielded`,
   `budget_newly_exceeded: true`) so the coordinator receives the event even on a
-  continuous flood; subsequent calls drain in `O(1)` count-only discard mode
-  without data-lane enqueues so cooperatively stopping workers never deadlock on
-  a full OS pipe. `stop_flag` is a hard read abort intended only after worker
-  exit or forced kill (`StopRequested` does not guarantee EOF, so drop counts
-  exclude unread bytes). Waking a silent blocking `std::io::Read` (via OS
-  `poll`, non-blocking descriptors, or closing the write end on teardown) is
-  the responsibility of the planned host backend.
+  continuous flood; callers handling continuous floods must set a finite
+  `max_chunks_per_call` and keep invoking bounded drains in `O(1)` count-only
+  discard mode without data-lane enqueues so cooperatively stopping workers
+  never deadlock on a full OS pipe. `stop_flag` is a hard read abort intended
+  only after worker exit or forced kill (`StopRequested` does not guarantee
+  EOF, so drop counts exclude unread bytes). Waking a silent blocking
+  `std::io::Read` (via OS `poll`, non-blocking descriptors, or closing the
+  write end on teardown) is the responsibility of the planned host backend.
 
 ## Verification
 

@@ -1204,6 +1204,9 @@ impl ProgressTracker {
     pub fn record(&mut self, mut update: ProgressUpdate) -> Option<ProgressUpdate> {
         let kept = floor_char_boundary(&update.phase, self.max_phase_bytes);
         update.phase.truncate(kept);
+        if update.phase.capacity() > update.phase.len() {
+            update.phase.shrink_to_fit();
+        }
 
         if self
             .max_seen_ns
@@ -1370,13 +1373,16 @@ pub struct OutputSummary {
     pub dropped_goals: u64,
     /// Number of goal snapshot bytes dropped due to count or size caps.
     pub dropped_goal_bytes: u64,
-    /// Number of progress updates coalesced within `progress_min_interval_ns`.
+    /// Number of progress updates coalesced within `progress_min_interval_ns`
+    /// or ignored as out-of-order stale timestamps.
     pub coalesced_progress: u64,
     /// Total raw output bytes observed across all streams and structured payloads.
     pub total_raw_bytes: u64,
-    /// Number of data chunks dropped on the bounded [`crate::OutputChannel`] data lane.
+    /// Number of data chunks dropped on the bounded [`crate::OutputChannel`] data lane
+    /// (defaults to `0` unless populated via [`Self::with_channel_drops`]).
     pub dropped_channel_chunks: u64,
-    /// Number of data bytes dropped on the bounded [`crate::OutputChannel`] data lane.
+    /// Number of data bytes dropped on the bounded [`crate::OutputChannel`] data lane
+    /// (defaults to `0` unless populated via [`Self::with_channel_drops`]).
     pub dropped_channel_bytes: u64,
     /// Whether the job-level raw output byte budget was exceeded.
     pub output_budget_exceeded: bool,
@@ -1388,13 +1394,19 @@ pub struct OutputSummary {
 impl OutputSummary {
     /// Attaches [`crate::OutputChannel`] data-lane drop totals so channel
     /// backpressure rides inside the reserved `ControlMessage::Summary`.
+    ///
+    /// Pass per-job counts from `OutputChannel::take_job_drop_counts(job)`
+    /// (or channel-wide counts only when a single job exclusively owns the
+    /// channel). Both fields default to `0` if not populated.
     pub const fn with_channel_drops(mut self, chunks: u64, bytes: u64) -> Self {
         self.dropped_channel_chunks = chunks;
         self.dropped_channel_bytes = bytes;
         self
     }
 
-    /// Returns `true` if any stream, diagnostic, or goal experienced truncation or dropping.
+    /// Returns `true` if any pipeline stream, diagnostic, or goal experienced
+    /// truncation or dropping (reflects pipeline retention/budget truncation
+    /// only, not data-lane channel drops).
     pub fn has_truncation(&self) -> bool {
         !self.truncations.is_empty()
             || self.dropped_diagnostics > 0
@@ -1461,8 +1473,12 @@ impl OutputPipeline {
     }
 
     /// Discards raw bytes for `stream` in count-only post-budget mode (`O(1)`
-    /// memory) and returns the resulting [`OutputBudgetCrossing`] after
-    /// accounting the raw byte count.
+    /// memory), latches discard mode on `stream`, and returns the resulting
+    /// [`OutputBudgetCrossing`] after accounting the raw byte count.
+    ///
+    /// Intended strictly for post-budget count-only draining once
+    /// [`Self::budget_status`] is exceeded; the rendered discard footer assumes
+    /// post-budget discarding.
     pub fn discard_raw_bytes(&mut self, stream: StreamKind, bytes: &[u8]) -> OutputBudgetCrossing {
         match stream {
             StreamKind::Stdout => self.stdout.discard_raw_bytes(bytes),

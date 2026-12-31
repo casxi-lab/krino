@@ -11,10 +11,11 @@
 //! [`drain_reader_bounded`] and [`drain_reader_to_channel`] hold mutable
 //! references to [`OutputPipeline`] (and [`OutputChannel`]) for the duration of
 //! a single call. Sharing one [`OutputPipeline`] across multiple sibling
-//! streams (`stdout` and `stderr`) therefore requires non-blocking descriptors
-//! (`WouldBlock`) and/or [`DrainOptions::max_chunks_per_call`] (`Yielded`) so
-//! continuous floods never starve sibling streams, clock ticks, or control
-//! delivery. Waking a silent blocking [`Read`] (via OS `poll`, non-blocking
+//! streams (`stdout` and `stderr`) therefore requires **both** non-blocking
+//! descriptors (`WouldBlock`, preventing silent-stream stalls) **and** a finite
+//! [`DrainOptions::max_chunks_per_call`] (`Yielded`, preventing continuous-flood
+//! starvation) so sibling streams, clock ticks, and control delivery are never
+//! starved. Waking a silent blocking [`Read`] (via OS `poll`, non-blocking
 //! file descriptors, or closing the write end on teardown) is the
 //! responsibility of the planned host backend.
 //!
@@ -26,7 +27,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -95,6 +96,7 @@ pub struct OutputChannel {
     control: VecDeque<ControlMessage>,
     dropped_data_chunks: u64,
     dropped_data_bytes: u64,
+    per_job_drops: BTreeMap<JobId, (u64, u64)>,
 }
 
 impl OutputChannel {
@@ -111,16 +113,18 @@ impl OutputChannel {
             control: VecDeque::new(),
             dropped_data_chunks: 0,
             dropped_data_bytes: 0,
+            per_job_drops: BTreeMap::new(),
         }
     }
 
     /// Attempts to enqueue a data chunk without blocking.
     ///
     /// Rejects and drops the chunk immediately when either bound is zero or
-    /// would be exceeded, updating drop counters and returning `false` without
-    /// touching the reserved control lane. Excess spare `Vec` capacity on
-    /// accepted chunks is shrunk before queueing so callers cannot smuggle
-    /// large unused allocations past `max_pending_data_bytes`.
+    /// would be exceeded, updating channel-wide and per-job drop counters and
+    /// returning `false` without touching the reserved control lane. Excess
+    /// spare `Vec` capacity on accepted chunks is shrunk before queueing so
+    /// callers cannot smuggle large unused allocations past
+    /// `max_pending_data_bytes`.
     pub fn try_send_data(&mut self, mut chunk: DataChunk) -> bool {
         let chunk_len = chunk.bytes.len();
         if self.max_pending_data_chunks == 0
@@ -128,8 +132,12 @@ impl OutputChannel {
             || self.data.len() >= self.max_pending_data_chunks
             || self.pending_data_bytes.saturating_add(chunk_len) > self.max_pending_data_bytes
         {
+            let len_u64 = chunk_len as u64;
             self.dropped_data_chunks = self.dropped_data_chunks.saturating_add(1);
-            self.dropped_data_bytes = self.dropped_data_bytes.saturating_add(chunk_len as u64);
+            self.dropped_data_bytes = self.dropped_data_bytes.saturating_add(len_u64);
+            let entry = self.per_job_drops.entry(chunk.job).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.saturating_add(len_u64);
             return false;
         }
         if chunk.bytes.capacity() > chunk_len {
@@ -178,9 +186,11 @@ impl OutputChannel {
     /// Purges all queued data chunks belonging to `job`, decrementing
     /// [`Self::pending_data_bytes`] and returning the number of removed chunks.
     ///
-    /// Consumers should call this upon receiving a job's terminal control
-    /// message so stale buffered output chunks do not outlive the job or hold
-    /// data-lane capacity.
+    /// Removed unread chunks are not added to `dropped_data_*` backpressure
+    /// counters. Consumers that want full live display before teardown should
+    /// drain queued chunks for the job first (or read [`OutputPipeline`]'s
+    /// retained snapshot), and call this upon receiving a job's terminal
+    /// control message so stale buffered chunks do not hold data-lane capacity.
     pub fn discard_pending_data_for_job(&mut self, job: JobId) -> usize {
         let before = self.data.len();
         let mut freed_bytes = 0usize;
@@ -230,6 +240,24 @@ impl OutputChannel {
     pub const fn dropped_data_bytes(&self) -> u64 {
         self.dropped_data_bytes
     }
+
+    /// Returns the number of data chunks dropped on the data lane for `job`.
+    pub fn dropped_data_chunks_for_job(&self, job: JobId) -> u64 {
+        self.per_job_drops
+            .get(&job)
+            .map_or(0, |&(chunks, _)| chunks)
+    }
+
+    /// Returns the number of data bytes dropped on the data lane for `job`.
+    pub fn dropped_data_bytes_for_job(&self, job: JobId) -> u64 {
+        self.per_job_drops.get(&job).map_or(0, |&(_, bytes)| bytes)
+    }
+
+    /// Removes and returns `(dropped_chunks, dropped_bytes)` for `job` so
+    /// per-job drop tracking stays bounded by live jobs.
+    pub fn take_job_drop_counts(&mut self, job: JobId) -> (u64, u64) {
+        self.per_job_drops.remove(&job).unwrap_or((0, 0))
+    }
 }
 
 /// Policy applied once a bounded stream drain exceeds the job-level output
@@ -246,8 +274,9 @@ pub enum DrainPolicy {
     /// Subsequent drain calls continue reading in `O(1)` count-only discard
     /// mode via [`OutputPipeline::discard_raw_bytes`] without enqueueing to
     /// [`OutputChannel`]'s data lane until `Eof`, `WouldBlock`, `Yielded`,
-    /// `IoError`, or `stop_flag`, preventing a cooperatively stopping worker
-    /// from deadlocking on a full OS pipe.
+    /// `IoError`, or `stop_flag`. Callers handling continuous floods must set a
+    /// finite [`DrainOptions::max_chunks_per_call`] and keep invoking bounded
+    /// drains so cooperatively stopping workers do not stall on a full OS pipe.
     DiscardAfterBudgetUntilEof,
 }
 
@@ -335,11 +364,12 @@ pub struct DrainReport {
 /// full stream in memory.
 ///
 /// Holds `&mut OutputPipeline` for the duration of the call; sharing one
-/// pipeline across multiple streams requires non-blocking descriptors
-/// (`WouldBlock`) and/or [`DrainOptions::max_chunks_per_call`] (`Yielded`).
-/// `stop_flag` is a hard read abort intended only after worker exit or forced
-/// kill; during cooperative stop, keep draining in bounded chunks under
-/// [`DrainPolicy::DiscardAfterBudgetUntilEof`].
+/// pipeline across multiple streams requires **both** non-blocking descriptors
+/// (`WouldBlock`, preventing silent-stream stalls) **and** a finite
+/// [`DrainOptions::max_chunks_per_call`] (`Yielded`, preventing continuous-flood
+/// starvation). `stop_flag` is a hard read abort intended only after worker
+/// exit or forced kill; during cooperative stop, keep draining in bounded
+/// chunks under [`DrainPolicy::DiscardAfterBudgetUntilEof`].
 pub fn drain_reader_bounded<R: Read>(
     reader: &mut R,
     pipeline: &mut OutputPipeline,
