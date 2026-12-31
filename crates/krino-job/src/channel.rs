@@ -17,7 +17,7 @@
 //! starvation) so sibling streams, clock ticks, and control delivery are never
 //! starved. Waking a silent blocking [`Read`] (via OS `poll`, non-blocking
 //! file descriptors, or closing the write end on teardown) is the
-//! responsibility of the planned host backend.
+//! responsibility of the host backend (`crate::host`).
 //!
 //! `stop_flag` represents a hard read abort and should only be set after worker
 //! process exit or forced kill (`DrainStopReason::StopRequested` does not

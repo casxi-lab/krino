@@ -8,3 +8,11 @@ publish = false
 rust-version = "1.99"
 
 [dependencies]
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "=0.2.192"
+
+[[bin]]
+name = "krino-host-fixture"
+path = "tests/fixtures/host_fixture.rs"
+test = false

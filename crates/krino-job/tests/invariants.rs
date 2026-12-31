@@ -516,22 +516,24 @@ fn multi_stage_protocol_and_non_succeeded_stage_adjudication() {
         Some(TerminalState::Failed(FailureReason::ProtocolError))
     );
 
-    // 3. Out-of-order stage 2 before stage 1 -> Failed(ProtocolError).
+    // 3. Out-of-order stage 2 before stage 1 -> Failed(ProtocolError) + ForceKill.
     let (j3, _) = m.submit(JobSpec::multi_stage(s, v, 2)).expect("j3");
     m.apply_event(j3, SingleEvent::Started);
-    m.apply_event(
+    let (j3_outcome, j3_effects) = m.apply_event(
         j3,
         SingleEvent::StageDone {
             stage: 2,
             outcome: ok,
         },
     );
+    assert_eq!(j3_outcome, EventOutcome::Applied);
+    assert_eq!(j3_effects, vec![Effect::ForceKill(j3)]);
     assert_eq!(
         m.terminal(j3),
         Some(TerminalState::Failed(FailureReason::ProtocolError))
     );
 
-    // 4. Duplicate stage 1 -> Failed(ProtocolError).
+    // 4. Duplicate stage 1 -> Failed(ProtocolError) + ForceKill.
     let (j4, _) = m.submit(JobSpec::multi_stage(s, v, 2)).expect("j4");
     m.apply_event(j4, SingleEvent::Started);
     m.apply_event(
@@ -541,19 +543,21 @@ fn multi_stage_protocol_and_non_succeeded_stage_adjudication() {
             outcome: ok,
         },
     );
-    m.apply_event(
+    let (j4_outcome, j4_effects) = m.apply_event(
         j4,
         SingleEvent::StageDone {
             stage: 1,
             outcome: ok,
         },
     );
+    assert_eq!(j4_outcome, EventOutcome::Applied);
+    assert_eq!(j4_effects, vec![Effect::ForceKill(j4)]);
     assert_eq!(
         m.terminal(j4),
         Some(TerminalState::Failed(FailureReason::ProtocolError))
     );
 
-    // 5. Overflow stage 3 on 2-stage job -> Failed(ProtocolError).
+    // 5. Overflow stage 3 on 2-stage job -> Failed(ProtocolError) + ForceKill.
     let (j5, _) = m.submit(JobSpec::multi_stage(s, v, 2)).expect("j5");
     m.apply_event(j5, SingleEvent::Started);
     m.apply_event(
@@ -570,13 +574,15 @@ fn multi_stage_protocol_and_non_succeeded_stage_adjudication() {
             outcome: ok,
         },
     );
-    m.apply_event(
+    let (j5_outcome, j5_effects) = m.apply_event(
         j5,
         SingleEvent::StageDone {
             stage: 3,
             outcome: ok,
         },
     );
+    assert_eq!(j5_outcome, EventOutcome::Applied);
+    assert_eq!(j5_effects, vec![Effect::ForceKill(j5)]);
     assert_eq!(
         m.terminal(j5),
         Some(TerminalState::Failed(FailureReason::ProtocolError))

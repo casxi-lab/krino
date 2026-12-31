@@ -205,7 +205,7 @@ pub fn apply_single_event(
                 applied_single(
                     JobPhase::Terminal(TerminalState::Failed(FailureReason::ProtocolError)),
                     progress,
-                    Vec::new(),
+                    vec![Effect::ForceKill(job)],
                 )
             } else {
                 let next_first_non_succeeded = if matches!(outcome, CompletedOutcome::Succeeded(_))

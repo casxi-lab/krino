@@ -78,9 +78,10 @@ Key single-job and race rules:
   expects sequential 1-based `StageDone { stage, outcome }` events from `1`
   through `stages` before `Finished(CompletedOk)`. Any out-of-order, duplicate,
   or overflow `StageDone` immediately transitions the job to
-  `Terminal(Failed(ProtocolError))` with empty effects in `JobMachine`;
-  `JobLayer` immediately invokes `JobBackend::force_kill` whenever a
-  `StageDone` protocol error terminates a running job (and any subsequent
+  `Terminal(Failed(ProtocolError))` and emits `Effect::ForceKill(job)` directly
+  from `JobMachine`; `JobLayer` keeps an idempotent guard so unauthorized
+  `StageDone(NeedsExecRight)` also triggers a single `JobBackend::force_kill`
+  without double-killing invalid `StageDone` transitions (and any subsequent
   `ForcedKill` event is dropped and counted in `late_dropped`). On
   `Finished(CompletedOk)`, missing stages yield
   `Terminal(Failed(ProtocolError))` before any non-succeeded stage outcome is
@@ -382,7 +383,164 @@ or unbounded buffering:
   only after worker exit or forced kill (`StopRequested` does not guarantee
   EOF, so drop counts exclude unread bytes). Waking a silent blocking
   `std::io::Read` (via OS `poll`, non-blocking descriptors, or closing the
-  write end on teardown) is the responsibility of the planned host backend.
+  write end on teardown) is handled by `HostBackend` on Linux.
+
+## Host process backend and budget enforcement
+
+`krino-job` includes a portable host budget/timeline model
+([budget.rs](../../../crates/krino-job/src/host/budget.rs)) and a Linux host
+process runner ([host/mod.rs](../../../crates/krino-job/src/host/mod.rs),
+[host/linux.rs](../../../crates/krino-job/src/host/linux.rs),
+[cgroup.rs](../../../crates/krino-job/src/host/cgroup.rs), and
+[sys.rs](../../../crates/krino-job/src/host/sys.rs)). `HostBackend` currently
+executes single-stage jobs; multi-stage (`CheckStage`) orchestration is planned
+for a later phase.
+
+- **Host honesty boundary (`ExecutionMode::HostSimulated`).** `HostBackend`
+  always reports `ExecutionMode::HostSimulated` on every job manifest and
+  `HostJobRecord`, even when Linux cgroup v2 limits are active. Host runs are
+  for development and testing only: they make no OS or hardware isolation claims
+  and never replace on-device isolation or independent proof checking.
+- **Unprivileged Linux cgroup v2 scope mode.** Under
+  `CgroupPolicy::RequireSystemdUserScope` (or `CgroupPolicy::AutoWithFallback`
+  when delegated memory control is available), `HostBackend` probes
+  unprivileged `systemd-run --user --scope` for delegated `memory` controller
+  and writable `cgroup.kill` without elevated privileges. Each job launches
+  inside a dedicated `krino-job-<pid>-<job>-<seq>.scope` unit with
+  `Delegate=yes` and, when a hard memory ceiling is configured,
+  `MemoryMax=<hard>` and `MemorySwapMax=0` (without relying on virtual
+  address-space rlimits).
+  - Before any cgroup control file is touched, `verify_scope_path` checks that
+    the reported unified cgroup path starts with `/`, contains no `..`, ends
+    with `/<unit_name>`, differs from the coordinator's own cgroup, is a
+    directory owned by `geteuid()`, contains regular `cgroup.procs` and
+    `cgroup.kill` files, lists `memory` in `cgroup.controllers` when memory
+    limits are configured, and confirms `memory.max` (within 64 KiB page
+    alignment of the requested hard limit, never `"max"`) and
+    `memory.swap.max == "0"` when a hard memory ceiling is requested. The scope
+    wrapper is passed as `/bin/sh -c` argv (so `systemd-run --scope` does not
+    perform systemd `$` value expansion on wrapper commands under current
+    default systemd behavior, though future systemd versions could change that
+    default; `--unit` and `-p` values are numeric or sanitized). The wrapper
+    also exports `KRINO_START_FILE` solely for internal wrapper and
+    test-fixture coordination. Only after `verify_scope_path`
+    succeeds does `HostBackend` open a `pidfd` for the reported worker PID and
+    confirm `scope.contains_pid(worker_pid)` (opening `pidfd` strictly before
+    checking membership to prevent PID reuse). If `.start` is missing or fails
+    verification, `HostBackend` attempts `/proc/<launcher_pid>/cgroup`
+    attachment and applies `verify_scope_path` before sweeping with
+    `cgroup.kill`; if `/proc` attachment succeeds on a ceiling-verification
+    failure, `memory_enforcement` is downgraded to `UnenforcedNoCgroup`, while
+    unattached scopes kill only the direct launcher child via its verified
+    `pidfd` without touching `cgroup.kill`, leave `last_worker_stopped_ns`
+    unset with `TeardownScope::Unconfirmed` and an explicit `teardown_note`,
+    and report `FailureReason::InternalError`.
+  - When `memory_soft_bytes < memory_hard_bytes`, `HostBackend` polls
+    `memory.current` and emits `BackendEvent::BudgetExceeded { job, kind: BudgetKind::Memory }`
+    upon crossing the soft threshold, driving cooperative `SIGTERM` and
+    injected-clock grace escalation to `cgroup.kill`. Soft-only budgets pass
+    `MemoryAccounting=yes` so `memory.current` stays populated.
+  - On sudden memory spikes hitting `memory.max` (`MemorySwapMax=0`), the scope
+    wrapper raises `oom_score_adj` on the worker process so the kernel
+    terminates the worker first and reads `memory.events` (`oom_kill`) before
+    the scope exits; if a child process is OOM-killed while its parent survives,
+    `HostBackend` detects `oom_kill > 0` during polling and immediately fires
+    `cgroup.kill`. Any `oom_kill >= 1` is reported as
+    `BackendEvent::KernelOomKilled`, mapping to
+    `TerminalState::ResourceExhausted` (`Memory`, `forced = true`) or
+    `TerminalState::Cancelled` (`forced = true`, `budget_note = Some(Memory)`)
+    when cancellation was accepted first, never `WorkerCrash`.
+  - Exit-code versus signal classification in the scope wrapper inspects
+    POSIX `sh` status codes in `129..=192` via `kill -l` so signal termination
+    maps to `WorkerCrash`, while user exit codes outside `129..=192` (for
+    example `exit 200`) map consistently to `SemanticError::NonZeroExit` in
+    both cgroup v2 and fallback modes. Because POSIX `sh` encodes signal `N` as
+    `128 + N`, a worker that explicitly exits with a status in `129..=192` (for
+    example `exit 137`) maps to `WorkerCrash` under the cgroup shell wrapper
+    versus `SemanticError::NonZeroExit(137)` under direct fallback `waitpid`
+    (`WIFEXITED` / `WIFSIGNALED`). Missing `.done` metadata or `ECHILD` on a
+    known launcher PID always maps to `FailureReason::InternalError`, never
+    `CompletedOk`.
+  - Forced termination writes `1` to `cgroup.kill` (retrying transient errors
+    and falling back to the direct worker/launcher `pidfd`s with `teardown_note`
+    if retries are exhausted), atomically killing the wrapper, worker, and any
+    descendants that escaped via `setsid`, and waits until both `cgroup.procs`
+    is empty and `cgroup.events` reports `populated 0` (or the scope directory
+    is reaped with `ENOENT`) before recording `last_worker_stopped_ns`.
+    On normal or cooperative exit, once `.done` is captured and pipes are
+    drained, any lingering background descendants still inside the scope are
+    swept via `cgroup.kill` before completing without marking the job `killed`.
+  - Per-backend metadata files live in a private `0o700` runtime directory
+    created with 64 random bits from `/dev/urandom` (failing if already
+    present).
+- **Process-group fallback mode and `setsid` limits.** Under
+  `CgroupPolicy::ForceFallbackNoCgroup` (or `AutoWithFallback` when user cgroup
+  delegation is unavailable), `HostBackend` spawns workers in a fresh owned
+  process group (`CommandExt::process_group(0)`), enables
+  `PR_SET_CHILD_SUBREAPER` (only in fallback mode), and tracks workers via
+  `pidfd_open` / `pidfd_send_signal`. Every fallback job record explicitly
+  stores `MemoryEnforcement::UnenforcedNoCgroup`, whose `Display` always
+  includes `"host has no enforced memory budget"`. `HostBackend` never calls
+  `waitpid(-1)`: it peeks leader exit with `waitid(..., WNOWAIT)` while the
+  leader keeps the PGID pinned, sweeps `owned_pgid` with `killpg(..., SIGKILL)`
+  (never signaling a PGID after its leader is reaped, and rejecting `pgid <= 1`,
+  self PID, and `getpgrp()`), reaps the leader and owned-PGID members
+  (`waitpid(-pgid, ...)`), and probes emptiness via `killpg(pgid, 0) == ESRCH`.
+  If inherited pipes remain open after bounded draining (for example, an
+  escaped `setsid` descendant holding `stdout`/`stderr`), pipe draining aborts
+  cleanly via `stop_flag`, while `last_worker_stopped_ns` and `reusable_ns`
+  remain `None` with `TeardownScope::Unconfirmed` and an explicit
+  `teardown_note`.
+- **Stop timeline, `TeardownScope`, and no reuse after kill.** Every
+  `HostJobRecord` records a four-point monotonic `StopTimeline`
+  (`acked_ns <= publishing_stopped_ns <= last_worker_stopped_ns <= reusable_ns`)
+  using the injected `JobClock`, a machine-readable `TeardownScope`
+  (`ProcessTreeConfirmed`, `ProcessGroupOnly`, or `Unconfirmed`), and `killed`
+  / `worker_reused` flags enforcing that any killed worker is never reused
+  (`killed => !worker_reused`). Once a job finalizes, `StopTimeline` becomes
+  immutable so late stop calls on buffered terminal events cannot violate
+  monotonicity. `publishing_stopped_ns`, `last_worker_stopped_ns`, and
+  `reusable_ns` are stamped at teardown completion from the injected clock (so
+  they may share a timestamp under a manual clock while preserving
+  monotonicity). In cgroup v2 mode, `last_worker_stopped_ns` and `reusable_ns`
+  are stamped (`TeardownScope::ProcessTreeConfirmed`) only once `cgroup.procs`
+  is empty and `cgroup.events` reports `populated 0` (or `ENOENT`), covering
+  `setsid`, nested sub-cgroup, and closed-stdio descendants. In fallback mode,
+  they are stamped (`TeardownScope::ProcessGroupOnly`) only when both the
+  worker process group is empty (`killpg(pgid, 0) == ESRCH`) and inherited
+  pipes have reached `EOF`, and `teardown_note` explicitly records that
+  `setsid` descendants with closed stdio cannot be observed or proven stopped
+  without cgroup v2.
+- **Worker budget propagation.** `WorkerBudgetEnv::from_budget` validates
+  `JobBudget` without reading host CPU counts, injects `LEAN_NUM_THREADS` from
+  `budget.parallelism` (`>= 1`), derives `--memory <MiB>` from
+  `memory_hard_bytes.or(memory_soft_bytes)` (clamped to at least `1` MiB), and
+  forwards `-DmaxHeartbeats=<N>` verbatim from `budget.max_heartbeats`.
+  `HostBackend` appends `WorkerBudgetEnv::cli_args()` at the tail of
+  `HostCommandSpec::args` whenever `forward_budget_args` is `true` (default);
+  callers targeting executables that require flags before positional arguments
+  or `--` should set `forward_budget_args = false` and position the arguments
+  explicitly.
+- **Bounded pipe draining, retained snapshots, and per-job drop cleanup.**
+  `HostBackend` constructs every job's `OutputPipeline` strictly through
+  `OutputPipeline::for_budget`, marks both `stdout` and `stderr` descriptors
+  `O_NONBLOCK` (tearing down and reporting `InternalError` if `O_NONBLOCK`
+  fails), drains in finite `DrainOptions::max_chunks_per_call` slices under
+  `DrainPolicy::DiscardAfterBudgetUntilEof`, performs one final bounded
+  non-blocking drain (using fixed 4 KiB chunks covering at least the 64 KiB
+  pipe buffer) before setting `stop_flag` on teardown, preserves bounded
+  `stdout_snapshot` and `stderr_snapshot` (`StreamSnapshot`) on
+  `HostJobRecord`, attaches `OutputChannel::take_job_drop_counts` to
+  `OutputSummary::with_channel_drops`, purges unread data chunks with
+  `discard_pending_data_for_job`, and blocks further data routing for finished
+  jobs so per-job drop counters never regrow.
+- **Narrow `unsafe` boundary.** Only the crate-private
+  [sys.rs](../../../crates/krino-job/src/host/sys.rs) (`#[cfg(target_os = "linux")]`)
+  contains `unsafe` blocks, scoped statement-by-statement with explicit
+  `SAFETY` invariants and `BorrowedFd` descriptor boundaries; `budget.rs`,
+  `cgroup.rs`, `linux.rs`, and all tests enforce `#![forbid(unsafe_code)]`,
+  while `host/mod.rs` enforces `#![deny(unsafe_code)]` with zero `unsafe`
+  blocks.
 
 ## Verification
 
@@ -488,6 +646,36 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
   `Yielded`, `WouldBlock`, mid-discard `StopRequested`, `Interrupted` retry,
   and I/O error handling.
 
+- **Host backend and budget-enforcement suite**
+  (`crates/krino-job/tests/host_budget_portable.rs`,
+  `crates/krino-job/tests/host_backend_linux.rs`, `host::linux::tests` unit
+  tests, and fixture binary `crates/krino-job/tests/fixtures/host_fixture.rs`):
+  verifies portable `WorkerBudgetEnv`, `StopTimeline`, `MemoryEnforcement`,
+  `TeardownScope`, and `HostJobRecord` invariants on all hosts; on Linux,
+  runs all 18 integration tests in `host_backend_linux` covering shared
+  backend contract tests (completion, queued/buffered-start `stop_queued`,
+  cooperative and injected-clock forced cancel, deadline-aware
+  `wait_next_event` time budgets, `SessionPort` isolation, and `shutdown()`
+  convergence) against both `ControllableBackend` and `HostBackend`, all five
+  mandatory unprivileged `systemd-run --user --scope` cgroup v2 enforcement
+  fixtures (infinite loop, cooperative stop, output flood with non-blocking
+  sibling `stdout`/`stderr` draining and drop-count cleanup, slow
+  soft-threshold memory growth, and sudden OOM classification including
+  prior-cancel + OOM races and child OOM while parent survives), `setsid`
+  escape and `setsid` closed-stdio cleanup in cgroup v2 vs honest fallback
+  reporting (`"host has no enforced memory budget"` and `TeardownScope`),
+  background closed-stdio sweeping on normal exit, wrapper crash without
+  `.done`, post-finalization `StopTimeline` immutability under late cancel and
+  output-budget exit races, verbatim and truncated `StreamSnapshot` retention
+  on `HostJobRecord`, live-worker `stop_queued` termination before `shutdown`,
+  30-second poll-slice deadline wakeup, `self-sigkill` `WorkerCrash` and
+  `exit 137` / `exit 200` cross-mode classification, real worker propagation
+  of `LEAN_NUM_THREADS`, `--memory`, and `-DmaxHeartbeats`, and rejection of
+  unverified cgroup scope paths — plus all 3 Linux unit tests in
+  `host::linux::tests` covering externally reaped `ECHILD`, forged `.start`
+  unverified-scope teardown, and persistent `cgroup.kill` write-failure retry
+  and direct-`pidfd` fallback.
+
 Run the full test suite for `crates/` with:
 
 ```sh
@@ -496,13 +684,24 @@ cargo test --workspace --locked --manifest-path crates/Cargo.toml
 
 ## Limits and planned work
 
-- Only the pure job state machine, backend-independent ports, deterministic
-  controllable backend, typed worker-role/execution-right model, and bounded
-  output/diagnostics/control-channel pipeline are implemented. The host process
-  runner and budget enforcement adapter are planned in `crates/krino-job/`.
+- `krino-job` currently provides the pure job state machine,
+  backend-independent ports, deterministic controllable backend, typed
+  worker-role/execution-right model, bounded output/diagnostics/control-channel
+  pipeline, and Linux host process backend with unprivileged cgroup v2 scope
+  enforcement and honest fallback.
+- `HostBackend` currently executes single-stage jobs (`stages == 1`);
+  submitting a job with `stages > 1` finishes as
+  `TerminalState::Failed(FailureReason::ProtocolError)` even when the worker
+  exits with status `0` because `HostBackend` does not emit structured
+  `StageDone` reports (multi-stage structured reporting is planned for a later
+  phase).
+- `HostBackend::records` retains completed job records (including each job's
+  bounded `stdout_snapshot` and `stderr_snapshot`) until the backend is
+  dropped; explicit per-job record release/eviction is planned for a later
+  phase.
 - Device-side execution, hardware isolation, and integration with krepi's job
   and document services are planned; see [Scope](../../scope.md) and
   [Repository layout](../../layout.md).
 - Host runs are for development only: they never claim process or memory
-  isolation, never display `"Proof passed"`, and never replace the local
-  on-device checking chain.
+  isolation, never replace the local on-device checking chain, and never
+  upgrade host execution into an accepted proof verdict.
