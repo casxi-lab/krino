@@ -19,8 +19,9 @@ use crate::types::JobId;
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 /// Shell wrapper executed inside `systemd-run --user --scope` that publishes
-/// the worker PID and cgroup path atomically, waits for exit, and records
-/// `memory.events` `oom_kill` before the scope closes.
+/// the worker PID and cgroup path atomically, waits for exit, detects POSIX
+/// signal termination (`129..=192`), and records `memory.events` `oom_kill`
+/// before the scope closes.
 pub const SCOPE_WRAPPER_SCRIPT: &str = "\
 cg=$(sed -n 's/^0:://p' /proc/self/cgroup)\n\
 sf=\"$1\"; shift\n\
@@ -29,8 +30,10 @@ wpid=$!\n\
 printf 'pid=%s\\ncgroup=%s\\n' \"$wpid\" \"$cg\" > \"$sf.start.tmp\" && mv \"$sf.start.tmp\" \"$sf.start\"\n\
 wait \"$wpid\"\n\
 rc=$?\n\
+sig=\"\"\n\
+if [ \"$rc\" -gt 128 ] && [ \"$rc\" -le 192 ]; then sig=$(kill -l \"$rc\" 2>/dev/null || true); fi\n\
 oom=$(awk '$1==\"oom_kill\"{print $2}' \"/sys/fs/cgroup$cg/memory.events\" 2>/dev/null || echo 0)\n\
-printf 'rc=%s\\noom_kill=%s\\n' \"$rc\" \"$oom\" > \"$sf.done.tmp\" && mv \"$sf.done.tmp\" \"$sf.done\"\n\
+printf 'rc=%s\\nsig=%s\\noom_kill=%s\\n' \"$rc\" \"$sig\" \"$oom\" > \"$sf.done.tmp\" && mv \"$sf.done.tmp\" \"$sf.done\"\n\
 exit \"$rc\"\n";
 
 /// Policy selecting unprivileged `systemd-run --user --scope` cgroup v2
@@ -311,6 +314,7 @@ pub struct StartInfo {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DoneInfo {
     pub exit_code: i32,
+    pub killed_by_signal: bool,
     pub oom_kill: u64,
 }
 
@@ -349,10 +353,12 @@ pub fn read_done_file(path: &Path) -> io::Result<Option<DoneInfo>> {
     let Some(raw) = read_optional_file(path)? else {
         return Ok(None);
     };
-    let (mut exit_code, mut oom_kill) = (None, 0u64);
+    let (mut exit_code, mut killed_by_signal, mut oom_kill) = (None, false, 0u64);
     for line in raw.lines() {
         if let Some(v) = line.strip_prefix("rc=") {
             exit_code = v.trim().parse::<i32>().ok();
+        } else if let Some(v) = line.strip_prefix("sig=") {
+            killed_by_signal = !v.trim().is_empty();
         } else if let Some(v) = line.strip_prefix("oom_kill=") {
             oom_kill = v.trim().parse::<u64>().unwrap_or(0);
         }
@@ -361,6 +367,7 @@ pub fn read_done_file(path: &Path) -> io::Result<Option<DoneInfo>> {
         .map(|exit_code| {
             Some(DoneInfo {
                 exit_code,
+                killed_by_signal,
                 oom_kill,
             })
         })

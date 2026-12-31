@@ -141,15 +141,11 @@ impl fmt::Display for MemoryEnforcement {
             Self::CgroupV2 {
                 soft_bytes: Some(s),
                 hard_bytes: h,
-            } => {
-                write!(f, "cgroup v2 memory limit (soft={s}, hard={h})")
-            }
+            } => write!(f, "cgroup v2 memory limit (soft={s}, hard={h})"),
             Self::CgroupV2 {
                 soft_bytes: None,
                 hard_bytes: h,
-            } => {
-                write!(f, "cgroup v2 memory limit (hard={h})")
-            }
+            } => write!(f, "cgroup v2 memory limit (hard={h})"),
             Self::UnenforcedNoCgroup { reason } => {
                 let r = reason.trim();
                 if r.contains(UNENFORCED_MEMORY_PHRASE) {
@@ -226,6 +222,10 @@ pub struct HostJobRecord {
     pub stop_timeline: StopTimeline,
     pub derived_env: WorkerBudgetEnv,
     pub output_summary: Option<OutputSummary>,
+    /// Optional note explaining why teardown could not confirm full process emptiness.
+    pub teardown_note: Option<String>,
+    /// Verified cgroup v2 scope directory path on Linux, when applicable.
+    pub scope_path: Option<String>,
 }
 
 impl HostJobRecord {
@@ -242,6 +242,8 @@ impl HostJobRecord {
             stop_timeline: StopTimeline::new(),
             derived_env,
             output_summary: None,
+            teardown_note: None,
+            scope_path: None,
         }
     }
 }

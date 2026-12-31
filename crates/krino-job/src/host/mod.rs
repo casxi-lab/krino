@@ -1,16 +1,18 @@
 //! Host process backend, budget derivation, and Linux cgroup v2 enforcement.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod budget;
 #[cfg(target_os = "linux")]
 pub mod cgroup;
 #[cfg(target_os = "linux")]
-pub mod sys;
+pub(crate) mod sys;
 
 pub use budget::{HostJobRecord, MemoryEnforcement, StopTimeline, WorkerBudgetEnv};
 #[cfg(target_os = "linux")]
 pub use cgroup::{CgroupPolicy, HostError};
+#[cfg(target_os = "linux")]
+pub use sys::reap_adopted_child_if_owned;
 
 #[cfg(target_os = "linux")]
 use {
@@ -19,7 +21,7 @@ use {
         drain_reader_to_channel,
     },
     crate::host::budget::UNENFORCED_MEMORY_PHRASE,
-    crate::host::cgroup::VerifiedScope,
+    crate::host::cgroup::{DoneInfo, VerifiedScope},
     crate::output::{OutputLimits, OutputPipeline, StreamKind, StreamLimit},
     crate::port::{BackendEvent, BackendJobRequest, JobBackend, JobBudget, JobClock},
     crate::role::ExecutionMode,
@@ -28,7 +30,8 @@ use {
     std::fmt,
     std::fs,
     std::io::{self, Read},
-    std::os::fd::AsRawFd,
+    std::os::fd::AsFd,
+    std::os::unix::fs::DirBuilderExt,
     std::path::PathBuf,
     std::process::{ChildStderr, ChildStdout, Command, Stdio},
     std::sync::atomic::{AtomicBool, AtomicU64, Ordering},
@@ -43,6 +46,8 @@ const SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const START_WAIT_FOR_STOP: Duration = Duration::from_millis(500);
 #[cfg(target_os = "linux")]
 const SYNC_POLL_STEP: Duration = Duration::from_millis(5);
+#[cfg(target_os = "linux")]
+const MAX_KILL_SCOPE_RETRIES: u8 = 5;
 
 /// Command specification resolved for a submitted host job.
 #[cfg(target_os = "linux")]
@@ -52,6 +57,8 @@ pub struct HostCommandSpec {
     pub args: Vec<String>,
     pub extra_env: Vec<(String, String)>,
     pub working_dir: Option<PathBuf>,
+    /// Whether [`HostBackend`] automatically appends [`WorkerBudgetEnv::cli_args`].
+    pub forward_budget_args: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -62,11 +69,17 @@ impl HostCommandSpec {
             args: Vec::new(),
             extra_env: Vec::new(),
             working_dir: None,
+            forward_budget_args: true,
         }
     }
 
     pub fn with_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub const fn with_forward_budget_args(mut self, forward: bool) -> Self {
+        self.forward_budget_args = forward;
         self
     }
 }
@@ -111,6 +124,13 @@ impl Default for HostBackendConfig {
 type CommandResolver = Box<dyn Fn(&BackendJobRequest) -> HostCommandSpec>;
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReapedExit {
+    Known(sys::WaitExit),
+    MissingEchild,
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Default)]
 struct JobFlags {
     start_seen: bool,
@@ -120,6 +140,8 @@ struct JobFlags {
     coop_sent: bool,
     kill_req: bool,
     kill_issued: bool,
+    kill_fallback_direct: bool,
+    sweep_issued: bool,
     soft_mem_sent: bool,
     saw_oom: bool,
     unverified_scope: bool,
@@ -131,7 +153,8 @@ struct ActiveHostJob {
     budget: JobBudget,
     launcher_pid: u32,
     launcher_pidfd: Option<sys::PidFd>,
-    launcher_exit: Option<sys::WaitExit>,
+    launcher_exit: Option<ReapedExit>,
+    exit_observed_at: Option<Instant>,
     worker_pidfd: Option<sys::PidFd>,
     unit_name: Option<String>,
     state_prefix: Option<PathBuf>,
@@ -141,6 +164,9 @@ struct ActiveHostJob {
     stderr: Option<ChildStderr>,
     pipeline: OutputPipeline,
     stop_flag: AtomicBool,
+    saved_done: Option<DoneInfo>,
+    kill_retry_count: u8,
+    teardown_note: Option<String>,
     flags: JobFlags,
 }
 
@@ -172,26 +198,84 @@ impl ActiveHostJob {
             .is_none_or(|s| s.is_procs_empty().unwrap_or(false))
     }
 
-    fn poll_launcher_exit(&mut self) {
+    fn reap_launcher_now(&mut self) {
         if self.launcher_exit.is_some() {
             return;
         }
         match sys::try_wait_pid(self.launcher_pid) {
-            Ok(Some(exit)) => self.launcher_exit = Some(exit),
-            Err(e) if sys::is_echild(&e) => self.launcher_exit = Some(sys::WaitExit::Exited(0)),
+            Ok(Some(exit)) => {
+                self.launcher_exit = Some(ReapedExit::Known(exit));
+                self.exit_observed_at.get_or_insert_with(Instant::now);
+            }
+            Err(e) if sys::is_echild(&e) => {
+                self.launcher_exit = Some(ReapedExit::MissingEchild);
+                self.exit_observed_at.get_or_insert_with(Instant::now);
+            }
             Ok(None) | Err(_) => {}
         }
     }
 
-    fn issue_kill(&mut self, uses_cgroup: bool) {
-        if self.flags.kill_issued {
+    /// Polls exit status; in fallback mode peeks with `WNOWAIT` first so
+    /// `owned_pgid` stays pinned while `SIGKILL` sweeps background descendants.
+    fn poll_exit(&mut self, uses_cgroup: bool) {
+        if self.launcher_exit.is_some() {
+            if !uses_cgroup && let Some(pgid) = self.owned_pgid {
+                let _ = sys::reap_owned_pgrp(pgid);
+            }
             return;
         }
         if uses_cgroup {
-            if let Some(scope) = &self.scope {
-                let _ = scope.kill_scope();
-                self.flags.kill_issued = true;
-            } else if self.flags.scope_closed || self.launcher_exit.is_some() {
+            self.reap_launcher_now();
+            return;
+        }
+        match sys::peek_child_exited(self.launcher_pid) {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Some(pgid) = self.owned_pgid {
+                    let _ = sys::signal_owned_pgrp(pgid, sys::SIGNAL_KILL);
+                }
+                self.reap_launcher_now();
+                if let Some(pgid) = self.owned_pgid {
+                    let _ = sys::reap_owned_pgrp(pgid);
+                }
+            }
+            Err(e) if sys::is_echild(&e) => {
+                self.launcher_exit = Some(ReapedExit::MissingEchild);
+                self.exit_observed_at.get_or_insert_with(Instant::now);
+            }
+            Err(_) => {}
+        }
+    }
+
+    fn try_kill_scope_with_retry(&mut self) -> bool {
+        let Some(scope) = &self.scope else {
+            return self.flags.scope_closed || self.launcher_exit.is_some();
+        };
+        match scope.kill_scope() {
+            Ok(()) => true,
+            Err(err) => {
+                self.kill_retry_count = self.kill_retry_count.saturating_add(1);
+                if matches!(err, HostError::UnverifiedScopePath(_))
+                    || self.kill_retry_count >= MAX_KILL_SCOPE_RETRIES
+                {
+                    self.flags.kill_fallback_direct = true;
+                    if let Some(fd) = &self.launcher_pidfd {
+                        let _ = fd.send_signal(sys::SIGNAL_KILL);
+                    }
+                    self.teardown_note
+                        .get_or_insert_with(|| format!("cgroup.kill failed: {err}"));
+                }
+                false
+            }
+        }
+    }
+
+    fn issue_kill(&mut self, uses_cgroup: bool) {
+        if self.flags.kill_issued || self.flags.kill_fallback_direct {
+            return;
+        }
+        if uses_cgroup {
+            if self.try_kill_scope_with_retry() {
                 self.flags.kill_issued = true;
             }
         } else {
@@ -254,6 +338,23 @@ fn drain_slot<R: Read>(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn create_private_runtime_dir() -> io::Result<PathBuf> {
+    let mut bytes = [0u8; 8];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    let mut rand_hex = String::with_capacity(16);
+    for b in bytes {
+        let _ = fmt::Write::write_fmt(&mut rand_hex, format_args!("{b:02x}"));
+    }
+    let seq = RUNTIME_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "krino-host-{}-{seq}-{rand_hex}",
+        std::process::id()
+    ));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    Ok(dir)
+}
+
 /// Linux host [`JobBackend`] running workers under unprivileged
 /// `systemd-run --user --scope` cgroup v2 limits or honest process-group
 /// fallback mode. Always reports [`ExecutionMode::HostSimulated`].
@@ -288,7 +389,7 @@ impl fmt::Debug for HostBackend {
 impl HostBackend {
     /// Creates a new Linux host backend, enabling `PR_SET_CHILD_SUBREAPER`,
     /// probing `systemd-run --user` per `config.cgroup_policy`, and creating a
-    /// private runtime directory.
+    /// private `0o700` runtime directory.
     pub fn new(
         clock: Box<dyn JobClock>,
         config: HostBackendConfig,
@@ -321,10 +422,7 @@ impl HostBackend {
         } else {
             String::new()
         };
-        let seq = RUNTIME_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let runtime_dir =
-            std::env::temp_dir().join(format!("krino-host-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&runtime_dir)?;
+        let runtime_dir = create_private_runtime_dir()?;
 
         Ok(Self {
             clock,
@@ -381,17 +479,12 @@ impl HostBackend {
         MemoryEnforcement::UnenforcedNoCgroup { reason }
     }
 
-    fn record_stop(&mut self, id: JobId, killed: bool, complete: bool) {
+    fn record_acked(&mut self, id: JobId, killed: bool) {
         let now = self.clock.now_ns();
         if let Some(rec) = self.records.get_mut(&id) {
+            rec.stop_timeline.record_acked(now);
             if killed {
                 rec.stop_timeline.mark_killed();
-            }
-            rec.stop_timeline.record_acked(now);
-            rec.stop_timeline.record_publishing_stopped(now);
-            if complete {
-                rec.stop_timeline.record_last_worker_stopped(now);
-                rec.stop_timeline.record_reusable(now);
             }
         }
     }
@@ -400,16 +493,6 @@ impl HostBackend {
         self.finished_jobs.insert(id);
         let report = FinishReport::Failed(FailureReason::InternalError);
         self.send_ev(BackendEvent::Finished { job: id, report });
-    }
-
-    fn reap_adopted(&mut self) {
-        while let Ok(Some((pid, exit))) = sys::try_wait_any_adopted() {
-            for job in self.active.values_mut() {
-                if job.launcher_pid == pid && job.launcher_exit.is_none() {
-                    job.launcher_exit = Some(exit);
-                }
-            }
-        }
     }
 
     fn try_poll_start(&mut self, id: JobId) {
@@ -442,14 +525,22 @@ impl HostBackend {
                 if fd.is_some() && scope.contains_pid(info.worker_pid).unwrap_or(false) {
                     job.worker_pidfd = fd;
                 }
+                let scope_str = scope.scope_dir().to_string_lossy().into_owned();
                 job.scope = Some(scope);
+                if let Some(rec) = self.records.get_mut(&id) {
+                    rec.scope_path = Some(scope_str);
+                }
             }
             Err(_) => {
-                job.poll_launcher_exit();
+                job.reap_launcher_now();
                 let done = job.launcher_exit.is_some()
                     || job.state_file(".done").is_some_and(|p| p.exists());
                 if done && cgroup::verify_scope_path_lexical(&unit, cg, &self.self_cgroup).is_ok() {
                     job.flags.scope_closed = true;
+                    let rel = cg.trim_start_matches('/');
+                    if let Some(rec) = self.records.get_mut(&id) {
+                        rec.scope_path = Some(format!("/sys/fs/cgroup/{rel}"));
+                    }
                 } else {
                     job.flags.unverified_scope = true;
                     return;
@@ -495,12 +586,27 @@ impl HostBackend {
         }
     }
 
-    fn finalize_job(&mut self, mut job: ActiveHostJob, terminal_event: Option<BackendEvent>) {
+    fn finalize_job(
+        &mut self,
+        mut job: ActiveHostJob,
+        terminal_event: Option<BackendEvent>,
+        confirmed_empty: bool,
+        killed: bool,
+        extra_note: Option<String>,
+    ) {
         let id = job.id;
+        let chunk = self.config.drain_chunk_size.max(1);
+        let max = self.config.drain_max_chunks_per_call.max(1);
+        if !self.finished_jobs.contains(&id) {
+            job.drain_pipes(&mut self.channel, chunk, max, false);
+        }
+        let pipes_closed = job.stdout.is_none() && job.stderr.is_none();
+
         job.stop_flag.store(true, Ordering::Release);
         job.drain_pipes(&mut self.channel, 1, 1, false);
         job.stdout = None;
         job.stderr = None;
+
         let (chunks, bytes) = self.channel.take_job_drop_counts(id);
         let summary = job
             .pipeline
@@ -508,7 +614,37 @@ impl HostBackend {
             .with_channel_drops(chunks, bytes);
         self.channel.discard_pending_data_for_job(id);
         self.finished_jobs.insert(id);
+
+        let now = self.clock.now_ns();
+        let mut note = job.teardown_note.take().or(extra_note);
+        let final_confirmed = if self.uses_cgroup_v2 {
+            confirmed_empty
+        } else if !confirmed_empty {
+            note.get_or_insert_with(|| "process group not confirmed empty".to_owned());
+            false
+        } else if !pipes_closed {
+            note.get_or_insert_with(|| {
+                "fallback process group empty, but inherited pipes remained open \
+                 (escaped setsid descendant not confirmed stopped)"
+                    .to_owned()
+            });
+            false
+        } else {
+            true
+        };
+
         if let Some(rec) = self.records.get_mut(&id) {
+            if killed {
+                rec.stop_timeline.mark_killed();
+            }
+            rec.stop_timeline.record_publishing_stopped(now);
+            if final_confirmed {
+                rec.stop_timeline.record_last_worker_stopped(now);
+                rec.stop_timeline.record_reusable(now);
+            }
+            if let Some(n) = note {
+                rec.teardown_note.get_or_insert(n);
+            }
             rec.output_summary = Some(summary.clone());
         }
         self.channel
@@ -519,11 +655,25 @@ impl HostBackend {
         job.cleanup_state_files();
     }
 
+    fn reap_direct_launcher_bounded(job: &mut ActiveHostJob) {
+        if let Some(fd) = &job.launcher_pidfd {
+            let _ = fd.send_signal(sys::SIGNAL_KILL);
+        }
+        let deadline = Instant::now() + SYNC_STOP_TIMEOUT;
+        while job.launcher_exit.is_none() && Instant::now() < deadline {
+            job.reap_launcher_now();
+            if job.launcher_exit.is_none() {
+                std::thread::sleep(SYNC_POLL_STEP);
+            }
+        }
+    }
+
     fn step_jobs(&mut self) {
-        self.reap_adopted();
         let chunk = self.config.drain_chunk_size.max(1);
         let max = self.config.drain_max_chunks_per_call.max(1);
+        let uses_cg = self.uses_cgroup_v2;
         let ids: Vec<JobId> = self.active.keys().copied().collect();
+
         for id in ids {
             self.try_poll_start(id);
             let ready = !self.finished_jobs.contains(&id)
@@ -538,9 +688,8 @@ impl HostBackend {
                 self.monitor_memory(id);
             }
             if let Some(job) = self.active.get_mut(&id) {
-                job.poll_launcher_exit();
+                job.poll_exit(uses_cg);
             }
-            self.reap_adopted();
 
             let Some((unv, kill_req, done)) = self.active.get(&id).map(|j| {
                 (
@@ -551,83 +700,181 @@ impl HostBackend {
             }) else {
                 continue;
             };
+
             if unv {
-                if let Some(job) = self.active.remove(&id) {
-                    let report = FinishReport::Failed(FailureReason::InternalError);
-                    self.finalize_job(job, Some(BackendEvent::Finished { job: id, report }));
+                if let Some(mut job) = self.active.remove(&id) {
+                    Self::reap_direct_launcher_bounded(&mut job);
+                    let note = "unverified cgroup scope path; direct launcher killed via pidfd, \
+                                unverified descendants may remain"
+                        .to_owned();
+                    let ev = BackendEvent::Finished {
+                        job: id,
+                        report: FinishReport::Failed(FailureReason::InternalError),
+                    };
+                    self.finalize_job(job, Some(ev), false, true, Some(note));
                 }
             } else if kill_req {
-                let uses_cg = self.uses_cgroup_v2;
-                let converged = self.active.get_mut(&id).is_some_and(|j| {
-                    j.issue_kill(uses_cg);
-                    let empty = !uses_cg || j.flags.scope_closed || j.is_scope_empty();
-                    j.flags.kill_issued && empty && j.launcher_exit.is_some()
-                });
-                if converged && let Some(job) = self.active.remove(&id) {
-                    self.record_stop(id, true, true);
-                    self.finalize_job(job, Some(BackendEvent::ForcedKill(id)));
-                }
+                self.step_force_kill(id);
             } else if done {
-                if !self.finished_jobs.contains(&id)
-                    && let Some(job) = self.active.get_mut(&id)
-                {
-                    job.drain_pipes(&mut self.channel, chunk, max, true);
-                }
-                let pipes_done = self.active.get(&id).is_some_and(|j| {
-                    (j.stdout.is_none() && j.stderr.is_none())
-                        || (self.uses_cgroup_v2 && j.is_scope_empty())
-                        || j.flags.coop_req
-                });
-                if pipes_done && let Some(job) = self.active.remove(&id) {
-                    let ev = self.classify_exit(&job);
-                    self.finalize_job(job, Some(ev));
-                }
+                self.step_normal_exit(id, chunk, max);
             }
         }
     }
 
-    fn classify_exit(&mut self, job: &ActiveHostJob) -> BackendEvent {
+    fn step_force_kill(&mut self, id: JobId) {
+        let uses_cg = self.uses_cgroup_v2;
+        let outcome = self.active.get_mut(&id).and_then(|j| {
+            j.issue_kill(uses_cg);
+            if uses_cg {
+                if j.flags.kill_fallback_direct {
+                    return j.launcher_exit.is_some().then_some(false);
+                }
+                let empty = j.flags.scope_closed || j.is_scope_empty();
+                (j.flags.kill_issued && empty && j.launcher_exit.is_some()).then_some(true)
+            } else {
+                if j.launcher_exit.is_none() {
+                    return None;
+                }
+                let pgrp_empty = j
+                    .owned_pgid
+                    .is_none_or(|pg| sys::is_pgrp_empty(pg).unwrap_or(false));
+                if pgrp_empty {
+                    return Some(true);
+                }
+                let timed_out = j
+                    .exit_observed_at
+                    .is_some_and(|t| t.elapsed() >= SYNC_STOP_TIMEOUT);
+                timed_out.then_some(false)
+            }
+        });
+        if let Some(confirmed_empty) = outcome
+            && let Some(job) = self.active.remove(&id)
+        {
+            self.finalize_job(
+                job,
+                Some(BackendEvent::ForcedKill(id)),
+                confirmed_empty,
+                true,
+                None,
+            );
+        }
+    }
+
+    fn step_normal_exit(&mut self, id: JobId, chunk: usize, max: usize) {
+        let uses_cg = self.uses_cgroup_v2;
+        let ready_to_finish = {
+            let Some(j) = self.active.get_mut(&id) else {
+                return;
+            };
+            if uses_cg && j.saved_done.is_none() {
+                j.saved_done = j
+                    .state_file(".done")
+                    .and_then(|p| cgroup::read_done_file(&p).ok().flatten());
+            }
+            if !self.finished_jobs.contains(&id) {
+                j.drain_pipes(&mut self.channel, chunk, max, true);
+            }
+            if uses_cg {
+                let empty = j.flags.scope_closed || j.is_scope_empty();
+                if empty {
+                    Some(true)
+                } else if !j.flags.sweep_issued && !j.flags.kill_fallback_direct {
+                    if j.try_kill_scope_with_retry() {
+                        j.flags.sweep_issued = true;
+                    }
+                    None
+                } else if j.flags.kill_fallback_direct {
+                    Some(false)
+                } else if j
+                    .exit_observed_at
+                    .is_some_and(|t| t.elapsed() >= SYNC_STOP_TIMEOUT)
+                {
+                    j.teardown_note.get_or_insert_with(|| {
+                        "process cleanup not confirmed empty within teardown timeout".to_owned()
+                    });
+                    Some(false)
+                } else {
+                    None
+                }
+            } else {
+                let pgrp_empty = j
+                    .owned_pgid
+                    .is_none_or(|pg| sys::is_pgrp_empty(pg).unwrap_or(false));
+                if pgrp_empty {
+                    Some(true)
+                } else if j
+                    .exit_observed_at
+                    .is_some_and(|t| t.elapsed() >= SYNC_STOP_TIMEOUT)
+                {
+                    Some(false)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(confirmed_empty) = ready_to_finish
+            && let Some(job) = self.active.remove(&id)
+        {
+            let (ev, killed) = self.classify_exit(&job);
+            self.finalize_job(job, Some(ev), confirmed_empty, killed, None);
+        }
+    }
+
+    fn classify_exit(&self, job: &ActiveHostJob) -> (BackendEvent, bool) {
         let id = job.id;
-        let done = job
-            .state_file(".done")
-            .and_then(|p| cgroup::read_done_file(&p).ok().flatten());
+        let done = job.saved_done.or_else(|| {
+            job.state_file(".done")
+                .and_then(|p| cgroup::read_done_file(&p).ok().flatten())
+        });
         let sc_oom = job
             .scope
             .as_ref()
             .and_then(|s| s.read_oom_kill_count().ok())
             .unwrap_or(0);
         if job.flags.saw_oom || done.is_some_and(|d| d.oom_kill > 0) || sc_oom > 0 {
-            self.record_stop(id, true, true);
-            return BackendEvent::KernelOomKilled(id);
+            return (BackendEvent::KernelOomKilled(id), true);
+        }
+        if matches!(job.launcher_exit, Some(ReapedExit::MissingEchild)) {
+            return (
+                BackendEvent::Finished {
+                    job: id,
+                    report: FinishReport::Failed(FailureReason::InternalError),
+                },
+                false,
+            );
         }
         if job.flags.coop_req {
-            self.record_stop(id, false, true);
-            return BackendEvent::Finished {
-                job: id,
-                report: FinishReport::Cancelled,
-            };
+            return (
+                BackendEvent::Finished {
+                    job: id,
+                    report: FinishReport::Cancelled,
+                },
+                false,
+            );
         }
-        let report = match (self.uses_cgroup_v2, done, job.launcher_exit) {
-            (true, Some(d), _) if d.exit_code == 0 => FinishReport::CompletedOk,
-            (true, Some(d), _) if d.exit_code > 128 => {
-                FinishReport::Failed(FailureReason::WorkerCrash)
+        let report = if self.uses_cgroup_v2 {
+            match done {
+                Some(d) if d.exit_code == 0 => FinishReport::CompletedOk,
+                Some(d) if d.killed_by_signal => FinishReport::Failed(FailureReason::WorkerCrash),
+                Some(d) => FinishReport::SemanticError(SemanticError::NonZeroExit(d.exit_code)),
+                None => FinishReport::Failed(FailureReason::InternalError),
             }
-            (true, Some(d), _) => {
-                FinishReport::SemanticError(SemanticError::NonZeroExit(d.exit_code))
+        } else {
+            match job.launcher_exit {
+                Some(ReapedExit::Known(sys::WaitExit::Exited(0))) => FinishReport::CompletedOk,
+                Some(ReapedExit::Known(sys::WaitExit::Exited(c))) => {
+                    FinishReport::SemanticError(SemanticError::NonZeroExit(c))
+                }
+                Some(ReapedExit::Known(sys::WaitExit::Signaled(_))) => {
+                    FinishReport::Failed(FailureReason::WorkerCrash)
+                }
+                _ => FinishReport::Failed(FailureReason::InternalError),
             }
-            (_, _, Some(sys::WaitExit::Exited(0))) => FinishReport::CompletedOk,
-            (false, _, Some(sys::WaitExit::Exited(c))) => {
-                FinishReport::SemanticError(SemanticError::NonZeroExit(c))
-            }
-            (_, _, Some(sys::WaitExit::Signaled(_))) => {
-                FinishReport::Failed(FailureReason::WorkerCrash)
-            }
-            _ => FinishReport::Failed(FailureReason::InternalError),
         };
-        BackendEvent::Finished { job: id, report }
+        (BackendEvent::Finished { job: id, report }, false)
     }
 
-    fn attach_scope(&self, job: &mut ActiveHostJob, require_mem: bool) -> bool {
+    fn attach_scope(&mut self, job: &mut ActiveHostJob, require_mem: bool) -> bool {
         let Some(p) = job.state_file(".start") else {
             return false;
         };
@@ -640,6 +887,10 @@ impl HostBackend {
         if let Ok(sc) =
             VerifiedScope::verify(unit, &info.cgroup_path, &self.self_cgroup, require_mem)
         {
+            let scope_str = sc.scope_dir().to_string_lossy().into_owned();
+            if let Some(rec) = self.records.get_mut(&job.id) {
+                rec.scope_path = Some(scope_str);
+            }
             job.scope = Some(sc);
             true
         } else {
@@ -647,9 +898,9 @@ impl HostBackend {
         }
     }
 
-    fn terminate_and_reap_sync(&mut self, job: &mut ActiveHostJob) {
+    fn terminate_and_reap_sync(&mut self, job: &mut ActiveHostJob) -> bool {
         let deadline = Instant::now() + SYNC_STOP_TIMEOUT;
-        if self.uses_cgroup_v2 {
+        let confirmed = if self.uses_cgroup_v2 {
             let start_dl = Instant::now() + START_WAIT_FOR_STOP;
             while job.scope.is_none()
                 && !job.flags.scope_closed
@@ -659,60 +910,75 @@ impl HostBackend {
                 if self.attach_scope(job, job.require_mem()) {
                     break;
                 }
-                job.poll_launcher_exit();
+                job.reap_launcher_now();
                 if job.launcher_exit.is_some() {
                     break;
                 }
                 std::thread::sleep(SYNC_POLL_STEP);
             }
-            if let Some(sc) = &job.scope {
-                let _ = sc.kill_scope();
+            if job.scope.is_some() {
+                let _ = job.try_kill_scope_with_retry();
             } else if let Some(fd) = &job.launcher_pidfd {
                 let _ = fd.send_signal(sys::SIGNAL_KILL);
             }
             while Instant::now() < deadline {
-                job.poll_launcher_exit();
-                if job.scope.is_none()
-                    && self.attach_scope(job, false)
-                    && let Some(sc) = &job.scope
+                job.reap_launcher_now();
+                if job.scope.is_none() && self.attach_scope(job, false) {
+                    let _ = job.try_kill_scope_with_retry();
+                } else if job.scope.is_some()
+                    && !job.is_scope_empty()
+                    && !job.flags.kill_fallback_direct
                 {
-                    let _ = sc.kill_scope();
+                    let _ = job.try_kill_scope_with_retry();
                 }
                 if job.is_scope_empty() && job.launcher_exit.is_some() {
                     break;
                 }
                 std::thread::sleep(SYNC_POLL_STEP);
             }
+            !job.flags.kill_fallback_direct && job.is_scope_empty() && job.launcher_exit.is_some()
         } else {
             job.issue_kill(false);
-            while job.launcher_exit.is_none() && Instant::now() < deadline {
-                job.poll_launcher_exit();
-                if job.launcher_exit.is_none() {
-                    std::thread::sleep(SYNC_POLL_STEP);
+            while Instant::now() < deadline {
+                job.poll_exit(false);
+                let pgrp_empty = job
+                    .owned_pgid
+                    .is_none_or(|pg| sys::is_pgrp_empty(pg).unwrap_or(false));
+                if job.launcher_exit.is_some() && pgrp_empty {
+                    break;
                 }
+                std::thread::sleep(SYNC_POLL_STEP);
             }
+            let pgrp_empty = job
+                .owned_pgid
+                .is_none_or(|pg| sys::is_pgrp_empty(pg).unwrap_or(false));
+            job.launcher_exit.is_some() && pgrp_empty
+        };
+        if !confirmed {
+            job.teardown_note.get_or_insert_with(|| {
+                "process cleanup not confirmed empty within teardown timeout".to_owned()
+            });
         }
-        self.reap_adopted();
-        job.stop_flag.store(true, Ordering::Release);
+        confirmed
     }
 
-    fn collect_poll_entries(&self) -> Vec<sys::PollEntry> {
+    fn collect_poll_entries(&self) -> Vec<sys::PollEntry<'_>> {
         let mut out = Vec::new();
         for job in self.active.values() {
             if let Some(fd) = &job.stdout {
-                out.push(sys::PollEntry::new(fd.as_raw_fd()));
+                out.push(sys::PollEntry::new(fd.as_fd()));
             }
             if let Some(fd) = &job.stderr {
-                out.push(sys::PollEntry::new(fd.as_raw_fd()));
+                out.push(sys::PollEntry::new(fd.as_fd()));
             }
             if job.launcher_exit.is_none() {
                 if let Some(fd) = &job.launcher_pidfd {
-                    out.push(sys::PollEntry::new(fd.as_raw_fd()));
+                    out.push(sys::PollEntry::new(fd.as_fd()));
                 }
                 if !job.flags.kill_issued
                     && let Some(fd) = &job.worker_pidfd
                 {
-                    out.push(sys::PollEntry::new(fd.as_raw_fd()));
+                    out.push(sys::PollEntry::new(fd.as_fd()));
                 }
             }
         }
@@ -761,10 +1027,16 @@ impl HostBackend {
                 "krino-scope",
             ]);
             c.arg(&prefix).arg(&spec.program).args(&spec.args);
+            if spec.forward_budget_args {
+                c.args(env.cli_args());
+            }
             (c, Some(unit), Some(prefix))
         } else {
             let mut c = Command::new(&spec.program);
             c.args(&spec.args);
+            if spec.forward_budget_args {
+                c.args(env.cli_args());
+            }
             sys::configure_child_new_pgrp(&mut c);
             (c, None, None)
         };
@@ -810,45 +1082,67 @@ impl JobBackend for HostBackend {
         };
         let pid = child.id();
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        if let Some(fd) = &stdout {
-            let _ = sys::set_nonblocking(fd.as_raw_fd());
-        }
-        if let Some(fd) = &stderr {
-            let _ = sys::set_nonblocking(fd.as_raw_fd());
-        }
+        let nb_res = stdout
+            .as_ref()
+            .map_or(Ok(()), |fd| sys::set_nonblocking(fd.as_fd()))
+            .and_then(|()| {
+                stderr
+                    .as_ref()
+                    .map_or(Ok(()), |fd| sys::set_nonblocking(fd.as_fd()))
+            });
+
         let mut flags = JobFlags::default();
         let (worker_pidfd, owned_pgid) = if self.uses_cgroup_v2 {
             (None, None)
         } else {
             flags.start_seen = true;
             flags.started_emitted = true;
-            self.send_ev(BackendEvent::Started(request.id));
             (sys::PidFd::open(pid).ok(), Some(pid))
         };
-        self.active.insert(
-            request.id,
-            ActiveHostJob {
-                id: request.id,
-                budget: request.budget,
-                launcher_pid: pid,
-                launcher_pidfd: sys::PidFd::open(pid).ok(),
-                launcher_exit: None,
-                worker_pidfd,
-                unit_name,
-                state_prefix,
-                scope: None,
-                owned_pgid,
-                stdout,
-                stderr,
-                pipeline,
-                stop_flag: AtomicBool::new(false),
-                flags,
-            },
-        );
+        let mut job = ActiveHostJob {
+            id: request.id,
+            budget: request.budget,
+            launcher_pid: pid,
+            launcher_pidfd: sys::PidFd::open(pid).ok(),
+            launcher_exit: None,
+            exit_observed_at: None,
+            worker_pidfd,
+            unit_name,
+            state_prefix,
+            scope: None,
+            owned_pgid,
+            stdout,
+            stderr,
+            pipeline,
+            stop_flag: AtomicBool::new(false),
+            saved_done: None,
+            kill_retry_count: 0,
+            teardown_note: None,
+            flags,
+        };
+        if let Err(err) = nb_res {
+            let confirmed = self.terminate_and_reap_sync(&mut job);
+            let ev = BackendEvent::Finished {
+                job: request.id,
+                report: FinishReport::Failed(FailureReason::InternalError),
+            };
+            self.finalize_job(
+                job,
+                Some(ev),
+                confirmed,
+                true,
+                Some(format!("failed to set pipe O_NONBLOCK: {err}")),
+            );
+            return;
+        }
+        if !self.uses_cgroup_v2 {
+            self.send_ev(BackendEvent::Started(request.id));
+        }
+        self.active.insert(request.id, job);
     }
 
     fn request_cooperative_stop(&mut self, id: JobId) {
-        self.record_stop(id, false, false);
+        self.record_acked(id, false);
         if let Some(job) = self.active.get_mut(&id) {
             job.flags.coop_req = true;
             if !job.flags.coop_sent {
@@ -864,7 +1158,7 @@ impl JobBackend for HostBackend {
     }
 
     fn force_kill(&mut self, id: JobId) {
-        self.record_stop(id, true, false);
+        self.record_acked(id, true);
         let uses_cg = self.uses_cgroup_v2;
         if let Some(job) = self.active.get_mut(&id) {
             job.flags.kill_req = true;
@@ -873,11 +1167,10 @@ impl JobBackend for HostBackend {
     }
 
     fn stop_queued(&mut self, id: JobId) {
-        self.record_stop(id, true, false);
+        self.record_acked(id, true);
         if let Some(mut job) = self.active.remove(&id) {
-            self.terminate_and_reap_sync(&mut job);
-            self.record_stop(id, true, true);
-            self.finalize_job(job, None);
+            let confirmed = self.terminate_and_reap_sync(&mut job);
+            self.finalize_job(job, None, confirmed, true, None);
         }
     }
 
@@ -899,11 +1192,19 @@ impl JobBackend for HostBackend {
         loop {
             let rem = slice_end.saturating_duration_since(Instant::now());
             let timeout = i32::try_from(rem.as_millis()).unwrap_or(slice_ms).max(1);
-            let mut entries = self.collect_poll_entries();
-            if entries.is_empty() {
+            let poll_empty = {
+                let mut entries = self.collect_poll_entries();
+                if entries.is_empty() {
+                    true
+                } else {
+                    if sys::poll_fds(&mut entries, timeout).is_ok() {
+                        let _ = entries.iter().any(|e| e.readable || e.hangup || e.error);
+                    }
+                    false
+                }
+            };
+            if poll_empty {
                 std::thread::sleep(Duration::from_millis(1).min(rem));
-            } else {
-                let _ = sys::poll_fds(&mut entries, timeout);
             }
             if let Some(ev) = self.try_next_event() {
                 return Some(ev);
@@ -920,12 +1221,16 @@ impl JobBackend for HostBackend {
     fn shutdown(&mut self) {
         let active = std::mem::take(&mut self.active);
         for (id, mut job) in active {
-            self.record_stop(id, true, false);
-            self.terminate_and_reap_sync(&mut job);
-            self.record_stop(id, true, true);
-            self.finalize_job(job, Some(BackendEvent::ForcedKill(id)));
+            self.record_acked(id, true);
+            let confirmed = self.terminate_and_reap_sync(&mut job);
+            self.finalize_job(
+                job,
+                Some(BackendEvent::ForcedKill(id)),
+                confirmed,
+                true,
+                None,
+            );
         }
-        self.reap_adopted();
         let _ = fs::remove_dir_all(&self.runtime_dir);
     }
 }
@@ -938,5 +1243,63 @@ impl Drop for HostBackend {
         } else {
             let _ = fs::remove_dir_all(&self.runtime_dir);
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use crate::{
+        CompileRoleConfig, JobLayer, JobSpec, ManualClock, SnapshotDigest, TerminalState, Versions,
+        WorkerRoleConfig,
+    };
+
+    #[test]
+    fn externally_reaped_launcher_echild_yields_internal_error() {
+        let clock = ManualClock::new(0);
+        let cfg = HostBackendConfig::new(
+            CgroupPolicy::ForceFallbackNoCgroup,
+            OutputLimits::new(StreamLimit::new(4096), 16, 256, 8, 256, 100),
+        );
+        let backend = HostBackend::new(clock.fork(), cfg, |_| {
+            HostCommandSpec::new("/bin/true").with_forward_budget_args(false)
+        })
+        .expect("fallback host backend");
+        let mut layer = JobLayer::new(backend, clock);
+        let session = layer.open_session().expect("session");
+        let job = layer
+            .submit_single(
+                JobSpec::single(session, Versions::new(1, 0, 0)),
+                WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+                JobBudget::new(1, 500),
+                SnapshotDigest::zero(),
+            )
+            .expect("submit");
+
+        // Externally reap launcher_pid before HostBackend polls it, forcing ECHILD.
+        let pid = layer
+            .backend()
+            .active
+            .get(&job)
+            .expect("active job")
+            .launcher_pid;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if sys::try_wait_pid(pid).ok().flatten().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        while layer.terminal(job).is_none() && Instant::now() < wait_dl {
+            let _ = layer.poll_backend();
+            let _ = layer.wait_one_event();
+        }
+        assert_eq!(
+            layer.terminal(job),
+            Some(TerminalState::Failed(FailureReason::InternalError))
+        );
+        assert!(layer.shutdown().is_empty());
     }
 }

@@ -1,7 +1,7 @@
 //! Controlled Linux host worker fixture binary used by `krino-job` integration
 //! tests to exercise cooperative stops, forced kills, output floods, sibling
-//! streams, soft/hard memory limits, OOM kills, `setsid` escapes, and worker
-//! budget environment propagation.
+//! streams, soft/hard memory limits, OOM kills, `setsid` escapes, background
+//! descendant sweeping, and worker budget environment propagation.
 
 #![forbid(unsafe_code)]
 
@@ -20,6 +20,7 @@ struct Cli {
     mode: String,
     stderr_too: bool,
     pid_file: Option<PathBuf>,
+    stop_file: Option<PathBuf>,
     out_file: Option<PathBuf>,
     step_ms: u64,
     exit_code: u8,
@@ -31,6 +32,7 @@ fn parse_cli() -> Result<Cli, String> {
     let mut mode: Option<String> = None;
     let mut stderr_too = false;
     let mut pid_file: Option<PathBuf> = None;
+    let mut stop_file: Option<PathBuf> = None;
     let mut out_file: Option<PathBuf> = None;
     let mut step_ms: u64 = 40;
     let mut exit_code: u8 = 0;
@@ -50,6 +52,12 @@ fn parse_cli() -> Result<Cli, String> {
                     .next()
                     .ok_or_else(|| "missing value for --pid-file".to_owned())?;
                 pid_file = Some(PathBuf::from(path));
+            }
+            "--stop-file" => {
+                let path = args
+                    .next()
+                    .ok_or_else(|| "missing value for --stop-file".to_owned())?;
+                stop_file = Some(PathBuf::from(path));
             }
             "--out-file" => {
                 let path = args
@@ -82,6 +90,7 @@ fn parse_cli() -> Result<Cli, String> {
         mode,
         stderr_too,
         pid_file,
+        stop_file,
         out_file,
         step_ms,
         exit_code,
@@ -103,9 +112,12 @@ fn run_ok(cli: &Cli) -> ExitCode {
     ExitCode::from(cli.exit_code)
 }
 
-fn run_spin() -> ExitCode {
+fn run_spin_until(stop_file: Option<&Path>) -> ExitCode {
     let deadline = Instant::now() + SAFETY_MAX_RUN;
     while Instant::now() < deadline {
+        if stop_file.is_some_and(Path::exists) {
+            break;
+        }
         thread::sleep(Duration::from_millis(20));
     }
     ExitCode::SUCCESS
@@ -141,7 +153,7 @@ fn run_silent_stdout_stderr() -> ExitCode {
         }
         let _ = stderr.flush();
     }
-    run_spin()
+    run_spin_until(None)
 }
 
 fn touch_pages(buf: &mut [u8], seed: u8) {
@@ -164,7 +176,7 @@ fn run_slow_mem(step_ms: u64) -> ExitCode {
         thread::sleep(Duration::from_millis(step_ms.max(1)));
     }
     black_box(&retained);
-    run_spin()
+    run_spin_until(None)
 }
 
 fn run_sudden_oom() -> ExitCode {
@@ -178,7 +190,7 @@ fn run_sudden_oom() -> ExitCode {
         retained.push(chunk);
     }
     black_box(&retained);
-    run_spin()
+    run_spin_until(None)
 }
 
 fn write_pid_atomically(path: &Path) -> io::Result<()> {
@@ -189,7 +201,22 @@ fn write_pid_atomically(path: &Path) -> io::Result<()> {
     fs::rename(&tmp_path, path)
 }
 
-fn run_hold_pipe(pid_file: Option<&Path>) -> ExitCode {
+fn wait_for_pid_file(path: &Path) -> bool {
+    let wait_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_deadline {
+        if fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok())
+            .is_some()
+        {
+            return true;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+fn run_hold_pipe(pid_file: Option<&Path>, stop_file: Option<&Path>) -> ExitCode {
     let Some(path) = pid_file else {
         let _ = writeln!(io::stderr(), "hold-pipe requires --pid-file");
         return ExitCode::from(2);
@@ -198,10 +225,10 @@ fn run_hold_pipe(pid_file: Option<&Path>) -> ExitCode {
         let _ = writeln!(io::stderr(), "failed to write pid file: {err}");
         return ExitCode::from(2);
     }
-    run_spin()
+    run_spin_until(stop_file)
 }
 
-fn run_setsid_escape(pid_file: Option<&Path>) -> ExitCode {
+fn run_setsid_escape(pid_file: Option<&Path>, stop_file: Option<&Path>) -> ExitCode {
     let Some(path) = pid_file else {
         let _ = writeln!(io::stderr(), "setsid-escape requires --pid-file");
         return ExitCode::from(2);
@@ -210,34 +237,56 @@ fn run_setsid_escape(pid_file: Option<&Path>) -> ExitCode {
         let _ = writeln!(io::stderr(), "cannot locate current executable");
         return ExitCode::from(2);
     };
-    let spawned = Command::new("setsid")
-        .arg(&self_exe)
+    let mut cmd = Command::new("setsid");
+    cmd.arg(&self_exe)
         .args(["--mode", "hold-pipe", "--pid-file"])
-        .arg(path)
-        .stdin(Stdio::null())
+        .arg(path);
+    if let Some(stop) = stop_file {
+        cmd.arg("--stop-file").arg(stop);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .spawn();
-    if let Err(err) = spawned {
+        .stderr(Stdio::inherit());
+    if let Err(err) = cmd.spawn() {
         let _ = writeln!(io::stderr(), "failed to spawn setsid child: {err}");
         return ExitCode::from(2);
     }
 
-    let wait_deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < wait_deadline {
-        if fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u32>().ok())
-            .is_some()
-        {
-            let _ = writeln!(io::stdout(), "ready");
-            let _ = io::stdout().flush();
-            return run_spin();
-        }
-        thread::sleep(Duration::from_millis(10));
+    if wait_for_pid_file(path) {
+        let _ = writeln!(io::stdout(), "ready");
+        let _ = io::stdout().flush();
+        return run_spin_until(None);
     }
     let _ = writeln!(io::stderr(), "timed out waiting for setsid pid file");
     ExitCode::from(3)
+}
+
+fn run_bg_closed_stdio(pid_file: Option<&Path>) -> ExitCode {
+    let Some(path) = pid_file else {
+        let _ = writeln!(io::stderr(), "bg-closed-stdio requires --pid-file");
+        return ExitCode::from(2);
+    };
+    let Ok(self_exe) = env::current_exe() else {
+        let _ = writeln!(io::stderr(), "cannot locate current executable");
+        return ExitCode::from(2);
+    };
+    let spawned = Command::new(&self_exe)
+        .args(["--mode", "hold-pipe", "--pid-file"])
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Err(err) = spawned {
+        let _ = writeln!(io::stderr(), "failed to spawn background child: {err}");
+        return ExitCode::from(2);
+    }
+    if wait_for_pid_file(path) {
+        ExitCode::SUCCESS
+    } else {
+        let _ = writeln!(io::stderr(), "timed out waiting for bg child pid file");
+        ExitCode::from(3)
+    }
 }
 
 fn main() -> ExitCode {
@@ -250,13 +299,14 @@ fn main() -> ExitCode {
     };
     match cli.mode.as_str() {
         "ok" => run_ok(&cli),
-        "spin" => run_spin(),
+        "spin" => run_spin_until(cli.stop_file.as_deref()),
         "flood" => run_flood(cli.stderr_too),
         "silent-stdout-stderr" => run_silent_stdout_stderr(),
         "slow-mem" => run_slow_mem(cli.step_ms),
         "sudden-oom" => run_sudden_oom(),
-        "setsid-escape" => run_setsid_escape(cli.pid_file.as_deref()),
-        "hold-pipe" => run_hold_pipe(cli.pid_file.as_deref()),
+        "setsid-escape" => run_setsid_escape(cli.pid_file.as_deref(), cli.stop_file.as_deref()),
+        "bg-closed-stdio" => run_bg_closed_stdio(cli.pid_file.as_deref()),
+        "hold-pipe" => run_hold_pipe(cli.pid_file.as_deref(), cli.stop_file.as_deref()),
         other => {
             let _ = writeln!(io::stderr(), "unknown mode '{other}'");
             ExitCode::from(2)

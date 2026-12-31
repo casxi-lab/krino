@@ -412,13 +412,17 @@ process runner ([host/mod.rs](../../../crates/krino-job/src/host/mod.rs),
     with `/<unit_name>`, differs from the coordinator's own cgroup, is a
     directory owned by `geteuid()`, contains regular `cgroup.procs` and
     `cgroup.kill` files, and lists `memory` in `cgroup.controllers` when memory
-    limits are configured. Unverified paths are rejected with
-    `HostError::UnverifiedScopePath` without writing `cgroup.kill` or falling
-    back to process-name or arbitrary-PGID kills.
+    limits are configured. Only after `verify_scope_path` succeeds does
+    `HostBackend` open a `pidfd` for the reported worker PID and confirm
+    `scope.contains_pid(worker_pid)`. Unverified paths kill only the direct
+    launcher child via its verified `pidfd` without touching `cgroup.kill`,
+    leave `last_worker_stopped_ns` unset with an explicit `teardown_note`, and
+    report `FailureReason::InternalError`.
   - When `memory_soft_bytes < memory_hard_bytes`, `HostBackend` polls
     `memory.current` and emits `BackendEvent::BudgetExceeded { job, kind: BudgetKind::Memory }`
     upon crossing the soft threshold, driving cooperative `SIGTERM` and
-    injected-clock grace escalation to `cgroup.kill`.
+    injected-clock grace escalation to `cgroup.kill`. Soft-only budgets pass
+    `MemoryAccounting=yes` so `memory.current` stays populated.
   - On sudden memory spikes hitting `memory.max` (`MemorySwapMax=0`), the scope
     wrapper raises `oom_score_adj` on the worker process so the kernel
     terminates the worker first and reads `memory.events` (`oom_kill`) before
@@ -427,46 +431,73 @@ process runner ([host/mod.rs](../../../crates/krino-job/src/host/mod.rs),
     `TerminalState::ResourceExhausted` (`Memory`, `forced = true`) or
     `TerminalState::Cancelled` (`forced = true`, `budget_note = Some(Memory)`)
     when cancellation was accepted first, never `WorkerCrash`.
-  - Forced termination writes `1` to `cgroup.kill` (after re-verifying the
-    scope basename and ownership), atomically killing the wrapper, worker, and
-    any descendants that escaped via `setsid`, and waits until `cgroup.procs`
-    is empty (or reaped with `ENOENT`) before recording `last_worker_stopped_ns`
-    and setting `stop_flag` to close pipe draining.
+  - Exit-code versus signal classification in the scope wrapper inspects
+    POSIX `sh` status codes in `129..=192` via `kill -l` so signal termination
+    maps to `WorkerCrash`, while user exit codes outside `129..=192` (for
+    example `exit 200`) map consistently to `SemanticError::NonZeroExit` in
+    both cgroup v2 and fallback modes. Because POSIX `sh` encodes signal `N` as
+    `128 + N`, a worker that explicitly exits with a status in `129..=192` is
+    indistinguishable from signal termination inside the shell wrapper. Missing
+    `.done` metadata or `ECHILD` on a known launcher PID always maps to
+    `FailureReason::InternalError`, never `CompletedOk`.
+  - Forced termination writes `1` to `cgroup.kill` (retrying transient errors
+    and falling back to the direct launcher `pidfd` with `teardown_note` if
+    retries are exhausted), atomically killing the wrapper, worker, and any
+    descendants that escaped via `setsid`, and waits until `cgroup.procs` is
+    empty (or reaped with `ENOENT`) before recording `last_worker_stopped_ns`.
+    On normal or cooperative exit, once `.done` is captured and pipes are
+    drained, any lingering background descendants still inside the scope are
+    swept via `cgroup.kill` before completing without marking the job `killed`.
+  - Per-backend metadata files live in a private `0o700` runtime directory
+    created with 64 random bits from `/dev/urandom` (failing if already
+    present).
 - **Process-group fallback mode and `setsid` limits.** Under
   `CgroupPolicy::ForceFallbackNoCgroup` (or `AutoWithFallback` when user cgroup
   delegation is unavailable), `HostBackend` spawns workers in a fresh owned
   process group (`setpgid(0, 0)`), enables `PR_SET_CHILD_SUBREAPER`, and tracks
   workers via `pidfd_open` / `pidfd_send_signal`. Every fallback job record
   explicitly stores `MemoryEnforcement::UnenforcedNoCgroup`, whose `Display`
-  always includes `"host has no enforced memory budget"`. In fallback mode,
-  `killpg` terminates processes remaining in the worker's process group, while
-  a descendant that escapes via `setsid` leaves that process group; setting
-  `stop_flag` after worker teardown ensures pipe draining never hangs even when
-  an escaped descendant holds inherited pipe descriptors.
+  always includes `"host has no enforced memory budget"`. `HostBackend` never
+  calls `waitpid(-1)`: it peeks leader exit with `waitid(..., WNOWAIT)` while
+  the leader keeps the PGID pinned, sweeps `owned_pgid` with `killpg(..., SIGKILL)`,
+  reaps the leader and owned-PGID members (`waitpid(-pgid, ...)`), and probes
+  emptiness via `killpg(pgid, 0) == ESRCH`. If inherited pipes remain open
+  after bounded draining (for example, an escaped `setsid` descendant holding
+  `stdout`/`stderr`), pipe draining aborts cleanly via `stop_flag`, while
+  `last_worker_stopped_ns` and `reusable_ns` remain `None` with an explicit
+  `teardown_note`.
 - **Stop timeline and no reuse after kill.** Every `HostJobRecord` records a
   four-point monotonic `StopTimeline` (`acked_ns <= publishing_stopped_ns <=
   last_worker_stopped_ns <= reusable_ns`) using the injected `JobClock`, along
   with `killed` and `worker_reused` flags enforcing that any killed worker is
-  never reused (`killed => !worker_reused`).
+  never reused (`killed => !worker_reused`). `publishing_stopped_ns` is stamped
+  when pipe draining stops, `stop_flag` is set, pending chunks are discarded,
+  and the job is marked finished; `last_worker_stopped_ns` and `reusable_ns`
+  are stamped only when process emptiness is actually confirmed.
 - **Worker budget propagation.** `WorkerBudgetEnv::from_budget` validates
   `JobBudget` without reading host CPU counts, injects `LEAN_NUM_THREADS` from
   `budget.parallelism` (`>= 1`), derives `--memory <MiB>` from
   `memory_hard_bytes.or(memory_soft_bytes)` (clamped to at least `1` MiB), and
   forwards `-DmaxHeartbeats=<N>` verbatim from `budget.max_heartbeats`.
+  `HostBackend` appends `WorkerBudgetEnv::cli_args()` automatically whenever
+  `HostCommandSpec::forward_budget_args` is `true` (default).
 - **Bounded pipe draining and per-job drop cleanup.** `HostBackend` constructs
   every job's `OutputPipeline` strictly through `OutputPipeline::for_budget`,
-  marks both `stdout` and `stderr` descriptors `O_NONBLOCK`, drains in finite
+  marks both `stdout` and `stderr` descriptors `O_NONBLOCK` (tearing down and
+  reporting `InternalError` if `O_NONBLOCK` fails), drains in finite
   `DrainOptions::max_chunks_per_call` slices under
-  `DrainPolicy::DiscardAfterBudgetUntilEof`, and on every completion or
-  termination attaches `OutputChannel::take_job_drop_counts` to
+  `DrainPolicy::DiscardAfterBudgetUntilEof`, performs one final bounded
+  non-blocking drain before setting `stop_flag` on teardown, and on every
+  completion or termination attaches `OutputChannel::take_job_drop_counts` to
   `OutputSummary::with_channel_drops`, purges unread data chunks with
   `discard_pending_data_for_job`, and blocks further data routing for finished
   jobs so per-job drop counters never regrow.
-- **Narrow `unsafe` boundary.** Only
+- **Narrow `unsafe` boundary.** Only the crate-private
   [sys.rs](../../../crates/krino-job/src/host/sys.rs) (`#[cfg(target_os = "linux")]`)
   contains `unsafe` blocks, scoped statement-by-statement with explicit
-  `SAFETY` invariants; all other modules and tests enforce
-  `#![forbid(unsafe_code)]`.
+  `SAFETY` invariants and `BorrowedFd` descriptor boundaries; `budget.rs`,
+  `cgroup.rs`, and all tests enforce `#![forbid(unsafe_code)]`, while
+  `host/mod.rs` enforces `#![deny(unsafe_code)]` with zero `unsafe` blocks.
 
 ## Verification
 
