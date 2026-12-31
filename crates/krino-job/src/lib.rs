@@ -8,9 +8,9 @@
 //! - A single centralized transition table in [`transition`] covering both
 //!   single-job races and parent-child composition.
 //! - A pure core (`transition`, `machine`, `composite`, `port`, `role`,
-//!   `output`, `channel`, `layer`, `controllable`) performing zero operating
-//!   system calls, threads, clocks, filesystem access, or I/O: deadlines,
-//!   grace expirations, forced kills, kernel out-of-memory kills,
+//!   `output`, `channel`, `layer`, `controllable`, `coordinator`) performing
+//!   zero operating system calls, threads, clocks, filesystem access, or I/O:
+//!   deadlines, grace expirations, forced kills, kernel out-of-memory kills,
 //!   cancellations, and worker reports arrive as pure input events.
 //! - Arbitrary-depth parent-child job trees and an atomic check-conclusion
 //!   commit gate ([`JobMachine::commit_gate`]).
@@ -55,6 +55,7 @@
 pub mod channel;
 pub mod composite;
 pub mod controllable;
+pub mod coordinator;
 pub mod host;
 pub mod layer;
 pub mod machine;
@@ -70,9 +71,15 @@ pub use channel::{
 };
 pub use composite::{CheckPipeline, CheckStage, depth, is_descendant_of};
 pub use controllable::{ControllableBackend, ManualClock};
+pub use coordinator::{CheckingCoordinator, CommitReceipt, CoordinatorError, PresentationKind};
+pub use host::{
+    BoundedReadError, DEFAULT_MAX_EXPORT_BYTES, FinalReportKind, HandoffDir, HandoffReport,
+    HostJobRecord, MAX_REPORT_BYTES, MemoryEnforcement, REPORT_FILE_ENV, ScratchCleanup,
+    StopTimeline, TeardownScope, WorkerBudgetEnv, format_digest_hex, parse_digest_hex,
+    read_regular_file_bounded,
+};
 #[cfg(target_os = "linux")]
 pub use host::{CgroupPolicy, HostBackend, HostBackendConfig, HostCommandSpec, HostError};
-pub use host::{HostJobRecord, MemoryEnforcement, StopTimeline, TeardownScope, WorkerBudgetEnv};
 pub use layer::{JobLayer, JobMetadata, LayerSubmitError};
 pub use machine::JobMachine;
 pub use output::{

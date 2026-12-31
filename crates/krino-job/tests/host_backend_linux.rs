@@ -1710,7 +1710,6 @@ fn post_finalization_cancel_and_output_budget_race_preserve_stop_timeline() {
     assert!(rec2.stop_timeline.is_monotonic());
     assert!(!rec2.stop_timeline.killed);
     assert_eq!(rec2.stop_timeline.acked_ns, None);
-    assert!(rec2.stop_timeline.acked_ns <= rec2.stop_timeline.publishing_stopped_ns);
     assert!(layer2.shutdown().is_empty());
     let _ = fs::remove_file(&pid_b);
 }
@@ -2031,4 +2030,114 @@ fn self_sigkill_maps_to_worker_crash_and_exit_137_cross_mode_pinned() {
         assert_eq!(layer.terminal(exit137_job), Some(expected_137));
         assert!(layer.shutdown().is_empty());
     }
+}
+
+#[test]
+fn cgroup_verified_scope_records_cgroup_v2_while_worker_waits() {
+    let stop_file = unique_temp_path("verified-scope.stop");
+    let _ = fs::remove_file(&stop_file);
+    let stop_str = stop_file.to_string_lossy().into_owned();
+    let clock = ManualClock::new(10);
+    let backend = require_cgroup_backend(
+        &clock,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        move |_| fixture_cmd(&["--mode", "spin", "--stop-file", &stop_str]),
+    );
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let soft_bytes = Some(16 * 1024 * 1024);
+    let hard_bytes = 64 * 1024 * 1024;
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+            JobBudget::new(1, 500).with_memory_limits(soft_bytes, Some(hard_bytes)),
+            sample_digest(0xaa),
+        )
+        .expect("submit spin");
+
+    let mut ready_buf = Vec::new();
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        collect_channel_text(l.backend_mut(), &mut ready_buf);
+        l.machine().phase(job) == Some(JobPhase::Running)
+            && String::from_utf8_lossy(&ready_buf).contains("ready")
+    });
+    let live_rec = layer.backend().record(job).expect("live record");
+    assert_eq!(
+        live_rec.memory_enforcement,
+        MemoryEnforcement::CgroupV2 {
+            soft_bytes,
+            hard_bytes,
+        }
+    );
+
+    fs::write(&stop_file, b"go\n").expect("write stop file");
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(job),
+        Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+            CompletionKind::Standard
+        )))
+    );
+    let final_rec = layer.backend().record(job).expect("final record");
+    assert_eq!(
+        final_rec.memory_enforcement,
+        MemoryEnforcement::CgroupV2 {
+            soft_bytes,
+            hard_bytes,
+        }
+    );
+    assert!(layer.shutdown().is_empty());
+    let _ = fs::remove_file(&stop_file);
+}
+
+#[test]
+fn take_record_releases_only_finalized_jobs() {
+    let stop_file = unique_temp_path("take-record.stop");
+    let _ = fs::remove_file(&stop_file);
+    let stop_str = stop_file.to_string_lossy().into_owned();
+    let clock = ManualClock::new(10);
+    let backend = require_cgroup_backend(
+        &clock,
+        HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits()),
+        move |_| fixture_cmd(&["--mode", "spin", "--stop-file", &stop_str]),
+    );
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let unknown = JobId::new(99_999).expect("unknown id");
+    assert_eq!(layer.backend_mut().take_record(unknown), None);
+
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 500).with_memory_limits(None, Some(64 * 1024 * 1024)),
+            sample_digest(0xab),
+        )
+        .expect("submit spin");
+    let mut ready_buf = Vec::new();
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        collect_channel_text(l.backend_mut(), &mut ready_buf);
+        l.machine().phase(job) == Some(JobPhase::Running)
+            && String::from_utf8_lossy(&ready_buf).contains("ready")
+    });
+    assert_eq!(layer.backend_mut().take_record(job), None);
+    assert!(layer.backend().record(job).is_some());
+
+    fs::write(&stop_file, b"go\n").expect("write stop file");
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(job).is_some()
+    });
+    let taken = layer
+        .backend_mut()
+        .take_record(job)
+        .expect("finalized job record should be released");
+    assert_eq!(taken.job_id, job);
+    assert!(taken.output_summary.is_some());
+    assert_eq!(layer.backend().record(job), None);
+    assert_eq!(layer.backend_mut().take_record(job), None);
+    assert!(layer.shutdown().is_empty());
+    let _ = fs::remove_file(&stop_file);
 }

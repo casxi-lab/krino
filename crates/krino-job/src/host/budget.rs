@@ -4,6 +4,7 @@
 
 use std::fmt;
 
+use crate::host::report::HandoffReport;
 use crate::output::{OutputSummary, StreamSnapshot};
 use crate::port::{BudgetError, JobBudget};
 use crate::role::ExecutionMode;
@@ -73,17 +74,21 @@ impl StopTimeline {
             && self.last_worker_stopped_ns.is_some()
             && self.reusable_ns.is_some()
     }
+
     pub fn record_acked(&mut self, ts_ns: u64) {
         self.acked_ns.get_or_insert(ts_ns);
     }
+
     pub fn record_publishing_stopped(&mut self, ts_ns: u64) {
         self.publishing_stopped_ns
             .get_or_insert(ts_ns.max(self.acked_ns.unwrap_or(0)));
     }
+
     pub fn record_last_worker_stopped(&mut self, ts_ns: u64) {
         let floor = self.publishing_stopped_ns.or(self.acked_ns).unwrap_or(0);
         self.last_worker_stopped_ns.get_or_insert(ts_ns.max(floor));
     }
+
     pub fn record_reusable(&mut self, ts_ns: u64) {
         let floor = self
             .last_worker_stopped_ns
@@ -92,6 +97,7 @@ impl StopTimeline {
             .unwrap_or(0);
         self.reusable_ns.get_or_insert(ts_ns.max(floor));
     }
+
     pub fn mark_killed(&mut self) {
         self.killed = true;
         self.worker_reused = false;
@@ -193,6 +199,22 @@ pub enum TeardownScope {
     Unconfirmed,
 }
 
+/// Cleanup outcome for a host job's private temporary scratch directory.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScratchCleanup {
+    /// Job teardown has not completed yet.
+    #[default]
+    Pending,
+    /// Private scratch directory was deleted after confirmed teardown.
+    Cleaned,
+    /// Teardown was unconfirmed, so the scratch directory is retained for
+    /// inspection until [`crate::HostBackend::shutdown`] or `Drop` removes the
+    /// backend runtime directory.
+    RetainedUnconfirmedTeardown { path: String },
+    /// Scratch removal failed after confirmed teardown; reported honestly.
+    CleanupFailed { path: String, error: String },
+}
+
 /// Host-side execution record retained per submitted job.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostJobRecord {
@@ -207,6 +229,9 @@ pub struct HostJobRecord {
     pub teardown_scope: TeardownScope,
     pub teardown_note: Option<String>,
     pub scope_path: Option<String>,
+    pub scratch_path: Option<String>,
+    pub scratch_cleanup: ScratchCleanup,
+    pub handoff_report: Option<HandoffReport>,
 }
 
 impl HostJobRecord {
@@ -227,6 +252,9 @@ impl HostJobRecord {
             teardown_scope: TeardownScope::Unconfirmed,
             teardown_note: None,
             scope_path: None,
+            scratch_path: None,
+            scratch_cleanup: ScratchCleanup::Pending,
+            handoff_report: None,
         }
     }
 }

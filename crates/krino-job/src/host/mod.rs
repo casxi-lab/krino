@@ -1,4 +1,5 @@
-//! Host process backend, budget derivation, and Linux cgroup v2 enforcement.
+//! Host process backend, budget derivation, sideband reporting, private scratch
+//! handling, and Linux cgroup v2 enforcement.
 
 #![deny(unsafe_code)]
 
@@ -7,14 +8,23 @@ pub mod budget;
 pub mod cgroup;
 #[cfg(target_os = "linux")]
 mod linux;
+pub mod report;
+pub mod scratch;
 #[cfg(target_os = "linux")]
 pub(crate) mod sys;
 
-pub use budget::{HostJobRecord, MemoryEnforcement, StopTimeline, TeardownScope, WorkerBudgetEnv};
+pub use budget::{
+    HostJobRecord, MemoryEnforcement, ScratchCleanup, StopTimeline, TeardownScope, WorkerBudgetEnv,
+};
 #[cfg(target_os = "linux")]
 pub use cgroup::{CgroupPolicy, HostError};
 #[cfg(target_os = "linux")]
 pub use linux::{HostBackend, HostBackendConfig, HostCommandSpec};
+pub use report::{
+    DEFAULT_MAX_EXPORT_BYTES, FinalReportKind, HandoffReport, MAX_REPORT_BYTES, REPORT_FILE_ENV,
+    format_digest_hex, parse_digest_hex,
+};
+pub use scratch::{BoundedReadError, HandoffDir, read_regular_file_bounded};
 #[cfg(target_os = "linux")]
 #[doc(hidden)]
 pub use sys::reap_adopted_child_if_owned;
