@@ -357,6 +357,7 @@ fn check_package_lean_test_count(pkg: &str, passed: usize, declared: usize) -> R
 
 /// Runs the ignored Lean integration tests for each discovered package in
 /// `crates/` against the verified unpacked toolchain at `toolchain_dir`.
+#[allow(dead_code)]
 fn run_crates_lean_tests(
     root: &Path,
     tree: &Tree,
@@ -445,7 +446,382 @@ pub fn run(root: &Path, facts: &mut Facts) -> Result<(), String> {
     facts.push(("files".to_string(), cases.len().to_string()));
     compare(&cases, &|name| run_lean(&lean, &dir, name), &mut problems);
     problems.result()?;
-    run_crates_lean_tests(root, &tree, &package.dir, facts)
+    run_restricted_mutation_probe(root, &package.dir)
+}
+
+struct MutantSpec {
+    id: &'static str,
+    category: &'static str,
+    file: &'static str,
+    description: &'static str,
+    needle: &'static str,
+    replacement: &'static str,
+    test_target: &'static str,
+    extra_args: &'static [&'static str],
+}
+
+fn run_restricted_mutation_probe(root: &Path, toolchain_dir: &Path) -> Result<(), String> {
+    let cargo = check::cargo();
+    let mutants: &[MutantSpec] = &[
+        MutantSpec {
+            id: "mut-01",
+            category: "refuse_compile",
+            file: "crates/krino-build/src/compile.rs",
+            description: "disable pre-backend restricted_mode refusal in compile_host",
+            needle: "    if let Some(refused) = refuse_compile_if_restricted(req) {\n        return Ok(refused);\n    }",
+            replacement: "    if false && refuse_compile_if_restricted(req).is_some() {\n        unreachable!();\n    }",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch",
+            ],
+        },
+        MutantSpec {
+            id: "mut-02",
+            category: "refuse_plugin",
+            file: "crates/krino-build/src/compile.rs",
+            description: "remove !req.restricted_mode guard before Workspace plugin rejection",
+            needle: "if !req.restricted_mode && req.requires_plugin_exec && req.exec_right == ExecRight::Workspace {",
+            replacement: "if req.requires_plugin_exec && req.exec_right == ExecRight::Workspace {",
+            test_target: "restricted_mode",
+            extra_args: &["restricted_mode_refuses_compile_and_plugin_requests_without_launching"],
+        },
+        MutantSpec {
+            id: "mut-03",
+            category: "refuse_plugin_prestart",
+            file: "crates/krino-build/src/compile.rs",
+            description: "disable restricted_mode check in check_prestart_exec_right",
+            needle: "    if let Some(refused) = refuse_compile_if_restricted(request) {\n        return Ok(Some(refused));\n    }",
+            replacement: "    if false && refuse_compile_if_restricted(request).is_some() {\n        unreachable!();\n    }",
+            test_target: "restricted_mode",
+            extra_args: &["restricted_mode_refuses_compile_and_plugin_requests_without_launching"],
+        },
+        MutantSpec {
+            id: "mut-04",
+            category: "switch_admission_policy",
+            file: "crates/krino-build/src/run.rs",
+            description: "disable self.restricted_mode in RunAdmissionPolicy::check_mode",
+            needle: "if self.restricted_mode {\n            return Err(\"program execution is disabled in restricted mode\".to_owned());",
+            replacement: "if false && self.restricted_mode {\n            return Err(\"program execution is disabled in restricted mode\".to_owned());",
+            test_target: "host_restricted_lean",
+            extra_args: &["run_host_refuses_when_only_admission_restricted_mode_is_true"],
+        },
+        MutantSpec {
+            id: "mut-05",
+            category: "switch_admission_in_prepare",
+            file: "crates/krino-build/src/run.rs",
+            description: "drop req.admission.restricted_mode term in prepare_run_command OR",
+            needle: "pub fn prepare_run_command(\n    tc: Option<&PinnedToolchain>,\n    req: &RunRequest,\n    opts: &HostRunOptions,\n) -> Result<PreparedHostRun, BuildError> {\n    let effective_admission = req\n        .admission\n        .with_restricted_mode(req.admission.restricted_mode || opts.restricted_mode);",
+            replacement: "pub fn prepare_run_command(\n    tc: Option<&PinnedToolchain>,\n    req: &RunRequest,\n    opts: &HostRunOptions,\n) -> Result<PreparedHostRun, BuildError> {\n    let effective_admission = req\n        .admission\n        .with_restricted_mode(opts.restricted_mode);",
+            test_target: "host_run_lean",
+            extra_args: &[
+                "prepare_run_command_enforces_admission_and_absolute_paths_without_scratch",
+            ],
+        },
+        MutantSpec {
+            id: "mut-06",
+            category: "switch_opts_in_prepare",
+            file: "crates/krino-build/src/run.rs",
+            description: "drop opts.restricted_mode term in prepare_run_command OR",
+            needle: "pub fn prepare_run_command(\n    tc: Option<&PinnedToolchain>,\n    req: &RunRequest,\n    opts: &HostRunOptions,\n) -> Result<PreparedHostRun, BuildError> {\n    let effective_admission = req\n        .admission\n        .with_restricted_mode(req.admission.restricted_mode || opts.restricted_mode);",
+            replacement: "pub fn prepare_run_command(\n    tc: Option<&PinnedToolchain>,\n    req: &RunRequest,\n    opts: &HostRunOptions,\n) -> Result<PreparedHostRun, BuildError> {\n    let effective_admission = req\n        .admission\n        .with_restricted_mode(req.admission.restricted_mode);",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "prepare_run_command_refuses_when_only_host_options_restricted_mode_is_true",
+            ],
+        },
+        MutantSpec {
+            id: "mut-07",
+            category: "refuse_elaborate_for_interpret",
+            file: "crates/krino-build/src/run.rs",
+            description: "disable opts.restricted_mode guard in elaborate_unit_for_interpret",
+            needle: "if opts.restricted_mode {\n        return Err(BuildError::RestrictedModeRefused(",
+            replacement: "if false && opts.restricted_mode {\n        return Err(BuildError::RestrictedModeRefused(",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch",
+            ],
+        },
+        MutantSpec {
+            id: "mut-08",
+            category: "report_missing",
+            file: "crates/krino-build/src/restricted.rs",
+            description: "treat NotFound report file as Clean empty ParsedRestrictedReport",
+            needle: "    let report_bytes = read_regular_file_bounded(path, max_bytes).map_err(|e| match e {\n        FileHashError::Io { source, .. } => BuildError::Io(source),\n        other => bad_restricted(format!(\"read restricted report: {other}\")),\n    })?;",
+            replacement: "    let report_bytes = match read_regular_file_bounded(path, max_bytes) {\n        Ok(b) => b,\n        Err(FileHashError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {\n            return Ok(ParsedRestrictedReport {\n                header_failed: false,\n                skipped_commands: 0,\n                skipped_diagnostics: Vec::new(),\n                elaboration_messages: Vec::new(),\n                elaborated_declarations: Vec::new(),\n            });\n        }\n        Err(FileHashError::Io { source, .. }) => return Err(BuildError::Io(source)),\n        Err(other) => return Err(bad_restricted(format!(\"read restricted report: {other}\"))),\n    };",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "check_restricted_syntax_host_errors_and_cleans_scratch_when_helper_exits_zero_without_report",
+            ],
+        },
+        MutantSpec {
+            id: "mut-09",
+            category: "report_oversized",
+            file: "crates/krino-build/src/restricted.rs",
+            description: "bypass max_bytes bound in read_and_parse_restricted_report",
+            needle: "read_regular_file_bounded(path, max_bytes)",
+            replacement: "read_regular_file_bounded(path, u64::MAX)",
+            test_target: "restricted_mode",
+            extra_args: &["restricted_report_oversized_or_symlink_returns_err_never_clean"],
+        },
+        MutantSpec {
+            id: "mut-10",
+            category: "report_skip_count_mismatch",
+            file: "crates/krino-build/src/restricted.rs",
+            description: "disable skipped_commands vs distinct command_index count check",
+            needle: "if skipped_commands != distinct_cmd_indices.len() {",
+            replacement: "if false && skipped_commands != distinct_cmd_indices.len() {",
+            test_target: "restricted_mode",
+            extra_args: &["restricted_report_skipped_count_mismatch_returns_err_never_clean"],
+        },
+        MutantSpec {
+            id: "mut-11",
+            category: "async_snapshot_messages",
+            file: "crates/krino-build/lean/restricted_check.lean",
+            description: "skip collecting snapshotTasks messages under Elab.async",
+            needle: "let snapMsgs := collectSnapshotMessages nextCmdState.snapshotTasks",
+            replacement: "let snapMsgs := MessageLog.empty",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "--ignored",
+                "async_elaboration_errors_from_snapshot_tasks_are_not_reported_as_clean",
+            ],
+        },
+        MutantSpec {
+            id: "mut-12",
+            category: "wrapper_in",
+            file: "crates/krino-build/lean/restricted_check.lean",
+            description: "skip descending into Lean.Parser.Command.in wrapper",
+            needle: "  else\n    let nextWrapper :=",
+            replacement: "  else if kind.toString == \"Lean.Parser.Command.in\" then\n    #[]\n  else\n    let nextWrapper :=",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "--ignored",
+                "genuine_wrapper_commands_rejected_without_execution_and_subsequent_defs_elaborate",
+            ],
+        },
+        MutantSpec {
+            id: "mut-13",
+            category: "wrapper_guard_msgs",
+            file: "crates/krino-build/lean/restricted_check.lean",
+            description: "skip descending into Lean.guardMsgsCmd wrapper",
+            needle: "  else\n    let nextWrapper :=",
+            replacement: "  else if kind.toString == \"Lean.guardMsgsCmd\" then\n    #[]\n  else\n    let nextWrapper :=",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "--ignored",
+                "genuine_wrapper_commands_rejected_without_execution_and_subsequent_defs_elaborate",
+            ],
+        },
+        MutantSpec {
+            id: "mut-14",
+            category: "wrapper_time",
+            file: "crates/krino-build/lean/restricted_check.lean",
+            description: "skip descending into Lean.Parser.timeCmd wrapper",
+            needle: "  else\n    let nextWrapper :=",
+            replacement: "  else if kind.toString == \"Lean.Parser.timeCmd\" then\n    #[]\n  else\n    let nextWrapper :=",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "--ignored",
+                "genuine_wrapper_commands_rejected_without_execution_and_subsequent_defs_elaborate",
+            ],
+        },
+        MutantSpec {
+            id: "mut-15",
+            category: "wrapper_mutual",
+            file: "crates/krino-build/lean/restricted_check.lean",
+            description: "skip descending into Lean.Parser.Command.mutual wrapper",
+            needle: "  else\n    let nextWrapper :=",
+            replacement: "  else if kind.toString == \"Lean.Parser.Command.mutual\" then\n    #[]\n  else\n    let nextWrapper :=",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "--ignored",
+                "genuine_wrapper_commands_rejected_without_execution_and_subsequent_defs_elaborate",
+            ],
+        },
+        MutantSpec {
+            id: "mut-16",
+            category: "terminal_command_import_exit",
+            file: "crates/krino-build/lean/restricted_check.lean",
+            description: "break before elaborating Parser.isTerminalCommand (drops mid-file import error)",
+            needle: "    let isTerm := Parser.isTerminalCommand cmd",
+            replacement: "    let isTerm := Parser.isTerminalCommand cmd\n    if isTerm then\n      break",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "--ignored",
+                "mid_file_import_reports_elaboration_errors_and_exit_retains_warning",
+            ],
+        },
+        MutantSpec {
+            id: "mut-17",
+            category: "report_unknown_kind",
+            file: "crates/krino-build/src/restricted.rs",
+            description: "skip DISALLOWED_EVAL_KINDS whitelist validation on report kind",
+            needle: "if !DISALLOWED_EVAL_KINDS.contains(&kind.as_str()) {",
+            replacement: "if false && !DISALLOWED_EVAL_KINDS.contains(&kind.as_str()) {",
+            test_target: "restricted_mode",
+            extra_args: &["restricted_report_unparseable_or_bad_spans_returns_err_never_clean"],
+        },
+        MutantSpec {
+            id: "mut-18",
+            category: "report_missing_wrapper_kind",
+            file: "crates/krino-build/src/restricted.rs",
+            description: "accept missing wrapper_kind key as None in report parser",
+            needle: "            Some(LenientJson::Null) => None,\n            Some(LenientJson::String(s)) if !s.is_empty() => Some(s.clone()),\n            None => {\n                return Err(bad_restricted(format!(\n                    \"{ctx}: missing required field 'wrapper_kind'\"\n                )));\n            }",
+            replacement: "            Some(LenientJson::Null) | None => None,\n            Some(LenientJson::String(s)) if !s.is_empty() => Some(s.clone()),",
+            test_target: "restricted_mode",
+            extra_args: &["restricted_report_unparseable_or_bad_spans_returns_err_never_clean"],
+        },
+        MutantSpec {
+            id: "mut-19",
+            category: "report_line_zero",
+            file: "crates/krino-build/src/restricted.rs",
+            description: "allow line == 0 in 1-based skipped diagnostic line check",
+            needle: "if line == 0 {",
+            replacement: "if false && line == 0 {",
+            test_target: "restricted_mode",
+            extra_args: &["restricted_report_unparseable_or_bad_spans_returns_err_never_clean"],
+        },
+        MutantSpec {
+            id: "mut-20",
+            category: "report_duplicate_keys",
+            file: "crates/krino-build/src/restricted.rs",
+            description: "use duplicate-accepting parse_json_lenient instead of parse_json_lenient_unique_keys",
+            needle: "parse_json_lenient_unique_keys(report_json)",
+            replacement: "parse_json_lenient(report_json)",
+            test_target: "restricted_mode",
+            extra_args: &["restricted_report_unparseable_or_bad_spans_returns_err_never_clean"],
+        },
+    ];
+
+    println!("=== MUTATION_TABLE_BEGIN ===");
+    println!("| ID | Category | File | Mutant | Status | Killing tests |");
+    println!("| --- | --- | --- | --- | --- | --- |");
+
+    let mut killed = 0usize;
+    let mut survived = 0usize;
+    let mut unbuilt = 0usize;
+    let mut setup_err = 0usize;
+
+    for m in mutants {
+        let path = root.join(m.file);
+        let original = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                setup_err += 1;
+                println!(
+                    "| {} | {} | `{}` | {} | SETUP_ERR | read failed: {} |",
+                    m.id, m.category, m.file, m.description, e
+                );
+                continue;
+            }
+        };
+        let count = original.matches(m.needle).count();
+        if count != 1 {
+            setup_err += 1;
+            println!(
+                "| {} | {} | `{}` | {} | SETUP_ERR | needle count={} |",
+                m.id, m.category, m.file, m.description, count
+            );
+            continue;
+        }
+        let mutated = original.replacen(m.needle, m.replacement, 1);
+        if let Err(e) = std::fs::write(&path, &mutated) {
+            setup_err += 1;
+            println!(
+                "| {} | {} | `{}` | {} | SETUP_ERR | write failed: {} |",
+                m.id, m.category, m.file, m.description, e
+            );
+            continue;
+        }
+
+        let mut cmd_args: Vec<&str> = vec![
+            "test",
+            "--manifest-path",
+            "crates/Cargo.toml",
+            "-p",
+            "krino-build",
+            "--locked",
+            "--test",
+            m.test_target,
+            "--",
+        ];
+        cmd_args.extend_from_slice(m.extra_args);
+        let output = Command::new(&cargo)
+            .args(&cmd_args)
+            .current_dir(root)
+            .env("KRINO_LEAN_TOOLCHAIN_DIR", toolchain_dir)
+            .output();
+
+        let _ = std::fs::write(&path, &original);
+
+        match output {
+            Err(e) => {
+                setup_err += 1;
+                println!(
+                    "| {} | {} | `{}` | {} | SETUP_ERR | spawn failed: {} |",
+                    m.id, m.category, m.file, m.description, e
+                );
+            }
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if out.status.success() {
+                    survived += 1;
+                    println!(
+                        "| {} | {} | `{}` | {} | SURVIVED | none |",
+                        m.id, m.category, m.file, m.description
+                    );
+                } else {
+                    let failed_tests: Vec<&str> = stdout
+                        .lines()
+                        .filter_map(|l| {
+                            let t = l.trim();
+                            t.strip_prefix("test ")?.strip_suffix(" ... FAILED")
+                        })
+                        .collect();
+                    if !failed_tests.is_empty() || stdout.contains("test result: FAILED.") {
+                        killed += 1;
+                        let names = if failed_tests.is_empty() {
+                            "failed_summary".to_string()
+                        } else {
+                            failed_tests.join(", ")
+                        };
+                        println!(
+                            "| {} | {} | `{}` | {} | KILLED | `{}` |",
+                            m.id, m.category, m.file, m.description, names
+                        );
+                    } else {
+                        unbuilt += 1;
+                        let snippet: String = stderr
+                            .lines()
+                            .filter(|l| l.contains("error"))
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" ; ")
+                            .replace('|', "/");
+                        println!(
+                            "| {} | {} | `{}` | {} | UNBUILT | {} |",
+                            m.id, m.category, m.file, m.description, snippet
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    println!("=== MUTATION_TABLE_END ===");
+    println!(
+        "MUTATION_SUMMARY: total={} killed={} survived={} unbuilt={} setup_err={}",
+        mutants.len(),
+        killed,
+        survived,
+        unbuilt,
+        setup_err
+    );
+    Err(format!(
+        "mutation probe complete: {killed}/{} killed, {survived} survived, {unbuilt} unbuilt, {setup_err} setup_err",
+        mutants.len()
+    ))
 }
 
 #[cfg(test)]
