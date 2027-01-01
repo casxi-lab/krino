@@ -585,6 +585,8 @@ fn allowed_constructs_comments_strings_and_all_six_quotations_pass_cleanly() {
         "  | mk : Nat → SampleInd\n",
         "class SampleClass (α : Type) where\n",
         "  val : α\n",
+        "class inductive OkClassInd : Type where\n",
+        "  | mk : OkClassInd\n",
         "\n",
         "theorem okThm : 1 + 1 = 2 := rfl\n",
     );
@@ -614,7 +616,13 @@ fn allowed_constructs_comments_strings_and_all_six_quotations_pass_cleanly() {
         rec.teardown_scope,
         TeardownScope::ProcessTreeConfirmed | TeardownScope::ProcessGroupOnly
     ));
-    for expected_decl in ["SampleStruct", "SampleInd", "SampleClass", "okThm"] {
+    for expected_decl in [
+        "SampleStruct",
+        "SampleInd",
+        "SampleClass",
+        "OkClassInd",
+        "okThm",
+    ] {
         assert!(
             rec.elaborated_declarations
                 .iter()
@@ -1250,12 +1258,9 @@ fn header_failure_partial_eval_and_small_max_heartbeats() {
     );
 
     // (c) Tiny user max_heartbeats throttles user elaboration (ElaborationErrors), not `lean --run` helper itself.
+    let hb_src = b"theorem hb : (List.replicate 40 1).length = 40 := by decide\n";
     let tiny_hb_budget = JobBudget::new(2, 500).with_max_heartbeats(Some(1));
-    let hb_req = RestrictedCheckRequest::new(
-        "tiny_hb.lean",
-        b"theorem hb : (List.replicate 40 1).length = 40 := by decide\n".to_vec(),
-        tiny_hb_budget,
-    );
+    let hb_req = RestrictedCheckRequest::new("tiny_hb.lean", hb_src.to_vec(), tiny_hb_budget);
     let hb_rec = check_restricted_syntax_host(&tc, &hb_req, &opts, ManualClock::new(0))
         .expect("helper must not be throttled by user max_heartbeats=1");
     assert!(
@@ -1270,4 +1275,104 @@ fn header_failure_partial_eval_and_small_max_heartbeats() {
         hb_rec.status,
         hb_rec.elaboration_messages
     );
+    assert!(
+        hb_rec
+            .elaboration_messages
+            .iter()
+            .any(|m| m.severity == CompileSeverity::Error
+                && m.message.to_ascii_lowercase().contains("heartbeats")),
+        "expected heartbeat error message for max_heartbeats=1, got {:?}",
+        hb_rec.elaboration_messages
+    );
+
+    // Control run with default budget (max_heartbeats = None) on the same theorem passes cleanly.
+    let ctrl_req = RestrictedCheckRequest::new("tiny_hb.lean", hb_src.to_vec(), budget);
+    let ctrl_rec = check_restricted_syntax_host(&tc, &ctrl_req, &opts, ManualClock::new(0))
+        .expect("control run with default max_heartbeats");
+    assert_eq!(
+        ctrl_rec.status,
+        RestrictedCheckStatus::Clean,
+        "expected Clean on control run, messages={:?}",
+        ctrl_rec.elaboration_messages
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn choice_ambiguity_and_hyphenated_nested_private_decl() {
+    let tc = load_pinned_toolchain();
+    let opts = HostRestrictedCheckOptions::default();
+    let budget = JobBudget::new(2, 500);
+    let mut work = HandoffDir::new("restricted-choice-and-nested").expect("handoff");
+
+    // (a) Ambiguous `#eval` syntax produces a `choice` node; hits must be deduplicated
+    // with `wrapper_kind == None` (never `"choice"`), non-executed, and `afterChoice` elaborated.
+    let marker = work.path().join("choice_marker");
+    let choice_src = format!(
+        "syntax \"#eval \" term : command\n#eval show IO Unit from IO.FS.writeFile (\"{}\" : System.FilePath) \"NO\"\ndef afterChoice : Nat := 1\n",
+        escape_lean_str(&marker)
+    );
+    let choice_req =
+        RestrictedCheckRequest::new("choice_eval.lean", choice_src.as_bytes().to_vec(), budget);
+    let choice_rec = check_restricted_syntax_host(&tc, &choice_req, &opts, ManualClock::new(0))
+        .expect("check choice_eval");
+    assert_eq!(
+        choice_rec.status,
+        RestrictedCheckStatus::CompletedWithSkipped { skipped_count: 1 },
+        "messages={:?}",
+        choice_rec.elaboration_messages
+    );
+    assert_eq!(
+        choice_rec.skipped_diagnostics.len(),
+        1,
+        "ambiguous choice hits must be deduplicated: {:?}",
+        choice_rec.skipped_diagnostics
+    );
+    let hit = &choice_rec.skipped_diagnostics[0];
+    assert_eq!(hit.kind, "Lean.Parser.Command.eval");
+    assert_eq!(
+        hit.wrapper_kind, None,
+        "choiceKind must not be recorded as wrapper_kind"
+    );
+    assert!(!marker.exists(), "ambiguous #eval must not execute");
+    assert!(
+        choice_rec
+            .elaborated_declarations
+            .iter()
+            .any(|d| d == "afterChoice"),
+        "expected afterChoice elaborated: {:?}",
+        choice_rec.elaborated_declarations
+    );
+
+    // (b) Hyphenated nested relative path preserves hierarchical module name segments.
+    let nested_src = b"private def hiddenVal : Nat := 1\ndef pubVal : Nat := hiddenVal\n";
+    let nested_req = RestrictedCheckRequest::new("sub/ch-1.lean", nested_src.to_vec(), budget);
+    let nested_rec = check_restricted_syntax_host(&tc, &nested_req, &opts, ManualClock::new(0))
+        .expect("check sub/ch-1.lean");
+    assert_eq!(
+        nested_rec.status,
+        RestrictedCheckStatus::Clean,
+        "messages={:?}",
+        nested_rec.elaboration_messages
+    );
+    assert!(
+        nested_rec
+            .elaborated_declarations
+            .iter()
+            .any(|d| d == "pubVal"),
+        "expected pubVal in {:?}",
+        nested_rec.elaborated_declarations
+    );
+    assert!(
+        nested_rec
+            .elaborated_declarations
+            .iter()
+            .any(|d| d.starts_with("_private.sub.")
+                && d.contains("ch-1")
+                && d.contains("hiddenVal")),
+        "expected hierarchical private name for sub/ch-1.lean in {:?}",
+        nested_rec.elaborated_declarations
+    );
+
+    work.cleanup().expect("cleanup");
 }

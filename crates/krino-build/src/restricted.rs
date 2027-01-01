@@ -568,10 +568,13 @@ pub struct RestrictedCheckRecord {
     pub header_failed: bool,
     pub skipped_diagnostics: Vec<SkippedEvalDiagnostic>,
     pub elaboration_messages: Vec<RestrictedElabMessage>,
-    /// Top-level named declarations (`def`, `theorem`, `abbrev`, `opaque`,
-    /// `axiom`, `inductive`, `class inductive`, `structure`, `class`)
-    /// elaborated in the unit; omits anonymous `example` and unnamed
-    /// `instance` declarations.
+    /// Top-level named `def`, `theorem`, `abbrev`, `opaque`, `axiom`,
+    /// `inductive`, `class inductive`, `structure`, and `class` declarations
+    /// from commands without parse or elaboration errors (descending into
+    /// `mutual` and `... in` only); omits `example`, all `instance`
+    /// declarations (named and anonymous), `coinductive`, declarations from
+    /// commands that reported errors, and declarations nested inside other
+    /// wrapper commands such as `#guard_msgs`.
     pub elaborated_declarations: Vec<String>,
     pub execution_mode: ExecutionMode,
     pub teardown_scope: TeardownScope,
@@ -589,10 +592,13 @@ pub struct ParsedRestrictedReport {
     pub skipped_commands: usize,
     pub skipped_diagnostics: Vec<SkippedEvalDiagnostic>,
     pub elaboration_messages: Vec<RestrictedElabMessage>,
-    /// Top-level named declarations (`def`, `theorem`, `abbrev`, `opaque`,
-    /// `axiom`, `inductive`, `class inductive`, `structure`, `class`)
-    /// elaborated in the unit; omits anonymous `example` and unnamed
-    /// `instance` declarations.
+    /// Top-level named `def`, `theorem`, `abbrev`, `opaque`, `axiom`,
+    /// `inductive`, `class inductive`, `structure`, and `class` declarations
+    /// from commands without parse or elaboration errors (descending into
+    /// `mutual` and `... in` only); omits `example`, all `instance`
+    /// declarations (named and anonymous), `coinductive`, declarations from
+    /// commands that reported errors, and declarations nested inside other
+    /// wrapper commands such as `#guard_msgs`.
     pub elaborated_declarations: Vec<String>,
 }
 
@@ -845,7 +851,12 @@ pub fn check_restricted_syntax_host<C: JobClock + 'static>(
     opts: &HostRestrictedCheckOptions,
     clock: C,
 ) -> Result<RestrictedCheckRecord, BuildError> {
-    let stem = validate_compile_source_path(&req.source_path)?;
+    let _ = validate_compile_source_path(&req.source_path)?;
+    let rel_mod = req
+        .source_path
+        .strip_suffix(".lean")
+        .expect("validated .lean suffix")
+        .to_owned();
     let _ = LfToRawByteMap::from_raw_bytes(&req.source_bytes)?;
     req.budget.validate().map_err(bad_restricted)?;
     if !tc.dir().is_absolute() {
@@ -937,7 +948,7 @@ pub fn check_restricted_syntax_host<C: JobClock + 'static>(
         args.extend([
             "--run".to_owned(),
             helper_str,
-            stem,
+            rel_mod,
             src_str,
             out_str,
             max_hb_str,

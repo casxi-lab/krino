@@ -137,7 +137,7 @@
       "id": "elab_bv_decide",
       "category": "unclosable_elaboration",
       "name": "Bit-vector decision procedure (bv_decide)",
-      "executes": "Runs bit-blasting and spawns an external SAT solver process configured by sat.solver (defaulting to cadical beside lean, or any program set via set_option sat.solver) via IO.Process.spawn (Lean 4.37.1 Attr.lean:32-42, TacticContext.lean:55-65, External.lean:99-101,219-231), then records the verified result as an added axiom",
+      "executes": "Runs bit-blasting and spawns an external SAT solver process configured by sat.solver (defaulting to cadical beside lean, then cadical from PATH, or any program set via set_option sat.solver) via IO.Process.spawn (Lean 4.37.1 Attr.lean:32-42, TacticContext.lean:55-65, External.lean:99-101,219-231), then records the verified result as an added axiom",
       "blocked_by_revoking_exec_right": "no",
       "exec_right_note": "Runs under ExecRight::None without host OS isolation; can launch arbitrary external processes via sat.solver and the resulting proof rests on the Lean compiler (see Lean version)",
       "restricted_mode_disposition": "unclosable_declared",

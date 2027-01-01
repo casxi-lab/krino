@@ -214,6 +214,10 @@ private def writeReportNew (outPath : String) (json : String) : IO Unit := do
   h.putStr json
   h.flush
 
+private def moduleNameFromRelPath (rel : String) : Name :=
+  (rel.splitOn "/").foldl (init := Name.anonymous) fun acc seg =>
+    if seg.isEmpty then acc else Name.mkStr acc seg
+
 def main (args : List String) : IO UInt32 := do
   let [modNameStr, srcPath, outPath, maxHbStr] := args
     | do
@@ -245,7 +249,7 @@ def main (args : List String) : IO UInt32 := do
   let inputCtx := Parser.mkInputContext source srcPath
   let (header, parserState, headerMessages) ← Parser.parseHeader inputCtx
   let (env, headerMessages) ←
-    Elab.processHeader header userOpts headerMessages inputCtx (mainModule := Name.mkSimple modNameStr)
+    Elab.processHeader header userOpts headerMessages inputCtx (mainModule := moduleNameFromRelPath modNameStr)
   if headerMessages.hasErrors then
     let msgItems ← collectMessages headerMessages #[]
     writeReportNew outPath (formatReportJson true 0 #[] msgItems #[])

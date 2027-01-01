@@ -17,14 +17,14 @@ Restricted mode on the host development bench is at verification level **A0**:
 - The auxiliary pre-elaboration syntax check is **not a security boundary**.
   During elaboration on the host, Lean executes elaboration-time code
   (`run_tac`, `by_elab`, `include_str`, `native_decide`, `bv_decide`,
-  `initialize`, `builtin_initialize`, and user-defined tactics and macros)
+  `initialize` hooks of imported modules, and user-defined tactics and macros)
   with the host user's permissions inside `lean`, **and can also spawn external
   child processes** (for example `bv_decide` invoking the binary configured by
-  `sat.solver`, defaulting to `cadical` beside `lean`, or user tactics and
-  macros calling `IO.Process.spawn`). A user macro can expand to `#eval` after
-  syntax inspection, and elaboration-time code runs as the same OS user and
-  can tamper with files inside the scratch directory, including in-scratch
-  report files.
+  `sat.solver`, defaulting to `cadical` beside `lean`, then `cadical` from
+  `PATH`, or user tactics and macros calling `IO.Process.spawn`). A user macro
+  can expand to `#eval` after syntax inspection, and elaboration-time code runs
+  as the same OS user and can tamper with files inside the scratch directory,
+  including in-scratch report files.
 
 ## Entry inventory
 
@@ -49,7 +49,7 @@ specification entries rather than claiming interception.
 | `elab_by_elab` | `unclosable_elaboration` | Elaboration term metaprogramming (by_elab) | Term-elaborator metaprogramming executed inside lean during elaboration | `no` — Runs inside lean under ExecRight::None without OS isolation on host | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
 | `elab_include_str` | `unclosable_elaboration` | Compile-time file read (include_str) | Evaluates the path term, then reads the resulting host file (resolved against the source directory) during term elaboration (Lean 4.37.1 src/Lean/Elab/BuiltinTerm.lean:432,437-446) | `no` — Runs inside lean under ExecRight::None with the host process user's filesystem access | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
 | `elab_native_decide` | `unclosable_elaboration` | Native decision procedure (native_decide) | Compiles and evaluates a decidable proposition during elaboration and records the result as an added axiom | `no` — Runs inside lean under ExecRight::None; the resulting proof rests on the Lean compiler (see Lean version) | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
-| `elab_bv_decide` | `unclosable_elaboration` | Bit-vector decision procedure (bv_decide) | Runs bit-blasting and spawns an external SAT solver process configured by sat.solver (defaulting to cadical beside lean, or any program set via set_option sat.solver) via IO.Process.spawn (Lean 4.37.1 Attr.lean:32-42, TacticContext.lean:55-65, External.lean:99-101,219-231), then records the verified result as an added axiom | `no` — Runs under ExecRight::None without host OS isolation; can launch arbitrary external processes via sat.solver and the resulting proof rests on the Lean compiler (see Lean version) | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_bv_decide` | `unclosable_elaboration` | Bit-vector decision procedure (bv_decide) | Runs bit-blasting and spawns an external SAT solver process configured by sat.solver (defaulting to cadical beside lean, then cadical from PATH, or any program set via set_option sat.solver) via IO.Process.spawn (Lean 4.37.1 Attr.lean:32-42, TacticContext.lean:55-65, External.lean:99-101,219-231), then records the verified result as an added axiom | `no` — Runs under ExecRight::None without host OS isolation; can launch arbitrary external processes via sat.solver and the resulting proof rests on the Lean compiler (see Lean version) | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
 | `elab_initialize` | `unclosable_elaboration` | Module initializer (initialize) | Executes user IO initializer hooks when a file imports the module that defines them, not when elaborating the defining file itself (Lean 4.37.1 src/Lean/Compiler/InitAttr.lean:104-105) | `no` — Runs inside lean under ExecRight::None when initializers are enabled and the defining module is imported | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
 | `elab_builtin_initialize` | `unclosable_elaboration` | Builtin module initializer (builtin_initialize) | Builtin IO initializer hook for Lean bootstrapping; registered with runAfterImport = false and not run when importing user modules in Lean 4.37.1 (InitAttr.lean:36,125, ir_interpreter.cpp:1365-1366), listed because the syntax is available | `no` — Not executed on user-module import in Lean 4.37.1; listed honestly alongside initialize | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
 | `elab_user_tactics_macros` | `unclosable_elaboration` | User-defined tactics and macros | Arbitrary Lean metaprograms during elaboration, including macros expanding to #eval after syntax inspection | `no` — Runs inside lean under ExecRight::None and bypasses pre-elaboration syntax checks | `unclosable_declared` — Honestly declared unclosable during host elaboration; proves syntax check is auxiliary only | unclosable during host elaboration (honestly declared; not intercepted) |
@@ -197,10 +197,12 @@ on Lean 4.37.1's parser (`Parser.parseHeader`, `Elab.processHeader`, and
   non-monotonic `command_index` values) is rejected as an error and **never**
   treated as `RestrictedCheckStatus::Clean`.
   `RestrictedCheckRecord::elaborated_declarations` records top-level named
-  declarations (`def`, `theorem`, `abbrev`, `opaque`, `axiom`, `inductive`,
-  `class inductive`, `structure`, `class`) present in the environment after
-  elaboration and omits anonymous `example` and unnamed `instance`
-  declarations.
+  `def`, `theorem`, `abbrev`, `opaque`, `axiom`, `inductive`,
+  `class inductive`, `structure`, and `class` declarations from commands
+  without parse or elaboration errors (descending into `mutual` and `... in`
+  only), and omits `example`, all `instance` declarations (named and
+  anonymous), `coinductive`, declarations from commands that reported errors,
+  and declarations nested inside other wrapper commands such as `#guard_msgs`.
 
 ### Rust usage example
 
@@ -209,22 +211,27 @@ use krino_build::{
     HostRestrictedCheckOptions, PinnedToolchain, RestrictedCheckRequest, RestrictedCheckStatus,
     check_restricted_syntax_host,
 };
-use krino_job::{JobBudget, ManualClock};
+use krino_job::{HostMonotonicClock, JobBudget};
 
 fn inspect_restricted_unit(
     tc: &PinnedToolchain,
     source_bytes: Vec<u8>,
 ) -> Result<RestrictedCheckStatus, krino_build::BuildError> {
-    let req = RestrictedCheckRequest::new("unit.lean", source_bytes, JobBudget::new(2, 500));
+    let budget = JobBudget::new(2, 1_000_000_000).with_time_limit_ns(Some(30_000_000_000));
+    let req = RestrictedCheckRequest::new("unit.lean", source_bytes, budget);
     let record = check_restricted_syntax_host(
         tc,
         &req,
         &HostRestrictedCheckOptions::default(),
-        ManualClock::new(0),
+        HostMonotonicClock::new(),
     )?;
     Ok(record.status)
 }
 ```
+
+Use `HostMonotonicClock::new()` for real wall-clock enforcement; `ManualClock`
+only advances when driven explicitly via `advance_ns` and does not trigger
+wall-clock timeouts on non-terminating inputs.
 
 ## Running tests
 
