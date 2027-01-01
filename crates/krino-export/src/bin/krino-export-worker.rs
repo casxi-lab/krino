@@ -123,7 +123,7 @@ fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
             while end > 0 && !head_s.is_char_boundary(end) {
                 end -= 1;
             }
-            return head_s[..end].as_bytes().to_vec();
+            return head_s.as_bytes()[..end].to_vec();
         }
         let mut head_end = head_cap.min(head_s.len());
         while head_end > 0 && !head_s.is_char_boundary(head_end) {
@@ -631,9 +631,10 @@ mod tests {
 
     #[test]
     fn drain_bounded_respects_small_caps_and_large_floods() {
-        // Small caps below and around marker length (15 bytes) must never exceed cap.
+        // Small caps below and around marker length (14 bytes) must never exceed cap.
+        assert_eq!("\n...[omitted]\n".len(), 14);
         let mixed: Vec<u8> = [b"abc".as_slice(), &[0xFF; 12], b"xyz".as_slice()].concat();
-        for cap in [0usize, 1, 2, 10, 14, 15, 16, 20, 28, 30] {
+        for cap in [0usize, 1, 2, 10, 13, 14, 15, 16, 20, 27, 28, 30] {
             let out = drain_bounded(Cursor::new(&mixed), cap);
             assert!(
                 out.len() <= cap,

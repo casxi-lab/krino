@@ -106,7 +106,10 @@ footprint) and the `CheckedHandoff` loaders (`load_proof_from_handoff`,
 copy with `O_NOFOLLOW | O_NONBLOCK`, reject `.olean` paths and magic bytes,
 hash and parse in the same single streaming pass over the open file handle, and
 verify `(header, bytes, lines, sha256)` against the sealed manifest before
-returning:
+returning. Compact table identifiers (`NameId`, `LevelId`, `ExprId`, `BlockId`,
+`LevelSlice`, and `LitId`) are meaningful only inside the `ParsedExport`
+instance that produced them; passing an identifier into another `ParsedExport`
+reads an unrelated node or panics out of bounds:
 
 - **Framing and strict JSON.** Every line must be LF-terminated UTF-8 with no
   `0x0D` (`\r`), no blank lines, no trailing tokens, no duplicate keys (even
@@ -496,6 +499,25 @@ one of the following `HeaderErrorKind` values:
 | `MissingKey` | Missing `meta`, `exporter`, `format`, `lean`, `name`, `version`, or `githash` | Ensure every pinned identity field is explicitly present |
 | `InvalidFieldType` | Any of the five leaf metadata fields is not a JSON string (for example a number, boolean, null, array, or object) | Prevent type coercion such as `3.1` vs `"3.1.0"` |
 | `WhitelistMismatch(HeaderField)` | Any of the five decoded string fields (`ExporterName`, `ExporterVersion`, `FormatVersion`, `LeanVersion`, `LeanGithash`) differs from the compiled whitelist | Accept exports only from the exact pinned Lean release, exporter, and format |
+
+## Single-pass handoff load rejection table
+
+Every single-pass handoff load failure (`load_proof_from_handoff`,
+`load_statement_from_handoff`, and `load_handoff_exports`) returns a typed
+`ExportLoadError` with one of the following `ExportLoadErrorKind` values:
+
+| `ExportLoadErrorKind` | Trigger condition | Security rationale |
+| --- | --- | --- |
+| `NotFound` | The private export path referenced by `CheckedHandoff` does not exist when opened | Fail closed rather than proceeding with a missing private handoff copy |
+| `SymlinkRejected` | Opening the private export path with `O_NOFOLLOW` reports a symbolic link (`ELOOP`) | Prevent symlink redirection to an unintended host file outside the private handoff |
+| `DirectoryRejected` | The private export path resolves to a directory instead of a regular file | Reject directory targets before attempting stream reads |
+| `NotRegularFile` | The opened file descriptor is neither a regular file nor a directory (for example a FIFO, socket, or device node, opened with `O_NONBLOCK` so writerless FIFOs cannot hang) | Prevent blocking or non-reproducible streaming from non-regular filesystem entries |
+| `OleanPathRejected` | The target path matches the forbidden `.olean`, `*.olean`, or `*.olean.*` pattern before opening | Enforce the cache-only `.olean` boundary at the path layer |
+| `OleanMagicRejected` | The first five streamed bytes match Lean's `b"olean"` file magic (including across split read chunks) | Reject renamed `.olean` artifacts before any downstream export parsing proceeds |
+| `IoError` | An underlying OS open or metadata I/O error occurs while opening the private file | Fail closed on unexpected filesystem errors |
+| `ExportValidation(ExportErrorKind)` | Streaming validation or table construction fails during the single pass over the opened file handle | Propagate exact format 3.1.0 framing, JSON, schema, safety, index, or closure rejections |
+| `DigestMismatch` | The single-pass `(header, bytes, lines, sha256)` computed over the exact bytes consumed by `parse_export_stream` disagrees with the sealed manifest entry | Detect post-handoff replacement or truncation between `open_for_check` and single-pass table loading |
+| `ManifestInconsistent` | `CheckedHandoff::statement_path()` presence disagrees with `manifest.statement` presence | Fail closed if internal handoff metadata and manifest state ever diverge |
 
 ## Verification
 

@@ -234,32 +234,6 @@ fn has_ignore_ident(text: &str) -> bool {
         .any(|tok| tok == "ignore")
 }
 
-/// Strips a trailing `//` line comment outside double-quoted string literals.
-#[cfg(test)]
-fn strip_line_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_string = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            if b == b'\\' {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-        } else if b == b'"' {
-            in_string = true;
-        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            return &line[..i];
-        }
-        i += 1;
-    }
-    line
-}
-
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -1019,21 +993,32 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         );
         assert!(check_package_lean_test_count("krino-z", 1, 0).is_err());
 
-        // Direct unit tests for strip_line_comment string & escape handling.
-        assert_eq!(strip_line_comment("ignore, // trailing"), "ignore, ");
-        assert_eq!(
-            strip_line_comment("let s = \"a//b\"; // tail"),
-            "let s = \"a//b\"; "
-        );
-        assert_eq!(
-            strip_line_comment("let s = \"a\\\"//b\"; // tail"),
-            "let s = \"a\\\"//b\"; "
-        );
-        assert_eq!(
-            strip_line_comment("let s = \"a\\\\\"; // tail"),
-            "let s = \"a\\\\\"; "
-        );
-        assert_eq!(strip_line_comment("let s = \"\\"), "let s = \"\\");
+        // Direct unit tests for AttrIgnoreScanner string, escape, and line-comment handling.
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(sc.line_has_attr_ignore("#[cfg_attr(foo, ignore, // trailing"));
+        assert!(!sc.line_has_attr_ignore(")]"));
+
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(sc.line_has_attr_ignore("#[cfg_attr(foo = \"a//b\", ignore)] // tail"));
+
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(sc.line_has_attr_ignore("#[cfg_attr(foo = \"a\\\"//b\", ignore)] // tail"));
+
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(!sc.line_has_attr_ignore("#[cfg_attr(foo = \"a\\\"//ignore\", allow(dead_code))]"));
+
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(sc.line_has_attr_ignore("#[cfg_attr(foo = \"a\\\\\", ignore)] // tail"));
+
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(!sc.line_has_attr_ignore("#[cfg_attr(foo = \"a\\\\\", // ignore"));
+        assert!(!sc.line_has_attr_ignore("    allow(dead_code))]"));
+
+        // A trailing backslash at EOL inside a string literal must not panic and keeps the string open.
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(!sc.line_has_attr_ignore("#[doc = \"\\"));
+        assert!(!sc.line_has_attr_ignore("ignore\")]"));
+        assert!(sc.line_has_attr_ignore("#[ignore]"));
     }
 
     #[test]

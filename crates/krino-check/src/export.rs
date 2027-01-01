@@ -499,6 +499,11 @@ impl DeclRecord {
 ///
 /// Constructed exclusively by [`parse_export_stream`] or the single-pass
 /// [`CheckedHandoff`] loaders so unvalidated structures cannot be forged.
+///
+/// Compact table identifiers ([`NameId`], [`LevelId`], [`ExprId`], [`BlockId`],
+/// [`LevelSlice`], and [`LitId`]) are meaningful only inside the [`ParsedExport`]
+/// instance that produced them; passing an identifier into another
+/// [`ParsedExport`] reads an unrelated node or panics out of bounds.
 #[derive(Clone, Debug)]
 pub struct ParsedExport {
     summary: ValidatedExport,
