@@ -11,14 +11,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use krino_build::{
-    CompileOutcome, CompileRequest, ExitReason, HostCompileOptions, HostRunOptions, PanicCount,
-    PanicPolicy, PinnedToolchain, ProgramDigests, RunAdmissionPolicy, RunMode, RunRequest,
-    RunStage, compile_host, create_run_backend, elaborate_unit_for_interpret, finalize_run_record,
-    parse_json_lenient, prepare_run_command, run_host, submit_prepared_run,
+    BuildError, CompileOutcome, CompileRequest, ExitReason, HostCompileOptions, HostRunOptions,
+    PanicCount, PanicPolicy, PinnedToolchain, ProgramDigests, RunAdmissionPolicy, RunMode,
+    RunRequest, RunStage, compile_host, create_run_backend, elaborate_unit_for_interpret,
+    finalize_run_record, parse_json_lenient, prepare_run_command, run_host, sha256_hex,
+    submit_prepared_run,
 };
 use krino_job::{
     BudgetKind, CancelAck, CancelDetail, CancelReason, CgroupPolicy, ExhaustionDetail,
@@ -257,6 +259,8 @@ fn wrap_spec_with_shell(spec: &mut HostCommandSpec, script: &str, extra_prefix: 
     spec.args = args;
 }
 
+const SIGABRT: i32 = 6;
+
 const SPIN_LEAN_SRC: &str = "\
 partial def spin : IO Unit := do\n\
   IO.sleep 20\n\
@@ -378,12 +382,19 @@ fn approach_a_runs_all_six_frozen_samples_without_lean_sources_and_matches_nativ
             .with_args(case.args.clone());
             let denied = run_host(None, &denied_req, &run_opts, ManualClock::new(0)).expect("deny");
             assert!(matches!(denied.exit, ExitReason::LaunchRefused { .. }));
+            assert_eq!(denied.teardown_scope, None);
+            assert_eq!(denied.binary_sha256, None);
 
             let native_req = denied_req.with_admission(allow_native);
             let native_rec =
                 run_host(None, &native_req, &run_opts, ManualClock::new(0)).expect("native run");
             assert_eq!(native_rec.exit, ExitReason::Exited(0));
             assert_eq!(native_rec.merged_stages, vec![RunStage::NativeRun]);
+            assert!(native_rec.teardown_scope.is_some());
+            assert_eq!(
+                native_rec.binary_sha256,
+                Some(sha256_hex(&fs::read(&bin_path).expect("read bin")))
+            );
             assert_eq!(
                 native_rec.stdout.as_ref().expect("native stdout").head,
                 rec.stdout.as_ref().expect("interp stdout").head
@@ -612,7 +623,10 @@ fn compiled_infinite_loop_ignoring_sigterm_and_setsid_cancelled_via_manual_clock
             budget_note: None,
         }))
     );
-    assert_eq!(rec.teardown_scope, TeardownScope::ProcessTreeConfirmed);
+    assert_eq!(
+        rec.teardown_scope,
+        Some(TeardownScope::ProcessTreeConfirmed)
+    );
     assert!(
         !is_pid_alive(gc_pid),
         "setsid grandchild {gc_pid} survived cgroup.kill"
@@ -680,7 +694,10 @@ fn compiled_infinite_loop_time_budget_exhausted_via_manual_clock() {
             forced: true,
         }))
     );
-    assert_eq!(rec.teardown_scope, TeardownScope::ProcessTreeConfirmed);
+    assert_eq!(
+        rec.teardown_scope,
+        Some(TeardownScope::ProcessTreeConfirmed)
+    );
     assert!(layer.shutdown().is_empty());
     work.cleanup().expect("cleanup");
 }
@@ -751,7 +768,10 @@ fn interpreted_infinite_loop_cancelled_via_manual_clock() {
             budget_note: None,
         }))
     );
-    assert_eq!(rec.teardown_scope, TeardownScope::ProcessTreeConfirmed);
+    assert_eq!(
+        rec.teardown_scope,
+        Some(TeardownScope::ProcessTreeConfirmed)
+    );
     assert!(layer.shutdown().is_empty());
     work.cleanup().expect("cleanup");
 }
@@ -786,7 +806,10 @@ fn compiled_infinite_loop_time_budget_exhausted_via_host_monotonic_clock() {
             ..
         }))
     ));
-    assert_eq!(rec.teardown_scope, TeardownScope::ProcessTreeConfirmed);
+    assert_eq!(
+        rec.teardown_scope,
+        Some(TeardownScope::ProcessTreeConfirmed)
+    );
     work.cleanup().expect("cleanup");
 }
 
@@ -858,14 +881,14 @@ fn panic_continue_and_terminate_on_native_and_interpreted_plus_flood_and_exit0()
         assert_eq!(
             term.exit,
             ExitReason::Signaled {
-                signal: Some(libc::SIGABRT),
+                signal: Some(SIGABRT),
             },
             "{label} Terminate exit"
         );
-        assert_eq!(term.termination_signal, Some(libc::SIGABRT), "{label} sig");
-        assert!(
-            term.panic_count.count >= 1,
-            "{label} counted panic before abort"
+        assert_eq!(term.termination_signal, Some(SIGABRT), "{label} sig");
+        assert_eq!(
+            term.panic_count.count, 1,
+            "{label} Terminate must abort on the exact first panic"
         );
         assert!(term.panic_count.complete, "{label} complete == eof_reached");
         assert_no_core_files(&core_check_dir);
@@ -1014,7 +1037,7 @@ fn race_deadline_wins_before_panic_abort() {
             forced: false,
         }))
     );
-    assert_eq!(rec.termination_signal, Some(libc::SIGABRT));
+    assert_eq!(rec.termination_signal, Some(SIGABRT));
     assert_no_core_files(&core_dir);
     assert!(layer.shutdown().is_empty());
     work.cleanup().expect("cleanup");
@@ -1071,13 +1094,152 @@ fn race_panic_abort_wins_before_deadline() {
     assert_eq!(
         rec.exit,
         ExitReason::Signaled {
-            signal: Some(libc::SIGABRT),
+            signal: Some(SIGABRT),
         }
     );
-    assert_eq!(rec.termination_signal, Some(libc::SIGABRT));
-    assert!(rec.panic_count.count >= 1);
+    assert_eq!(rec.termination_signal, Some(SIGABRT));
+    assert_eq!(rec.panic_count.count, 1);
     assert!(rec.panic_count.complete);
     assert_no_core_files(&core_dir);
     assert!(layer.shutdown().is_empty());
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn missing_native_binary_returns_error_and_leaves_zero_scratch_dirs() {
+    let mut work = HandoffDir::new("run-missing-bin").expect("handoff");
+    let scratch_parent = work.path().join("scratches");
+    fs::create_dir(&scratch_parent).expect("mkdir");
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        scratch_parent: Some(scratch_parent.clone()),
+        ..HostRunOptions::default()
+    };
+    let req = RunRequest::new(
+        RunMode::NativeCompiled {
+            binary_path: work.path().join("does_not_exist"),
+            manifest_sha256: None,
+        },
+        JobBudget::new(1, 500),
+    )
+    .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
+
+    assert!(run_host(None, &req, &opts, ManualClock::new(0)).is_err());
+    let leftovers: Vec<_> = fs::read_dir(&scratch_parent)
+        .expect("read scratch_parent")
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "early error leaked scratch dirs: {leftovers:?}"
+    );
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn run_cleanup_failed_preserves_full_run_record_when_scratch_parent_locked() {
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut work = HandoffDir::new("run-cleanup-failed").expect("handoff");
+    let parent = work.path().join("parent");
+    fs::create_dir(&parent).expect("mkdir parent");
+    let restore = RestoreMode(parent.clone());
+
+    let script = work.path().join("lock_parent.sh");
+    let script_bytes = b"#!/bin/sh\nchmod 500 \"$PWD/..\"\necho preserved_output\n";
+    fs::write(&script, script_bytes).expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        scratch_parent: Some(parent.clone()),
+        ..HostRunOptions::default()
+    };
+    let req = RunRequest::new(
+        RunMode::NativeCompiled {
+            binary_path: script,
+            manifest_sha256: None,
+        },
+        JobBudget::new(1, 500),
+    )
+    .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
+
+    let res = run_host(None, &req, &opts, ManualClock::new(0));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("unlock parent");
+    match res {
+        Err(BuildError::RunCleanupFailed { record, .. }) => {
+            assert_eq!(record.exit, ExitReason::Exited(0));
+            assert_eq!(
+                record.stdout.as_ref().map(|s| s.head.as_str()),
+                Some("preserved_output\n")
+            );
+            assert_eq!(record.teardown_scope, Some(TeardownScope::ProcessGroupOnly));
+            assert_eq!(record.binary_sha256, Some(sha256_hex(script_bytes)));
+            assert!(record.non_terminal_output);
+            assert!(!record.may_submit_conclusion);
+        }
+        other => panic!("expected BuildError::RunCleanupFailed, got {other:?}"),
+    }
+    drop(restore);
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn native_run_computes_binary_sha256_from_file_contents_and_tracks_changes() {
+    let mut work = HandoffDir::new("run-binary-sha").expect("handoff");
+    let bin = work.path().join("prog.sh");
+    let v1 = b"#!/bin/sh\necho version_one\n";
+    let v2 = b"#!/bin/sh\necho version_two_different\n";
+    fs::write(&bin, v1).expect("write v1");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        ..HostRunOptions::default()
+    };
+    let req = RunRequest::new(
+        RunMode::NativeCompiled {
+            binary_path: bin.clone(),
+            manifest_sha256: None,
+        },
+        JobBudget::new(1, 500),
+    )
+    .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
+
+    let r1 = run_host(None, &req, &opts, ManualClock::new(0)).expect("run v1");
+    assert_eq!(r1.exit, ExitReason::Exited(0));
+    assert_eq!(r1.binary_sha256, Some(sha256_hex(v1)));
+    assert_eq!(
+        r1.stdout.as_ref().map(|s| s.head.as_str()),
+        Some("version_one\n")
+    );
+
+    fs::write(&bin, v2).expect("write v2");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+    let r2 = run_host(None, &req, &opts, ManualClock::new(0)).expect("run v2");
+    assert_eq!(r2.exit, ExitReason::Exited(0));
+    assert_eq!(r2.binary_sha256, Some(sha256_hex(v2)));
+    assert_ne!(r1.binary_sha256, r2.binary_sha256);
+
+    // Symlink to binary is refused by sha256_regular_file_bounded.
+    let sym = work.path().join("sym_prog.sh");
+    std::os::unix::fs::symlink(&bin, &sym).expect("symlink");
+    let sym_req = RunRequest::new(
+        RunMode::NativeCompiled {
+            binary_path: sym,
+            manifest_sha256: None,
+        },
+        JobBudget::new(1, 500),
+    )
+    .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
+    assert!(matches!(
+        run_host(None, &sym_req, &opts, ManualClock::new(0)),
+        Err(BuildError::InvalidRequest(_))
+    ));
+
     work.cleanup().expect("cleanup");
 }

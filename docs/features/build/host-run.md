@@ -40,6 +40,24 @@ execution paths, all setting `HostCommandSpec::with_forward_budget_args(false)`:
 | `InterpretedRunMain` | `bin/lean <budget_args> --run KrinoRunMain.lean <module> -- <user_args...>` | `[Interpret]` | No (pre-elaborated `.olean*` and `.ir`/`.ir.sig` only) |
 | `InterpretedSource` | `bin/lean <budget_args> --run <source> <user_args...>` | `[Elaborate, Interpret]` | Yes (fallback merging elaboration and interpretation) |
 
+- **`NativeCompiled` content digest vs caller-declared manifest digest.**
+  Before launching a native executable, `prepare_run_command` hashes the
+  regular binary file's contents via `sha256_regular_file_bounded` (refusing
+  symlinks, non-regular files, and files above `HostRunOptions::max_binary_bytes`,
+  default 512 MiB), records the result in `RunRecord::binary_sha256`, and binds
+  the `JobLayer` `SnapshotDigest` to that content digest. By contrast,
+  `RunRecord::manifest_sha256` is optional caller-declared metadata forwarded
+  from `RunMode::NativeCompiled::manifest_sha256` and is **not** re-verified
+  against a build manifest file on disk.
+- **`teardown_scope` and scratch cleanup preservation.**
+  `RunRecord::teardown_scope` is `None` when a launch is refused before
+  spawning (`ExitReason::LaunchRefused`) and `Some(TeardownScope)` whenever a
+  job was submitted to `HostBackend`. If removing a run's private scratch
+  directory fails after execution completes, `finalize_run_record` returns
+  `BuildError::RunCleanupFailed { path, source, record }` preserving the full
+  completed `RunRecord`, and `run_host` unconditionally calls
+  `JobLayer::shutdown()` on every exit path.
+
 ### Interpreted `Lean.runMain`: Approach A vs Approach B
 
 Two `Lean.runMain` driver designs were evaluated against the pinned Lean 4.37.1
@@ -160,14 +178,19 @@ Three counting limitations apply by construction:
 `WorkerLost { reason }`.
 
 - **Precedence and stderr heuristics.** Pre-launch refusal produces
-  `LaunchRefused`. `Cancelled` always maps to `Stopped`, `ResourceExhausted`
-  always maps to `BudgetExceeded`, and `Completed(Succeeded)` (exit code 0)
-  **always** maps to `Exited(0)`. `StackOverflow`, `InternalPanic`, and
-  `UncaughtException` are **stderr heuristics** checked strictly on non-zero
-  exit (`1`) or `WorkerCrash`; a program that writes
-  `Stack overflow detected. Aborting.`, `INTERNAL PANIC: ...`, or
-  `uncaught exception: ...` to stderr and exits `0` always classifies as
-  `Exited(0)`.
+  `LaunchRefused` (with `teardown_scope: None`). `Cancelled` always maps to
+  `Stopped`, `ResourceExhausted` always maps to `BudgetExceeded`, and
+  `Completed(Succeeded)` (exit code 0) **always** maps to `Exited(0)`.
+  `StackOverflow`, `InternalPanic`, and `UncaughtException` are **stderr
+  heuristics** checked strictly on non-zero exit (`1`) or `WorkerCrash`; a
+  program that writes `Stack overflow detected. Aborting.`,
+  `INTERNAL PANIC: ...`, or `uncaught exception: ...` to stderr and exits `0`
+  always classifies as `Exited(0)`. Because these three heuristics inspect the
+  bounded/retained stderr text (`StreamSnapshot::render_with_marker`), if the
+  marker line falls inside a middle segment dropped by head/tail stream
+  clipping or post-budget discard, classification misses it and falls back to
+  `Exited(1)` or `Signaled` (whereas `PanicCount` uses full-stream raw-byte
+  prefix scanning and is unaffected by retention clipping).
 - **Cgroup `128+N` signal folding.** As documented in
   [Job model](../jobs/job-model.md), the cgroup v2 shell wrapper decodes POSIX
   `sh` exit statuses in `129..=192` as signal `N = status - 128`

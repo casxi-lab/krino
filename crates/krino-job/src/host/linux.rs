@@ -1709,10 +1709,7 @@ impl HostBackend {
         req: &BackendJobRequest,
         spec: &HostCommandSpec,
         env: &WorkerBudgetEnv,
-        seq: u64,
-        scratch_dir: &Path,
-        report_path: &Path,
-        stdin_file: Option<fs::File>,
+        (seq, scratch_dir, report_path, stdin_file): (u64, &Path, &Path, Option<fs::File>),
     ) -> (Command, Option<String>, Option<PathBuf>) {
         let is_check = req.role.role() == WorkerRole::Check;
         let (mut cmd, unit, prefix) = if self.uses_cgroup_v2 {
@@ -1902,10 +1899,7 @@ impl JobBackend for HostBackend {
             &request,
             &spec,
             &env,
-            seq,
-            &scratch_dir,
-            &report_path,
-            stdin_file,
+            (seq, &scratch_dir, &report_path, stdin_file),
         );
         let Ok(mut child) = cmd.spawn() else {
             if let Some(p) = &stdin_path {

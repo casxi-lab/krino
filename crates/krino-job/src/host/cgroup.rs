@@ -414,7 +414,7 @@ impl DoneInfo {
     /// Returns the POSIX signal number when the cgroup shell wrapper observed
     /// signal termination (`killed_by_signal` with status in `129..=192`).
     pub const fn signal_number(self) -> Option<i32> {
-        if self.killed_by_signal && self.exit_code >= 129 && self.exit_code <= 192 {
+        if self.killed_by_signal && matches!(self.exit_code, 129..=192) {
             Some(self.exit_code - 128)
         } else {
             None

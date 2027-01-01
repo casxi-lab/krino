@@ -150,6 +150,11 @@ pub enum BuildError {
         artifact_written: bool,
         prior: Box<Result<CompileOutcome, BuildError>>,
     },
+    RunCleanupFailed {
+        path: PathBuf,
+        source: io::Error,
+        record: Box<crate::run::RunRecord>,
+    },
     Io(io::Error),
     #[cfg(target_os = "linux")]
     Host(krino_job::HostError),
@@ -171,6 +176,9 @@ impl fmt::Display for BuildError {
                 "clean '{}': {source} (artifact_written={artifact_written})",
                 path.display()
             ),
+            Self::RunCleanupFailed { path, source, .. } => {
+                write!(f, "clean run scratch '{}': {source}", path.display())
+            }
             Self::Io(e) => write!(f, "build I/O: {e}"),
             #[cfg(target_os = "linux")]
             Self::Host(e) => write!(f, "host backend: {e}"),

@@ -384,8 +384,8 @@ pub fn desired_no_core_rlimit() -> u64 {
 pub fn configure_no_core_dump(cmd: &mut std::process::Command, limit_bytes: u64) {
     use std::os::unix::process::CommandExt;
     let rlim = libc::rlimit {
-        rlim_cur: limit_bytes as libc::rlim_t,
-        rlim_max: limit_bytes as libc::rlim_t,
+        rlim_cur: limit_bytes,
+        rlim_max: limit_bytes,
     };
     // SAFETY: `setrlimit` is async-signal-safe and accesses only stack POD data.
     #[allow(unsafe_code)]

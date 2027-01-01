@@ -61,7 +61,7 @@ fn make_run_record(exit: ExitReason, stdout_bytes: &[u8]) -> RunRecord {
         ))),
         job_id: Some(JobId::new(1).expect("id")),
         execution_mode: ExecutionMode::HostSimulated,
-        teardown_scope: TeardownScope::ProcessTreeConfirmed,
+        teardown_scope: Some(TeardownScope::ProcessTreeConfirmed),
         panic_policy: PanicPolicy::Continue,
         panic_count: PanicCount {
             count: 0,
@@ -71,6 +71,7 @@ fn make_run_record(exit: ExitReason, stdout_bytes: &[u8]) -> RunRecord {
         core_dumped: None,
         stdout: Some(buf.snapshot()),
         stderr: None,
+        binary_sha256: Some(hex64('b')),
         manifest_sha256: Some(hex64('a')),
         non_terminal_output: true,
         may_submit_conclusion: false,
@@ -431,6 +432,8 @@ fn admission_policy_matrix_env_whitelist_and_panic_prefixes() {
     assert!(refused.non_terminal_output);
     assert!(!refused.may_submit_conclusion);
     assert_eq!(refused.terminal, None);
+    assert_eq!(refused.teardown_scope, None);
+    assert_eq!(refused.binary_sha256, None);
 
     // Mock PinnedToolchain for portable build_run_env verification.
     let mut tc_dir = HandoffDir::new("mock-tc-run-env").expect("tc dir");
