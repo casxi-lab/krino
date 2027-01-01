@@ -338,7 +338,32 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
             CompileErrorClass::Source,
         ),
         (
+            r#"{"data":"failed to compile 'partial' definition","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Source,
+        ),
+        (
             r#"{"data":"unknown module prefix 'LCNF'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read file '/opt/lean/Foo.olean', incompatible header","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read file '/opt/lean/Foo.olean', invalid header","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to open file '/opt/lean/Foo.olean': Permission denied","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"object file '/opt/lean/Foo.olean' of module Foo does not exist","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::Elaborate,
             CompileErrorClass::Dependency,
         ),
@@ -426,7 +451,6 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
 
     for user_emit_err in [
         "Expected Lean function declaration as `main`",
-        "main function must have type IO Unit",
         "invalid main function, incorrect arity",
         "invalid export name 'bad'",
     ] {
@@ -516,6 +540,24 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
         &commented_src[cr.start..cr.end],
         "@[extern \"krino_c_sym\"]"
     );
+
+    let tricky_src = concat!(
+        "def q := '\"'\n",
+        "def raw1 := r\"a\\\"\n",
+        "def raw2 := r#\"a\"b@[extern \"krino_c_sym\"]\"#\n",
+        "def ident' := 1\n",
+        "@[extern \"krino_c_sym\"]\n",
+        "opaque trickySym : Unit → IO Unit\n",
+    );
+    let (t_cls, t_diags) = attribute_link_error(
+        "tricky.lean",
+        tricky_src,
+        "ld.lld: error: undefined symbol: krino_c_sym\n",
+    );
+    assert_eq!(t_cls, CompileErrorClass::Link);
+    assert_eq!(t_diags[0].line, Some(5));
+    let tr = t_diags[0].byte_range.expect("tricky extern range");
+    assert_eq!(&tricky_src[tr.start..tr.end], "@[extern \"krino_c_sym\"]");
 
     // 7. Non-error warning and information diagnostics retained separately from errors.
     let warn_src = "theorem unproved : True := sorry\n#check Nat\n";

@@ -122,7 +122,9 @@ fn is_lean_dependency_msg(low: &str) -> bool {
         || (low.contains(".olean")
             && (low.starts_with("object file '")
                 || low.starts_with("no directory '")
-                || low.starts_with("file '")))
+                || low.starts_with("file '")
+                || low.starts_with("failed to read file '")
+                || low.starts_with("failed to open file '")))
 }
 
 fn classify_lean_msg(kind: Option<&str>, msg: &str, fb: Class) -> (Stage, Class) {
@@ -136,7 +138,8 @@ fn classify_lean_msg(kind: Option<&str>, msg: &str, fb: Class) -> (Stage, Class)
     if is_lean_dependency_msg(&low) {
         return (Stage::Elaborate, Class::Dependency);
     }
-    let is_ir = low.starts_with("failed to compile")
+    let is_ir = low.starts_with("failed to compile definition")
+        || low.starts_with("failed to compile `")
         || low.starts_with("(compiler)")
         || low.starts_with("compiler ir")
         || low.starts_with("code generator");
@@ -241,7 +244,6 @@ pub fn attribute_lean_diagnostics(
             .unwrap_or("C emission failed");
         let low = detail.to_ascii_lowercase();
         let is_user_decl = low.contains("expected lean function declaration")
-            || low.contains("main function must have type")
             || low.contains("invalid main function")
             || low.contains("invalid export name");
         let cls = if is_user_decl {
@@ -373,6 +375,10 @@ pub fn attribute_c_compile_error(
     )
 }
 
+fn is_ident_byte(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\'' | b'?' | b'!')
+}
+
 fn skip_quoted_string(bytes: &[u8], mut i: usize) -> usize {
     i += 1;
     while i < bytes.len() {
@@ -387,11 +393,68 @@ fn skip_quoted_string(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+fn skip_char_literal(b: &[u8], start: usize) -> usize {
+    let mut j = start + 1;
+    if j >= b.len() || b[j] == b'\n' || b[j] == b'\'' {
+        return start + 1;
+    }
+    if b[j] == b'\\' {
+        j += 1;
+        if j >= b.len() || b[j] == b'\n' {
+            return start + 1;
+        }
+        match b[j] {
+            b'x' => j += 3,
+            b'u' => j += 5,
+            _ => j += 1,
+        }
+    } else {
+        j += 1;
+        while j < b.len() && (b[j] & 0b1100_0000) == 0b1000_0000 {
+            j += 1;
+        }
+    }
+    if j < b.len() && b[j] == b'\'' {
+        j + 1
+    } else {
+        start + 1
+    }
+}
+
+fn try_skip_raw_string(b: &[u8], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    let mut hashes = 0usize;
+    while j < b.len() && b[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    if j >= b.len() || b[j] != b'"' {
+        return None;
+    }
+    j += 1;
+    while j < b.len() {
+        if b[j] == b'"' {
+            let mut k = j + 1;
+            let mut seen = 0usize;
+            while seen < hashes && k < b.len() && b[k] == b'#' {
+                seen += 1;
+                k += 1;
+            }
+            if seen == hashes {
+                return Some(k);
+            }
+        }
+        j += 1;
+    }
+    Some(b.len())
+}
+
 fn find_extern_attr(src: &str, sym: &str) -> Option<(usize, usize)> {
     let b = src.as_bytes();
     let q = format!("\"{sym}\"");
     let mut i = 0usize;
     while i < b.len() {
+        let prev_ident = i > 0 && is_ident_byte(b[i - 1]);
         if b[i..].starts_with(b"--") {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
@@ -410,6 +473,13 @@ fn find_extern_attr(src: &str, sym: &str) -> Option<(usize, usize)> {
                     i += 1;
                 }
             }
+        } else if b[i] == b'\'' && !prev_ident {
+            i = skip_char_literal(b, i);
+        } else if b[i] == b'r'
+            && !prev_ident
+            && let Some(next) = try_skip_raw_string(b, i)
+        {
+            i = next;
         } else if b[i] == b'"' {
             i = skip_quoted_string(b, i);
         } else if b[i..].starts_with(b"@[") {

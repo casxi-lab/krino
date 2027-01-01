@@ -38,7 +38,7 @@ scratch-only intermediates and are not emitted as public outputs by
 | --- | --- | --- | --- | --- | --- |
 | Native PIE ELF executable | `elf_executable` | `bin/leanc` link (`ld.lld`) | Host Linux dynamic loader (`/lib/ld-linux-aarch64.so.1`) | Yes | Implemented |
 | Native shared library | `shared_library` | `bin/leanc -shared` | Host/runtime dynamic loader | Yes | Planned (not emitted) |
-| Serialized Lean IR | `lean_ir` | `bin/lean` compiler IR | Lean compiler pipeline | Intermediate / planned | Planned (not emitted) |
+| Serialized Lean IR (`.ir` / `.ir.sig`) | `lean_ir` | `bin/lean` compiler IR | Module imports and interpreted execution | Intermediate / planned | Scratch-only intermediate for `module` files (public artifact planned) |
 | Generated C source (`.c`) | `generated_c` | `bin/lean -c` | `bin/leanc -c` (`clang`) | Internal intermediate only | Scratch-only intermediate (not emitted) |
 | Module archive (`.olean`/`.ilean`) | `olean` | `bin/lean -o`/`-i` | `bin/lean` elaborator | Elaboration / module artifact | Scratch-only intermediate (not emitted) |
 | LLVM bitcode (`--bc`) | — | Not used | Not used | No | Unsupported |
@@ -63,20 +63,23 @@ Semantic declarations:
 3. **Compiling is not checking a proof.** Compiled code is not protected by
    proof checking: a successful build or a program returning `true` never
    counts as a checked proof.
-4. **Internal intermediates and numeric/runtime semantics.** Generated `.c` and
-   `.o` files stay internal to scratch. Native executables follow the C
-   toolchain's IEEE 754 floating-point rules (`-ffp-contract=off`), default to
+4. **Internal intermediates and numeric/runtime semantics.** Generated `.c`,
+   `.o`, and (for `module` files such as `mod_private.lean`) `.ir`/`.ir.sig`
+   files stay internal to scratch. Native executables follow the C toolchain's
+   IEEE 754 floating-point rules (`-ffp-contract=off`), default to
    continue-on-panic mode (printing panic diagnostics to stderr and returning
    the type's `Inhabited` default value), map `IO Unit` to exit 0, `IO UInt32`
    to its numeric status, and uncaught `IO.Error` to stderr
    `uncaught exception: ...` with exit 1 (host cgroup wrappers classify status
-   `129..=192` as POSIX signals), and run Lean task-manager threads bounded by
-   `-j` / `LEAN_NUM_THREADS` with unspecified scheduling order across
-   concurrent tasks.
+   `129..=192` as POSIX signals), and configure their Lean task-manager thread
+   pool from `LEAN_NUM_THREADS` with unspecified scheduling order across
+   concurrent tasks (`-j` bounds `lean` itself; passing `-j` to a native
+   executable forwards it as a user argument).
 5. **Host results are development evidence only.** Every host build reports
    `ExecutionMode::HostSimulated`, and loadability is tied to the target
    architecture, host `glibc`/loader ABI, and pinned Lean toolchain commit
-   (`.olean` headers from another Lean commit are incompatible).
+   (`.olean` headers are tied to the Lean release format and checked for commit
+   githash when Lean is built with `CHECK_OLEAN_VERSION`).
 6. **GMP licensing.** Statically linked Lean executables built against the
    pinned release package link GMP (`LGPL-3.0-or-later`); license terms and
    current non-distribution status follow
@@ -126,19 +129,24 @@ Pipeline invariants and operational limits:
   caller-supplied `JobClock` and currently exposes no external cancellation
   handle: a non-advancing `ManualClock` does not trigger wall-clock timeouts on
   non-terminating inputs.
-- **Strict intermediate isolation, verified copy, and `CleanupFailed`.**
+- **Strict intermediate isolation, verified copy, `Stopped`, and `CleanupFailed`.**
   Compilation runs inside a private `0o700` scratch directory; `.olean`,
-  `.ilean`, `.c`, and `.o` remain strictly intermediate and are never
-  published. Only after Step 3 succeeds and passes bounded regular-file hashing
-  does `compile_host` verify regular-file identity (`symlink_metadata().is_file()`
-  plus Unix `dev`/`ino` match), create `output_artifact_path` with
-  `OpenOptions::create_new(true)` (`0o755`), stream-copy while computing
-  SHA-256 and verifying both exact byte count (`artifact_bytes`) and digest
-  (`artifact_sha256`), and return `CompileOutcome::Built`. Any failure during
-  copy, size/digest verification, or `set_permissions` removes the destination
-  file on a best-effort basis (note: this is a verified `create_new` copy
-  rather than a cross-filesystem atomic rename). Scratch cleanup runs
-  unconditionally; if `remove_dir_all` fails, `compile_host` returns
+  `.ilean`, `.ir`/`.ir.sig` (for `module` files), `.c`, and `.o` remain
+  strictly intermediate and are never published. If any build step terminates
+  via signal (`FailureReason::WorkerCrash`), cancellation, or resource-budget
+  exhaustion rather than a normal exit code, `compile_host` returns
+  `CompileOutcome::Stopped { terminal, stages }` preserving completed `stages`
+  without writing `output_artifact_path`. Only after Step 3 succeeds and passes
+  bounded regular-file hashing does `compile_host` verify regular-file identity
+  (`symlink_metadata().is_file()` plus Unix `dev`/`ino` match), create
+  `output_artifact_path` with `OpenOptions::create_new(true)` (`0o755`),
+  stream-copy while computing SHA-256 and verifying both exact byte count
+  (`artifact_bytes`) and digest (`artifact_sha256`), and return
+  `CompileOutcome::Built`. Any failure during copy, size/digest verification,
+  or `set_permissions` removes the destination file on a best-effort basis
+  (note: this is a verified `create_new` copy rather than a cross-filesystem
+  atomic rename). Scratch cleanup runs unconditionally; if `remove_dir_all`
+  fails, `compile_host` returns
   `BuildError::CleanupFailed { path, source, artifact_written, prior }`,
   preserving the prior `Result<CompileOutcome, BuildError>` and reporting
   accurately whether `output_artifact_path` had already been written.
@@ -162,10 +170,11 @@ Pipeline invariants and operational limits:
 - **Elaboration-time execution boundary (not a sandbox).** `ExecRight::None`
   governs workspace native plugin authorization only and is **not** a sandbox.
   During elaboration on the host, `lean` executes source-embedded `#eval`,
-  macros, tactics, `run_tac`, `native_decide`, `initialize`, and `include_str`
-  with the host user's permissions without OS or hardware isolation. Files read
-  at elaboration time via `include_str` are not tracked in
-  `ArtifactIdentity::sources`.
+  macros, tactics, `run_tac`, `native_decide`, `initialize` hooks in imported
+  modules (running when a file imports the module that defines them), and
+  `include_str` with the host user's permissions without OS or hardware
+  isolation. Files read at elaboration time via `include_str` are not tracked
+  in `ArtifactIdentity::sources`.
 - **Execution rights (`ExecRight`) and unsupported plugins.** Requests that
   require workspace plugin execution (`with_requires_plugin_exec(true)`) with
   `ExecRight::None` short-circuit through `check_prestart_exec_right` and
@@ -303,10 +312,10 @@ and `CompileErrorClass`, returning `CompileOutcome::CompileError` with both
 
 | `CompileErrorClass` | Typical trigger | Attribution details |
 | --- | --- | --- |
-| `Source` | Lean type/syntax error (`Elaborate`), IR/compiler lowering failure (`LowerIr`), or known user-declaration `EmitC` error (`EmitC`, e.g. extern `opaque main`) | Parses `lean --json` NDJSON diagnostics, mapping 1-based line and 0-based Unicode column to half-open UTF-8 byte ranges (`Utf8ByteRange`) across LF and CRLF sources. Uses `kind` first (`dependsOnNoncomputable` -> `LowerIr`; other named frontend kinds -> `Elaborate`), then anchored IR prefixes (`failed to compile`, `(compiler)`, `compiler ir`, `code generator`). Known post-frontend `EmitC` user-declaration errors (`Expected Lean function declaration`, `main function must have type`, `invalid main function`, `invalid export name`) classify as `EmitC` / `Source`. |
-| `Dependency` | Missing module prefix, invalid object file, incompatible `.olean` header, or unknown package (`Elaborate`) | Checked ahead of IR prefixes using anchored prefixes (`unknown module prefix`, `invalid object file`, `incompatible header`, `unknown package`, or `object file '`, `no directory '`, or `file '` paired with `.olean`). |
+| `Source` | Lean type/syntax error (`Elaborate`), IR/compiler lowering failure (`LowerIr`), or known user-declaration `EmitC` error (`EmitC`, e.g. extern `opaque main`) | Parses `lean --json` NDJSON diagnostics, mapping 1-based line and 0-based Unicode column to half-open UTF-8 byte ranges (`Utf8ByteRange`) across LF and CRLF sources. Uses `kind` first (`dependsOnNoncomputable` -> `LowerIr`; other named frontend kinds -> `Elaborate`), then anchored IR prefixes (`failed to compile definition`, ``failed to compile ` ``, `(compiler)`, `compiler ir`, `code generator`). Known post-frontend `EmitC` user-declaration errors (`Expected Lean function declaration`, `invalid main function`, `invalid export name`) classify as `EmitC` / `Source`. |
+| `Dependency` | Missing module prefix, invalid object file, incompatible `.olean` header, or unknown package (`Elaborate`) | Checked ahead of IR prefixes using anchored prefixes (`unknown module prefix`, `invalid object file`, `incompatible header`, `unknown package`, or `object file '`, `no directory '`, `file '`, `failed to read file '`, or `failed to open file '` paired with `.olean`). |
 | `ExternC` | Compiler `error:` or `fatal error:` in a user-supplied C file (`CCompile`) | Parses `file:line:col: error:` and `file:line:col: fatal error:` lines from `clang`/`leanc` whose path is neither the generated `<stem>.c` nor a toolchain header under `include/lean/` or `include/clang/`. |
-| `Link` | Undefined symbol or linker error (`Link`) | Extracts symbols from `ld.lld: error: undefined symbol: <sym>` (and `undefined reference to`), then reverse-searches the Lean source for `@[extern "<sym>"]` (skipping `--` line comments, nested `/- ... -/` block comments, and string literals) to populate `symbol`, `line`, `column`, and `byte_range`. |
+| `Link` | Undefined symbol or linker error (`Link`) | Extracts symbols from `ld.lld: error: undefined symbol: <sym>` (and `undefined reference to`), then reverse-searches the Lean source for `@[extern "<sym>"]` (skipping `--` line comments, nested `/- ... -/` block comments, char literals, raw strings, and quoted string literals) to populate `symbol`, `line`, `column`, and `byte_range`. |
 | `Toolchain` | Error in generated `.c`, toolchain headers, driver invocation, or unrecognized post-frontend `EmitC` failure | Captures driver/toolchain faults separately from user source errors. |
 
 Truncated-output and indeterminate-attribution semantics:
@@ -429,7 +438,13 @@ Test suites covering `krino-build` and its `krino-job` integration:
   plugin rejection, and pre-start `NeedsExecRight` zero-launch short-circuiting.
 - [host_compile_lean.rs](../../../crates/krino-build/tests/host_compile_lean.rs):
   Linux suite testing `corpus/build/corpus.toml` completeness, pre-launch
-  source-path rejection, locked-parent `CleanupFailed` preservation, and
+  source-path rejection, locked-parent `CleanupFailed` preservation on both
+  `CompileError` and `Built` (`compile_host_cleanup_failed_preserves_built_and_artifact_written`),
+  signal-killed worker termination (`compile_host_returns_stopped_when_worker_killed_by_signal`),
+  deterministic `CCompile` `.o` ceiling and `actual == limit` boundary
+  (`compile_host_enforces_c_compile_object_size_limit`), truncated `CCompile`
+  and `Link` stderr handling
+  (`compile_host_marks_c_compile_and_link_truncated_errors_incomplete`), and
   pinned-toolchain tests driven directly from `corpus/build/corpus.toml`
   dual-building all 6 frozen samples in different-length scratch directories
   and under different `-j` parallelism budgets, running each built ELF to check
@@ -437,7 +452,7 @@ Test suites covering `krino-build` and its `krino-job` integration:
   frontend `Elaborate` invalid `main`, post-frontend `EmitC` (`Source`),
   `sorry` warning retention & truncated `diagnostics_complete == false`,
   truncated failure `attribution_indeterminate == true`, `Link` (`@[extern]`),
-  `.c`/`.o`/artifact `SizeLimitExceeded`, and `NeedsExecRight`.
+  `.c`/artifact `SizeLimitExceeded`, and `NeedsExecRight`.
 - [lean_thread_budget.rs](../../../crates/krino-job/tests/lean_thread_budget.rs):
   pinned-toolchain Linux test verifying `-j 1` vs `-j 4` propagated through
   `WorkerBudgetEnv::cli_args()` bounds Lean's worker thread pool.

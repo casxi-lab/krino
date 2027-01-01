@@ -971,26 +971,30 @@ mod tests {
         );
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).expect("lock");
         let ok_res = Ok(CompileOutcome::NeedsExecRight { stages: Vec::new() });
-        assert!(matches!(
-            finish_scratch_cleanup(scratch.clone(), true, ok_res),
+        match finish_scratch_cleanup(scratch.clone(), true, ok_res) {
             Err(BuildError::CleanupFailed {
                 artifact_written: true,
                 prior,
                 ..
-            }) if matches!(*prior, Ok(CompileOutcome::NeedsExecRight { .. }))
-        ));
+            }) => {
+                assert!(matches!(*prior, Ok(CompileOutcome::NeedsExecRight { .. })));
+            }
+            other => panic!("expected CleanupFailed(true), got {other:?}"),
+        }
         let err_res = Err(BuildError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "exists",
         )));
-        assert!(matches!(
-            finish_scratch_cleanup(scratch, false, err_res),
+        match finish_scratch_cleanup(scratch, false, err_res) {
             Err(BuildError::CleanupFailed {
                 artifact_written: false,
                 prior,
                 ..
-            }) if matches!(*prior, Err(BuildError::Io(_)))
-        ));
+            }) => {
+                assert!(matches!(*prior, Err(BuildError::Io(_))));
+            }
+            other => panic!("expected CleanupFailed(false), got {other:?}"),
+        }
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("unlock");
         drop(restore);
         dir.cleanup().expect("cleanup");

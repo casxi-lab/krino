@@ -566,6 +566,209 @@ exit 2\n";
 }
 
 #[test]
+fn compile_host_cleanup_failed_preserves_built_and_artifact_written() {
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut tc_dir = HandoffDir::new("mock-tc-cleanup-built").expect("mock tc");
+    let bin_dir = tc_dir.path().join("bin");
+    let inc_dir = tc_dir.path().join("include").join("lean");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&inc_dir).expect("mkdir inc");
+
+    let lean_script = b"#!/bin/sh\n\
+ofile=\"\"; ifile=\"\"; cfile=\"\"\n\
+while [ $# -gt 0 ]; do\n\
+  case \"$1\" in\n\
+    -o) ofile=\"$2\"; shift 2 ;;\n\
+    -i) ifile=\"$2\"; shift 2 ;;\n\
+    -c) cfile=\"$2\"; shift 2 ;;\n\
+    *) shift ;;\n\
+  esac\n\
+done\n\
+: > \"$ofile\"; : > \"$ifile\"; printf '/* c */\\n' > \"$cfile\"\n";
+    let leanc_script = b"#!/bin/sh\n\
+mode=\"link\"; ofile=\"\"\n\
+if [ \"$1\" = \"-c\" ]; then mode=\"compile\"; fi\n\
+while [ $# -gt 0 ]; do\n\
+  case \"$1\" in\n\
+    -o) ofile=\"$2\"; shift 2 ;;\n\
+    *) shift ;;\n\
+  esac\n\
+done\n\
+if [ \"$mode\" = \"compile\" ]; then\n\
+  printf 'obj\\n' > \"$ofile\"\n\
+else\n\
+  printf 'elf\\n' > \"$ofile\"\n\
+  chmod 500 \"$PWD/..\"\n\
+fi\n";
+    fs::write(bin_dir.join("lean"), lean_script).expect("write lean");
+    fs::set_permissions(bin_dir.join("lean"), fs::Permissions::from_mode(0o755))
+        .expect("chmod lean");
+    fs::write(bin_dir.join("leanc"), leanc_script).expect("write leanc");
+    fs::set_permissions(bin_dir.join("leanc"), fs::Permissions::from_mode(0o755))
+        .expect("chmod leanc");
+    for prog in ["clang", "ld.lld"] {
+        fs::write(bin_dir.join(prog), format!("stub-{prog}\n")).expect("write stub");
+    }
+    let cfg_text = "#define LEAN_IS_STAGE0 0\n";
+    fs::write(inc_dir.join("config.h"), cfg_text).expect("write config.h");
+    let expected = ProgramDigests {
+        lean: sha256_hex(lean_script),
+        leanc: sha256_hex(leanc_script),
+        clang: sha256_hex(b"stub-clang\n"),
+        ld_lld: sha256_hex(b"stub-ld.lld\n"),
+    };
+    let tc = PinnedToolchain::load(
+        tc_dir.path(),
+        "4.37.1",
+        "0".repeat(40),
+        Vec::new(),
+        "a".repeat(64),
+        &expected,
+        &sha256_hex(cfg_text.as_bytes()),
+    )
+    .expect("load mock tc");
+
+    let mut work = HandoffDir::new("compile-cleanup-built").expect("work");
+    let parent = work.path().join("parent");
+    fs::create_dir(&parent).expect("mkdir parent");
+    let restore = RestoreMode(parent.clone());
+    let out = work.path().join("built_bin");
+    let req = CompileRequest::new(
+        "a.lean",
+        b"def main : IO Unit := pure ()\n".to_vec(),
+        JobBudget::new(1, 500),
+        &out,
+    );
+    let opts = HostCompileOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        scratch_parent: Some(parent.clone()),
+        scratch_dir_name: Some("s".to_owned()),
+        ..HostCompileOptions::default()
+    };
+    let res = compile_host(&tc, &req, &opts, ManualClock::new(0));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("unlock parent");
+    match res {
+        Err(BuildError::CleanupFailed {
+            artifact_written,
+            prior,
+            ..
+        }) => {
+            assert!(artifact_written);
+            assert!(matches!(*prior, Ok(CompileOutcome::Built { .. })));
+        }
+        other => panic!("expected CleanupFailed preserving Built, got {other:?}"),
+    }
+    assert!(out.is_file());
+    drop(restore);
+    work.cleanup().expect("cleanup work");
+    tc_dir.cleanup().expect("cleanup tc");
+}
+
+#[test]
+fn compile_host_marks_c_compile_and_link_truncated_errors_incomplete() {
+    let lean_script = b"#!/bin/sh\n\
+ofile=\"\"; cfile=\"\"\n\
+while [ $# -gt 0 ]; do\n\
+  case \"$1\" in\n\
+    -o) ofile=\"$2\"; shift 2 ;;\n\
+    -c) cfile=\"$2\"; shift 2 ;;\n\
+    *) shift ;;\n\
+  esac\n\
+done\n\
+: > \"$ofile\"; printf '/* c */\\n' > \"$cfile\"\n";
+    let leanc_fail_c = b"#!/bin/sh\n\
+head -c 1024 /dev/zero | tr '\\0' 'x' >&2\n\
+printf '\\n' >&2\n\
+exit 1\n";
+    let leanc_fail_link = b"#!/bin/sh\n\
+if [ \"$1\" = \"-c\" ]; then\n\
+  while [ $# -gt 0 ]; do\n\
+    if [ \"$1\" = \"-o\" ]; then printf 'obj\\n' > \"$2\"; exit 0; fi\n\
+    shift\n\
+  done\n\
+  exit 2\n\
+fi\n\
+head -c 1024 /dev/zero | tr '\\0' 'y' >&2\n\
+printf '\\n' >&2\n\
+exit 1\n";
+
+    let cfg_text = "#define LEAN_IS_STAGE0 0\n";
+    let opts = HostCompileOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        output_limits: OutputLimits::new(StreamLimit::new(256), 256, 4096, 64, 4096, 100),
+        ..HostCompileOptions::default()
+    };
+
+    for (tag, leanc_script, expected_stage) in [
+        ("c-trunc", leanc_fail_c.as_slice(), CompileStage::CCompile),
+        ("link-trunc", leanc_fail_link.as_slice(), CompileStage::Link),
+    ] {
+        let mut tc_dir = HandoffDir::new(tag).expect("mock tc");
+        let bin_dir = tc_dir.path().join("bin");
+        let inc_dir = tc_dir.path().join("include").join("lean");
+        fs::create_dir_all(&bin_dir).expect("mkdir bin");
+        fs::create_dir_all(&inc_dir).expect("mkdir inc");
+        fs::write(bin_dir.join("lean"), lean_script).expect("write lean");
+        fs::set_permissions(bin_dir.join("lean"), fs::Permissions::from_mode(0o755))
+            .expect("chmod lean");
+        fs::write(bin_dir.join("leanc"), leanc_script).expect("write leanc");
+        fs::set_permissions(bin_dir.join("leanc"), fs::Permissions::from_mode(0o755))
+            .expect("chmod leanc");
+        for prog in ["clang", "ld.lld"] {
+            fs::write(bin_dir.join(prog), format!("stub-{prog}\n")).expect("write stub");
+        }
+        fs::write(inc_dir.join("config.h"), cfg_text).expect("write config.h");
+        let expected = ProgramDigests {
+            lean: sha256_hex(lean_script),
+            leanc: sha256_hex(leanc_script),
+            clang: sha256_hex(b"stub-clang\n"),
+            ld_lld: sha256_hex(b"stub-ld.lld\n"),
+        };
+        let tc = PinnedToolchain::load(
+            tc_dir.path(),
+            "4.37.1",
+            "0".repeat(40),
+            Vec::new(),
+            "a".repeat(64),
+            &expected,
+            &sha256_hex(cfg_text.as_bytes()),
+        )
+        .expect("load mock tc");
+
+        let mut work = HandoffDir::new(tag).expect("work");
+        let out = work.path().join("out_bin");
+        let req = CompileRequest::new(
+            "a.lean",
+            b"def main : IO Unit := pure ()\n".to_vec(),
+            JobBudget::new(1, 500),
+            &out,
+        );
+        match compile_host(&tc, &req, &opts, ManualClock::new(0)).expect("compile_host result") {
+            CompileOutcome::CompileError {
+                failed_stage,
+                diagnostics_complete,
+                attribution_indeterminate,
+                ..
+            } => {
+                assert_eq!(failed_stage, expected_stage);
+                assert!(!diagnostics_complete);
+                assert!(attribution_indeterminate);
+            }
+            other => panic!("expected truncated {expected_stage:?} CompileError, got {other:?}"),
+        }
+        assert!(!out.exists());
+        work.cleanup().expect("cleanup work");
+        tc_dir.cleanup().expect("cleanup tc");
+    }
+}
+
+#[test]
 #[ignore = "requires pinned Lean toolchain"]
 fn all_six_frozen_samples_reproducible_across_different_scratch_lengths_and_run() {
     let tc = load_pinned_toolchain();
@@ -953,10 +1156,14 @@ def main : IO Unit := missingExtern ()
             failed_stage,
             error_class,
             diagnostics,
+            diagnostics_complete,
+            attribution_indeterminate,
             ..
         } => {
             assert_eq!(failed_stage, CompileStage::Link);
             assert_eq!(error_class, CompileErrorClass::Link);
+            assert!(diagnostics_complete);
+            assert!(!attribution_indeterminate);
             let diag = diagnostics
                 .iter()
                 .find(|d| d.symbol.as_deref() == Some("krino_test_missing_sym"))
