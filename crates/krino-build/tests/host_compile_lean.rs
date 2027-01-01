@@ -150,10 +150,37 @@ fn parse_toml_string_array(raw: &str) -> Vec<String> {
 }
 
 fn load_corpus_cases() -> Vec<CorpusCase> {
+    struct RawCase {
+        tag: String,
+        file: String,
+        exit: Option<i32>,
+        args: Vec<String>,
+        stdin: Option<Vec<u8>>,
+        expected_stdout: Option<String>,
+        expected_stderr_contains: Vec<String>,
+        has_for: bool,
+    }
+    let finish = |raw: RawCase| -> CorpusCase {
+        assert!(!raw.tag.is_empty(), "case missing name");
+        assert!(raw.has_for, "case '{}' missing `for`", raw.tag);
+        let exit = raw
+            .exit
+            .unwrap_or_else(|| panic!("case '{}' missing `exit`", raw.tag));
+        CorpusCase {
+            tag: raw.tag,
+            file: raw.file,
+            exit,
+            args: raw.args,
+            stdin: raw.stdin,
+            expected_stdout: raw.expected_stdout,
+            expected_stderr_contains: raw.expected_stderr_contains,
+        }
+    };
+
     let manifest = fs::read_to_string(corpus_build_dir().join("corpus.toml"))
         .expect("read corpus/build/corpus.toml");
     let mut cases: Vec<CorpusCase> = Vec::new();
-    let mut cur: Option<CorpusCase> = None;
+    let mut cur: Option<RawCase> = None;
 
     for raw in manifest.lines() {
         let line = raw.trim();
@@ -162,16 +189,17 @@ fn load_corpus_cases() -> Vec<CorpusCase> {
         }
         if line == "[[case]]" {
             if let Some(done) = cur.take() {
-                cases.push(done);
+                cases.push(finish(done));
             }
-            cur = Some(CorpusCase {
+            cur = Some(RawCase {
                 tag: String::new(),
                 file: String::new(),
-                exit: -1,
+                exit: None,
                 args: Vec::new(),
                 stdin: None,
                 expected_stdout: None,
                 expected_stderr_contains: Vec::new(),
+                has_for: false,
             });
         } else if let Some(case) = cur.as_mut() {
             if let Some(rest) = line.strip_prefix("name = ") {
@@ -179,7 +207,7 @@ fn load_corpus_cases() -> Vec<CorpusCase> {
                 case.file = format!("{name}.lean");
                 case.tag = name;
             } else if let Some(rest) = line.strip_prefix("exit = ") {
-                case.exit = rest.parse::<i32>().expect("integer exit");
+                case.exit = Some(rest.parse::<i32>().expect("integer exit"));
             } else if let Some(rest) = line.strip_prefix("args = ") {
                 case.args = parse_toml_string_array(rest);
             } else if let Some(rest) = line.strip_prefix("stdin = ") {
@@ -188,11 +216,21 @@ fn load_corpus_cases() -> Vec<CorpusCase> {
                 case.expected_stdout = Some(parse_toml_string(rest));
             } else if let Some(rest) = line.strip_prefix("expected_stderr_contains = ") {
                 case.expected_stderr_contains = parse_toml_string_array(rest);
+            } else if let Some(rest) = line.strip_prefix("for = ") {
+                assert!(
+                    !parse_toml_string(rest).trim().is_empty(),
+                    "empty `for` description in corpus.toml"
+                );
+                case.has_for = true;
+            } else {
+                panic!("unknown corpus.toml key: {line}");
             }
+        } else {
+            panic!("unexpected corpus.toml line before [[case]]: {line}");
         }
     }
     if let Some(done) = cur.take() {
-        cases.push(done);
+        cases.push(finish(done));
     }
     cases
 }
@@ -422,6 +460,104 @@ fn compile_host_returns_stopped_when_worker_killed_by_signal() {
             assert!(stages[0].exit_code.is_none());
         }
         other => panic!("expected CompileOutcome::Stopped, got {other:?}"),
+    }
+    assert!(!out.exists());
+
+    work.cleanup().expect("cleanup work");
+    tc_dir.cleanup().expect("cleanup tc");
+}
+
+#[test]
+fn compile_host_enforces_c_compile_object_size_limit() {
+    let mut tc_dir = HandoffDir::new("mock-tc-obj-limit").expect("mock tc");
+    let bin_dir = tc_dir.path().join("bin");
+    let inc_dir = tc_dir.path().join("include").join("lean");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&inc_dir).expect("mkdir inc");
+
+    let lean_script = b"#!/bin/sh\n\
+ofile=\"\"\n\
+cfile=\"\"\n\
+while [ $# -gt 0 ]; do\n\
+  case \"$1\" in\n\
+    -o) ofile=\"$2\"; shift 2 ;;\n\
+    -c) cfile=\"$2\"; shift 2 ;;\n\
+    *) shift ;;\n\
+  esac\n\
+done\n\
+[ -n \"$ofile\" ] && [ -n \"$cfile\" ] || exit 2\n\
+: > \"$ofile\"\n\
+head -c 512 /dev/zero > \"$cfile\"\n";
+    let leanc_script = b"#!/bin/sh\n\
+if [ \"$1\" != \"-c\" ]; then\n\
+  exit 99\n\
+fi\n\
+while [ $# -gt 0 ]; do\n\
+  if [ \"$1\" = \"-o\" ]; then\n\
+    head -c 4096 /dev/zero > \"$2\"\n\
+    exit 0\n\
+  fi\n\
+  shift\n\
+done\n\
+exit 2\n";
+    fs::write(bin_dir.join("lean"), lean_script).expect("write lean");
+    fs::set_permissions(bin_dir.join("lean"), fs::Permissions::from_mode(0o755))
+        .expect("chmod lean");
+    fs::write(bin_dir.join("leanc"), leanc_script).expect("write leanc");
+    fs::set_permissions(bin_dir.join("leanc"), fs::Permissions::from_mode(0o755))
+        .expect("chmod leanc");
+    for prog in ["clang", "ld.lld"] {
+        fs::write(bin_dir.join(prog), format!("stub-{prog}\n")).expect("write stub");
+    }
+    let cfg_text = "#define LEAN_IS_STAGE0 0\n";
+    fs::write(inc_dir.join("config.h"), cfg_text).expect("write config.h");
+    let expected = ProgramDigests {
+        lean: sha256_hex(lean_script),
+        leanc: sha256_hex(leanc_script),
+        clang: sha256_hex(b"stub-clang\n"),
+        ld_lld: sha256_hex(b"stub-ld.lld\n"),
+    };
+    let tc = PinnedToolchain::load(
+        tc_dir.path(),
+        "4.37.1",
+        "0".repeat(40),
+        Vec::new(),
+        "a".repeat(64),
+        &expected,
+        &sha256_hex(cfg_text.as_bytes()),
+    )
+    .expect("load mock tc");
+
+    let mut work = HandoffDir::new("compile-obj-limit").expect("work");
+    let out = work.path().join("out_bin");
+    let req = CompileRequest::new(
+        "a.lean",
+        b"def main : IO Unit := pure ()\n".to_vec(),
+        JobBudget::new(1, 500),
+        &out,
+    )
+    .with_size_limits(SizeLimits::default().with_max_intermediate_bytes(512));
+    let opts = HostCompileOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        ..HostCompileOptions::default()
+    };
+    match compile_host(&tc, &req, &opts, ManualClock::new(0)).expect("compile_host result") {
+        CompileOutcome::SizeLimitExceeded {
+            stage,
+            actual_bytes,
+            limit_bytes,
+            stages,
+        } => {
+            assert_eq!(stage, CompileStage::CCompile);
+            assert_eq!(actual_bytes, 4096);
+            assert_eq!(limit_bytes, 512);
+            assert_eq!(stages.len(), 2);
+            assert_eq!(stages[0].stage, CompileStage::Elaborate);
+            assert!(stages[0].succeeded);
+            assert_eq!(stages[1].stage, CompileStage::CCompile);
+            assert!(stages[1].succeeded);
+        }
+        other => panic!("expected CCompile SizeLimitExceeded, got {other:?}"),
     }
     assert!(!out.exists());
 
@@ -902,35 +1038,6 @@ fn real_toolchain_size_limits_and_needs_exec_right() {
     assert!(
         !c_lim_out.exists(),
         "oversized intermediate must not create output binary"
-    );
-
-    // Intermediate .o size ceiling rejection before linking or output.
-    let o_lim_out = work.path().join("o_lim_bin");
-    let o_lim_req = CompileRequest::new(
-        "fib_args.lean",
-        fib_src.clone(),
-        JobBudget::new(2, 500),
-        &o_lim_out,
-    )
-    .with_size_limits(SizeLimits::default().with_max_intermediate_bytes(24 * 1024));
-    let o_lim_outcome =
-        compile_host(&tc, &o_lim_req, &opts, ManualClock::new(0)).expect("o lim compile");
-    match o_lim_outcome {
-        CompileOutcome::SizeLimitExceeded {
-            stage,
-            actual_bytes,
-            limit_bytes,
-            ..
-        } => {
-            assert_eq!(stage, CompileStage::CCompile);
-            assert_eq!(limit_bytes, 24 * 1024);
-            assert!(actual_bytes > limit_bytes);
-        }
-        other => panic!("expected CCompile SizeLimitExceeded, got {other:?}"),
-    }
-    assert!(
-        !o_lim_out.exists(),
-        "oversized .o object must not create output binary"
     );
 
     // Pre-start NeedsExecRight short-circuit on real host driver.

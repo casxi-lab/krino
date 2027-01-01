@@ -116,7 +116,11 @@ pub enum CompileOutcome {
         failed_stage: CompileStage,
         error_class: CompileErrorClass,
         diagnostics: Vec<CompileDiagnostic>,
+        /// `false` when the failing stage's diagnostic stream was truncated.
         diagnostics_complete: bool,
+        /// `true` when truncation prevented reliable classification; callers
+        /// must check this before trusting `error_class` (indeterminate
+        /// truncated failures fall back to [`CompileErrorClass::Source`]).
         attribution_indeterminate: bool,
         stages: Vec<StageRecord>,
     },
@@ -967,30 +971,26 @@ mod tests {
         );
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).expect("lock");
         let ok_res = Ok(CompileOutcome::NeedsExecRight { stages: Vec::new() });
-        match finish_scratch_cleanup(scratch.clone(), true, ok_res) {
+        assert!(matches!(
+            finish_scratch_cleanup(scratch.clone(), true, ok_res),
             Err(BuildError::CleanupFailed {
                 artifact_written: true,
                 prior,
                 ..
-            }) => {
-                assert!(matches!(*prior, Ok(CompileOutcome::NeedsExecRight { .. })));
-            }
-            other => panic!("expected CleanupFailed(true), got {other:?}"),
-        }
+            }) if matches!(*prior, Ok(CompileOutcome::NeedsExecRight { .. }))
+        ));
         let err_res = Err(BuildError::Io(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "exists",
         )));
-        match finish_scratch_cleanup(scratch, false, err_res) {
+        assert!(matches!(
+            finish_scratch_cleanup(scratch, false, err_res),
             Err(BuildError::CleanupFailed {
                 artifact_written: false,
                 prior,
                 ..
-            }) => {
-                assert!(matches!(*prior, Err(BuildError::Io(_))));
-            }
-            other => panic!("expected CleanupFailed(false), got {other:?}"),
-        }
+            }) if matches!(*prior, Err(BuildError::Io(_)))
+        ));
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("unlock");
         drop(restore);
         dir.cleanup().expect("cleanup");
