@@ -41,10 +41,10 @@ impl SplitMix64 {
     }
 }
 
-fn valid_header(rng: &mut SplitMix64) -> Vec<u8> {
-    let pad = " ".repeat(rng.next_usize(16));
-    let tab = if rng.next_usize(2) == 0 { "\t" } else { "" };
-    let line = match rng.next_usize(4) {
+fn valid_header_template(variant: usize, pad_spaces: usize, trailing_tab: bool) -> Vec<u8> {
+    let pad = " ".repeat(pad_spaces);
+    let tab = if trailing_tab { "\t" } else { "" };
+    let line = match variant {
         0 => format!(
             "{pad}{{\"meta\":{{\"exporter\":{{\"name\":\"{EXPORTER_NAME}\",\"version\":\"{EXPORTER_VERSION}\"}},\
              \"format\":{{\"version\":\"{FORMAT_VERSION}\"}},\
@@ -68,11 +68,109 @@ fn valid_header(rng: &mut SplitMix64) -> Vec<u8> {
                  \"lean\":{{\"version\":\"{LEAN_VERSION}\",\"githash\":\"{LEAN_GITHASH}\"}}}}}}\n"
             );
             let max_pad = MAX_HEADER_LINE_BYTES - base.len();
-            let spaces = rng.next_usize(max_pad + 1);
+            let spaces = pad_spaces.min(max_pad);
             format!("{}{base}", " ".repeat(spaces))
         }
     };
     line.into_bytes()
+}
+
+fn valid_header(rng: &mut SplitMix64) -> Vec<u8> {
+    let variant = rng.next_usize(4);
+    let pad_spaces = match variant {
+        0 => rng.next_usize(16),
+        3 => rng.next_usize(MAX_HEADER_LINE_BYTES),
+        _ => 0,
+    };
+    let trailing_tab = rng.next_usize(2) == 0;
+    valid_header_template(variant, pad_spaces, trailing_tab)
+}
+
+/// Independent check (without calling `krino_check`) that any accepted sample
+/// matches one of the exact whitelisted header templates after stripping
+/// horizontal JSON whitespace outside string quotes and lowercasing `\uXXXX`
+/// hex digits inside string quotes.
+fn assert_independent_valid_header(sample: &[u8]) {
+    let nl_pos = sample
+        .iter()
+        .position(|&b| b == b'\n')
+        .expect("accepted header must contain a terminating newline");
+    assert!(
+        nl_pos + 1 <= MAX_HEADER_LINE_BYTES,
+        "accepted header exceeds {MAX_HEADER_LINE_BYTES} bytes"
+    );
+    let raw_line = &sample[..nl_pos];
+    assert!(
+        !raw_line.contains(&b'\r'),
+        "accepted header must not contain CR"
+    );
+    let text = std::str::from_utf8(raw_line).expect("accepted header must be valid UTF-8");
+
+    let bytes = text.as_bytes();
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !in_string {
+            if b == b' ' || b == b'\t' {
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_string = true;
+            }
+            normalized.push(b);
+            i += 1;
+        } else if b == b'\\' {
+            assert!(i + 1 < bytes.len(), "dangling escape inside string");
+            let next = bytes[i + 1];
+            normalized.push(b'\\');
+            normalized.push(next);
+            i += 2;
+            if next == b'u' {
+                assert!(i + 4 <= bytes.len(), "truncated \\uXXXX escape");
+                for &hex in &bytes[i..i + 4] {
+                    assert!(
+                        hex.is_ascii_hexdigit(),
+                        "non-hex digit in \\uXXXX escape: {hex:#x}"
+                    );
+                    normalized.push(hex.to_ascii_lowercase());
+                }
+                i += 4;
+            }
+        } else {
+            if b == b'"' {
+                in_string = false;
+            }
+            normalized.push(b);
+            i += 1;
+        }
+    }
+    assert!(!in_string, "accepted header left JSON string unclosed");
+
+    let compact = std::str::from_utf8(&normalized).expect("normalized header is valid UTF-8");
+    let expected_templates = [
+        format!(
+            "{{\"meta\":{{\"exporter\":{{\"name\":\"{EXPORTER_NAME}\",\"version\":\"{EXPORTER_VERSION}\"}},\
+             \"format\":{{\"version\":\"{FORMAT_VERSION}\"}},\
+             \"lean\":{{\"version\":\"{LEAN_VERSION}\",\"githash\":\"{LEAN_GITHASH}\"}}}}}}"
+        ),
+        format!(
+            "{{\"meta\":{{\"lean\":{{\"githash\":\"{LEAN_GITHASH}\",\"version\":\"{LEAN_VERSION}\"}},\
+             \"format\":{{\"version\":\"{FORMAT_VERSION}\"}},\
+             \"exporter\":{{\"version\":\"{EXPORTER_VERSION}\",\"name\":\"{EXPORTER_NAME}\"}}}}}}"
+        ),
+        format!(
+            "{{\"meta\":{{\"exporter\":{{\"name\":\"\\u006cean4export\",\"version\":\"{EXPORTER_VERSION}\"}},\
+             \"format\":{{\"version\":\"3.\\u0031.0\"}},\
+             \"lean\":{{\"version\":\"{LEAN_VERSION}\",\"githash\":\"{LEAN_GITHASH}\"}}}}}}"
+        ),
+    ];
+    assert!(
+        expected_templates.iter().any(|tpl| tpl == compact),
+        "accepted sample does not match any independent valid template: {compact:?}"
+    );
 }
 
 fn random_bytes(rng: &mut SplitMix64) -> Vec<u8> {
@@ -142,7 +240,7 @@ fn mutate_valid_bytes(rng: &mut SplitMix64) -> Vec<u8> {
             }
         }
         7 => {
-            // Splice random ASCII bytes inside the first line.
+            // Splice random bytes inside the first line.
             let line_len = bytes
                 .iter()
                 .position(|&b| b == b'\n')
@@ -331,6 +429,27 @@ fn structured_mutation(rng: &mut SplitMix64) -> Vec<u8> {
 }
 
 #[test]
+fn all_valid_header_templates_are_accepted() {
+    let expected = ExportHeader::expected();
+    for (variant, pad_spaces, trailing_tab) in [
+        (0, 0, false),
+        (0, 7, true),
+        (1, 0, false),
+        (2, 0, false),
+        (3, 0, false),
+        (3, MAX_HEADER_LINE_BYTES, false),
+    ] {
+        let sample = valid_header_template(variant, pad_spaces, trailing_tab);
+        assert_independent_valid_header(&sample);
+        assert_eq!(
+            parse_and_verify_header_line(&sample).unwrap(),
+            expected,
+            "untouched valid_header template variant {variant} must be accepted"
+        );
+    }
+}
+
+#[test]
 fn deterministic_header_fuzz_covers_all_parse_rejection_kinds() {
     let mut rng = SplitMix64::new(HEADER_FUZZ_SEED);
     let expected = ExportHeader::expected();
@@ -345,6 +464,7 @@ fn deterministic_header_fuzz_covers_all_parse_rejection_kinds() {
         };
         match parse_and_verify_header_line(&sample) {
             Ok(header) => {
+                assert_independent_valid_header(&sample);
                 assert_eq!(header, expected);
                 accepted += 1;
             }

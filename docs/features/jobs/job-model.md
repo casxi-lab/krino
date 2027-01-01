@@ -272,7 +272,7 @@ and the `JobLayer` coordinator ([layer.rs](../../../crates/krino-job/src/layer.r
   `JobLayer` does not expose); full three-stage `Elaborate -> Export -> Check`
   ordering is enforced by `CheckingCoordinator` in
   [coordinator.rs](../../../crates/krino-job/src/coordinator.rs) (see
-  [Host process backend and budget enforcement](#host-process-backend-and-budget-enforcement)).
+  [Verification](#verification)).
 - **Host honesty boundary.** On host, execution-right and role checks only
   declare, validate, and report typed errors. They do not block host execution,
   do not claim OS or hardware isolation, and never certify an independently

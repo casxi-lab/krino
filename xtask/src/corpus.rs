@@ -256,22 +256,38 @@ fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, Stri
         if !path.starts_with("crates/") || !path.ends_with(".rs") {
             continue;
         }
-        let declared = text
-            .lines()
-            .filter(|line| {
-                let trimmed = line.trim_start();
-                !trimmed.starts_with("//") && trimmed.contains(LEAN_TOOLCHAIN_IGNORE_ATTR)
-            })
-            .count();
+        let mut declared = 0usize;
+        for (index, line) in text.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if !(trimmed.contains("#[ignore")
+                || trimmed.contains("#[ ignore")
+                || trimmed.contains("ignore = \""))
+            {
+                continue;
+            }
+            if trimmed != LEAN_TOOLCHAIN_IGNORE_ATTR {
+                let line_no = index + 1;
+                return Err(format!(
+                    "{path}:{line_no}: unrecognized ignore attribute {trimmed:?}; only `{LEAN_TOOLCHAIN_IGNORE_ATTR}` on its own line is permitted in crates/"
+                ));
+            }
+            declared += 1;
+        }
         if declared == 0 {
             continue;
         }
-        if let Some((_, pkg_name)) = manifests
+        let Some((_, pkg_name)) = manifests
             .iter()
             .find(|(prefix, _)| path.starts_with(prefix.as_str()))
-        {
-            *counts.entry(pkg_name.clone()).or_insert(0) += declared;
-        }
+        else {
+            return Err(format!(
+                "{path}: declares `{LEAN_TOOLCHAIN_IGNORE_ATTR}` but matches no package manifest in crates/"
+            ));
+        };
+        *counts.entry(pkg_name.clone()).or_insert(0) += declared;
     }
     if counts.is_empty() {
         return Err(format!(
@@ -654,7 +670,8 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             (
                 "crates/krino-job/src/lib.rs",
                 "//! Mentions #[ignore = \"requires pinned Lean toolchain\"] only in a comment.\n\
-                 #[test]\n#[ignore = \"unrelated\"]\nfn other() {}\n",
+                 pub fn check_var() { let ignore = 1; let _ = ignore; }\n\
+                 #[test]\nfn normal() {}\n",
             ),
             (
                 "xtask/src/example.rs",
@@ -664,6 +681,43 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         assert_eq!(
             discover_lean_test_packages(&tree),
             Ok(vec![("krino-a".to_string(), 1), ("krino-z".to_string(), 3)])
+        );
+
+        // Misspelled reason, bare #[ignore], and cfg_attr(..., ignore = "...") are rejected with path and line.
+        for (source, expected_line) in [
+            (
+                "#[test]\n#[ignore = \"requires the pinned Lean toolchain\"]\nfn typo() {}\n",
+                2,
+            ),
+            ("#[test]\n#[ignore]\nfn bare() {}\n", 2),
+            (
+                "#[test]\n#[cfg_attr(target_os = \"linux\", ignore = \"other\")]\nfn gated() {}\n",
+                2,
+            ),
+        ] {
+            let bad = Tree::from_files(&[
+                (
+                    "crates/krino-check/Cargo.toml",
+                    "[package]\nname = \"krino-check\"\nversion = \"0.1.0\"\n",
+                ),
+                ("crates/krino-check/tests/bad.rs", source),
+            ]);
+            let err = discover_lean_test_packages(&bad).unwrap_err();
+            assert!(
+                err.starts_with(&format!("crates/krino-check/tests/bad.rs:{expected_line}:")),
+                "{err}"
+            );
+        }
+
+        // Orphan .rs file under crates/ declaring the attribute with no owning manifest fails.
+        let orphan = Tree::from_files(&[(
+            "crates/tests/orphan.rs",
+            "#[test]\n#[ignore = \"requires pinned Lean toolchain\"]\nfn orphan() {}\n",
+        )]);
+        let orphan_err = discover_lean_test_packages(&orphan).unwrap_err();
+        assert!(
+            orphan_err.contains("crates/tests/orphan.rs"),
+            "{orphan_err}"
         );
 
         let none = Tree::from_files(&[

@@ -9,7 +9,7 @@ checker invocation are planned.
 
 ## Trust boundary
 
-`crates/krino-check` is isolated by both crate structure and repository checks:
+`crates/krino-check` is kept separate by both crate structure and repository checks:
 
 - **No unsafe code.** `crates/krino-check/src/lib.rs` enforces
   `#![forbid(unsafe_code)]`.
@@ -24,19 +24,23 @@ checker invocation are planned.
   to the planned `krino-export` crate. Any caller invoking `leanexport` must
   explicitly set `LEAN_SYSROOT` to the digest-verified toolchain directory:
   when `LEAN_SYSROOT` is unset, `leanexport` resolves the sysroot by running
-  `lean --print-prefix` from `PATH`, which would silently load another Lean
-  installation's core library while still writing the pinned first-line header.
+  `lean --print-prefix` from `PATH`, which may name another installation. Lean
+  refuses compiled files that record another commit, but not those of a
+  different build that records the same commit, and the first line of the
+  export does not show the difference. Because `leanexport` prints line 1
+  before exporting the body, callers must also verify that `leanexport` exits
+  with status 0 before trusting its output.
 - **Bounded input parsing.** The first-line reader reads at most
-  `MAX_HEADER_LINE_BYTES` (4096 bytes, including the terminating `\n`) without
-  allocating unbounded memory, and the JSON parser rejects container nesting
-  deeper than `MAX_HEADER_NESTING_DEPTH` (8).
+  `MAX_HEADER_LINE_BYTES` (4096 bytes, including the terminating `\n`) into a
+  fixed-capacity buffer without reallocating, and the JSON parser rejects
+  container nesting deeper than `MAX_HEADER_NESTING_DEPTH` (8).
 
 ## Pinned first-line export whitelist
 
 Neither proof checker validates the metadata header on line 1 of an export
 stream; see [Lean version](../../lean-version.md). `krino-check` therefore
-verifies all five header fields byte-for-byte before any downstream parsing or
-sealing consumes line 2.
+verifies exact string equality on the decoded fields before any downstream
+parsing or sealing consumes line 2.
 
 | Field | Constant in [whitelist.rs](../../../crates/krino-check/src/whitelist.rs) | Pinned value | Source key in `toolchain/lean.toml` |
 | --- | --- | --- | --- |
@@ -51,7 +55,8 @@ sealing consumes line 2.
 any constant is missing, duplicated, malformed, or differs from
 `toolchain/lean.toml`. Matching is strictly exact: there is no major-version
 compatibility, no prefix matching, and no whitespace trimming inside field
-values.
+values. The comparison is on the decoded strings, so key order, spaces and tabs
+between tokens, and `\uXXXX` escapes do not matter.
 
 ## Interface
 
@@ -68,6 +73,24 @@ values.
   - `HeaderError`, `HeaderErrorKind` (with exhaustive `is_parse_rejection`),
     and the single exhaustive `ALL_REJECTION_KINDS` table.
 
+```rust
+use std::io::BufReader;
+
+use krino_check::header::read_and_verify_header;
+
+let sample = concat!(
+    r#"{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"#,
+    r#""format":{"version":"3.1.0"},"#,
+    r#""lean":{"version":"4.37.1","githash":"6be762c4573d467cf3159beda61a8e74cc269a36"}}}"#,
+    "\n",
+    r#"{"in":1,"str":{"pre":0,"str":"Nat"}}"#,
+    "\n",
+);
+let mut reader = BufReader::new(sample.as_bytes());
+let header = read_and_verify_header(&mut reader)?;
+assert_eq!(header.lean_version, "4.37.1");
+```
+
 ## Header rejection table
 
 Every invalid or non-whitelisted first line returns a typed `HeaderError` with
@@ -77,7 +100,7 @@ one of the following `HeaderErrorKind` values:
 | --- | --- | --- |
 | `IoError` | Underlying `BufRead` returns an I/O error other than `Interrupted` | Fail closed on stream read failures rather than accepting partial data |
 | `EmptyInput` | Zero bytes read before EOF | Reject empty files and truncated pipes immediately |
-| `LineTooLong` | More than 4096 bytes before `\n` (including `\n`) | Bound memory and CPU before JSON parsing starts |
+| `LineTooLong` | The first line, including its `\n`, is longer than 4096 bytes | Bound memory and CPU before JSON parsing starts |
 | `MissingNewline` | EOF reached within 4096 bytes without a terminating `\n` | Reject truncated first lines rather than accepting incomplete framing |
 | `CarriageReturn` | Byte `0x0D` (`\r`) appears anywhere in the first line | Enforce canonical LF-only export framing and prevent line-splitting ambiguity |
 | `InvalidUtf8` | First line bytes are not valid UTF-8 | Prevent encoding confusion before JSON lexical analysis |
@@ -124,10 +147,23 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   `cargo xtask check` discovers and runs this test automatically on AArch64
   Linux.
 
+- **Compiled whitelist pin test**
+  (`crates/krino-check/tests/whitelist_pins.rs`): reads `toolchain/lean.toml`
+  directly and asserts that every compiled constant returned by
+  `HeaderField::expected()` matches the corresponding top-level key in
+  `toolchain/lean.toml`.
+
 Run the non-toolchain test suite for `krino-check` with:
 
 ```sh
 cargo test --manifest-path crates/Cargo.toml -p krino-check --locked
+```
+
+Run the ignored pinned-toolchain integration test on 64-bit Arm Linux after the
+release package has been unpacked under `target/lean/package`:
+
+```sh
+KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path crates/Cargo.toml -p krino-check --locked --lib --bins --tests -- --ignored
 ```
 
 ## Limits and planned work
@@ -135,8 +171,9 @@ cargo test --manifest-path crates/Cargo.toml -p krino-check --locked
 - Only the first-line header whitelist is implemented today. Streaming export
   body and dependency-closure validation, sealed export hashing and packaging,
   statement-side rewrite and comparison, axiom and unfinished-item analysis,
-  acceptance policy evaluation, and running `leanchecker-paranoid` and
-  `con-ron` remain planned in `krino-check` and `krino-export`; see
+  and acceptance policy evaluation remain planned in `krino-check` and
+  `krino-export`. Running `leanchecker-paranoid` and `con-ron` is planned as
+  well, outside `krino-check`, which starts no process. See
   [Scope](../../scope.md), [Repository layout](../../layout.md), and
   [Third-party code and data](../../third-party.md).
 - Host checking runs are for development only and do not provide OS or hardware

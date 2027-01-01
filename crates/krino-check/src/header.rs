@@ -136,9 +136,9 @@ impl fmt::Display for HeaderError {
 
 impl Error for HeaderError {}
 
-/// Reads the first line from `reader` without allocating more than
-/// [`MAX_HEADER_LINE_BYTES`], parses it strictly, and verifies all five fields
-/// against the compiled whitelist.
+/// Reads the first line from `reader` into a fixed-capacity
+/// [`MAX_HEADER_LINE_BYTES`]-byte buffer (which never reallocates), parses it
+/// strictly, and verifies all five fields against the compiled whitelist.
 ///
 /// On success, `reader` is positioned at byte 0 of the second line.
 pub fn read_and_verify_header<R: BufRead>(reader: &mut R) -> Result<ExportHeader, HeaderError> {
@@ -157,31 +157,40 @@ pub fn parse_and_verify_header_line(mut bytes: &[u8]) -> Result<ExportHeader, He
 }
 
 /// Reads at most [`MAX_HEADER_LINE_BYTES`] bytes up to and including the first
-/// `b'\n'`.
+/// `b'\n'` into a line buffer with fixed capacity [`MAX_HEADER_LINE_BYTES`]
+/// that never reallocates.
 fn read_bounded_first_line<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HeaderError> {
-    let mut line = Vec::new();
+    let io_err = |err| {
+        HeaderError::new(
+            HeaderErrorKind::IoError,
+            format!("failed to read export header: {err}"),
+        )
+    };
+    let missing_nl = || {
+        HeaderError::new(
+            HeaderErrorKind::MissingNewline,
+            "export header reached EOF without a trailing newline",
+        )
+    };
+    let too_long = || {
+        HeaderError::new(
+            HeaderErrorKind::LineTooLong,
+            format!("export header line exceeds {MAX_HEADER_LINE_BYTES} bytes"),
+        )
+    };
+    let mut line = Vec::with_capacity(MAX_HEADER_LINE_BYTES);
     loop {
         let available = match reader.fill_buf() {
             Ok(buf) => buf,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => {
-                return Err(HeaderError::new(
-                    HeaderErrorKind::IoError,
-                    format!("failed to read export header: {err}"),
-                ));
-            }
+            Err(err) => return Err(io_err(err)),
         };
         if available.is_empty() {
-            if line.is_empty() {
-                return Err(HeaderError::new(
-                    HeaderErrorKind::EmptyInput,
-                    "export input is empty",
-                ));
-            }
-            return Err(HeaderError::new(
-                HeaderErrorKind::MissingNewline,
-                "export header reached EOF without a trailing newline",
-            ));
+            return Err(if line.is_empty() {
+                HeaderError::new(HeaderErrorKind::EmptyInput, "export input is empty")
+            } else {
+                missing_nl()
+            });
         }
 
         let remaining = MAX_HEADER_LINE_BYTES - line.len();
@@ -192,40 +201,20 @@ fn read_bounded_first_line<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, Header
             reader.consume(take);
             return Ok(line);
         }
-
         if available.len() > remaining {
-            return Err(HeaderError::new(
-                HeaderErrorKind::LineTooLong,
-                format!("export header line exceeds {MAX_HEADER_LINE_BYTES} bytes"),
-            ));
+            return Err(too_long());
         }
 
         line.extend_from_slice(available);
         let taken = available.len();
         reader.consume(taken);
-
         if line.len() == MAX_HEADER_LINE_BYTES {
             loop {
                 match reader.fill_buf() {
-                    Ok([]) => {
-                        return Err(HeaderError::new(
-                            HeaderErrorKind::MissingNewline,
-                            "export header reached EOF without a trailing newline",
-                        ));
-                    }
-                    Ok(_) => {
-                        return Err(HeaderError::new(
-                            HeaderErrorKind::LineTooLong,
-                            format!("export header line exceeds {MAX_HEADER_LINE_BYTES} bytes"),
-                        ));
-                    }
+                    Ok([]) => return Err(missing_nl()),
+                    Ok(_) => return Err(too_long()),
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => {
-                        return Err(HeaderError::new(
-                            HeaderErrorKind::IoError,
-                            format!("failed to read export header: {err}"),
-                        ));
-                    }
+                    Err(err) => return Err(io_err(err)),
                 }
             }
         }
@@ -316,6 +305,26 @@ impl Parser<'_> {
         }
     }
 
+    fn malformed(&self, msg: &str) -> HeaderError {
+        HeaderError::new(
+            HeaderErrorKind::MalformedJson,
+            format!("{msg} at byte {}", self.pos),
+        )
+    }
+
+    fn enter_container(&mut self) -> Result<(), HeaderError> {
+        if self.depth >= MAX_HEADER_NESTING_DEPTH {
+            return Err(HeaderError::new(
+                HeaderErrorKind::NestingTooDeep,
+                format!("JSON nesting depth exceeds {MAX_HEADER_NESTING_DEPTH}"),
+            ));
+        }
+        self.depth += 1;
+        self.pos += 1;
+        self.skip_ws();
+        Ok(())
+    }
+
     fn expect_byte(&mut self, expected: u8) -> Result<(), HeaderError> {
         if self.peek() == Some(expected) {
             self.pos += 1;
@@ -337,14 +346,8 @@ impl Parser<'_> {
             Some(b'f') => self.parse_literal(b"false", JsonValue::Bool),
             Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
             Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(_) => Err(HeaderError::new(
-                HeaderErrorKind::MalformedJson,
-                format!("unexpected byte at offset {}", self.pos),
-            )),
-            None => Err(HeaderError::new(
-                HeaderErrorKind::MalformedJson,
-                "unexpected end of JSON value",
-            )),
+            Some(_) => Err(self.malformed("unexpected byte")),
+            None => Err(self.malformed("unexpected end of JSON value")),
         }
     }
 
@@ -357,10 +360,7 @@ impl Parser<'_> {
             self.pos += literal.len();
             Ok(value)
         } else {
-            Err(HeaderError::new(
-                HeaderErrorKind::MalformedJson,
-                format!("invalid JSON literal at byte {}", self.pos),
-            ))
+            Err(self.malformed("invalid JSON literal"))
         }
     }
 
@@ -372,10 +372,7 @@ impl Parser<'_> {
             Some(b'0') => {
                 self.pos += 1;
                 if self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    return Err(HeaderError::new(
-                        HeaderErrorKind::MalformedJson,
-                        format!("leading zero in JSON number at byte {}", self.pos),
-                    ));
+                    return Err(self.malformed("leading zero in JSON number"));
                 }
             }
             Some(b'1'..=b'9') => {
@@ -384,23 +381,12 @@ impl Parser<'_> {
                     self.pos += 1;
                 }
             }
-            _ => {
-                return Err(HeaderError::new(
-                    HeaderErrorKind::MalformedJson,
-                    format!("invalid JSON number at byte {}", self.pos),
-                ));
-            }
+            _ => return Err(self.malformed("invalid JSON number")),
         }
         if self.peek() == Some(b'.') {
             self.pos += 1;
             if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                return Err(HeaderError::new(
-                    HeaderErrorKind::MalformedJson,
-                    format!(
-                        "missing fractional digits in JSON number at byte {}",
-                        self.pos
-                    ),
-                ));
+                return Err(self.malformed("missing fractional digits in JSON number"));
             }
             while self.peek().is_some_and(|b| b.is_ascii_digit()) {
                 self.pos += 1;
@@ -412,13 +398,7 @@ impl Parser<'_> {
                 self.pos += 1;
             }
             if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                return Err(HeaderError::new(
-                    HeaderErrorKind::MalformedJson,
-                    format!(
-                        "missing exponent digits in JSON number at byte {}",
-                        self.pos
-                    ),
-                ));
+                return Err(self.malformed("missing exponent digits in JSON number"));
             }
             while self.peek().is_some_and(|b| b.is_ascii_digit()) {
                 self.pos += 1;
@@ -428,15 +408,7 @@ impl Parser<'_> {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, HeaderError> {
-        if self.depth >= MAX_HEADER_NESTING_DEPTH {
-            return Err(HeaderError::new(
-                HeaderErrorKind::NestingTooDeep,
-                format!("JSON nesting depth exceeds {MAX_HEADER_NESTING_DEPTH}"),
-            ));
-        }
-        self.depth += 1;
-        self.pos += 1; // consume '['
-        self.skip_ws();
+        self.enter_container()?;
         if self.peek() == Some(b']') {
             self.pos += 1;
             self.depth -= 1;
@@ -455,26 +427,13 @@ impl Parser<'_> {
                     self.depth -= 1;
                     return Ok(JsonValue::Array);
                 }
-                _ => {
-                    return Err(HeaderError::new(
-                        HeaderErrorKind::MalformedJson,
-                        format!("expected ',' or ']' in JSON array at byte {}", self.pos),
-                    ));
-                }
+                _ => return Err(self.malformed("expected ',' or ']' in JSON array")),
             }
         }
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, HeaderError> {
-        if self.depth >= MAX_HEADER_NESTING_DEPTH {
-            return Err(HeaderError::new(
-                HeaderErrorKind::NestingTooDeep,
-                format!("JSON nesting depth exceeds {MAX_HEADER_NESTING_DEPTH}"),
-            ));
-        }
-        self.depth += 1;
-        self.pos += 1; // consume '{'
-        self.skip_ws();
+        self.enter_container()?;
         let mut entries = BTreeMap::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
@@ -483,10 +442,7 @@ impl Parser<'_> {
         }
         loop {
             if self.peek() != Some(b'"') {
-                return Err(HeaderError::new(
-                    HeaderErrorKind::MalformedJson,
-                    format!("expected JSON object key string at byte {}", self.pos),
-                ));
+                return Err(self.malformed("expected JSON object key string"));
             }
             let key = self.parse_string()?;
             self.skip_ws();
@@ -515,12 +471,7 @@ impl Parser<'_> {
                     self.depth -= 1;
                     return Ok(JsonValue::Object(entries));
                 }
-                _ => {
-                    return Err(HeaderError::new(
-                        HeaderErrorKind::MalformedJson,
-                        format!("expected ',' or '}}' in JSON object at byte {}", self.pos),
-                    ));
-                }
+                _ => return Err(self.malformed("expected ',' or '}' in JSON object")),
             }
         }
     }
@@ -584,7 +535,7 @@ impl Parser<'_> {
             _ => Err(HeaderError::new(
                 HeaderErrorKind::InvalidEscape,
                 format!(
-                    "invalid JSON escape '\\{}' at byte {}",
+                    "invalid JSON escape {:?} at byte {}",
                     char::from(esc),
                     self.pos - 1
                 ),
@@ -766,6 +717,54 @@ mod tests {
         }
     }
 
+    enum ReadStep {
+        Bytes(Vec<u8>),
+        Interrupted,
+        Error,
+    }
+
+    struct ScriptedReader {
+        steps: Vec<ReadStep>,
+        index: usize,
+    }
+
+    impl ScriptedReader {
+        fn new(steps: Vec<ReadStep>) -> Self {
+            Self { steps, index: 0 }
+        }
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            while self.index < self.steps.len() {
+                match &mut self.steps[self.index] {
+                    ReadStep::Bytes(chunk) => {
+                        if chunk.is_empty() {
+                            self.index += 1;
+                            continue;
+                        }
+                        let n = buf.len().min(chunk.len());
+                        buf[..n].copy_from_slice(&chunk[..n]);
+                        chunk.drain(..n);
+                        if chunk.is_empty() {
+                            self.index += 1;
+                        }
+                        return Ok(n);
+                    }
+                    ReadStep::Interrupted => {
+                        self.index += 1;
+                        return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+                    }
+                    ReadStep::Error => {
+                        self.index += 1;
+                        return Err(io::Error::other("scripted read error"));
+                    }
+                }
+            }
+            Ok(0)
+        }
+    }
+
     #[test]
     fn accepts_canonical_reordered_escaped_and_multiline_headers() {
         let canonical = canonical_header();
@@ -834,6 +833,16 @@ mod tests {
                 .kind(),
             HeaderErrorKind::LineTooLong
         );
+        for cap in [MAX_HEADER_LINE_BYTES, 1] {
+            let mut bounded_over = BufReader::with_capacity(cap, Cursor::new(over.as_bytes()));
+            assert_eq!(
+                read_and_verify_header(&mut bounded_over)
+                    .unwrap_err()
+                    .kind(),
+                HeaderErrorKind::LineTooLong,
+                "BufReader capacity {cap} on 4097-byte input"
+            );
+        }
 
         // Exactly 4096 bytes without a newline is MissingNewline, not LineTooLong.
         let exact_no_nl = " ".repeat(4096);
@@ -843,6 +852,163 @@ mod tests {
                 .kind(),
             HeaderErrorKind::MissingNewline
         );
+    }
+
+    #[test]
+    fn handles_interrupted_and_io_errors_at_start_mid_line_and_cap_boundary() {
+        let valid = canonical_header().into_bytes();
+        let mid = 20;
+
+        // (a) Before first chunk: Interrupted retries and succeeds; Error fails IoError.
+        let mut before_ok = BufReader::new(ScriptedReader::new(vec![
+            ReadStep::Interrupted,
+            ReadStep::Bytes(valid.clone()),
+        ]));
+        assert_eq!(
+            read_and_verify_header(&mut before_ok).unwrap(),
+            ExportHeader::expected()
+        );
+        let mut before_err = BufReader::new(ScriptedReader::new(vec![
+            ReadStep::Error,
+            ReadStep::Bytes(valid.clone()),
+        ]));
+        assert_eq!(
+            read_and_verify_header(&mut before_err).unwrap_err().kind(),
+            HeaderErrorKind::IoError
+        );
+
+        // (b) Mid-line: Interrupted retries and succeeds; Error fails IoError.
+        let mut mid_ok = BufReader::new(ScriptedReader::new(vec![
+            ReadStep::Bytes(valid[..mid].to_vec()),
+            ReadStep::Interrupted,
+            ReadStep::Bytes(valid[mid..].to_vec()),
+        ]));
+        assert_eq!(
+            read_and_verify_header(&mut mid_ok).unwrap(),
+            ExportHeader::expected()
+        );
+        let mut mid_err = BufReader::new(ScriptedReader::new(vec![
+            ReadStep::Bytes(valid[..mid].to_vec()),
+            ReadStep::Error,
+            ReadStep::Bytes(valid[mid..].to_vec()),
+        ]));
+        assert_eq!(
+            read_and_verify_header(&mut mid_err).unwrap_err().kind(),
+            HeaderErrorKind::IoError
+        );
+
+        // (c) At byte 4096 while probing byte 4097: Interrupted retries cleanly,
+        // non-Interrupted returns IoError.
+        let full_4096 = vec![b' '; MAX_HEADER_LINE_BYTES];
+        let mut cap_too_long = BufReader::with_capacity(
+            MAX_HEADER_LINE_BYTES,
+            ScriptedReader::new(vec![
+                ReadStep::Bytes(full_4096.clone()),
+                ReadStep::Interrupted,
+                ReadStep::Bytes(b"\n".to_vec()),
+            ]),
+        );
+        assert_eq!(
+            read_and_verify_header(&mut cap_too_long)
+                .unwrap_err()
+                .kind(),
+            HeaderErrorKind::LineTooLong
+        );
+        let mut cap_missing_nl = BufReader::with_capacity(
+            MAX_HEADER_LINE_BYTES,
+            ScriptedReader::new(vec![
+                ReadStep::Bytes(full_4096.clone()),
+                ReadStep::Interrupted,
+            ]),
+        );
+        assert_eq!(
+            read_and_verify_header(&mut cap_missing_nl)
+                .unwrap_err()
+                .kind(),
+            HeaderErrorKind::MissingNewline
+        );
+        let mut cap_io_err = BufReader::with_capacity(
+            MAX_HEADER_LINE_BYTES,
+            ScriptedReader::new(vec![ReadStep::Bytes(full_4096), ReadStep::Error]),
+        );
+        assert_eq!(
+            read_and_verify_header(&mut cap_io_err).unwrap_err().kind(),
+            HeaderErrorKind::IoError
+        );
+    }
+
+    #[test]
+    fn enforces_exact_nesting_limit_and_decrements_depth_for_siblings() {
+        // Exact depth 8 is accepted by the JSON parser and rejected only by schema.
+        assert_eq!(
+            parse_and_verify_header_line(b"[[[[[[[[]]]]]]]]\n")
+                .unwrap_err()
+                .kind(),
+            HeaderErrorKind::NotAnObject
+        );
+
+        // Nine sibling containers inside a top-level object exercise all four
+        // `self.depth -= 1` paths without hitting `NestingTooDeep`.
+        for siblings in [
+            b"{\"a\":[],\"b\":[],\"c\":[],\"d\":[],\"e\":[],\"f\":[],\"g\":[],\"h\":[],\"i\":[]}\n"
+                .as_slice(),
+            b"{\"a\":{},\"b\":{},\"c\":{},\"d\":{},\"e\":{},\"f\":{},\"g\":{},\"h\":{},\"i\":{}}\n"
+                .as_slice(),
+            b"{\"a\":[1],\"b\":[1],\"c\":[1],\"d\":[1],\"e\":[1],\"f\":[1],\"g\":[1],\"h\":[1],\"i\":[1]}\n"
+                .as_slice(),
+            b"{\"a\":{\"k\":1},\"b\":{\"k\":1},\"c\":{\"k\":1},\"d\":{\"k\":1},\"e\":{\"k\":1},\"f\":{\"k\":1},\"g\":{\"k\":1},\"h\":{\"k\":1},\"i\":{\"k\":1}}\n"
+                .as_slice(),
+        ] {
+            assert_eq!(
+                parse_and_verify_header_line(siblings).unwrap_err().kind(),
+                HeaderErrorKind::UnknownKey,
+                "siblings should not trigger NestingTooDeep: {:?}",
+                String::from_utf8_lossy(siblings)
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_escapes_and_surrogates_and_rejects_every_unescaped_control_byte() {
+        let decode_str = |raw: &str| match parse_json_line(raw).unwrap() {
+            JsonValue::String(s) => s,
+            other => panic!("expected JSON string for {raw:?}, got {other:?}"),
+        };
+
+        // All eight RFC 8259 short escape sequences.
+        for (raw, expected) in [
+            (r#""\"""#, "\""),
+            (r#""\\""#, "\\"),
+            (r#""\/""#, "/"),
+            (r#""\b""#, "\u{0008}"),
+            (r#""\f""#, "\u{000C}"),
+            (r#""\n""#, "\n"),
+            (r#""\r""#, "\r"),
+            (r#""\t""#, "\t"),
+        ] {
+            assert_eq!(decode_str(raw), expected, "for escape {raw}");
+        }
+
+        // Valid UTF-16 surrogate pairs, including both endpoints of the
+        // supplementary planes.
+        assert_eq!(decode_str(r#""\uD83D\uDE00""#), "\u{1F600}");
+        assert_eq!(decode_str(r#""\uD800\uDC00""#), "\u{10000}");
+        assert_eq!(decode_str(r#""\uDBFF\uDFFF""#), "\u{10FFFF}");
+
+        // Every raw ASCII control byte 0x00..=0x1F (except LF and CR) inside a
+        // JSON string must be rejected as MalformedJson.
+        for byte in 0x00u8..=0x1Fu8 {
+            if byte == b'\n' || byte == b'\r' {
+                continue;
+            }
+            let input = format!("\"{}\"", char::from(byte));
+            let err = parse_json_line(&input).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                HeaderErrorKind::MalformedJson,
+                "unescaped control byte 0x{byte:02x} must fail"
+            );
+        }
     }
 
     #[test]
@@ -907,7 +1073,8 @@ mod tests {
         check_err(b"\n", HeaderErrorKind::EmptyLine);
         check_err(b" \t  \n", HeaderErrorKind::EmptyLine);
 
-        // MalformedJson (trailing comma, unescaped control char, BOM, bad number, unclosed)
+        // MalformedJson (trailing comma, unescaped control char, BOM, bad number,
+        // unclosed string, and single-character syntax mutations of a valid header)
         check_err(b"{\"meta\":{},}\n", HeaderErrorKind::MalformedJson);
         check_err(b"{\"meta\":\"\x01\"}\n", HeaderErrorKind::MalformedJson);
         check_err(
@@ -918,8 +1085,32 @@ mod tests {
         check_err(b"-01\n", HeaderErrorKind::MalformedJson);
         check_err(b"{\"meta\":01}\n", HeaderErrorKind::MalformedJson);
         check_err(b"{\"meta\":1.}\n", HeaderErrorKind::MalformedJson);
+        check_err(b"{\"meta\":1e}\n", HeaderErrorKind::MalformedJson);
+        check_err(b"{\"meta\":[1,]}\n", HeaderErrorKind::MalformedJson);
         check_err(
             b"{\"meta\":\"unterminated}\n",
+            HeaderErrorKind::MalformedJson,
+        );
+        check_err(
+            valid.replacen("\"meta\":", "\"meta\"", 1).as_bytes(),
+            HeaderErrorKind::MalformedJson,
+        );
+        check_err(
+            valid.replacen("\"meta\":", "\"meta\"X", 1).as_bytes(),
+            HeaderErrorKind::MalformedJson,
+        );
+        check_err(
+            valid.replacen(",\"format\"", "\"format\"", 1).as_bytes(),
+            HeaderErrorKind::MalformedJson,
+        );
+        check_err(
+            valid
+                .replacen(
+                    &format!("\"version\":\"{EXPORTER_VERSION}\"}}"),
+                    &format!("\"version\":\"{EXPORTER_VERSION}\"]"),
+                    1,
+                )
+                .as_bytes(),
             HeaderErrorKind::MalformedJson,
         );
 

@@ -1,12 +1,16 @@
 //! The pins step: the Lean release that krino uses, the source that its port
 //! starts from, and the patches of the port.
 //!
-//! `toolchain/lean.toml` names the release, `engine/upstream.toml` the source,
-//! `crates/krino-check/src/whitelist.rs` the export header whitelist, and
-//! `engine/patches.toml` the patches in `engine/patches/`. The step checks
-//! that the first three name the same release and export parameters, that the
-//! last day of use is six months after the release, and that the entries and
-//! the files of the patches are the same. It asks `git apply` which files each
+//! `toolchain/lean.toml` names the Lean release and the export header
+//! whitelist values, `engine/upstream.toml` names the upstream Lean source for
+//! that release, `crates/krino-check/src/whitelist.rs` holds the compiled
+//! export header constants from `toolchain/lean.toml`, and
+//! `engine/patches.toml` lists the patches in `engine/patches/`. The step
+//! checks that `engine/upstream.toml` matches the Lean release of
+//! `toolchain/lean.toml`, that `crates/krino-check/src/whitelist.rs` matches
+//! all five export header constants of `toolchain/lean.toml`, that the last
+//! day of use is six months after the release, and that the entries and the
+//! files of the patches are the same. It asks `git apply` which files each
 //! patch changes, and refuses a patch to a file that the port may not change.
 //!
 //! It downloads nothing and does not look at the date, so its result depends

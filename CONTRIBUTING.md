@@ -35,11 +35,12 @@ runs these steps in order and stops at the first one that fails:
    the exact uniform workspace version.
    [Third-party code and data](docs/third-party.md) describes the rules and how
    to add a package;
-2. `pins`: `toolchain/lean.toml`, `engine/upstream.toml` and
-   `crates/krino-check/src/whitelist.rs` name the same pinned Lean release and
-   export header whitelist constants, and the patches in `engine/patches/` are
-   those of `engine/patches.toml`. [Lean version](docs/lean-version.md) and
-   [The port of Lean](docs/engine.md) describe the rules;
+2. `pins`: `engine/upstream.toml` names the Lean release of
+   `toolchain/lean.toml`, the constants in
+   `crates/krino-check/src/whitelist.rs` are those of `toolchain/lean.toml`,
+   and the patches in `engine/patches/` are those of `engine/patches.toml`.
+   [Lean version](docs/lean-version.md) and [The port of Lean](docs/engine.md)
+   describe the rules;
 3. `fmt`, `clippy` with warnings as errors, and `test`, in the `xtask` and
    `crates` workspaces;
 4. `docs`: relative links and anchors in the Markdown files;
@@ -65,7 +66,8 @@ runs these steps in order and stops at the first one that fails:
    (requiring at least one discovered package and each package's passing
    ignored test count to be at least its declared count, recording both
    per-package `crates_lean_tests_<pkg>` facts and total `crates_lean_tests` in
-   the receipt). The step downloads the release package, about 660 MB, to
+   the receipt; see [Pinned Lean toolchain tests](#pinned-lean-toolchain-tests)
+   below). The step downloads the release package, about 660 MB, to
    `target/lean/`, compares its digest, unpacks it, which takes about 4 GB, and
    compares the digests of the programs that `toolchain/lean.toml` lists. The
    package runs on 64-bit Arm Linux only, so on another computer this last step
@@ -177,6 +179,24 @@ document states the technical content:
 
 Tests and fixtures stay in this repository, next to the code they test. Raw
 output belongs under the ignored `artifacts/` or `target/`.
+
+### Pinned Lean toolchain tests
+
+Tests in `crates/` that invoke the pinned Lean release follow these rules so
+the `lean` step of `cargo xtask check` discovers and runs them reliably:
+
+- Mark each such test with `#[ignore = "requires pinned Lean toolchain"]`,
+  written verbatim on its own line, and read the unpacked package directory
+  from `KRINO_LEAN_TOOLCHAIN_DIR`.
+- The test must fail (never return early) when `KRINO_LEAN_TOOLCHAIN_DIR` is
+  unset, empty, or does not contain the expected programs.
+- No tracked `.rs` file in `crates/` may carry any other `#[ignore]` attribute
+  or a misspelled reason: the `lean` step runs all ignored tests in each
+  discovered package and rejects any unrecognized `#[ignore]` attribute.
+- Each package declaring such a test must have a library target, because the
+  `lean` step runs
+  `cargo test --manifest-path crates/Cargo.toml -p <pkg> --locked --lib --bins --tests -- --ignored`;
+  doctests, examples, and benches are not run by this step.
 
 Test elaboration, proof checking, compiling and running as separate
 capabilities, each with its own supported range and results. Test that correct

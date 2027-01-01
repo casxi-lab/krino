@@ -14,9 +14,10 @@ file and, where there is one, its line.
 - Intra-workspace `path` dependencies are permitted only inside `crates/`,
   along the acyclic directions listed in
   [Repository layout](layout.md#allowed-intra-workspace-dependencies). Every
-  package in `crates/` declares `[package].version` and all `crates/` packages
-  share one uniform version; each intra-workspace `path` dependency pins that
-  exact version (`=x.y.z`), targets a tracked member manifest in `crates/`
+  package in `crates/` declares an explicit string `[package].version`
+  (`version.workspace = true` is not supported by the check) and all `crates/`
+  packages share one uniform version; each intra-workspace `path` dependency
+  pins that exact version (`=x.y.z`), targets a tracked member manifest in `crates/`
   whose `[package].name` matches the dependency name, and never points to
   itself. Outside-repository `path` dependencies, cross-workspace `path`
   dependencies, and all `path` dependencies in `xtask/` remain refused.

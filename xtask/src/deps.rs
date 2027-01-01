@@ -738,6 +738,32 @@ fn detect_cycles<'a>(
     marks.insert(node, VisitMark::Visited);
 }
 
+/// Advances HTML comment state across a non-code Markdown line.
+/// Returns `(had_comment, outside_comment)`.
+fn strip_html_comments(line: &str, in_comment: &mut bool) -> (bool, String) {
+    let (mut had, mut out, mut rest) = (*in_comment, String::new(), line);
+    while !rest.is_empty() {
+        if *in_comment {
+            had = true;
+            if let Some(end) = rest.find("-->") {
+                *in_comment = false;
+                rest = &rest[end + 3..];
+            } else {
+                break;
+            }
+        } else if let Some(start) = rest.find("<!--") {
+            had = true;
+            out.push_str(&rest[..start]);
+            *in_comment = true;
+            rest = &rest[start + 4..];
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+    (had, out)
+}
+
 /// Parses and validates the `## Allowed intra-workspace dependencies` table
 /// from `docs/layout.md`.
 fn parse_allowed_intra_deps(
@@ -749,49 +775,42 @@ fn parse_allowed_intra_deps(
         return None;
     };
 
-    let mut fence: Option<(char, usize)> = None;
+    let mut add = |line, msg: String| problems.add(LAYOUT, line, msg);
+    let mut in_html_comment = false;
     let mut section_line: Option<usize> = None;
     let mut in_section = false;
     let mut table_started = false;
     let mut table_finished = false;
-    let mut table_lines: Vec<(usize, &str)> = Vec::new();
+    let mut table_lines: Vec<(usize, String)> = Vec::new();
+    let comment_err =
+        "HTML comments are not permitted in the allowed intra-workspace dependencies section";
 
-    for (index, raw_line) in text.lines().enumerate() {
+    for (index, md_line) in crate::docs::lines(text).into_iter().enumerate() {
         let line_no = index + 1;
-        let line = raw_line.trim_end_matches('\r');
-        let indent = line.len() - line.trim_start_matches(' ').len();
-        let body = &line[indent..];
-        let marker = body.chars().next().filter(|c| *c == '`' || *c == '~');
-        let run = marker.map_or(0, |m| body.chars().take_while(|c| *c == m).count());
-        let is_code = match fence {
-            Some((open, length)) => {
-                if indent <= 3
-                    && marker == Some(open)
-                    && run >= length
-                    && body[run..].trim().is_empty()
-                {
-                    fence = None;
-                }
-                true
+        if md_line.code {
+            if in_section && table_started {
+                table_finished = true;
             }
-            None => {
-                let opens =
-                    indent <= 3 && run >= 3 && !(marker == Some('`') && body[run..].contains('`'));
-                if opens {
-                    fence = marker.map(|m| (m, run));
-                }
-                opens
-            }
-        };
-        if is_code {
             continue;
         }
-
-        if let Some((level, title)) = markdown_heading(line) {
+        let line = md_line.text;
+        let was_in_comment = in_html_comment;
+        let (had_comment, outside) = strip_html_comments(line, &mut in_html_comment);
+        if had_comment
+            && !in_section
+            && line.contains(ALLOWED_DEPS_HEADING)
+            && !outside.contains(ALLOWED_DEPS_HEADING)
+        {
+            add(
+                line_no,
+                format!("HTML comment may not hide `## {ALLOWED_DEPS_HEADING}`"),
+            );
+            continue;
+        }
+        if let Some((level, title)) = markdown_heading(&outside) {
             if level == 2 && title == ALLOWED_DEPS_HEADING {
                 if section_line.is_some() {
-                    problems.add(
-                        LAYOUT,
+                    add(
                         line_no,
                         format!("duplicate `## {ALLOWED_DEPS_HEADING}` section"),
                     );
@@ -799,6 +818,9 @@ fn parse_allowed_intra_deps(
                 } else {
                     section_line = Some(line_no);
                     in_section = true;
+                    if had_comment {
+                        add(line_no, comment_err.to_string());
+                    }
                 }
                 continue;
             }
@@ -809,17 +831,36 @@ fn parse_allowed_intra_deps(
         if !in_section {
             continue;
         }
-        let trimmed = line.trim();
+        if had_comment {
+            if !was_in_comment || line.contains("<!--") {
+                add(line_no, comment_err.to_string());
+            }
+            if table_started {
+                table_finished = true;
+            }
+            continue;
+        }
+        let out_indent = outside.len() - outside.trim_start_matches(' ').len();
+        let trimmed = outside.trim();
         if trimmed.starts_with('|') {
-            if table_finished {
-                problems.add(
-                    LAYOUT,
+            if outside.starts_with('\t') || out_indent >= 4 {
+                add(
                     line_no,
-                    "unexpected extra table in allowed intra-workspace dependencies section",
+                    "indented table row in allowed intra-workspace dependencies section"
+                        .to_string(),
+                );
+                if table_started {
+                    table_finished = true;
+                }
+            } else if table_finished {
+                add(
+                    line_no,
+                    "unexpected extra table in allowed intra-workspace dependencies section"
+                        .to_string(),
                 );
             } else {
                 table_started = true;
-                table_lines.push((line_no, trimmed));
+                table_lines.push((line_no, trimmed.to_string()));
             }
         } else if table_started {
             table_finished = true;
@@ -827,55 +868,50 @@ fn parse_allowed_intra_deps(
     }
 
     let Some(section_line) = section_line else {
-        problems.add(
-            LAYOUT,
+        add(
             0,
             format!("is missing the `## {ALLOWED_DEPS_HEADING}` section"),
         );
         return None;
     };
     if table_lines.len() < 3 {
-        problems.add(
-            LAYOUT,
+        add(
             section_line,
-            "the allowed intra-workspace dependencies table is missing or empty",
+            "the allowed intra-workspace dependencies table is missing or empty".to_string(),
         );
         return None;
     }
-
-    let (header_line, header_text) = table_lines[0];
+    let (header_line, ref header_text) = table_lines[0];
     if split_table_row(header_text).as_deref()
         != Some(&["Package", "Allowed path dependencies"][..])
     {
-        problems.add(
-            LAYOUT,
+        add(
             header_line,
-            "table header must be `| Package | Allowed path dependencies |`",
+            "table header must be `| Package | Allowed path dependencies |`".to_string(),
         );
         return None;
     }
-
-    let (sep_line, sep_text) = table_lines[1];
-    let sep_ok = split_table_row(sep_text)
-        .is_some_and(|cells| cells.len() == 2 && cells.iter().all(|cell| is_separator_cell(cell)));
-    if !sep_ok {
-        problems.add(LAYOUT, sep_line, "table separator row is malformed");
+    let (sep_line, ref sep_text) = table_lines[1];
+    if !split_table_row(sep_text)
+        .is_some_and(|cells| cells.len() == 2 && cells.iter().all(|cell| is_separator_cell(cell)))
+    {
+        add(sep_line, "table separator row is malformed".to_string());
         return None;
     }
 
     let mut rows: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
-    for &(line_no, row) in &table_lines[2..] {
+    for (line_no, row) in &table_lines[2..] {
+        let line_no = *line_no;
         let Some(cells) = split_table_row(row) else {
-            problems.add(LAYOUT, line_no, "table row is malformed");
+            add(line_no, "table row is malformed".to_string());
             continue;
         };
         if cells.len() != 2 {
-            problems.add(LAYOUT, line_no, "table row must have two columns");
+            add(line_no, "table row must have two columns".to_string());
             continue;
         }
         let Some(pkg) = parse_backtick_package(cells[0]) else {
-            problems.add(
-                LAYOUT,
+            add(
                 line_no,
                 format!(
                     "package cell {:?} must be a backtick-quoted package name",
@@ -886,11 +922,9 @@ fn parse_allowed_intra_deps(
         };
         let mut allowed_deps = BTreeSet::new();
         if cells[1] != "none" {
-            for part in cells[1].split(',') {
-                let part = part.trim();
+            for part in cells[1].split(',').map(str::trim) {
                 let Some(dep) = parse_backtick_package(part) else {
-                    problems.add(
-                        LAYOUT,
+                    add(
                         line_no,
                         format!(
                             "{pkg}: allowed dependency {part:?} must be `none` or backtick-quoted package names"
@@ -899,28 +933,20 @@ fn parse_allowed_intra_deps(
                     continue;
                 };
                 if dep == pkg {
-                    problems.add(
-                        LAYOUT,
+                    add(
                         line_no,
                         format!("{pkg}: may not list itself as an allowed path dependency"),
                     );
                 } else if !allowed_deps.insert(dep.to_string()) {
-                    problems.add(
-                        LAYOUT,
-                        line_no,
-                        format!("{pkg}: lists {dep} more than once"),
-                    );
+                    add(line_no, format!("{pkg}: lists {dep} more than once"));
                 }
             }
         }
         match rows.entry(pkg.to_string()) {
-            MapEntry::Occupied(_) => {
-                problems.add(
-                    LAYOUT,
-                    line_no,
-                    format!("{pkg}: appears more than once in the allowed dependencies table"),
-                );
-            }
+            MapEntry::Occupied(_) => add(
+                line_no,
+                format!("{pkg}: appears more than once in the allowed dependencies table"),
+            ),
             MapEntry::Vacant(vacant) => {
                 vacant.insert((line_no, allowed_deps));
             }
@@ -977,88 +1003,50 @@ fn validate_path_target(
     manifests_by_path: &BTreeMap<&str, &Manifest>,
     problems: &mut Problems,
 ) -> bool {
+    let mut err = |msg: String| {
+        problems.add(manifest.path, decl.line, format!("{}: {msg}", decl.name));
+        false
+    };
     if rel.is_empty() || rel.contains('\\') {
-        problems.add(
-            manifest.path,
-            decl.line,
-            format!(
-                "{}: path {rel:?} must be a relative path inside {CRATES_WORKSPACE}/",
-                decl.name
-            ),
-        );
-        return false;
+        return err(format!(
+            "path {rel:?} must be a relative path inside {CRATES_WORKSPACE}/"
+        ));
     }
     let Some(resolved_dir) = repo::join(parent(manifest.path), rel) else {
-        problems.add(
-            manifest.path,
-            decl.line,
-            format!(
-                "{}: path {rel:?} leaves the repository or is absolute",
-                decl.name
-            ),
-        );
-        return false;
+        return err(format!("path {rel:?} leaves the repository or is absolute"));
     };
     if !resolved_dir.starts_with(&format!("{CRATES_WORKSPACE}/")) {
-        problems.add(
-            manifest.path,
-            decl.line,
-            format!(
-                "{}: path {rel:?} resolves to {resolved_dir:?}, outside {CRATES_WORKSPACE}/",
-                decl.name
-            ),
-        );
-        return false;
+        return err(format!(
+            "path {rel:?} resolves to {resolved_dir:?}, outside {CRATES_WORKSPACE}/"
+        ));
     }
     let target_manifest_path = format!("{resolved_dir}/Cargo.toml");
     if !tree.exists(&target_manifest_path) {
-        problems.add(
-            manifest.path,
-            decl.line,
-            format!(
-                "{}: path {rel:?} has no tracked manifest at {target_manifest_path}",
-                decl.name
-            ),
-        );
-        return false;
+        return err(format!(
+            "path {rel:?} has no tracked manifest at {target_manifest_path}"
+        ));
     }
     let Some(target) = manifests_by_path.get(target_manifest_path.as_str()) else {
         return false;
     };
     let Some(target_name) = target.package_name() else {
-        problems.add(
-            manifest.path,
-            decl.line,
-            format!(
-                "{}: target manifest {target_manifest_path} has no [package].name",
-                decl.name
-            ),
-        );
-        return false;
+        return err(format!(
+            "target manifest {target_manifest_path} has no [package].name"
+        ));
     };
     if target_name != decl.name {
-        problems.add(
-            manifest.path,
-            decl.line,
-            format!(
-                "{}: path {rel:?} points to package {target_name:?}, not {:?}",
-                decl.name, decl.name
-            ),
-        );
-        return false;
+        return err(format!(
+            "path {rel:?} points to package {target_name:?}, not {:?}",
+            decl.name
+        ));
     }
     if let (Some(req_ver), Some((target_ver, _))) =
         (decl.version.as_deref(), target.package_version.as_ref())
         && req_ver != target_ver
     {
-        problems.add(
-            manifest.path,
-            decl.line,
-            format!(
-                "{}: path dependency version {req_ver:?} does not match {target_name} version {target_ver:?}",
-                decl.name
-            ),
-        );
+        let _ = err(format!(
+            "path dependency version {req_ver:?} does not match {target_name} version {target_ver:?}"
+        ));
     }
     true
 }
@@ -1112,7 +1100,9 @@ fn check_crates_workspace(
                 problems.add(
                     manifest.path,
                     line,
-                    format!("{pkg_label}: must declare a string [package].version"),
+                    format!(
+                        "{pkg_label}: must declare an explicit string [package].version (x.y.z or x.y.z-...; `version.workspace = true` is not supported)"
+                    ),
                 );
             }
         }
@@ -1321,7 +1311,7 @@ fn uses<'a>(manifests: &'a [Manifest]) -> Vec<Use<'a>> {
                 package: manifest.package_name().unwrap_or_default(),
                 name: &used.name,
                 version: source.and_then(|source| source.version.as_deref()),
-                has_path: source.is_some_and(|source| source.has_path),
+                has_path: used.has_path || source.is_some_and(|source| source.has_path),
             });
         }
     }

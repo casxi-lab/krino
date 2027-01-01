@@ -4,8 +4,9 @@ krino uses one release of Lean, with the Lake, the exporter and the proof
 checkers that this release contains. This page says which one it is, what a
 proof check rests on, and when another release replaces it.
 `toolchain/lean.toml` holds the exact values: the commit, the address and the
-SHA-256 digest of the release package, the commit of `con-ron`, the export
-format, and the digests of the programs that krino will start.
+SHA-256 digest of the release package, the commit of `con-ron`, the name and
+version of the exporter, the export format, and the digests of the programs
+that krino will start.
 
 | Item | Value |
 | --- | --- |
@@ -102,13 +103,14 @@ A change of the release updates these together:
    check` compares all three files and refuses a last day of use that is not
    six months after the release. It downloads nothing. The `lean` step
    downloads the package and compares its digest, those of the programs and the
-   commit that `lean` prints. Whether the day of the release, the commit of
-   `con-ron`, the exporter name and version, and the export format are those of
-   upstream is for the reviewer of the change. The workflow `lean-tests`
-   compares the last day of use with the current date and fails when it has
-   passed. It runs once a month, so it says so up to a month late, or later
-   when a run is dropped or the schedule is disabled. Nothing else compares the
-   date.
+   commit that `lean` prints. It also runs the `leanexport` of the package and
+   compares the first line that it writes with the whitelist, so a wrong
+   exporter name, exporter version or export format fails there. Whether the
+   day of the release and the commit of `con-ron` are those of upstream is for
+   the reviewer of the change. The workflow `lean-tests` compares the last day
+   of use with the current date and fails when it has passed. It runs once a
+   month, so it says so up to a month late, or later when a run is dropped or
+   the schedule is disabled. Nothing else compares the date.
 2. The table and the text of this page.
 3. The entry of GMP in `third-party.toml`.
 4. The output that `corpus/core/` expects, and `corpus/upstream-failures.toml`,

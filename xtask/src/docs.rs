@@ -38,13 +38,13 @@ fn line_of(source: &str, offset: usize) -> usize {
 
 /// One line of a Markdown file and whether it belongs to a fenced code
 /// block (fence lines included).
-struct Line<'a> {
+pub(crate) struct Line<'a> {
     start: usize,
-    text: &'a str,
-    code: bool,
+    pub(crate) text: &'a str,
+    pub(crate) code: bool,
 }
 
-fn lines(source: &str) -> Vec<Line<'_>> {
+pub(crate) fn lines(source: &str) -> Vec<Line<'_>> {
     let mut lines = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     let mut start = 0;
