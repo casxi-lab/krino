@@ -12,6 +12,9 @@ dependencies = [
 [[package]]
 name = "krino-check"
 version = "0.1.0-dev.1"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "krino-job"

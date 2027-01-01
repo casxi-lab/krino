@@ -5,10 +5,12 @@ which other parts of casξ it builds on, and the status of each capability.
 The `crates/` workspace now holds `krino-job` (the job state machine, host
 runner, checking coordinator, parallel quota decorator, and interactive
 elaboration session controller), `krino-check` (the export first-line header
-whitelist), and `krino-build` (host native Lean compilation, canonical JCS
-build manifests, pure-Rust SHA-256 hashing, and stage-attributed compile
-diagnostics), so `Host checking bench` has the status `partial`; every device
-capability remains `planned`.
+whitelist, streaming format 3.1.0 body and closure validation, canonical
+JCS/SHA-256 `krino.seal/0` sealing, safe private handoff opening and
+reverification, and `.olean` path/magic rejection), and `krino-build` (host
+native Lean compilation, canonical JCS build manifests, pure-Rust SHA-256
+hashing, and stage-attributed compile diagnostics), so `Host checking bench`
+has the status `partial`; every device capability remains `planned`.
 
 | Status | Meaning |
 | --- | --- |

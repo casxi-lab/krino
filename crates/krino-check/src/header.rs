@@ -1,24 +1,14 @@
 //! Strict first-line export header parser and whitelist verifier.
 //!
-//! Export files begin with a single newline-terminated UTF-8 JSON object line:
-//!
-//! ```json
-//! {"meta":{"exporter":{"name":"lean4export","version":"..."},"format":{"version":"..."},"lean":{"version":"...","githash":"..."}}}
-//! ```
-//!
-//! Neither proof checker validates this header line on its own. This module
-//! reads at most [`MAX_HEADER_LINE_BYTES`] bytes up to the first `\n` (leaving
-//! any buffered reader positioned at the first byte of line 2), parses the line
-//! with a strict zero-dependency RFC 8259 JSON parser, rejects duplicate,
-//! missing, or unknown keys and wrong types, and verifies exact byte-for-byte
-//! equality against [`crate::whitelist`].
+//! Reads at most [`MAX_HEADER_LINE_BYTES`] bytes up to the first `\n` (leaving
+//! buffered readers at line 2), parses single-line RFC 8259 JSON strictly, and
+//! verifies all five metadata fields against [`crate::whitelist`].
 
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
-use std::error::Error;
 use std::fmt;
 use std::io::{self, BufRead};
 
+use crate::json::{self, JsonError, JsonErrorKind, JsonValue};
 use crate::whitelist::{ExportHeader, HeaderField};
 
 /// Maximum permitted byte length of the first header line, including its
@@ -102,39 +92,11 @@ define_header_error_kinds! {
     ],
 }
 
-/// Error returned when reading, parsing, or verifying an export header fails.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeaderError {
-    kind: HeaderErrorKind,
-    message: String,
-}
-
-impl HeaderError {
-    fn new(kind: HeaderErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-        }
-    }
-
-    /// Returns the structured rejection kind.
-    pub fn kind(&self) -> HeaderErrorKind {
-        self.kind
-    }
-
-    /// Returns the human-readable diagnostic detail.
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
-
-impl fmt::Display for HeaderError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.kind, self.message)
-    }
-}
-
-impl Error for HeaderError {}
+define_error!(
+    "Error returned when reading, parsing, or verifying an export header fails.",
+    HeaderError,
+    HeaderErrorKind
+);
 
 /// Reads the first line from `reader` into a fixed-capacity
 /// [`MAX_HEADER_LINE_BYTES`]-byte buffer (which never reallocates), parses it
@@ -156,532 +118,179 @@ pub fn parse_and_verify_header_line(mut bytes: &[u8]) -> Result<ExportHeader, He
     read_and_verify_header(&mut bytes)
 }
 
-/// Reads at most [`MAX_HEADER_LINE_BYTES`] bytes up to and including the first
-/// `b'\n'` into a line buffer with fixed capacity [`MAX_HEADER_LINE_BYTES`]
-/// that never reallocates.
-fn read_bounded_first_line<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HeaderError> {
-    let io_err = |err| {
-        HeaderError::new(
-            HeaderErrorKind::IoError,
-            format!("failed to read export header: {err}"),
-        )
-    };
-    let missing_nl = || {
-        HeaderError::new(
-            HeaderErrorKind::MissingNewline,
-            "export header reached EOF without a trailing newline",
-        )
-    };
-    let too_long = || {
-        HeaderError::new(
-            HeaderErrorKind::LineTooLong,
-            format!("export header line exceeds {MAX_HEADER_LINE_BYTES} bytes"),
-        )
-    };
-    let mut line = Vec::with_capacity(MAX_HEADER_LINE_BYTES);
+pub(crate) enum LineError {
+    Io(io::Error),
+    TooLong,
+    MissingNewline,
+}
+
+pub(crate) fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_bytes: usize,
+    buf: &mut Vec<u8>,
+) -> Result<bool, LineError> {
+    buf.clear();
     loop {
-        let available = match reader.fill_buf() {
-            Ok(buf) => buf,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(io_err(err)),
+        let avail = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(LineError::Io(e)),
         };
-        if available.is_empty() {
-            return Err(if line.is_empty() {
-                HeaderError::new(HeaderErrorKind::EmptyInput, "export input is empty")
+        if avail.is_empty() {
+            return if buf.is_empty() {
+                Ok(false)
             } else {
-                missing_nl()
-            });
+                Err(LineError::MissingNewline)
+            };
         }
-
-        let remaining = MAX_HEADER_LINE_BYTES - line.len();
-        let inspect_len = available.len().min(remaining);
-        if let Some(pos) = available[..inspect_len].iter().position(|&b| b == b'\n') {
-            let take = pos + 1;
-            line.extend_from_slice(&available[..take]);
-            reader.consume(take);
-            return Ok(line);
+        let rem = max_bytes.saturating_sub(buf.len());
+        if rem == 0 {
+            return Err(LineError::TooLong);
         }
-        if available.len() > remaining {
-            return Err(too_long());
+        if let Some(pos) = avail[..avail.len().min(rem)]
+            .iter()
+            .position(|&b| b == b'\n')
+        {
+            buf.extend_from_slice(&avail[..=pos]);
+            reader.consume(pos + 1);
+            return Ok(true);
         }
-
-        line.extend_from_slice(available);
-        let taken = available.len();
-        reader.consume(taken);
-        if line.len() == MAX_HEADER_LINE_BYTES {
-            loop {
-                match reader.fill_buf() {
-                    Ok([]) => return Err(missing_nl()),
-                    Ok(_) => return Err(too_long()),
-                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(err) => return Err(io_err(err)),
-                }
-            }
+        if avail.len() > rem {
+            return Err(LineError::TooLong);
         }
+        let n = avail.len();
+        buf.extend_from_slice(avail);
+        reader.consume(n);
     }
 }
 
-/// Validates a single raw line ending in `b'\n'`.
+fn read_bounded_first_line<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, HeaderError> {
+    use HeaderErrorKind as H;
+    let mut line = Vec::with_capacity(MAX_HEADER_LINE_BYTES);
+    match read_bounded_line(reader, MAX_HEADER_LINE_BYTES, &mut line) {
+        Ok(true) => Ok(line),
+        Ok(false) => Err(HeaderError::new(H::EmptyInput, "export input is empty")),
+        Err(LineError::Io(e)) => Err(HeaderError::new(H::IoError, format!("read failed: {e}"))),
+        Err(LineError::MissingNewline) => Err(HeaderError::new(H::MissingNewline, "missing '\\n'")),
+        Err(LineError::TooLong) => Err(HeaderError::new(
+            H::LineTooLong,
+            format!("header exceeds {MAX_HEADER_LINE_BYTES} bytes"),
+        )),
+    }
+}
+
 fn verify_raw_header_line(line: &[u8]) -> Result<ExportHeader, HeaderError> {
+    use HeaderErrorKind as H;
     let body = &line[..line.len() - 1];
     if body.contains(&b'\r') {
-        return Err(HeaderError::new(
-            HeaderErrorKind::CarriageReturn,
-            "carriage return (0x0D) is not permitted in the export header line",
-        ));
+        return Err(HeaderError::new(H::CarriageReturn, "CR is not permitted"));
     }
-    let text = std::str::from_utf8(body).map_err(|err| {
-        HeaderError::new(
-            HeaderErrorKind::InvalidUtf8,
-            format!("export header is not valid UTF-8: {err}"),
-        )
-    })?;
+    let text = std::str::from_utf8(body)
+        .map_err(|e| HeaderError::new(H::InvalidUtf8, format!("invalid UTF-8: {e}")))?;
     if text.bytes().all(|b| b == b' ' || b == b'\t') {
         return Err(HeaderError::new(
-            HeaderErrorKind::EmptyLine,
+            H::EmptyLine,
             "export header line is blank",
         ));
     }
-
     let value = parse_json_line(text)?;
     let header = extract_header(value)?;
     if let Some(field) = header.first_mismatch() {
-        return Err(HeaderError::new(
-            HeaderErrorKind::WhitelistMismatch(field),
-            format!(
-                "{field} is {:?}, expected {:?}",
-                header.field(field),
-                field.expected()
-            ),
-        ));
+        let msg = format!(
+            "{field} is {:?}, expected {:?}",
+            header.field(field),
+            field.expected()
+        );
+        return Err(HeaderError::new(H::WhitelistMismatch(field), msg));
     }
     Ok(header)
 }
 
-#[derive(Debug)]
-enum JsonValue {
-    Null,
-    Bool,
-    Number,
-    String(String),
-    Array,
-    Object(BTreeMap<String, JsonValue>),
-}
-
-struct Parser<'a> {
-    input: &'a str,
-    bytes: &'a [u8],
-    pos: usize,
-    depth: usize,
-}
-
 fn parse_json_line(input: &str) -> Result<JsonValue, HeaderError> {
-    let mut parser = Parser {
-        input,
-        bytes: input.as_bytes(),
-        pos: 0,
-        depth: 0,
+    json::parse_json_line(input, MAX_HEADER_NESTING_DEPTH).map_err(map_json_error)
+}
+
+fn map_json_error(err: JsonError) -> HeaderError {
+    use HeaderErrorKind as H;
+    let kind = match err.kind() {
+        JsonErrorKind::MalformedJson => H::MalformedJson,
+        JsonErrorKind::InvalidEscape => H::InvalidEscape,
+        JsonErrorKind::LoneSurrogate => H::LoneSurrogate,
+        JsonErrorKind::NestingTooDeep => H::NestingTooDeep,
+        JsonErrorKind::TrailingContent => H::TrailingContent,
+        JsonErrorKind::DuplicateKey => H::DuplicateKey,
     };
-    parser.skip_ws();
-    let value = parser.parse_value()?;
-    parser.skip_ws();
-    if parser.pos < parser.bytes.len() {
-        return Err(HeaderError::new(
-            HeaderErrorKind::TrailingContent,
-            format!("unexpected trailing content at byte {}", parser.pos),
-        ));
-    }
-    Ok(value)
+    HeaderError::new(kind, err.message())
 }
 
-impl Parser<'_> {
-    fn peek(&self) -> Option<u8> {
-        self.bytes.get(self.pos).copied()
-    }
-
-    fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t')) {
-            self.pos += 1;
-        }
-    }
-
-    fn malformed(&self, msg: &str) -> HeaderError {
-        HeaderError::new(
-            HeaderErrorKind::MalformedJson,
-            format!("{msg} at byte {}", self.pos),
-        )
-    }
-
-    fn enter_container(&mut self) -> Result<(), HeaderError> {
-        if self.depth >= MAX_HEADER_NESTING_DEPTH {
-            return Err(HeaderError::new(
-                HeaderErrorKind::NestingTooDeep,
-                format!("JSON nesting depth exceeds {MAX_HEADER_NESTING_DEPTH}"),
-            ));
-        }
-        self.depth += 1;
-        self.pos += 1;
-        self.skip_ws();
-        Ok(())
-    }
-
-    fn expect_byte(&mut self, expected: u8) -> Result<(), HeaderError> {
-        if self.peek() == Some(expected) {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(HeaderError::new(
-                HeaderErrorKind::MalformedJson,
-                format!("expected {:?} at byte {}", char::from(expected), self.pos),
-            ))
-        }
-    }
-
-    fn parse_value(&mut self) -> Result<JsonValue, HeaderError> {
-        match self.peek() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
-            Some(b'"') => self.parse_string().map(JsonValue::String),
-            Some(b't') => self.parse_literal(b"true", JsonValue::Bool),
-            Some(b'f') => self.parse_literal(b"false", JsonValue::Bool),
-            Some(b'n') => self.parse_literal(b"null", JsonValue::Null),
-            Some(b'-' | b'0'..=b'9') => self.parse_number(),
-            Some(_) => Err(self.malformed("unexpected byte")),
-            None => Err(self.malformed("unexpected end of JSON value")),
-        }
-    }
-
-    fn parse_literal(
-        &mut self,
-        literal: &[u8],
-        value: JsonValue,
-    ) -> Result<JsonValue, HeaderError> {
-        if self.bytes[self.pos..].starts_with(literal) {
-            self.pos += literal.len();
-            Ok(value)
-        } else {
-            Err(self.malformed("invalid JSON literal"))
-        }
-    }
-
-    fn parse_number(&mut self) -> Result<JsonValue, HeaderError> {
-        if self.peek() == Some(b'-') {
-            self.pos += 1;
-        }
-        match self.peek() {
-            Some(b'0') => {
-                self.pos += 1;
-                if self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    return Err(self.malformed("leading zero in JSON number"));
-                }
-            }
-            Some(b'1'..=b'9') => {
-                self.pos += 1;
-                while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                    self.pos += 1;
-                }
-            }
-            _ => return Err(self.malformed("invalid JSON number")),
-        }
-        if self.peek() == Some(b'.') {
-            self.pos += 1;
-            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                return Err(self.malformed("missing fractional digits in JSON number"));
-            }
-            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                self.pos += 1;
-            }
-        }
-        if matches!(self.peek(), Some(b'e' | b'E')) {
-            self.pos += 1;
-            if matches!(self.peek(), Some(b'+' | b'-')) {
-                self.pos += 1;
-            }
-            if !self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                return Err(self.malformed("missing exponent digits in JSON number"));
-            }
-            while self.peek().is_some_and(|b| b.is_ascii_digit()) {
-                self.pos += 1;
-            }
-        }
-        Ok(JsonValue::Number)
-    }
-
-    fn parse_array(&mut self) -> Result<JsonValue, HeaderError> {
-        self.enter_container()?;
-        if self.peek() == Some(b']') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(JsonValue::Array);
-        }
-        loop {
-            let _ = self.parse_value()?;
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                    self.skip_ws();
-                }
-                Some(b']') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(JsonValue::Array);
-                }
-                _ => return Err(self.malformed("expected ',' or ']' in JSON array")),
-            }
-        }
-    }
-
-    fn parse_object(&mut self) -> Result<JsonValue, HeaderError> {
-        self.enter_container()?;
-        let mut entries = BTreeMap::new();
-        if self.peek() == Some(b'}') {
-            self.pos += 1;
-            self.depth -= 1;
-            return Ok(JsonValue::Object(entries));
-        }
-        loop {
-            if self.peek() != Some(b'"') {
-                return Err(self.malformed("expected JSON object key string"));
-            }
-            let key = self.parse_string()?;
-            self.skip_ws();
-            self.expect_byte(b':')?;
-            self.skip_ws();
-            let value = self.parse_value()?;
-            match entries.entry(key) {
-                Entry::Occupied(occupied) => {
-                    return Err(HeaderError::new(
-                        HeaderErrorKind::DuplicateKey,
-                        format!("duplicate JSON object key {:?}", occupied.key()),
-                    ));
-                }
-                Entry::Vacant(vacant) => {
-                    vacant.insert(value);
-                }
-            }
-            self.skip_ws();
-            match self.peek() {
-                Some(b',') => {
-                    self.pos += 1;
-                    self.skip_ws();
-                }
-                Some(b'}') => {
-                    self.pos += 1;
-                    self.depth -= 1;
-                    return Ok(JsonValue::Object(entries));
-                }
-                _ => return Err(self.malformed("expected ',' or '}' in JSON object")),
-            }
-        }
-    }
-
-    fn parse_string(&mut self) -> Result<String, HeaderError> {
-        self.expect_byte(b'"')?;
-        let mut out = String::new();
-        let mut chunk_start = self.pos;
-        while let Some(byte) = self.peek() {
-            match byte {
-                b'"' => {
-                    out.push_str(&self.input[chunk_start..self.pos]);
-                    self.pos += 1;
-                    return Ok(out);
-                }
-                b'\\' => {
-                    out.push_str(&self.input[chunk_start..self.pos]);
-                    self.pos += 1;
-                    let decoded = self.parse_escape()?;
-                    out.push(decoded);
-                    chunk_start = self.pos;
-                }
-                0x00..=0x1F => {
-                    return Err(HeaderError::new(
-                        HeaderErrorKind::MalformedJson,
-                        format!(
-                            "unescaped control character 0x{byte:02x} in JSON string at byte {}",
-                            self.pos
-                        ),
-                    ));
-                }
-                _ => {
-                    self.pos += 1;
-                }
-            }
-        }
-        Err(HeaderError::new(
-            HeaderErrorKind::MalformedJson,
-            "unterminated JSON string",
-        ))
-    }
-
-    fn parse_escape(&mut self) -> Result<char, HeaderError> {
-        let Some(esc) = self.peek() else {
-            return Err(HeaderError::new(
-                HeaderErrorKind::MalformedJson,
-                "unterminated JSON string escape",
-            ));
-        };
-        self.pos += 1;
-        match esc {
-            b'"' => Ok('"'),
-            b'\\' => Ok('\\'),
-            b'/' => Ok('/'),
-            b'b' => Ok('\u{0008}'),
-            b'f' => Ok('\u{000C}'),
-            b'n' => Ok('\n'),
-            b'r' => Ok('\r'),
-            b't' => Ok('\t'),
-            b'u' => self.parse_unicode_escape(),
-            _ => Err(HeaderError::new(
-                HeaderErrorKind::InvalidEscape,
-                format!(
-                    "invalid JSON escape {:?} at byte {}",
-                    char::from(esc),
-                    self.pos - 1
-                ),
-            )),
-        }
-    }
-
-    fn parse_unicode_escape(&mut self) -> Result<char, HeaderError> {
-        let unit = self.parse_hex4()?;
-        if (0xD800..=0xDBFF).contains(&unit) {
-            if !self.bytes[self.pos..].starts_with(b"\\u") {
-                return Err(HeaderError::new(
-                    HeaderErrorKind::LoneSurrogate,
-                    format!("unpaired high UTF-16 surrogate \\u{unit:04X}"),
-                ));
-            }
-            self.pos += 2;
-            let low = self.parse_hex4()?;
-            if !(0xDC00..=0xDFFF).contains(&low) {
-                return Err(HeaderError::new(
-                    HeaderErrorKind::LoneSurrogate,
-                    format!(
-                        "high UTF-16 surrogate \\u{unit:04X} followed by non-low unit \\u{low:04X}"
-                    ),
-                ));
-            }
-            let scalar = 0x10000 + ((u32::from(unit) - 0xD800) << 10) + (u32::from(low) - 0xDC00);
-            char::from_u32(scalar).ok_or_else(|| {
-                HeaderError::new(
-                    HeaderErrorKind::LoneSurrogate,
-                    format!("invalid UTF-16 surrogate pair \\u{unit:04X}\\u{low:04X}"),
-                )
-            })
-        } else if (0xDC00..=0xDFFF).contains(&unit) {
-            Err(HeaderError::new(
-                HeaderErrorKind::LoneSurrogate,
-                format!("unpaired low UTF-16 surrogate \\u{unit:04X}"),
-            ))
-        } else {
-            char::from_u32(u32::from(unit)).ok_or_else(|| {
-                HeaderError::new(
-                    HeaderErrorKind::InvalidEscape,
-                    format!("invalid Unicode escape \\u{unit:04X}"),
-                )
-            })
-        }
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, HeaderError> {
-        let Some(slice) = self.bytes.get(self.pos..self.pos + 4) else {
-            return Err(HeaderError::new(
-                HeaderErrorKind::InvalidEscape,
-                format!("incomplete \\uXXXX escape at byte {}", self.pos),
-            ));
-        };
-        let mut value: u16 = 0;
-        for &byte in slice {
-            let digit = match byte {
-                b'0'..=b'9' => u16::from(byte - b'0'),
-                b'a'..=b'f' => u16::from(byte - b'a' + 10),
-                b'A'..=b'F' => u16::from(byte - b'A' + 10),
-                _ => {
-                    return Err(HeaderError::new(
-                        HeaderErrorKind::InvalidEscape,
-                        format!(
-                            "non-hexadecimal digit in \\uXXXX escape at byte {}",
-                            self.pos
-                        ),
-                    ));
-                }
-            };
-            value = (value << 4) | digit;
-        }
-        self.pos += 4;
-        Ok(value)
-    }
-}
-
-fn expect_object(
-    value: JsonValue,
-    context: &str,
-    allowed_keys: &[&str],
+fn expect_obj(
+    val: JsonValue,
+    ctx: &str,
+    allowed: &[&str],
 ) -> Result<BTreeMap<String, JsonValue>, HeaderError> {
-    let JsonValue::Object(map) = value else {
+    use HeaderErrorKind as H;
+    let JsonValue::Object(map) = val else {
         return Err(HeaderError::new(
-            HeaderErrorKind::NotAnObject,
-            format!("{context} must be a JSON object"),
+            H::NotAnObject,
+            format!("{ctx} not object"),
         ));
     };
-    for key in map.keys() {
-        if !allowed_keys.contains(&key.as_str()) {
-            return Err(HeaderError::new(
-                HeaderErrorKind::UnknownKey,
-                format!("unexpected key {key:?} in {context}"),
-            ));
-        }
+    if let Some(k) = map.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(HeaderError::new(
+            H::UnknownKey,
+            format!("unknown {k:?} in {ctx}"),
+        ));
     }
     Ok(map)
 }
 
-fn take_required(
+fn take_req(
     map: &mut BTreeMap<String, JsonValue>,
     key: &str,
-    context: &str,
+    ctx: &str,
 ) -> Result<JsonValue, HeaderError> {
     map.remove(key).ok_or_else(|| {
         HeaderError::new(
             HeaderErrorKind::MissingKey,
-            format!("missing required key {key:?} in {context}"),
+            format!("missing {key:?} in {ctx}"),
         )
     })
 }
 
-fn take_required_string(
+fn take_obj(
     map: &mut BTreeMap<String, JsonValue>,
     key: &str,
-    context: &str,
+    ctx: &str,
+    allowed: &[&str],
+) -> Result<BTreeMap<String, JsonValue>, HeaderError> {
+    expect_obj(take_req(map, key, ctx)?, key, allowed)
+}
+
+fn take_str(
+    map: &mut BTreeMap<String, JsonValue>,
+    key: &str,
+    ctx: &str,
 ) -> Result<String, HeaderError> {
-    match take_required(map, key, context)? {
+    match take_req(map, key, ctx)? {
         JsonValue::String(s) => Ok(s),
         _ => Err(HeaderError::new(
             HeaderErrorKind::InvalidFieldType,
-            format!("{context}.{key} must be a JSON string"),
+            format!("{ctx}.{key} not string"),
         )),
     }
 }
 
 fn extract_header(root: JsonValue) -> Result<ExportHeader, HeaderError> {
-    let mut root_obj = expect_object(root, "header", &["meta"])?;
-    let meta_val = take_required(&mut root_obj, "meta", "header")?;
-    let mut meta_obj = expect_object(meta_val, "meta", &["exporter", "format", "lean"])?;
-
-    let exporter_val = take_required(&mut meta_obj, "exporter", "meta")?;
-    let mut exporter_obj = expect_object(exporter_val, "meta.exporter", &["name", "version"])?;
-    let exporter_name = take_required_string(&mut exporter_obj, "name", "meta.exporter")?;
-    let exporter_version = take_required_string(&mut exporter_obj, "version", "meta.exporter")?;
-
-    let format_val = take_required(&mut meta_obj, "format", "meta")?;
-    let mut format_obj = expect_object(format_val, "meta.format", &["version"])?;
-    let format_version = take_required_string(&mut format_obj, "version", "meta.format")?;
-
-    let lean_val = take_required(&mut meta_obj, "lean", "meta")?;
-    let mut lean_obj = expect_object(lean_val, "meta.lean", &["version", "githash"])?;
-    let lean_version = take_required_string(&mut lean_obj, "version", "meta.lean")?;
-    let lean_githash = take_required_string(&mut lean_obj, "githash", "meta.lean")?;
-
+    let mut r = expect_obj(root, "header", &["meta"])?;
+    let mut m = take_obj(&mut r, "meta", "header", &["exporter", "format", "lean"])?;
+    let mut exp = take_obj(&mut m, "exporter", "meta", &["name", "version"])?;
+    let exporter_name = take_str(&mut exp, "name", "meta.exporter")?;
+    let exporter_version = take_str(&mut exp, "version", "meta.exporter")?;
+    let mut fmt = take_obj(&mut m, "format", "meta", &["version"])?;
+    let format_version = take_str(&mut fmt, "version", "meta.format")?;
+    let mut lean = take_obj(&mut m, "lean", "meta", &["version", "githash"])?;
+    let lean_version = take_str(&mut lean, "version", "meta.lean")?;
+    let lean_githash = take_str(&mut lean, "githash", "meta.lean")?;
     Ok(ExportHeader {
         exporter_name,
         exporter_version,
