@@ -399,11 +399,11 @@ pub fn seal_export_bundle(r: &SealBundleRequest<'_>) -> Result<SealedBundle, Sea
     };
     let (canon, seal_digest) = manifest.to_canonical_json()?;
     let manifest_bytes = canon.into_bytes();
-    ensure_dir(r.output_dir, true)?;
+    let out_dir = ensure_dir(r.output_dir, true)?;
     let mut written = Vec::with_capacity(3);
     let write_all = (|| -> Result<_, SealError> {
         let mut put = |f: &str, b: &[u8]| -> Result<PathBuf, SealError> {
-            let p = write_new_file(&r.output_dir.join(f), b, false)?;
+            let p = write_new_file(&out_dir.join(f), b, false)?;
             written.push(p.clone());
             Ok(p)
         };
@@ -486,8 +486,8 @@ impl CheckedHandoff {
     /// Removes the private handoff directory and reports any cleanup I/O error.
     pub fn close(mut self) -> Result<(), SealError> {
         self.closed = true;
-        ensure_dir(&self.private_dir, false)?;
-        remove_private_dir(&self.private_dir).map_err(|e| io_err(&self.private_dir, e))
+        let dir = ensure_dir(&self.private_dir, false)?;
+        remove_private_dir(&dir).map_err(|e| io_err(&dir, e))
     }
 }
 impl Drop for CheckedHandoff {
@@ -511,15 +511,15 @@ pub fn open_for_check(
     for p in [manifest_path, handoff_dir, private_parent] {
         reqp(!is_forbidden_olean_path(p), S::OleanPathRejected, p)?;
     }
-    ensure_dir(handoff_dir, false)?;
-    ensure_dir(private_parent, false)?;
+    let handoff_dir = ensure_dir(handoff_dir, false)?;
+    let private_parent = ensure_dir(private_parent, false)?;
 
     let raw = read_manifest(manifest_path)?;
     let (manifest, seal_digest) = SealManifest::from_canonical_json_bytes(&raw)?;
     let dm = seal_digest == expected_seal_digest;
     reqp(dm, S::SealDigestMismatch, manifest_path)?;
 
-    let priv_dir = create_private_dir(private_parent)?;
+    let priv_dir = create_private_dir(&private_parent)?;
     let res = (|| -> Result<CheckedHandoff, SealError> {
         let priv_manifest = write_new_file(&priv_dir.join(MANIFEST_FILENAME), &raw, true)?;
         let tgs: Vec<&str> = manifest.targets.iter().map(String::as_str).collect();
@@ -639,7 +639,7 @@ fn open_no_follow(path: &Path) -> Result<File, SealError> {
     check_ft(file.metadata())?;
     Ok(file)
 }
-fn ensure_dir(path: &Path, create: bool) -> Result<(), SealError> {
+fn ensure_dir(path: &Path, create: bool) -> Result<PathBuf, SealError> {
     let norm: PathBuf = path.components().collect();
     match fs::symlink_metadata(&norm) {
         Ok(m) if m.file_type().is_symlink() => Err(perr(S::SymlinkRejected, &norm)),
@@ -647,9 +647,10 @@ fn ensure_dir(path: &Path, create: bool) -> Result<(), SealError> {
             S::IoError,
             format!("{}: not a directory", norm.display()),
         )),
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(norm),
         Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(&norm).map_err(|err| io_err(&norm, err))
+            fs::create_dir_all(&norm).map_err(|err| io_err(&norm, err))?;
+            Ok(norm)
         }
         Err(e) => Err(io_err(&norm, e)),
     }

@@ -1046,7 +1046,11 @@ fn covers_header_order_mutual_inductives_streaming_io_hints_bounds_and_extra_key
         ),
         (
             "extra key on table record root",
-            &[r#"{"in":1,"str":{"pre":0,"str":"T"},"extra":0}"#],
+            &[
+                r#"{"in":1,"str":{"pre":0,"str":"T"},"z_extra":0}"#,
+                r#"{"ie":0,"sort":0}"#,
+                r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            ],
         ),
         (
             "extra key on decl record root",

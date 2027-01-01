@@ -151,7 +151,7 @@ impl Toolchain {
         );
     }
 
-    fn verify_closure_oracle_rejects(&self, export_path: &Path) {
+    fn verify_closure_oracle_rejects(&self, export_path: &Path, expected_name: &str) {
         let out = Command::new(&self.paranoid)
             .arg("--from-export")
             .arg(export_path)
@@ -160,12 +160,17 @@ impl Toolchain {
             .stdin(Stdio::null())
             .output()
             .unwrap_or_else(|e| panic!("failed to run {}: {e}", self.paranoid.display()));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
             !out.status.success(),
-            "leanchecker-paranoid unexpectedly accepted broken export {}: stdout={:?} stderr={:?}",
+            "leanchecker-paranoid unexpectedly accepted broken export {}: stdout={stdout:?} stderr={stderr:?}",
             export_path.display(),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr),
+        );
+        assert!(
+            stdout.contains(expected_name) || stderr.contains(expected_name),
+            "leanchecker-paranoid rejection of {} did not mention {expected_name:?}: stdout={stdout:?} stderr={stderr:?}",
+            export_path.display(),
         );
     }
 }
@@ -280,6 +285,7 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
         ("recursion", "RecursionCase", &["euclid_zero"]),
     ];
 
+    let mut induction_export: Option<Vec<u8>> = None;
     let mut numbers_export: Option<Vec<u8>> = None;
 
     for (idx, &(file_stem, module_name, targets)) in positive_cases.iter().enumerate() {
@@ -325,7 +331,9 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
             .reverify_after_check()
             .unwrap_or_else(|e| panic!("reverify_after_check failed for {file_stem}: {e}"));
 
-        if file_stem == "numbers" {
+        if file_stem == "induction" {
+            induction_export = Some(export_bytes);
+        } else if file_stem == "numbers" {
             numbers_export = Some(export_bytes);
         }
     }
@@ -364,7 +372,19 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
     assert!(!err_nat.message().is_empty());
     let broken_nat_file = tmp.path().join("broken-nat.ndjson");
     fs::write(&broken_nat_file, &broken_nat).unwrap();
-    tc.verify_closure_oracle_rejects(&broken_nat_file);
+    tc.verify_closure_oracle_rejects(&broken_nat_file, "Nat");
+
+    // Negative: deleting helper `total` from induction.lean breaks closure for both validator and oracle.
+    let broken_total = strip_declaration(&induction_export.expect("induction export"), &["total"]);
+    let mut r_total = BufReader::new(Cursor::new(broken_total.as_slice()));
+    let err_total =
+        validate_export_stream(&mut r_total, &["total_append"], ExportLimits::default())
+            .unwrap_err();
+    assert_eq!(err_total.kind(), ExportErrorKind::UndeclaredConstant);
+    assert!(!err_total.message().is_empty());
+    let broken_total_file = tmp.path().join("broken-total.ndjson");
+    fs::write(&broken_total_file, &broken_total).unwrap();
+    tc.verify_closure_oracle_rejects(&broken_total_file, "total");
 
     // String-literal closure: real export passes validator and oracle; stripping Char.ofNat or String.ofList fails.
     let str_work = tmp.path().join("work-strlit");
@@ -388,10 +408,5 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
             "stripping {dep:?} must fail UndeclaredConstant"
         );
         assert!(!err.message().is_empty());
-        if dep == ["Char", "ofNat"] {
-            let broken_char_file = str_work.join("broken-char.ndjson");
-            fs::write(&broken_char_file, &broken).unwrap();
-            tc.verify_closure_oracle_rejects(&broken_char_file);
-        }
     }
 }

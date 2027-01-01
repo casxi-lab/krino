@@ -1393,9 +1393,12 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
         );
         check_mutated(&mutated, SealErrorKind::OleanPathRejected, bad_olean);
     }
+    let abs_escape = tmp.path().join("abs-escape.ndjson");
+    let abs_escape_str = abs_escape.to_str().expect("temp dir UTF-8").to_string();
     for bad_file in [
         "../proof.ndjson",
         "/abs.ndjson",
+        abs_escape_str.as_str(),
         "sub/proof.ndjson",
         "manifest.json",
         "bad\u{0085}.ndjson",
@@ -1407,6 +1410,14 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
         );
         check_mutated(&mutated, SealErrorKind::InvalidManifest, bad_file);
     }
+    assert!(
+        !tmp.path().join("proof.ndjson").exists(),
+        "../proof.ndjson must not create a file outside priv_empty"
+    );
+    assert!(
+        !abs_escape.exists(),
+        "absolute file path must not create a file outside priv_empty"
+    );
     let bytes_zero = valid_str.replacen(
         &format!("\"bytes\":{}", bundle.manifest.proof.bytes),
         "\"bytes\":0",
@@ -1489,9 +1500,10 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
         big_manifest.to_canonical_json().unwrap_err().kind(),
         SealErrorKind::ManifestTooLarge
     );
+    let oversized_dir = tmp.path().join("oversized-seal");
     assert_eq!(
         seal_export_bundle(&SealBundleRequest {
-            output_dir: &tmp.path().join("oversized-seal"),
+            output_dir: &oversized_dir,
             proof_filename: "proof.ndjson",
             proof_bytes: &proof,
             statement: Some(("statement.ndjson", &stmt)),
@@ -1505,6 +1517,10 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
         .unwrap_err()
         .kind(),
         SealErrorKind::ManifestTooLarge
+    );
+    assert!(
+        !oversized_dir.exists(),
+        "oversized manifest must fail before creating output files or directory"
     );
 
     // 8. Pre-copy size cap rejects BEFORE opening proof.ndjson on disk, leaving priv_empty clean.
@@ -1644,6 +1660,20 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
                 .kind(),
                 SealErrorKind::SymlinkRejected,
                 "open_for_check handoff_dir {}",
+                p.display()
+            );
+            assert_eq!(
+                open_for_check(
+                    &bundle.manifest_path,
+                    &dir_valid,
+                    p,
+                    bundle.seal_digest,
+                    ExportLimits::default(),
+                )
+                .unwrap_err()
+                .kind(),
+                SealErrorKind::SymlinkRejected,
+                "open_for_check private_parent {}",
                 p.display()
             );
             assert_eq!(
