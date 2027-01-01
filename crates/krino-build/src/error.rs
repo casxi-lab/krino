@@ -114,28 +114,53 @@ fn same_basename(a: &str, b: &str) -> bool {
             .is_some_and(|(x, y)| x == y)
 }
 
+fn has_module_artifact_ext(path: &str) -> bool {
+    path.ends_with(".olean")
+        || path.ends_with(".olean.server")
+        || path.ends_with(".olean.private")
+        || path.ends_with(".ir")
+        || path.ends_with(".ir.sig")
+}
+
+fn quoted_module_artifact(after_open_quote: &str) -> bool {
+    after_open_quote
+        .split_once('\'')
+        .is_some_and(|(path, _)| has_module_artifact_ext(path))
+}
+
 fn is_lean_dependency_msg(low: &str) -> bool {
-    // Lean 4.37.1: src/Lean/Util/Path.lean:153,163; src/Lean/Environment.lean:2472,2482,2804,2808;
+    // Lean 4.37.1: src/Lean/Util/Path.lean:153,163;
+    // src/Lean/Environment.lean:2472,2482,2488-2506,2804,2808;
     // src/library/module.cpp:447,453,461,465,472,562,610.
+    let region_prefixes = [
+        "failed to open file '",
+        "failed to stat file '",
+        "failed to read file '",
+        "failed to read '",
+    ];
     low.starts_with("unknown module prefix '")
         || (low.starts_with("object file '")
             && low.contains(" of module ")
             && low.contains(" does not exist"))
-        || (low.contains(".olean")
-            && (low.starts_with("failed to open file '")
-                || low.starts_with("failed to stat file '")
-                || low.starts_with("failed to read file '")
-                || low.starts_with("failed to read '")))
+        || region_prefixes
+            .iter()
+            .any(|p| low.strip_prefix(p).is_some_and(quoted_module_artifact))
         || low.starts_with("missing data file for module ")
         || low.starts_with("missing ir data file for module ")
         || (low.starts_with("import ") && low.contains(" failed, environment already contains '"))
 }
 
 fn is_lean_import_toolchain_msg(low: &str) -> bool {
-    // Lean 4.37.1: src/library/module.cpp:540 (host allocation/mmap failure while loading .olean).
-    low.starts_with("failed to allocate ")
-        && low.contains(" bytes for file '")
-        && low.contains(".olean")
+    // Lean 4.37.1: src/library/module.cpp:540 (host allocation/mmap failure while loading module region).
+    let Some(rest) = low.strip_prefix("failed to allocate ") else {
+        return false;
+    };
+    let Some((size_str, after_file)) = rest.split_once(" bytes for file '") else {
+        return false;
+    };
+    !size_str.is_empty()
+        && size_str.bytes().all(|b| b.is_ascii_digit())
+        && quoted_module_artifact(after_file)
 }
 
 fn classify_lean_msg(kind: Option<&str>, msg: &str, fb: Class) -> (Stage, Class) {
@@ -391,8 +416,36 @@ pub fn attribute_c_compile_error(
     )
 }
 
-fn is_ident_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || matches!(c, b'_' | b'\'' | b'?' | b'!')
+// Lean 4.37.1: src/Init/Meta/Defs.lean:101-135 (`isLetterLike`, `isSubScriptAlnum`, `isIdRest`).
+fn is_lean_letter_like(c: char) -> bool {
+    let v = c as u32;
+    ((0x03b1..=0x03c9).contains(&v) && v != 0x03bb)
+        || ((0x0391..=0x03a9).contains(&v) && v != 0x03a0 && v != 0x03a3)
+        || (0x03ca..=0x03fb).contains(&v)
+        || (0x1f00..=0x1ffe).contains(&v)
+        || (0x2100..=0x214f).contains(&v)
+        || (0x1d49c..=0x1d59f).contains(&v)
+        || ((0x00c0..=0x00ff).contains(&v) && v != 0x00d7 && v != 0x00f7)
+        || (0x0100..=0x017f).contains(&v)
+}
+
+fn is_lean_subscript_alnum(c: char) -> bool {
+    let v = c as u32;
+    (0x2080..=0x2089).contains(&v)
+        || (0x2090..=0x209c).contains(&v)
+        || (0x1d62..=0x1d6a).contains(&v)
+        || v == 0x2c7c
+}
+
+fn is_lean_id_rest(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(c, '_' | '\'' | '!' | '?')
+        || is_lean_letter_like(c)
+        || is_lean_subscript_alnum(c)
+}
+
+fn prev_char_is_id_rest(src: &str, i: usize) -> bool {
+    src[..i].chars().next_back().is_some_and(is_lean_id_rest)
 }
 
 fn skip_quoted_string(bytes: &[u8], mut i: usize) -> usize {
@@ -470,7 +523,6 @@ fn find_extern_attr(src: &str, sym: &str) -> Option<(usize, usize)> {
     let q = format!("\"{sym}\"");
     let mut i = 0usize;
     while i < b.len() {
-        let prev_ident = i > 0 && is_ident_byte(b[i - 1]);
         if b[i..].starts_with(b"--") {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
@@ -489,10 +541,10 @@ fn find_extern_attr(src: &str, sym: &str) -> Option<(usize, usize)> {
                     i += 1;
                 }
             }
-        } else if b[i] == b'\'' && !prev_ident {
+        } else if b[i] == b'\'' && !prev_char_is_id_rest(src, i) {
             i = skip_char_literal(b, i);
         } else if b[i] == b'r'
-            && !prev_ident
+            && !prev_char_is_id_rest(src, i)
             && let Some(next) = try_skip_raw_string(b, i)
         {
             i = next;

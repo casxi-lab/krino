@@ -363,6 +363,26 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
             CompileErrorClass::Toolchain,
         ),
         (
+            r#"{"data":"failed to allocate 1048576 bytes for file '/opt/lean/Foo.ir' after mapping it failed: Cannot allocate memory","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Toolchain,
+        ),
+        (
+            r#"{"data":"failed to allocate 1048576 bytes for file '/opt/lean/Foo.ir'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Toolchain,
+        ),
+        (
+            r#"{"data":"failed to open file '/opt/lean/data.txt': expected .olean","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Source,
+        ),
+        (
+            r#"{"data":"failed to allocate 1048576 bytes for file '/opt/lean/data.txt'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Source,
+        ),
+        (
             r#"{"data":"unknown module prefix 'LCNF'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::Elaborate,
             CompileErrorClass::Dependency,
@@ -374,6 +394,11 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
         ),
         (
             r#"{"data":"failed to open file '/opt/lean/Foo.olean': Permission denied","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to open file '/opt/lean/Foo.ir': No such file or directory","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::Elaborate,
             CompileErrorClass::Dependency,
         ),
@@ -398,12 +423,37 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
             CompileErrorClass::Dependency,
         ),
         (
+            r#"{"data":"failed to read file '/opt/lean/Foo.olean.server', incompatible header","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read file '/opt/lean/Foo.olean.private', invalid header","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read file '/opt/lean/Foo.ir.sig', invalid header","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read file '/opt/lean/Foo.ir.sig', incompatible header","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
             r#"{"data":"failed to read file '/opt/lean/Foo.olean'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::Elaborate,
             CompileErrorClass::Dependency,
         ),
         (
             r#"{"data":"failed to read '/opt/lean/Foo.olean': library required for closure relocation is not loaded in this process: 'foo'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read '/opt/lean/Foo.ir': library required for closure relocation is not loaded in this process: 'foo'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::Elaborate,
             CompileErrorClass::Dependency,
         ),
@@ -618,6 +668,30 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
     assert_eq!(t_diags[0].line, Some(5));
     let tr = t_diags[0].byte_range.expect("tricky extern range");
     assert_eq!(&tricky_src[tr.start..tr.end], "@[extern \"krino_c_sym\"]");
+
+    for (label, prefix_line) in [
+        ("greek_prime", "def u1 := f α' '\"'\n"),
+        ("subscript_prime", "def u2 := x₁' '\"'\n"),
+        ("angle_char_lit", "def u3 := ⟨'\"', x⟩\n"),
+        ("lambda_char_lit", "def u4 := λ'\"'\n"),
+        ("arrow_char_lit", "def u5 := ←'\"'\n"),
+    ] {
+        let u_src =
+            format!("{prefix_line}@[extern \"krino_u_sym\"]\nopaque uSym : Unit → IO Unit\n");
+        let (u_cls, u_diags) = attribute_link_error(
+            "unicode.lean",
+            &u_src,
+            "ld.lld: error: undefined symbol: krino_u_sym\n",
+        );
+        assert_eq!(u_cls, CompileErrorClass::Link, "{label}");
+        assert_eq!(u_diags[0].line, Some(2), "{label}");
+        let ur = u_diags[0].byte_range.expect("unicode extern range");
+        assert_eq!(
+            &u_src[ur.start..ur.end],
+            "@[extern \"krino_u_sym\"]",
+            "{label}"
+        );
+    }
 
     // 7. Non-error warning and information diagnostics retained separately from errors.
     let warn_src = "theorem unproved : True := sorry\n#check Nat\n";
