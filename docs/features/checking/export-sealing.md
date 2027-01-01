@@ -21,7 +21,11 @@ checker invocation are planned.
   `cargo xtask check`.
 - **No process spawning in library code.** Nothing under
   `crates/krino-check/src/` uses `std::process`; running `leanexport` belongs
-  to the planned `krino-export` crate.
+  to the planned `krino-export` crate. Any caller invoking `leanexport` must
+  explicitly set `LEAN_SYSROOT` to the digest-verified toolchain directory:
+  when `LEAN_SYSROOT` is unset, `leanexport` resolves the sysroot by running
+  `lean --print-prefix` from `PATH`, which would silently load another Lean
+  installation's core library while still writing the pinned first-line header.
 - **Bounded input parsing.** The first-line reader reads at most
   `MAX_HEADER_LINE_BYTES` (4096 bytes, including the terminating `\n`) without
   allocating unbounded memory, and the JSON parser rejects container nesting
@@ -114,11 +118,11 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   `#[ignore = "requires pinned Lean toolchain"]`, compiles a minimal Lean
   theorem with the unpacked pinned `lean`, runs the pinned `leanexport` with a
   clean environment (`LEAN_SYSROOT`, `LEAN_PATH`, and `LEAN_ABORT_ON_PANIC=1`),
-  verifies the real
-  first line through `read_and_verify_header` (and checks that line 2 starts
-  with `{`), and confirms that flipping a character in the real `githash` or
-  `version` is rejected. The `lean` step of `cargo xtask check` discovers and
-  runs this test automatically on AArch64 Linux.
+  verifies the real first line through `read_and_verify_header` (and checks
+  that line 2 starts with `{`), and confirms that flipping a character in the
+  real `githash` or `version` is rejected. The `lean` step of
+  `cargo xtask check` discovers and runs this test automatically on AArch64
+  Linux.
 
 Run the non-toolchain test suite for `krino-check` with:
 
