@@ -114,8 +114,9 @@ A change of the release updates these together:
 2. The table and the text of this page, and the pinned whitelist table and
    example in [Export and sealing](features/checking/export-sealing.md).
 3. The entry of GMP in `third-party.toml`.
-4. The output that `corpus/core/` expects, and `corpus/upstream-failures.toml`,
-   when the new release gives another result for a reason that is understood.
+4. The output that `corpus/core/` and `corpus/build/` expect, and
+   `corpus/upstream-failures.toml`, when the new release gives another result
+   for a reason that is understood.
 5. The places in the source of Lean and of the checkers that krino relies on,
    such as the exit codes of the checkers, the header of the compiled files
    and how upstream runs its own tests. They are read again at the new commit.

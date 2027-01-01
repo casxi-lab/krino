@@ -59,12 +59,14 @@ relies on from the other parts of casξ.
 ## Status
 
 krino is under early development. The repository holds documentation, the krino
-logo, a commit hook, the repository checks in `xtask/`, and two packages in
-`crates/`: `krino-job`, which runs jobs on a Linux host for development, and
-`krino-check`, which so far verifies only the first line of an export. CI runs
-the repository checks, which cover both Cargo workspaces, on every pull request
-to `main` and every push to `main`. None of the workbench features above work
-today.
+logo, a commit hook, the repository checks in `xtask/`, and three packages in
+`crates/`: `krino-job`, which runs jobs on a Linux host for development,
+`krino-check`, which so far verifies only the first line of an export, and
+`krino-build`, which provides host native Lean compilation, canonical JCS build
+manifests, and stage-attributed compile diagnostics on a Linux host for
+development. CI runs the repository checks, which cover both Cargo workspaces,
+on every pull request to `main` and every push to `main`. None of the workbench
+features above work today.
 
 The repository checks run from the repository root:
 
