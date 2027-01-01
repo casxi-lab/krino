@@ -234,29 +234,188 @@ fn has_ignore_ident(text: &str) -> bool {
         .any(|tok| tok == "ignore")
 }
 
-/// Strips a trailing `//` line comment outside double-quoted string literals.
-fn strip_line_comment(line: &str) -> &str {
-    let bytes = line.as_bytes();
-    let mut in_string = false;
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            if b == b'\\' {
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Stateful line-by-line Rust attribute lexer tracking multi-line `#[...]` /
+/// `#![...]` bracket depth while skipping comments, strings, raw strings, and
+/// character literals.
+#[derive(Default)]
+struct AttrIgnoreScanner {
+    block_comment_depth: usize,
+    in_string: bool,
+    raw_string_hashes: Option<usize>,
+    attr_bracket_depth: usize,
+}
+
+impl AttrIgnoreScanner {
+    /// Scans `line` and returns `true` when an `ignore` identifier appears
+    /// inside an active Rust attribute (`#[...]` or `#![...]`) on this line.
+    fn line_has_attr_ignore(&mut self, line: &str) -> bool {
+        let bytes = line.as_bytes();
+        let mut attr_code = String::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if let Some(hashes) = self.raw_string_hashes {
+                if bytes[i] == b'"'
+                    && i + hashes < bytes.len()
+                    && bytes[i + 1..=i + hashes].iter().all(|&b| b == b'#')
+                {
+                    self.raw_string_hashes = None;
+                    i += 1 + hashes;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if self.in_string {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    self.in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if self.block_comment_depth > 0 {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                    self.block_comment_depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    self.block_comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+
+            let b = bytes[i];
+            // Line comment `//` ends scanning of the current line.
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                break;
+            }
+            // Nested block comment `/*`.
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                self.block_comment_depth += 1;
+                if self.attr_bracket_depth > 0 {
+                    attr_code.push(' ');
+                }
                 i += 2;
                 continue;
             }
-            if b == b'"' {
-                in_string = false;
+            // Raw string literal `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`.
+            if b == b'r' {
+                let starts_raw_prefix = i == 0
+                    || !is_ident_byte(bytes[i - 1])
+                    || ((bytes[i - 1] == b'b' || bytes[i - 1] == b'c')
+                        && (i == 1 || !is_ident_byte(bytes[i - 2])));
+                if starts_raw_prefix {
+                    let mut j = i + 1;
+                    while j < bytes.len() && bytes[j] == b'#' {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j] == b'"' {
+                        self.raw_string_hashes = Some(j - (i + 1));
+                        i = j + 1;
+                        if self.attr_bracket_depth > 0 {
+                            attr_code.push(' ');
+                        }
+                        continue;
+                    }
+                }
             }
-        } else if b == b'"' {
-            in_string = true;
-        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            return &line[..i];
+            // Standard string literal `"..."`.
+            if b == b'"' {
+                self.in_string = true;
+                i += 1;
+                if self.attr_bracket_depth > 0 {
+                    attr_code.push(' ');
+                }
+                continue;
+            }
+            // Character literal `'c'` or `'\...'` (must not confuse lifetimes `'a`).
+            if b == b'\'' {
+                if i + 2 < bytes.len() && bytes[i + 1] == b'\\' {
+                    let mut j = i + 3;
+                    while j < bytes.len() && bytes[j] != b'\'' {
+                        j += 1;
+                    }
+                    if j < bytes.len() {
+                        if self.attr_bracket_depth > 0 {
+                            attr_code.push(' ');
+                        }
+                        i = j + 1;
+                        continue;
+                    }
+                } else if let Some(ch) = line[i + 1..].chars().next() {
+                    let end = i + 1 + ch.len_utf8();
+                    if ch != '\'' && end < bytes.len() && bytes[end] == b'\'' {
+                        if self.attr_bracket_depth > 0 {
+                            attr_code.push(' ');
+                        }
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+            // Attribute start `#[`, `#![`, `# [`, `# ! [`, etc. when outside attributes.
+            if self.attr_bracket_depth == 0 && b == b'#' {
+                let mut j = i + 1;
+                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'!' {
+                    j += 1;
+                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                        j += 1;
+                    }
+                }
+                if j < bytes.len() && bytes[j] == b'[' {
+                    self.attr_bracket_depth = 1;
+                    attr_code.push(' ');
+                    i = j + 1;
+                    continue;
+                }
+            }
+            if self.attr_bracket_depth > 0 {
+                if b == b'[' {
+                    self.attr_bracket_depth += 1;
+                    attr_code.push(' ');
+                } else if b == b']' {
+                    self.attr_bracket_depth -= 1;
+                    if self.attr_bracket_depth > 0 {
+                        attr_code.push(' ');
+                    }
+                } else {
+                    attr_code.push(b as char);
+                }
+            }
+            i += 1;
         }
-        i += 1;
+        has_ignore_ident(&attr_code)
     }
-    line
+
+    /// Fails closed when the scanner reaches EOF inside an unclosed comment,
+    /// string, raw string, or attribute bracket.
+    fn finish(&self) -> Result<(), &'static str> {
+        if self.block_comment_depth > 0 {
+            return Err("unclosed block comment at EOF");
+        }
+        if self.in_string {
+            return Err("unclosed string literal at EOF");
+        }
+        if self.raw_string_hashes.is_some() {
+            return Err("unclosed raw string literal at EOF");
+        }
+        if self.attr_bracket_depth > 0 {
+            return Err("unclosed attribute bracket at EOF");
+        }
+        Ok(())
+    }
 }
 
 /// Discovers every package in `crates/` whose tracked `.rs` files declare
@@ -290,24 +449,10 @@ fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, Stri
             continue;
         }
         let mut declared = 0usize;
+        let mut scanner = AttrIgnoreScanner::default();
         for (index, line) in text.lines().enumerate() {
             let trimmed = line.trim();
-            if trimmed.starts_with("//") {
-                continue;
-            }
-            let code = strip_line_comment(trimmed).trim();
-            let raw_attr_ignore =
-                (trimmed.contains("#[") || trimmed.contains("#![")) && has_ignore_ident(trimmed);
-            let code_attr_ignore =
-                ((code.contains("#[") || code.contains("#![") || code.contains("cfg_attr("))
-                    && has_ignore_ident(code))
-                    || code.contains("ignore = \"")
-                    || code.contains("ignore = r")
-                    || code
-                        .strip_prefix("ignore")
-                        .is_some_and(|rest| rest.trim_start().starts_with('='))
-                    || code.trim_end_matches(',') == "ignore";
-            if !raw_attr_ignore && !code_attr_ignore {
+            if !scanner.line_has_attr_ignore(line) {
                 continue;
             }
             if trimmed != LEAN_TOOLCHAIN_IGNORE_ATTR {
@@ -317,6 +462,9 @@ fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, Stri
                 ));
             }
             declared += 1;
+        }
+        if let Err(reason) = scanner.finish() {
+            return Err(format!("{path}: ignore scanner ended with {reason}"));
         }
         if declared == 0 {
             continue;
@@ -786,6 +934,91 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "#[test]\n#[cfg_attr(feature = r#\"a\"//b\"#, ignore)]\nfn raw_string_attr() {}\n",
                 2,
             ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    foo, ignore,\n)]\nfn inline_bare_ignore_in_multiline_attr() {}\n",
+                4,
+            ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore = r#\"other\"#,\n)]\nfn multiline_raw_hash_ignore_reason() {}\n",
+                4,
+            ),
+            (
+                "#[test]\n#[cfg_attr(feature = r#\"a]\"#, ignore)]\nfn bracket_in_raw_string_before_ignore() {}\n",
+                2,
+            ),
+            (
+                "#[test]\n#[cfg_attr(foo, /* comment */ ignore)]\nfn block_comment_before_ignore() {}\n",
+                2,
+            ),
+            ("#[test] #[ignore]\nfn same_line_two_attrs() {}\n", 1),
+            ("#[test]#[ignore]\nfn adjacent_two_attrs() {}\n", 1),
+            (
+                "#[test] #[ignore = \"requires pinned Lean toolchain\"]\nfn same_line_valid_reason() {}\n",
+                1,
+            ),
+            ("#[foo[ignore]]\nfn nested_bracket_ignore() {}\n", 1),
+            (
+                "#[foo[bar]ignore]\nfn after_nested_bracket_ignore() {}\n",
+                1,
+            ),
+            (
+                "#[foo/*c*/ignore]\nfn block_comment_separating_ignore() {}\n",
+                1,
+            ),
+            (
+                "#[foo'x'ignore]\nfn char_literal_separating_ignore() {}\n",
+                1,
+            ),
+            (
+                "#[foo'\\n'ignore]\nfn escaped_char_separating_ignore() {}\n",
+                1,
+            ),
+            ("# [ignore = \"x\"]\nfn spaced_outer_attr() {}\n", 1),
+            ("# ! [ignore]\nfn spaced_inner_attr() {}\n", 1),
+            ("#! [ignore]\nfn half_spaced_inner_attr() {}\n", 1),
+            ("# ![ignore]\nfn space_before_bang_inner_attr() {}\n", 1),
+            // Lexical branches: char literals, nested/multiline comments, multiline raw strings,
+            // byte raw strings, and nested attribute brackets must never swallow a following #[ignore].
+            (
+                "const C: char = '\"';\n#[ignore]\nfn after_quote_char() {}\n",
+                2,
+            ),
+            (
+                "const C: char = '\\\\';\n#[ignore]\nfn after_backslash_char() {}\n",
+                2,
+            ),
+            (
+                "const C: char = '\\'';\n#[ignore]\nfn after_escaped_quote_char() {}\n",
+                2,
+            ),
+            (
+                "const B: u8 = b'\"';\n#[ignore]\nfn after_byte_quote_char() {}\n",
+                2,
+            ),
+            (
+                "/* /* nested */ #[ignore] */\n#[ignore]\nfn after_nested_block_comment() {}\n",
+                2,
+            ),
+            (
+                "/* multi\nline #[ignore] comment\n*/\n#[ignore]\nfn after_multiline_block_comment() {}\n",
+                4,
+            ),
+            (
+                "const S: &str = r#\"line1\n#[ignore]\n\"#;\n#[ignore]\nfn after_multiline_raw_str() {}\n",
+                4,
+            ),
+            (
+                "const B: &[u8] = br##\"a\"# #[ignore]\"##;\n#[ignore]\nfn after_byte_raw_str() {}\n",
+                2,
+            ),
+            (
+                "const X: () = foo_r(\"\");\n#[ignore]\nfn after_ident_ending_in_r() {}\n",
+                2,
+            ),
+            (
+                "#[cfg_attr(\n    all(a[0], b),\n    ignore,\n)]\nfn nested_bracket_in_multiline_attr() {}\n",
+                3,
+            ),
         ] {
             let bad = Tree::from_files(&[
                 (
@@ -800,6 +1033,41 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "{err}"
             );
         }
+
+        // Ordinary Rust code using `ignore` identifiers, comparisons, doc strings,
+        // block comments, or string literals containing `#[ignore]` must NOT trigger false positives.
+        let ordinary_rust = Tree::from_files(&[
+            (
+                "crates/krino-check/Cargo.toml",
+                "[package]\nname = \"krino-check\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "crates/krino-check/tests/ok.rs",
+                concat!(
+                    "/* #[ignore] */\n",
+                    "#[doc = \"ignore this doc string\"]\n",
+                    "#[allow(dead_code)] // ignore trailing comment\n",
+                    "fn helper(other: bool) -> bool {\n",
+                    "    let ignore = read_mode();\n",
+                    "    let s = \"#[ignore]\";\n",
+                    "    let _ = (\n",
+                    "        s,\n",
+                    "        ignore,\n",
+                    "        other,\n",
+                    "    );\n",
+                    "    ignore == other\n",
+                    "}\n",
+                    "fn read_mode() -> bool { false }\n",
+                    "#[test]\n",
+                    "#[ignore = \"requires pinned Lean toolchain\"]\n",
+                    "fn pinned_ok() {}\n",
+                ),
+            ),
+        ]);
+        assert_eq!(
+            discover_lean_test_packages(&ordinary_rust).unwrap(),
+            vec![("krino-check".to_string(), 1)]
+        );
 
         // Orphan .rs file under crates/ declaring the attribute with no owning manifest fails.
         let orphan = Tree::from_files(&[(
@@ -834,21 +1102,60 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         );
         assert!(check_package_lean_test_count("krino-z", 1, 0).is_err());
 
-        // Direct unit tests for strip_line_comment string & escape handling.
-        assert_eq!(strip_line_comment("ignore, // trailing"), "ignore, ");
-        assert_eq!(
-            strip_line_comment("let s = \"a//b\"; // tail"),
-            "let s = \"a//b\"; "
-        );
-        assert_eq!(
-            strip_line_comment("let s = \"a\\\"//b\"; // tail"),
-            "let s = \"a\\\"//b\"; "
-        );
-        assert_eq!(
-            strip_line_comment("let s = \"a\\\\\"; // tail"),
-            "let s = \"a\\\\\"; "
-        );
-        assert_eq!(strip_line_comment("let s = \"\\"), "let s = \"\\");
+        // Scanner must fail closed at EOF for each of its four unclosed states.
+        for (unclosed_src, expected_reason) in [
+            ("/* unclosed block comment\n", "unclosed block comment"),
+            (
+                "const S: &str = \"unclosed string\n",
+                "unclosed string literal",
+            ),
+            (
+                "const R: &str = r#\"unclosed raw string\n",
+                "unclosed raw string literal",
+            ),
+            ("#[cfg_attr(foo\n", "unclosed attribute bracket"),
+        ] {
+            let unclosed = Tree::from_files(&[
+                (
+                    "crates/krino-check/Cargo.toml",
+                    "[package]\nname = \"krino-check\"\nversion = \"0.1.0\"\n",
+                ),
+                ("crates/krino-check/tests/unclosed.rs", unclosed_src),
+            ]);
+            let err = discover_lean_test_packages(&unclosed).unwrap_err();
+            assert!(
+                err.contains("crates/krino-check/tests/unclosed.rs")
+                    && err.contains(expected_reason),
+                "unexpected EOF error for {expected_reason}: {err}"
+            );
+        }
+
+        // Direct unit tests for AttrIgnoreScanner string, escape, and line-comment handling.
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(sc.line_has_attr_ignore("#[cfg_attr(foo, ignore, // trailing"));
+        assert!(!sc.line_has_attr_ignore(")]"));
+
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(sc.line_has_attr_ignore("#[cfg_attr(foo = \"a//b\", ignore)] // tail"));
+
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(sc.line_has_attr_ignore("#[cfg_attr(foo = \"a\\\"//b\", ignore)] // tail"));
+
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(!sc.line_has_attr_ignore("#[cfg_attr(foo = \"a\\\"//ignore\", allow(dead_code))]"));
+
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(sc.line_has_attr_ignore("#[cfg_attr(foo = \"a\\\\\", ignore)] // tail"));
+
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(!sc.line_has_attr_ignore("#[cfg_attr(foo = \"a\\\\\", // ignore"));
+        assert!(!sc.line_has_attr_ignore("    allow(dead_code))]"));
+
+        // A trailing backslash at EOL inside a string literal must not panic and keeps the string open.
+        let mut sc = AttrIgnoreScanner::default();
+        assert!(!sc.line_has_attr_ignore("#[doc = \"\\"));
+        assert!(!sc.line_has_attr_ignore("ignore\")]"));
+        assert!(sc.line_has_attr_ignore("#[ignore]"));
     }
 
     #[test]
