@@ -578,8 +578,8 @@ mod linux_host_mock_tests {
         make_export_resolver,
     };
     use krino_job::{
-        CgroupPolicy, CompletedOutcome, FailureReason, HostBackend, HostBackendConfig, JobBudget,
-        JobClock, JobLayer, OutputLimits, SemanticError, StreamLimit, TerminalState, Versions,
+        CgroupPolicy, CompletedOutcome, HostBackend, HostBackendConfig, JobBudget, JobClock,
+        JobLayer, SemanticError, TerminalState, Versions,
     };
 
     use super::TempDir;
@@ -1802,62 +1802,6 @@ mod linux_host_mock_tests {
                 "expected InvalidRequest for unwired ExportDispatch, got {err:?}"
             );
             assert!(unwired_dispatch.is_empty());
-        }
-
-        // 14. Early pre-resolver HostBackend::submit failure (invalid OutputLimits) reports
-        //     JobFailed(Failed(InternalError)) with "failed before worker launch", NOT InvalidRequest.
-        {
-            let dispatch = ExportDispatch::new();
-            let clock = MonotonicClock::new();
-            let cfg = HostBackendConfig::new(
-                CgroupPolicy::ForceFallbackNoCgroup,
-                OutputLimits::new(StreamLimit::new(16).with_head_bytes(32), 0, 0, 0, 0, 0),
-            );
-            let backend = HostBackend::new(clock.fork(), cfg, make_export_resolver(&dispatch))
-                .expect("HostBackend::new");
-            let mut layer = JobLayer::new(backend, clock);
-            let session = layer.open_session().unwrap();
-            let tc = ToolchainPaths {
-                root: tc_root.clone(),
-                lean: ok_lean.clone(),
-                leanexport: ok_exp.clone(),
-                expected_lean_sha256: sha256(&fs::read(&ok_lean).unwrap()),
-                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
-            };
-            let err = export_and_seal(
-                &mut layer,
-                &dispatch,
-                session,
-                Versions::new(1, 1, 1),
-                &tc,
-                &ExportOptions {
-                    budget: JobBudget::new(1, 500_000_000),
-                    limits: ExportLimits::default(),
-                    worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
-                },
-                &ExportRequest {
-                    module_name: "DemoMod",
-                    source: src,
-                    targets: &["Demo"],
-                    output_dir: &tmp.path().join("out-prelaunch-err"),
-                    statement_mode: StatementSideMode::ProofOnly,
-                },
-                &cancel,
-            )
-            .unwrap_err();
-            assert!(
-                matches!(
-                    err,
-                    ExportRunError::JobFailed {
-                        side: ExportSide::Proof,
-                        terminal: TerminalState::Failed(FailureReason::InternalError),
-                        ref detail,
-                    } if detail.contains("job failed before worker launch")
-                        && !detail.contains("not confirmed stopped")
-                ),
-                "expected pre-launch InternalError JobFailed, got {err:?}"
-            );
-            assert!(dispatch.is_empty());
         }
     }
 }

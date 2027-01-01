@@ -274,10 +274,11 @@ fn run_worker_job<C: JobClock>(
         }
     };
     if unconsumed {
-        // Drain any synchronously queued pre-launch failure (for example, an
-        // OutputPipeline construction failure inside `HostBackend::submit` before
-        // invoking the resolver) so it is reported as `JobFailed` rather than
-        // misclassified as an unwired `ExportDispatch`.
+        // Drain any synchronously queued pre-launch failure before classifying an
+        // unconsumed slot as an unwired `ExportDispatch`. Under the current
+        // `HostBackend` this guard is defensive only (both `HostBackend::new` and
+        // `options.budget.validate()` validate output limits and budgets up front),
+        // so it cannot be triggered through the public `HostBackend` API.
         layer.poll_backend();
         if layer.terminal(job_id).is_none() {
             layer.cancel(job_id, CancelReason::UserStop);
