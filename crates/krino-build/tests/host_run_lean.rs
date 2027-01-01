@@ -1966,18 +1966,12 @@ fn user_program_sideband_report_file_writes_are_ignored_in_run_host() {
 }
 
 #[test]
-fn run_host_invalid_output_limits_returns_worker_lost_without_hanging() {
+fn invalid_output_limits_and_pre_spawn_submit_rejection_settle_without_hanging() {
     let mut work = HandoffDir::new("run-bad-limits").expect("handoff");
     let bin = work.path().join("ok.sh");
     fs::write(&bin, b"#!/bin/sh\necho ok\n").expect("write");
     fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
 
-    let bad_stream = StreamLimit::new(64).with_head_bytes(128);
-    let opts = HostRunOptions {
-        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
-        output_limits: OutputLimits::new(bad_stream, 16, 128, 8, 128, 100),
-        ..HostRunOptions::default()
-    };
     let req = RunRequest::new(
         RunMode::NativeCompiled {
             binary_path: bin,
@@ -1987,13 +1981,51 @@ fn run_host_invalid_output_limits_returns_worker_lost_without_hanging() {
     )
     .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
 
-    let rec = run_host(None, &req, &opts, ManualClock::new(0)).expect("run_host");
+    // (a) Invalid OutputLimits (head > max) is rejected cleanly by HostBackend::new.
+    let bad_stream = StreamLimit::new(64).with_head_bytes(128);
+    let bad_opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        output_limits: OutputLimits::new(bad_stream, 16, 128, 8, 128, 100),
+        ..HostRunOptions::default()
+    };
+    assert!(matches!(
+        run_host(None, &req, &bad_opts, ManualClock::new(0)),
+        Err(BuildError::Host(_))
+    ));
+
+    // (b) Pre-spawn HostBackend::submit rejection settles immediately and finalizes cleanly.
+    let ok_opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        ..HostRunOptions::default()
+    };
+    let clock = ManualClock::new(0);
+    let (backend, slot) = create_run_backend(&clock, &ok_opts).expect("backend");
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let mut prep = prepare_run_command(None, &req, &ok_opts).expect("prepare");
+    prep.spec_mut_unchecked()
+        .extra_env
+        .push(("BAD=KEY".to_owned(), "v".to_owned()));
+    let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
+    let job = pending.job_id;
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(job).is_some()
+    });
+    assert!(layer.backend().is_job_settled(job));
+    let rec = finalize_run_record(&mut layer, &mut pending).expect("finalize");
     assert_eq!(
         rec.exit,
         ExitReason::WorkerLost {
             reason: FailureReason::InternalError,
         }
     );
+    assert!(
+        rec.teardown_note.as_deref().is_some_and(|n| !n.is_empty()),
+        "expected non-empty teardown_note on pre-spawn rejection, got {:?}",
+        rec.teardown_note
+    );
+    assert!(layer.shutdown().is_empty());
+
     work.cleanup().expect("cleanup");
 }
 

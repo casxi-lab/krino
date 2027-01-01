@@ -22,9 +22,9 @@ use krino_job::{
     CompletionKind, ControllableBackend, ExecutionMode, ExhaustionDetail, FailureReason,
     FinishReport, HandoffDir, HostBackend, HostBackendConfig, HostCommandSpec, HostError,
     JobBackend, JobBudget, JobClock, JobId, JobLayer, JobPhase, JobSpec, MAX_INITIAL_STDIN_BYTES,
-    ManualClock, MemoryEnforcement, OutputLimits, RunRoleConfig, SemanticError, SessionPort,
-    SnapshotDigest, StopCause, StreamLimit, TeardownScope, TerminalState, Versions, WorkerRole,
-    WorkerRoleConfig, format_digest_hex,
+    ManualClock, MemoryEnforcement, OutputLimits, RunRoleConfig, SemanticError, SessionId,
+    SessionPort, SnapshotDigest, StopCause, StreamLimit, TeardownScope, TerminalState, Versions,
+    WorkerRole, WorkerRoleConfig, format_digest_hex,
 };
 
 static TEST_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2868,4 +2868,43 @@ fn parse_sideband_report_false_rejects_structured_report_and_handoff_root() {
         assert!(layer.shutdown().is_empty());
     }
     work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn is_job_settled_true_on_pre_record_submit_failure() {
+    let clock = ManualClock::new(10);
+    let mut backend = HostBackend::new(
+        clock.fork(),
+        HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
+        |_| HostCommandSpec::new("/bin/true").with_forward_budget_args(false),
+    )
+    .expect("backend");
+    let job = JobId::new(1).expect("job id");
+    let session = SessionId::new(1).expect("session id");
+    let req = BackendJobRequest::new(
+        job,
+        session,
+        Versions::new(1, 0, 0),
+        WorkerRoleConfig::Run(RunRoleConfig::new()),
+        JobBudget::new(0, 500),
+        sample_digest(0x76),
+        1,
+    );
+    backend.submit(req);
+    assert!(
+        backend.record(job).is_none(),
+        "pre-record budget rejection must not insert a HostJobRecord"
+    );
+    assert!(
+        backend.is_job_settled(job),
+        "pre-record submit rejection must immediately report is_job_settled"
+    );
+    assert_eq!(
+        backend.try_next_event(),
+        Some(BackendEvent::Finished {
+            job,
+            report: FinishReport::Failed(FailureReason::InternalError),
+        })
+    );
+    backend.shutdown();
 }
