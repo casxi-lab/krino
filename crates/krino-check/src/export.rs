@@ -275,6 +275,7 @@ impl<R: BufRead> BufRead for CountingReader<'_, R> {
             match self.inner.fill_buf() {
                 Ok(buf) => {
                     let take = amt.min(buf.len());
+                    self.io_failed |= take < amt;
                     self.hasher.update(&buf[..take]);
                     self.bytes = self.bytes.saturating_add(take as u64);
                     self.exceeded |= self.bytes > self.max;

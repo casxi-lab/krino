@@ -49,8 +49,8 @@ running the proof checkers is planned outside this crate.
   (`ExportLimits::max_total_bytes`, default 256 MiB), and body JSON nesting
   depth (`MAX_BODY_NESTING_DEPTH`, 32). Each body line is parsed into a
   `JsonValue` AST before schema validation, so peak in-memory usage per line is
-  bounded by the line cap but larger than the raw line byte limit (empirical
-  memory profiling is planned alongside body fuzzing). JCS canonicalization and
+  bounded in proportion to the line cap, but can exceed the cap itself
+  (empirical memory profiling is planned alongside body fuzzing). JCS canonicalization and
   raw-byte verification cap nesting at `MAX_JCS_NESTING_DEPTH` (32), and
   manifest reads and writes are capped at `MAX_MANIFEST_BYTES` (1 MiB).
 
@@ -93,7 +93,8 @@ SHA-256 digest on the fly (`validate_export_stream`):
   current table length.
 - **Strict record schema and safety rules.** Every record kind (`in`, `il`,
   `ie`, `axiom`, `def`, `opaque`, `thm`, `quot`, and `inductive`) is validated
-  against exact required keys and types for format 3.1.0. `mdata` expression
+  against exact required keys and types for format 3.1.0 (with `def`
+  `hints.regular` bounded to `u32`). `mdata` expression
   records are rejected (`UnsupportedMData`). Any `axiom`, `opaque`, or
   `inductive` type/constructor/recursor with `isUnsafe: true` and any `def`
   whose `safety` is not `"safe"` (including `"unsafe"` and `"partial"`) is
@@ -165,9 +166,10 @@ check operates on the exact artifact that was sealed.
   with `0o400` read-only file modes, and re-validates every copied export
   stream against the manifest's `header`, `bytes`, `lines`, `sha256`, and
   `targets`. Unix `O_NOFOLLOW` applies only to the final path component;
-  directory checks on `handoff_dir`, `private_parent`, and `private_dir` (in
-  `reverify_after_check`) are check-then-use (`symlink_metadata`) and cannot
-  prevent concurrent replacement of intermediate directory components. The
+  directory checks on `output_dir` (in `seal_export_bundle`), `handoff_dir`,
+  `private_parent`, and `private_dir` (in `reverify_after_check` and `close`)
+  are check-then-use (`symlink_metadata`) and cannot prevent concurrent
+  replacement of intermediate directory components. The
   private `0o700`/`0o400` copy and no-follow opens reduce accidental tampering
   risk; they do not eliminate host TOCTOU races or provide OS or hardware
   isolation.
@@ -216,14 +218,16 @@ checking boundary. Two distinct layers enforce this rule:
   `JCS_MIN_SAFE_INT`, `MAX_JCS_NESTING_DEPTH` (`32`), `JcsError`,
   `JcsErrorKind`, `canonicalize_value`, `canonicalize_json_bytes`, and
   `verify_canonical_jcs_bytes`.
-- [export.rs](../../../crates/krino-check/src/export.rs): `ExportLimits`,
-  `ValidatedExport`, `ExportError`, `ExportErrorKind`,
-  `ALL_EXPORT_ERROR_KINDS`, and `validate_export_stream`.
+- [export.rs](../../../crates/krino-check/src/export.rs):
+  `MAX_BODY_NESTING_DEPTH` (`32`), `DEFAULT_MAX_LINE_BYTES`,
+  `DEFAULT_MAX_TOTAL_BYTES`, `ExportLimits`, `ValidatedExport`, `ExportError`,
+  `ExportErrorKind`, `ALL_EXPORT_ERROR_KINDS`, and `validate_export_stream`.
 - [seal.rs](../../../crates/krino-check/src/seal.rs): `SEAL_SCHEMA`,
-  `OLEAN_MAGIC`, `is_forbidden_olean_path`, `ExportFileEntry`, `RewriteSpan`,
-  `SealManifest`, `SealBundleRequest`, `SealedBundle`, `CheckedHandoff`,
-  `CheckedHandoff::reverify_after_check`, `CheckedHandoff::close`, `SealError`,
-  `SealErrorKind`, `seal_export_bundle`, and `open_for_check`.
+  `OLEAN_MAGIC`, `MAX_MANIFEST_BYTES`, `is_forbidden_olean_path`,
+  `ExportFileEntry`, `RewriteSpan`, `SealManifest`, `SealBundleRequest`,
+  `SealedBundle`, `CheckedHandoff`, `CheckedHandoff::reverify_after_check`,
+  `CheckedHandoff::close`, `SealError`, `SealErrorKind`, `seal_export_bundle`,
+  and `open_for_check`.
 
 ```rust
 use std::io::BufReader;
@@ -309,8 +313,10 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   export corpus modules with the pinned `lean` and `leanexport`, validate
   every real export stream, seal and open via `open_for_check`, verify closure
   self-sufficiency using the pinned `leanchecker-paranoid --from-export`,
-  reverify after check, and confirm that deleting `Nat`, `Char.ofNat`, or
-  `String.ofList` from real exports is rejected.
+  reverify after check, confirm that both `krino-check` and
+  `leanchecker-paranoid` reject real exports missing `Nat` or `total`, and
+  confirm that `krino-check` rejects real string-literal exports missing
+  `Char.ofNat` or `String.ofList`.
 
 Run the non-toolchain test suite for `krino-check` with:
 

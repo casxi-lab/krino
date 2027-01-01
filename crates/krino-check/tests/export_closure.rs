@@ -868,6 +868,11 @@ fn enforces_unambiguous_targets_control_chars_and_decl_undeclared_refs() {
 #[test]
 fn covers_header_order_mutual_inductives_streaming_io_hints_bounds_and_extra_keys() {
     // 1. Header multi-error extraction order: exporter -> format -> lean.
+    let err0 = parse_and_verify_header_line(
+        b"{\"meta\":{\"exporter\":{\"name\":1,\"version\":\"3.1.0\"}}}\n",
+    )
+    .unwrap_err();
+    assert_eq!(err0.kind(), HeaderErrorKind::InvalidFieldType);
     let err1 = parse_and_verify_header_line(
         b"{\"meta\":{\"exporter\":{\"name\":1,\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"}}}\n",
     )
@@ -1007,6 +1012,42 @@ fn covers_header_order_mutual_inductives_streaming_io_hints_bounds_and_extra_key
     };
     assert_eq!(
         validate_export_stream(&mut bad_buf, &["T"], ExportLimits::default())
+            .unwrap_err()
+            .kind(),
+        ExportErrorKind::IoError
+    );
+
+    // Custom BufRead whose fill_buf shrinks during CountingReader::consume fails closed.
+    struct ShortOnConsumeBufRead<'a> {
+        data: &'a [u8],
+        pos: usize,
+        fill_calls: usize,
+    }
+    impl Read for ShortOnConsumeBufRead<'_> {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("unused"))
+        }
+    }
+    impl BufRead for ShortOnConsumeBufRead<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            self.fill_calls += 1;
+            let rest = &self.data[self.pos..];
+            if self.fill_calls == 2 && rest.len() > 2 {
+                return Ok(&rest[..2]);
+            }
+            Ok(rest)
+        }
+        fn consume(&mut self, amt: usize) {
+            self.pos = (self.pos + amt).min(self.data.len());
+        }
+    }
+    let mut short_buf = ShortOnConsumeBufRead {
+        data: sample.as_bytes(),
+        pos: 0,
+        fill_calls: 0,
+    };
+    assert_eq!(
+        validate_export_stream(&mut short_buf, &["T"], ExportLimits::default())
             .unwrap_err()
             .kind(),
         ExportErrorKind::IoError

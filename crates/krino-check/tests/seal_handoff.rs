@@ -1246,7 +1246,7 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
     })
     .unwrap_err();
     assert_eq!(err.kind(), SealErrorKind::InvalidManifest);
-    assert!(err.message().contains("rewrite_spans"));
+    assert!(err.message().contains("requires statement export"));
 
     // 2. SealManifest::from_canonical_json_bytes rejects statement:null + non-null rewrite_spans.
     let dir_valid = tmp.path().join("valid-proof-only");
@@ -1260,7 +1260,7 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
     assert_ne!(bad_spans, valid_str);
     let err = SealManifest::from_canonical_json_bytes(bad_spans.as_bytes()).unwrap_err();
     assert_eq!(err.kind(), SealErrorKind::InvalidManifest);
-    assert!(err.message().contains("rewrite_spans"));
+    assert!(err.message().contains("requires statement export"));
 
     // 3. CheckedHandoff::close removes private_dir on success and reports IoError when removal fails.
     let checked_ok = open_for_check(
@@ -1294,6 +1294,7 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
             .contains(&priv_dir_gone.display().to_string())
     );
 
+    // Assumes a non-root user (such as the CI runner) so mode 0o500 blocks unlinking.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1429,6 +1430,10 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
         );
         check_mutated(&mutated, SealErrorKind::InvalidManifest, bad_file);
     }
+    assert!(
+        !priv_empty.join("proof.ndjson").exists(),
+        "../proof.ndjson must not create a file in priv_empty"
+    );
     assert!(
         !tmp.path().join("proof.ndjson").exists(),
         "../proof.ndjson must not create a file outside priv_empty"

@@ -163,16 +163,30 @@ impl Toolchain {
         let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            !out.status.success(),
-            "leanchecker-paranoid unexpectedly accepted broken export {}: stdout={stdout:?} stderr={stderr:?}",
+            out.status.code().is_some_and(|code| code != 0),
+            "leanchecker-paranoid did not exit with a non-zero code on {} ({}): stdout={stdout:?} stderr={stderr:?}",
             export_path.display(),
+            out.status,
         );
         assert!(
-            stdout.contains(expected_name) || stderr.contains(expected_name),
-            "leanchecker-paranoid rejection of {} did not mention {expected_name:?}: stdout={stdout:?} stderr={stderr:?}",
+            mentions_constant(&stdout, expected_name) || mentions_constant(&stderr, expected_name),
+            "leanchecker-paranoid rejection of {} ({}) did not name exact constant {expected_name:?}: stdout={stdout:?} stderr={stderr:?}",
             export_path.display(),
+            out.status,
         );
     }
+}
+
+fn mentions_constant(output: &str, name: &str) -> bool {
+    output
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '\'' | '!' | '?')))
+        .any(|t| {
+            let t = t.trim_end_matches('.');
+            t.strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .unwrap_or(t)
+                == name
+        })
 }
 
 /// Removes the declaration line defining `target_path` (e.g. `&["Nat"]` or
@@ -369,8 +383,12 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
     )
     .unwrap_err();
     assert_eq!(err_nat.kind(), ExportErrorKind::UndeclaredConstant);
-    assert!(!err_nat.message().is_empty());
-    let broken_nat_file = tmp.path().join("broken-nat.ndjson");
+    assert!(
+        err_nat.message().starts_with("id ") || err_nat.message() == "literal dep undeclared",
+        "unexpected Nat rejection detail: {:?}",
+        err_nat.message()
+    );
+    let broken_nat_file = tmp.path().join("stripped-case-1.ndjson");
     fs::write(&broken_nat_file, &broken_nat).unwrap();
     tc.verify_closure_oracle_rejects(&broken_nat_file, "Nat");
 
@@ -381,12 +399,17 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
         validate_export_stream(&mut r_total, &["total_append"], ExportLimits::default())
             .unwrap_err();
     assert_eq!(err_total.kind(), ExportErrorKind::UndeclaredConstant);
-    assert!(!err_total.message().is_empty());
-    let broken_total_file = tmp.path().join("broken-total.ndjson");
+    assert!(
+        err_total.message().starts_with("id "),
+        "unexpected helper rejection detail: {:?}",
+        err_total.message()
+    );
+    let broken_total_file = tmp.path().join("stripped-case-2.ndjson");
     fs::write(&broken_total_file, &broken_total).unwrap();
     tc.verify_closure_oracle_rejects(&broken_total_file, "total");
 
-    // String-literal closure: real export passes validator and oracle; stripping Char.ofNat or String.ofList fails.
+    // String-literal closure: real export passes validator and oracle; stripping Char.ofNat or
+    // String.ofList is rejected by krino-check (leanchecker-paranoid does not unfold the literal on rfl).
     let str_work = tmp.path().join("work-strlit");
     fs::create_dir(&str_work).unwrap();
     let str_src = "def s : String := \"hi\"\ntheorem t : s = \"hi\" := rfl\n";
@@ -407,6 +430,10 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
             ExportErrorKind::UndeclaredConstant,
             "stripping {dep:?} must fail UndeclaredConstant"
         );
-        assert!(!err.message().is_empty());
+        assert!(
+            err.message().starts_with("id ") || err.message() == "literal dep undeclared",
+            "unexpected string-literal dep rejection detail for {dep:?}: {:?}",
+            err.message()
+        );
     }
 }
