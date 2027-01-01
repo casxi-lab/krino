@@ -177,27 +177,22 @@ impl fmt::Display for FileHashError {
 
 impl Error for FileHashError {}
 
-/// Hashes a regular file without following symlinks, enforcing `max_bytes`.
-pub fn sha256_regular_file_bounded(
-    path: &Path,
-    limit: u64,
-) -> Result<(u64, String), FileHashError> {
+fn open_verified_regular_file(path: &Path, limit: u64) -> Result<(File, u64), FileHashError> {
     use FileHashError as E;
     let p = || path.to_path_buf();
     let io_e = |source| E::Io { path: p(), source };
-    let big = |actual| E::TooLarge {
-        path: p(),
-        actual,
-        limit,
-    };
     let lm = fs::symlink_metadata(path).map_err(io_e)?;
     if !lm.is_file() {
         return Err(E::NotRegularFile(p()));
     }
     if lm.len() > limit {
-        return Err(big(lm.len()));
+        return Err(E::TooLarge {
+            path: p(),
+            actual: lm.len(),
+            limit,
+        });
     }
-    let mut file = File::open(path).map_err(io_e)?;
+    let file = File::open(path).map_err(io_e)?;
     let fm = file.metadata().map_err(io_e)?;
     #[cfg(unix)]
     let same = (lm.dev(), lm.ino()) == (fm.dev(), fm.ino());
@@ -206,6 +201,18 @@ pub fn sha256_regular_file_bounded(
     if !fm.is_file() || !same {
         return Err(E::NotRegularFile(p()));
     }
+    Ok((file, lm.len()))
+}
+
+/// Hashes a regular file without following symlinks, enforcing `limit`.
+pub fn sha256_regular_file_bounded(
+    path: &Path,
+    limit: u64,
+) -> Result<(u64, String), FileHashError> {
+    use FileHashError as E;
+    let (mut file, _) = open_verified_regular_file(path, limit)?;
+    let p = || path.to_path_buf();
+    let io_e = |source| E::Io { path: p(), source };
     let (mut h, mut buf, mut total) = (Sha256::new(), [0u8; 16 * 1024], 0u64);
     loop {
         let n = file.read(&mut buf).map_err(io_e)?;
@@ -214,8 +221,37 @@ pub fn sha256_regular_file_bounded(
         }
         total = total.saturating_add(n as u64);
         if total > limit {
-            return Err(big(total));
+            return Err(E::TooLarge {
+                path: p(),
+                actual: total,
+                limit,
+            });
         }
         h.update(&buf[..n]);
+    }
+}
+
+/// Reads a regular file into memory without following symlinks, enforcing `limit`.
+pub fn read_regular_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, FileHashError> {
+    use FileHashError as E;
+    let (mut file, len) = open_verified_regular_file(path, limit)?;
+    let p = || path.to_path_buf();
+    let io_e = |source| E::Io { path: p(), source };
+    let cap = usize::try_from(len).unwrap_or(0);
+    let (mut out, mut buf, mut total) = (Vec::with_capacity(cap), [0u8; 16 * 1024], 0u64);
+    loop {
+        let n = file.read(&mut buf).map_err(io_e)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        total = total.saturating_add(n as u64);
+        if total > limit {
+            return Err(E::TooLarge {
+                path: p(),
+                actual: total,
+                limit,
+            });
+        }
+        out.extend_from_slice(&buf[..n]);
     }
 }

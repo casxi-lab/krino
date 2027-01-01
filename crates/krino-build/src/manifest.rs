@@ -6,7 +6,6 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
-use std::path::{Component, Path};
 
 use krino_job::{ExecutionMode, JobId};
 
@@ -16,19 +15,30 @@ use crate::sha256::{is_valid_sha256_hex, sha256_hex};
 
 pub const BUILD_MANIFEST_SCHEMA: &str = "krino.build/0";
 
+/// Output format recorded in [`ArtifactIdentity::artifact_format`].
+///
+/// Currently `compile_host` emits only [`Self::ElfExecutable`]; the remaining
+/// variants are planned or scratch-only intermediates and are not emitted as
+/// public outputs by `compile_host`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArtifactFormat {
-    StaticElf,
+    /// PIE ELF executable statically linking Lean runtime archives while
+    /// dynamically linking host `glibc` and dynamic loader.
+    ElfExecutable,
+    /// Planned: native shared library (not yet emitted by `compile_host`).
     SharedLibrary,
+    /// Planned: serialized Lean IR (not yet emitted as an output by `compile_host`).
     LeanIr,
+    /// Planned: generated C source (scratch-only intermediate today).
     GeneratedC,
+    /// Planned: `.olean` module archive (scratch-only intermediate today).
     Olean,
 }
 
 impl ArtifactFormat {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::StaticElf => "static_elf",
+            Self::ElfExecutable => "elf_executable",
             Self::SharedLibrary => "shared_library",
             Self::LeanIr => "lean_ir",
             Self::GeneratedC => "generated_c",
@@ -102,13 +112,13 @@ impl From<JcsError> for ManifestError {
 }
 
 pub(crate) fn validate_relative_path(path: &str) -> Result<(), ManifestError> {
-    let p = Path::new(path);
     let ok = !path.is_empty()
         && !path.starts_with('/')
         && !path.ends_with('/')
         && !path.contains(['\\', '\0'])
-        && p.components().next().is_some()
-        && p.components().all(|c| matches!(c, Component::Normal(_)));
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
     ok.then_some(())
         .ok_or_else(|| ManifestError::InvalidRelativePath(path.to_owned()))
 }

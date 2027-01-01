@@ -64,7 +64,7 @@ fn sample_identity() -> ArtifactIdentity {
         ],
         intermediate_c_sha256: hex64('9'),
         intermediate_c_bytes: 12_345,
-        artifact_format: ArtifactFormat::StaticElf,
+        artifact_format: ArtifactFormat::ElfExecutable,
         artifact_bytes: 6_400_000,
         artifact_sha256: hex64('a'),
         built_on: "linux-aarch64".to_owned(),
@@ -181,13 +181,21 @@ fn manifest_identity_staleness_and_record_separation() {
         assert_ne!(altered_sha, base_sha, "SHA must change for '{label}'");
     }
 
-    // Validation rejects absolute paths, parent traversal, and bad schemas.
-    let mut abs_path = base.clone();
-    abs_path.sources[0].path = "/abs/fib.lean".to_owned();
-    assert!(matches!(
-        abs_path.validate(),
-        Err(ManifestError::InvalidRelativePath(_))
-    ));
+    // Validation rejects absolute paths, parent traversal, empty/dot segments, and bad schemas.
+    for bad_rel in [
+        "/abs/fib.lean",
+        "../escape.olean",
+        "a//b.lean",
+        "a/./b.lean",
+        "./a.lean",
+    ] {
+        let mut bad_p = base.clone();
+        bad_p.sources[0].path = bad_rel.to_owned();
+        assert!(
+            matches!(bad_p.validate(), Err(ManifestError::InvalidRelativePath(_))),
+            "manifest must reject relative path '{bad_rel}'"
+        );
+    }
 
     let mut parent_path = base.clone();
     parent_path.imports[0].path = "../escape.olean".to_owned();
@@ -282,10 +290,11 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
     // 1. Source error with multi-byte UTF-8 and CRLF line endings.
     let utf8_crlf = "-- κρίνω\r\ndef bad : Nat := \"no\"\r\n";
     let ndjson_type = r#"{"caption":"","data":"Type mismatch\n  \"no\"\nhas type\n  String","endPos":{"column":21,"line":2},"fileName":"bad.lean","isSilent":false,"keepFullRange":false,"kind":"[anonymous]","pos":{"column":17,"line":2},"severity":"error"}"#;
-    let (stage, class, diags) =
-        attribute_lean_diagnostics("bad.lean", utf8_crlf, ndjson_type, "", false);
+    let (stage, class, diags, indet) =
+        attribute_lean_diagnostics("bad.lean", utf8_crlf, ndjson_type, "", false, false);
     assert_eq!(stage, CompileStage::Elaborate);
     assert_eq!(class, CompileErrorClass::Source);
+    assert!(!indet);
     assert_eq!(diags.len(), 1);
     let range = diags[0].byte_range.expect("byte range");
     assert_eq!(&utf8_crlf[range.start..range.end], "\"no\"");
@@ -295,43 +304,138 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
         Some("-- κρίνω".len())
     );
 
+    // 1b. Counterexamples: keyword lookalikes in source errors stay Elaborate/Source;
+    // Dependency takes precedence over IR; has_olean with JSON error stays Elaborate/Source.
+    let counterexamples = [
+        (
+            r#"{"data":"Type mismatch \"emit code\" has type String","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Source,
+        ),
+        (
+            r#"{"data":"Type mismatch \"noncomputable\"","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Source,
+        ),
+        (
+            r#"{"data":"Unknown identifier `noncomputableHelper`","fileName":"c.lean","kind":"lean.unknownIdentifier","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Source,
+        ),
+        (
+            r#"{"data":"Type mismatch \"a.olean\"","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Source,
+        ),
+        (
+            r#"{"data":"unknown module prefix 'LCNF'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+    ];
+    for (json_line, exp_stage, exp_class) in counterexamples {
+        let (st, cls, _, ind) =
+            attribute_lean_diagnostics("c.lean", "def x := 1\n", json_line, "", false, false);
+        assert_eq!(
+            (st, cls, ind),
+            (exp_stage, exp_class, false),
+            "misclassified: {json_line}"
+        );
+    }
+
+    // Even if `.olean` exists (e.g. written by `#eval`), an error JSON line stays Elaborate/Source.
+    let (st_olean_err, cls_olean_err, _, ind_olean_err) =
+        attribute_lean_diagnostics("bad.lean", utf8_crlf, ndjson_type, "", true, false);
+    assert_eq!(st_olean_err, CompileStage::Elaborate);
+    assert_eq!(cls_olean_err, CompileErrorClass::Source);
+    assert!(!ind_olean_err);
+
+    // Truncated stdout that dropped error JSON lines never blames Toolchain or EmitC,
+    // regardless of whether `.olean` exists, and marks attribution_indeterminate = true.
+    for has_olean in [false, true] {
+        let (st_trunc, cls_trunc, diags_trunc, ind_trunc) = attribute_lean_diagnostics(
+            "bad.lean",
+            utf8_crlf,
+            "truncated partial json",
+            "",
+            has_olean,
+            true,
+        );
+        assert_eq!(st_trunc, CompileStage::Elaborate);
+        assert_eq!(cls_trunc, CompileErrorClass::Source);
+        assert!(ind_trunc, "has_olean={has_olean} must mark indeterminate");
+        assert!(diags_trunc[0].message.contains("truncated"));
+    }
+
     // 2. LowerIr / Source on noncomputable definition (named kind) and plain IR check error (anonymous kind).
     let noncomp_src =
         "noncomputable def nc : Nat := Classical.choice ⟨0⟩\ndef main : IO Unit := IO.println nc\n";
     let ndjson_nc = r#"{"caption":"","data":"failed to compile definition, consider marking it as 'noncomputable' because it depends on 'nc', which is 'noncomputable'","endPos":{"column":8,"line":2},"fileName":"nc.lean","isSilent":false,"keepFullRange":false,"kind":"lean.dependsOnNoncomputable._namedError","pos":{"column":4,"line":2},"severity":"error"}"#;
-    let (stage_nc, class_nc, diags_nc) =
-        attribute_lean_diagnostics("nc.lean", noncomp_src, ndjson_nc, "", false);
+    let (stage_nc, class_nc, diags_nc, ind_nc) =
+        attribute_lean_diagnostics("nc.lean", noncomp_src, ndjson_nc, "", false, false);
     assert_eq!(stage_nc, CompileStage::LowerIr);
     assert_eq!(class_nc, CompileErrorClass::Source);
+    assert!(!ind_nc);
     let range_nc = diags_nc[0].byte_range.expect("nc byte range");
     assert_eq!(&noncomp_src[range_nc.start..range_nc.end], "main");
 
     let ndjson_ir_anon = r#"{"caption":"","data":"failed to compile definition, compiler IR check failed","endPos":{"column":8,"line":2},"fileName":"nc.lean","isSilent":false,"keepFullRange":false,"kind":"[anonymous]","pos":{"column":4,"line":2},"severity":"error"}"#;
-    let (stage_ir, class_ir, diags_ir) =
-        attribute_lean_diagnostics("nc.lean", noncomp_src, ndjson_ir_anon, "", false);
+    let (stage_ir, class_ir, diags_ir, ind_ir) =
+        attribute_lean_diagnostics("nc.lean", noncomp_src, ndjson_ir_anon, "", false, false);
     assert_eq!(stage_ir, CompileStage::LowerIr);
     assert_eq!(class_ir, CompileErrorClass::Source);
+    assert!(!ind_ir);
     assert_eq!(diags_ir[0].kind, None);
 
-    // 3. Elaborate / Dependency on missing import.
+    // 3. Elaborate / Dependency on missing import (both JSON and plain stderr fallback).
     let ndjson_dep = r#"{"caption":"","data":"unknown module prefix 'MissingMod'\n\nNo directory 'MissingMod' or file 'MissingMod.olean'","endPos":null,"fileName":"dep.lean","isSilent":false,"keepFullRange":false,"kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#;
-    let (stage_dep, class_dep, _) =
-        attribute_lean_diagnostics("dep.lean", "import MissingMod\n", ndjson_dep, "", false);
+    let (stage_dep, class_dep, _, ind_dep) = attribute_lean_diagnostics(
+        "dep.lean",
+        "import MissingMod\n",
+        ndjson_dep,
+        "",
+        false,
+        false,
+    );
     assert_eq!(stage_dep, CompileStage::Elaborate);
     assert_eq!(class_dep, CompileErrorClass::Dependency);
+    assert!(!ind_dep);
 
-    // 4. EmitC / Toolchain after frontend succeeded.
-    let (stage_emit, class_emit, _) = attribute_lean_diagnostics(
+    // 4. EmitC: unexpected failure -> Toolchain; known user-declaration error -> Source.
+    let (stage_emit, class_emit, _, ind_emit) = attribute_lean_diagnostics(
         "ok.lean",
         "def main : IO Unit := pure ()\n",
         "",
-        "emit failed",
+        "write failed: disk full",
         true,
+        false,
     );
     assert_eq!(stage_emit, CompileStage::EmitC);
     assert_eq!(class_emit, CompileErrorClass::Toolchain);
+    assert!(!ind_emit);
 
-    // 5. CCompile: ExternC vs Toolchain.
+    for user_emit_err in [
+        "Expected Lean function declaration as `main`",
+        "main function must have type IO Unit",
+        "invalid main function, incorrect arity",
+        "invalid export name 'bad'",
+    ] {
+        let (st, cls, _, ind) = attribute_lean_diagnostics(
+            "ok.lean",
+            "opaque main : IO Unit\n",
+            "",
+            user_emit_err,
+            true,
+            false,
+        );
+        assert_eq!(
+            (st, cls, ind),
+            (CompileStage::EmitC, CompileErrorClass::Source, false),
+            "EmitC user error '{user_emit_err}' must classify as EmitC/Source"
+        );
+    }
+
+    // 5. CCompile: ExternC (error & fatal error) vs Toolchain (generated .c, headers, clang).
     let (cc_ext_class, cc_ext_diags) = attribute_c_compile_error(
         "Mod.c",
         "native/helper.c:12:5: error: use of undeclared identifier 'x'\n",
@@ -341,13 +445,30 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
     assert_eq!(cc_ext_diags[0].line, Some(12));
     assert_eq!(cc_ext_diags[0].column, Some(4));
 
-    let (cc_tc_class, _) = attribute_c_compile_error(
+    let (cc_fatal_class, cc_fatal_diags) = attribute_c_compile_error(
         "Mod.c",
-        "Mod.c:44:9: error: expected ';' after expression\n",
+        "native/h.c:1:10: fatal error: 'foo.h' file not found\n",
     );
-    assert_eq!(cc_tc_class, CompileErrorClass::Toolchain);
+    assert_eq!(cc_fatal_class, CompileErrorClass::ExternC);
+    assert_eq!(cc_fatal_diags[0].file.as_deref(), Some("native/h.c"));
+    assert_eq!(cc_fatal_diags[0].line, Some(1));
+    assert_eq!(cc_fatal_diags[0].column, Some(9));
 
-    // 6. Link / Link with @[extern "..."] reverse lookup across CRLF + UTF-8.
+    for tc_c_err in [
+        "Mod.c:44:9: error: expected ';' after expression\n",
+        "include/lean/lean.h:12:3: error: bad macro\n",
+        "include/clang/stddef.h:4:1: fatal error: missing header\n",
+        "clang: error: unsupported option '-funknown'\n",
+    ] {
+        let (cls, _) = attribute_c_compile_error("Mod.c", tc_c_err);
+        assert_eq!(
+            cls,
+            CompileErrorClass::Toolchain,
+            "expected Toolchain for C stderr: {tc_c_err}"
+        );
+    }
+
+    // 6. Link / Link with @[extern "..."] reverse lookup across CRLF + UTF-8, skipping comments & strings.
     let ext_src = "-- κρίνω extern\r\n@[extern \"krino_missing_sym\"]\r\nopaque callMissing : Unit → IO Unit\r\n";
     let lld_err = "ld.lld: error: undefined symbol: krino_missing_sym\n>>> referenced by Ext.c\n>>>               Ext.o:(_init_l_main___closed__0)\nclang: error: linker command failed with exit code 1\n";
     let (link_class, link_diags) = attribute_link_error("ext.lean", ext_src, lld_err);
@@ -364,6 +485,26 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
             start: expected_start,
             end: expected_end,
         })
+    );
+
+    let commented_src = concat!(
+        "-- @[extern \"krino_c_sym\"]\n",
+        "/- outer /- @[extern \"krino_c_sym\"] -/ -/\n",
+        "def s := \"@[extern \\\"krino_c_sym\\\"]\"\n",
+        "@[extern \"krino_c_sym\"]\n",
+        "opaque realSym : Unit → IO Unit\n",
+    );
+    let (c_cls, c_diags) = attribute_link_error(
+        "c.lean",
+        commented_src,
+        "ld.lld: error: undefined symbol: krino_c_sym\n",
+    );
+    assert_eq!(c_cls, CompileErrorClass::Link);
+    assert_eq!(c_diags[0].line, Some(4));
+    let cr = c_diags[0].byte_range.expect("real extern range");
+    assert_eq!(
+        &commented_src[cr.start..cr.end],
+        "@[extern \"krino_c_sym\"]"
     );
 
     // 7. Non-error warning and information diagnostics retained separately from errors.
@@ -492,10 +633,28 @@ fn needs_exec_right_prestart_short_circuits_with_zero_launches() {
     );
 
     let req_granted = req_blocked.with_exec_right(ExecRight::Workspace);
-    assert_eq!(
-        check_prestart_exec_right(&mut layer, session, &req_granted).expect("granted"),
-        None
+    assert!(
+        matches!(
+            validate_compile_request(&req_granted),
+            Err(BuildError::InvalidRequest(ref m)) if m.contains("plugin compilation is not supported yet")
+        ),
+        "granted workspace plugin request must be rejected as unsupported"
     );
+    assert!(matches!(
+        check_prestart_exec_right(&mut layer, session, &req_granted),
+        Err(BuildError::InvalidRequest(_))
+    ));
+
+    let req_non_utf8 = CompileRequest::new(
+        "plain.lean",
+        vec![0xff, 0xfe, b'\n'],
+        JobBudget::new(1, 500),
+        "out_bad_utf8",
+    );
+    assert!(matches!(
+        validate_compile_request(&req_non_utf8),
+        Err(BuildError::InvalidRequest(ref m)) if m.contains("UTF-8")
+    ));
 
     let req_plain = CompileRequest::new(
         "plain.lean",
@@ -525,6 +684,9 @@ fn needs_exec_right_prestart_short_circuits_with_zero_launches() {
         "M.c",
         ".lean",
         "sub/.lean",
+        "a//b.lean",
+        "a/./b.lean",
+        "./a.lean",
     ] {
         assert!(
             matches!(
@@ -571,11 +733,9 @@ fn pinned_toolchain_loads_config_h_and_rejects_symlinks() {
     for prog in ["lean", "leanc", "clang", "ld.lld"] {
         fs::write(bin_dir.join(prog), format!("mock-{prog}\n")).expect("write prog");
     }
-    fs::write(
-        inc_dir.join("config.h"),
-        "#pragma once\n#define LEAN_MIMALLOC\n#define LEAN_IS_STAGE0 0\n",
-    )
-    .expect("write config.h");
+    let config_h_text = "#pragma once\n#define LEAN_MIMALLOC\n#define LEAN_IS_STAGE0 0\n";
+    fs::write(inc_dir.join("config.h"), config_h_text).expect("write config.h");
+    let config_h_sha = sha256_hex(config_h_text.as_bytes());
 
     let expected = ProgramDigests {
         lean: sha256_hex(b"mock-lean\n"),
@@ -584,24 +744,23 @@ fn pinned_toolchain_loads_config_h_and_rejects_symlinks() {
         ld_lld: sha256_hex(b"mock-ld.lld\n"),
     };
 
+    let githash = "a".repeat(40);
     let tc = PinnedToolchain::load(
         dir.path(),
         "4.37.1",
-        "abc",
+        &githash,
         vec!["0001.patch".to_owned()],
         hex64('a'),
         &expected,
+        &config_h_sha,
     )
     .expect("load mock toolchain");
     assert_eq!(tc.dir(), dir.path());
     assert_eq!(tc.version(), "4.37.1");
-    assert_eq!(tc.githash(), "abc");
+    assert_eq!(tc.githash(), githash);
     assert_eq!(tc.patchset(), ["0001.patch"]);
     assert_eq!(tc.package_sha256(), hex64('a'));
-    assert_eq!(
-        tc.config_h_sha256(),
-        sha256_hex(b"#pragma once\n#define LEAN_MIMALLOC\n#define LEAN_IS_STAGE0 0\n")
-    );
+    assert_eq!(tc.config_h_sha256(), config_h_sha);
     assert_eq!(tc.programs(), &expected);
     assert_eq!(
         tc.runtime_config().get("LEAN_MIMALLOC").map(String::as_str),
@@ -613,6 +772,59 @@ fn pinned_toolchain_loads_config_h_and_rejects_symlinks() {
             .map(String::as_str),
         Some("0")
     );
+
+    // Invalid version, githash, or config.h expected digest / mismatch must be rejected.
+    for bad_ver in ["", "4.37", "4.37.1-rc1", "4.37.x", "4.37.1.0"] {
+        assert!(
+            matches!(
+                PinnedToolchain::load(
+                    dir.path(),
+                    bad_ver,
+                    &githash,
+                    vec![],
+                    hex64('a'),
+                    &expected,
+                    &config_h_sha
+                ),
+                Err(BuildError::Toolchain(_))
+            ),
+            "invalid version '{bad_ver}' must be refused"
+        );
+    }
+    for bad_git in ["abc", &"A".repeat(40), &"g".repeat(40), &"0".repeat(39)] {
+        assert!(
+            matches!(
+                PinnedToolchain::load(
+                    dir.path(),
+                    "4.37.1",
+                    bad_git,
+                    vec![],
+                    hex64('a'),
+                    &expected,
+                    &config_h_sha
+                ),
+                Err(BuildError::Toolchain(_))
+            ),
+            "invalid githash '{bad_git}' must be refused"
+        );
+    }
+    for bad_cfg_sha in ["not-hex", &hex64('0')] {
+        assert!(
+            matches!(
+                PinnedToolchain::load(
+                    dir.path(),
+                    "4.37.1",
+                    &githash,
+                    vec![],
+                    hex64('a'),
+                    &expected,
+                    bad_cfg_sha
+                ),
+                Err(BuildError::Toolchain(_))
+            ),
+            "bad config.h digest '{bad_cfg_sha}' must be refused"
+        );
+    }
 
     // Tampering with any of the 4 expected program digests must fail loudly.
     type DigestTamper = (&'static str, fn(&mut ProgramDigests));
@@ -628,7 +840,15 @@ fn pinned_toolchain_loads_config_h_and_rejects_symlinks() {
         tamper(&mut wrong);
         assert!(
             matches!(
-                PinnedToolchain::load(dir.path(), "4.37.1", "abc", vec![], hex64('a'), &wrong),
+                PinnedToolchain::load(
+                    dir.path(),
+                    "4.37.1",
+                    &githash,
+                    vec![],
+                    hex64('a'),
+                    &wrong,
+                    &config_h_sha
+                ),
                 Err(BuildError::Toolchain(_))
             ),
             "tampered {label} digest must be refused"
@@ -642,20 +862,67 @@ fn pinned_toolchain_loads_config_h_and_rejects_symlinks() {
         use std::path::PathBuf;
 
         let non_utf8_dir = PathBuf::from(OsString::from_vec(vec![b't', b'c', 0xff]));
-        let err =
-            PinnedToolchain::load(non_utf8_dir, "4.37.1", "abc", vec![], hex64('a'), &expected)
-                .expect_err("non-UTF-8 toolchain dir must be rejected");
+        let err = PinnedToolchain::load(
+            non_utf8_dir,
+            "4.37.1",
+            &githash,
+            vec![],
+            hex64('a'),
+            &expected,
+            &config_h_sha,
+        )
+        .expect_err("non-UTF-8 toolchain dir must be rejected");
         assert!(
             matches!(err, BuildError::Toolchain(ref msg) if msg.contains("UTF-8")),
             "expected UTF-8 toolchain error, got {err:?}"
         );
 
+        // Symlinked config.h and missing config.h must both be rejected.
+        let real_cfg = dir.path().join("real-config.h");
+        fs::write(&real_cfg, config_h_text).expect("write real config.h");
+        fs::remove_file(inc_dir.join("config.h")).expect("rm config.h");
+        assert!(matches!(
+            PinnedToolchain::load(
+                dir.path(),
+                "4.37.1",
+                &githash,
+                vec![],
+                hex64('a'),
+                &expected,
+                &config_h_sha
+            ),
+            Err(BuildError::Toolchain(_))
+        ));
+        std::os::unix::fs::symlink(&real_cfg, inc_dir.join("config.h")).expect("symlink config.h");
+        assert!(matches!(
+            PinnedToolchain::load(
+                dir.path(),
+                "4.37.1",
+                &githash,
+                vec![],
+                hex64('a'),
+                &expected,
+                &config_h_sha
+            ),
+            Err(BuildError::Toolchain(_))
+        ));
+        fs::remove_file(inc_dir.join("config.h")).expect("rm symlink config.h");
+        fs::write(inc_dir.join("config.h"), config_h_text).expect("restore config.h");
+
         let real = dir.path().join("real-lean");
         fs::write(&real, b"mock-lean\n").expect("write real");
         fs::remove_file(bin_dir.join("lean")).expect("rm lean");
         std::os::unix::fs::symlink(&real, bin_dir.join("lean")).expect("symlink lean");
-        let err = PinnedToolchain::load(dir.path(), "4.37.1", "abc", vec![], hex64('a'), &expected)
-            .expect_err("symlinked bin/lean must fail");
+        let err = PinnedToolchain::load(
+            dir.path(),
+            "4.37.1",
+            &githash,
+            vec![],
+            hex64('a'),
+            &expected,
+            &config_h_sha,
+        )
+        .expect_err("symlinked bin/lean must fail");
         assert!(matches!(err, BuildError::Toolchain(_)));
     }
 

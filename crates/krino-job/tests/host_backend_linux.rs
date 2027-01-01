@@ -2204,6 +2204,7 @@ fn clean_host_env_stripped_for_all_roles_in_cgroup_and_fallback() {
                         ("KRINO_CUSTOM_OPT", "allowed"),
                         ("PATH", "/evil/override"),
                         ("TMPDIR", "/evil/tmp"),
+                        ("KRINO_REPORT_FILE", "/nonexistent/evil.report"),
                         ("LEAN_NUM_THREADS", "99"),
                     ]),
                 WorkerRole::Check => HostCommandSpec::new(&check_clone)
@@ -2308,6 +2309,10 @@ fn clean_host_env_stripped_for_all_roles_in_cgroup_and_fallback() {
                 stdout.contains(&expected_report),
                 "role '{label}' under {policy:?} missing '{expected_report}':\n{stdout}"
             );
+            assert!(
+                !stdout.contains("KRINO_REPORT_FILE=/nonexistent/evil.report"),
+                "role '{label}' under {policy:?} allowed KRINO_REPORT_FILE override:\n{stdout}"
+            );
             if role_cfg.role() != WorkerRole::Check {
                 assert!(
                     stdout.contains("KRINO_CUSTOM_OPT=allowed"),
@@ -2322,7 +2327,7 @@ fn clean_host_env_stripped_for_all_roles_in_cgroup_and_fallback() {
 
 #[test]
 fn invalid_host_command_spec_rejected_with_zero_launch() {
-    let cases: [(&str, HostCommandSpec); 7] = [
+    let cases: [(&str, HostCommandSpec); 8] = [
         (
             "empty_program",
             HostCommandSpec::new("").with_forward_budget_args(false),
@@ -2330,6 +2335,10 @@ fn invalid_host_command_spec_rejected_with_zero_launch() {
         (
             "program_with_equals",
             HostCommandSpec::new("/nonexistent/foo=bar").with_forward_budget_args(false),
+        ),
+        (
+            "program_with_nul",
+            HostCommandSpec::new("/bin/tr\0ue").with_forward_budget_args(false),
         ),
         (
             "empty_env_key",

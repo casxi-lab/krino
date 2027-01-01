@@ -73,6 +73,7 @@ pub struct Lock {
     con_ron: Spanned<String>,
     pub package: Archive,
     pub programs: Programs,
+    pub files: Files,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,6 +118,22 @@ impl Programs {
             ("clang", &self.clang),
             ("ld.lld", &self.ld_lld),
         ]
+    }
+}
+
+/// The digests of non-executable files in the unpacked package that krino
+/// checks directly.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Files {
+    #[serde(rename = "include/lean/config.h")]
+    config_h: Spanned<String>,
+}
+
+impl Files {
+    /// The relative path and the digest of each checked file.
+    pub fn list(&self) -> [(&'static str, &Spanned<String>); 1] {
+        [("include/lean/config.h", &self.config_h)]
     }
 }
 
@@ -271,6 +288,9 @@ fn check_lock(source: &Source, lock: &Lock, problems: &mut Problems) {
     source.equals(&lock.package.url, &url, problems);
     source.hex(&lock.package.sha256, 64, problems);
     for (_, digest) in lock.programs.list() {
+        source.hex(digest, 64, problems);
+    }
+    for (_, digest) in lock.files.list() {
         source.hex(digest, 64, problems);
     }
 }

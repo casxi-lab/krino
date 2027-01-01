@@ -114,33 +114,34 @@ fn same_basename(a: &str, b: &str) -> bool {
             .is_some_and(|(x, y)| x == y)
 }
 
-fn classify_lean_msg(kind: Option<&str>, msg: &str, ok_fe: bool, fb: Class) -> (Stage, Class) {
-    let low = msg.to_ascii_lowercase();
-    let has = |xs: &[&str]| xs.iter().any(|n| low.contains(n));
-    let ir = [
-        "failed to compile",
-        "compiler ir",
-        "ir check",
-        "noncomputable",
-        "code generator",
-        "lcnf",
-    ];
-    let dep = [
-        "unknown module prefix",
-        "object file",
-        "incompatible header",
-        ".olean",
-        "unknown package",
-    ];
-    if ok_fe || low.contains("emit c") {
-        (Stage::EmitC, Class::Toolchain)
-    } else if kind.is_some_and(|k| k.contains("dependsOnNoncomputable")) || has(&ir) {
-        (Stage::LowerIr, Class::Source)
-    } else if has(&dep) {
-        (Stage::Elaborate, Class::Dependency)
-    } else {
-        (Stage::Elaborate, fb)
+fn is_lean_dependency_msg(low: &str) -> bool {
+    low.starts_with("unknown module prefix")
+        || low.starts_with("invalid object file")
+        || low.starts_with("incompatible header")
+        || low.starts_with("unknown package")
+        || (low.contains("file '") && low.contains(".olean"))
+}
+
+fn classify_lean_msg(kind: Option<&str>, msg: &str, fb: Class) -> (Stage, Class) {
+    if let Some(k) = kind {
+        if k.contains("dependsOnNoncomputable") {
+            return (Stage::LowerIr, Class::Source);
+        }
+        return (Stage::Elaborate, Class::Source);
     }
+    let low = msg.trim_start().to_ascii_lowercase();
+    if is_lean_dependency_msg(&low) {
+        return (Stage::Elaborate, Class::Dependency);
+    }
+    let is_ir = low.starts_with("failed to compile")
+        || low.starts_with("(compiler)")
+        || low.contains("compiler ir check failed")
+        || low.contains("code generator")
+        || low.contains("failed to compile definition");
+    if is_ir {
+        return (Stage::LowerIr, Class::Source);
+    }
+    (Stage::Elaborate, fb)
 }
 
 fn lean_pos(obj: &LenientJson, key: &str) -> Option<(u32, u32)> {
@@ -175,14 +176,28 @@ fn build_lean_diag(
     d
 }
 
-/// Parses `lean --json` NDJSON output and stderr into attributed error diagnostics.
+/// Parses `lean --json` NDJSON output and stderr into attributed error
+/// diagnostics, returning `(stage, class, diagnostics, attribution_indeterminate)`.
+///
+/// Post-frontend `EmitC` attribution applies only when no JSON error
+/// diagnostics were emitted, `stdout_truncated` is `false`, and `has_olean` is
+/// `true`. When `stdout_truncated` is `true` and no JSON error line survived,
+/// returns `(Elaborate, Source, ..., true)` so callers see that source vs.
+/// toolchain/EmitC failure could not be distinguished without a larger output
+/// limit.
 pub fn attribute_lean_diagnostics(
     src_path: &str,
     src_text: &str,
     stdout: &str,
     stderr: &str,
-    ok_fe: bool,
-) -> (CompileStage, CompileErrorClass, Vec<CompileDiagnostic>) {
+    has_olean: bool,
+    stdout_truncated: bool,
+) -> (
+    CompileStage,
+    CompileErrorClass,
+    Vec<CompileDiagnostic>,
+    bool,
+) {
     let mut diags = Vec::new();
     for line in stdout.lines().map(str::trim).filter(|l| l.starts_with('{')) {
         let Ok(obj) = parse_json_lenient(line) else {
@@ -194,7 +209,7 @@ pub fn attribute_lean_diagnostics(
         }
         let msg = get("data").unwrap_or("");
         let kind = get("kind").filter(|s| !s.is_empty() && *s != "[anonymous]");
-        let (st, cls) = classify_lean_msg(kind, msg, ok_fe, Class::Source);
+        let (st, cls) = classify_lean_msg(kind, msg, Class::Source);
         diags.push(build_lean_diag(
             &obj,
             src_path,
@@ -205,14 +220,56 @@ pub fn attribute_lean_diagnostics(
         ));
     }
     if let Some(f) = diags.first() {
-        return (f.stage, f.class, diags);
+        return (f.stage, f.class, diags, false);
+    }
+    if stdout_truncated {
+        let msg = "lean --json stdout was truncated before any error diagnostic; \
+                   source vs. toolchain/EmitC failure cannot be distinguished without a larger output limit";
+        return (
+            Stage::Elaborate,
+            Class::Source,
+            vec![diag(Stage::Elaborate, Class::Source, Some(src_path), msg)],
+            true,
+        );
+    }
+    if has_olean {
+        let detail = [stderr.trim(), stdout.trim()]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or("C emission failed");
+        let low = detail.to_ascii_lowercase();
+        let is_user_decl = low.contains("expected lean function declaration")
+            || low.contains("main function must have type")
+            || low.contains("invalid main function")
+            || low.contains("invalid export name");
+        let cls = if is_user_decl {
+            Class::Source
+        } else {
+            Class::Toolchain
+        };
+        return (
+            Stage::EmitC,
+            cls,
+            vec![diag(Stage::EmitC, cls, Some(src_path), detail)],
+            false,
+        );
     }
     let detail = [stderr.trim(), stdout.trim()]
         .into_iter()
         .find(|s| !s.is_empty())
         .unwrap_or("lean failed");
-    let (st, cls) = classify_lean_msg(None, detail, ok_fe, Class::Toolchain);
-    (st, cls, vec![diag(st, cls, Some(src_path), detail)])
+    let low = detail.trim_start().to_ascii_lowercase();
+    let cls = if is_lean_dependency_msg(&low) {
+        Class::Dependency
+    } else {
+        Class::Toolchain
+    };
+    (
+        Stage::Elaborate,
+        cls,
+        vec![diag(Stage::Elaborate, cls, Some(src_path), detail)],
+        false,
+    )
 }
 
 /// Extracts `warning` and `information` diagnostics from `lean --json` NDJSON
@@ -244,6 +301,25 @@ pub fn collect_lean_non_error_diagnostics(
     diags
 }
 
+fn split_c_diag(line: &str) -> Option<(&str, &str)> {
+    let e = line.find(": error: ").map(|i| (i, ": error: ".len()));
+    let f = line
+        .find(": fatal error: ")
+        .map(|i| (i, ": fatal error: ".len()));
+    let (idx, len) = match (e, f) {
+        (Some(a), Some(b)) => {
+            if a.0 <= b.0 {
+                a
+            } else {
+                b
+            }
+        }
+        (Some(a), None) | (None, Some(a)) => a,
+        (None, None) => return None,
+    };
+    Some((&line[..idx], &line[idx + len..]))
+}
+
 /// Attributes `leanc -c` / `clang` compilation stderr to `ExternC` or `Toolchain`.
 pub fn attribute_c_compile_error(
     gen_c: &str,
@@ -251,10 +327,7 @@ pub fn attribute_c_compile_error(
 ) -> (CompileErrorClass, Vec<CompileDiagnostic>) {
     let hdrs = ["include/lean/", "include/clang/"];
     let mut diags = Vec::new();
-    for (loc, msg) in stderr
-        .lines()
-        .filter_map(|l| l.trim().split_once(": error: "))
-    {
+    for (loc, msg) in stderr.lines().filter_map(|l| split_c_diag(l.trim())) {
         let msg = msg.trim();
         if matches!(loc, "clang" | "leanc") {
             diags.push(diag(Stage::CCompile, Class::Toolchain, None, msg));
@@ -298,8 +371,73 @@ pub fn attribute_c_compile_error(
     )
 }
 
+fn skip_quoted_string(bytes: &[u8], mut i: usize) -> usize {
+    i += 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == b'"' {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn find_extern_attr(src: &str, sym: &str) -> Option<(usize, usize)> {
+    let b = src.as_bytes();
+    let q = format!("\"{sym}\"");
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i..].starts_with(b"--") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i..].starts_with(b"/-") {
+            let mut depth = 1usize;
+            i += 2;
+            while i < b.len() && depth > 0 {
+                if b[i..].starts_with(b"/-") {
+                    depth += 1;
+                    i += 2;
+                } else if b[i..].starts_with(b"-/") {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if b[i] == b'"' {
+            i = skip_quoted_string(b, i);
+        } else if b[i..].starts_with(b"@[") {
+            let start = i;
+            i += 2;
+            while i < b.len() && b[i] != b']' {
+                if b[i] == b'"' {
+                    i = skip_quoted_string(b, i);
+                } else {
+                    i += 1;
+                }
+            }
+            if i >= b.len() {
+                break;
+            }
+            let end = i + 1;
+            if src[start..end].contains("extern") && src[start..end].contains(&q) {
+                return Some((start, end));
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
 /// Attributes `ld.lld` / `leanc` link errors and reverse-searches `src_text`
-/// for `@[extern "<symbol>"]` declarations to populate source locations.
+/// for `@[extern "<symbol>"]` declarations (skipping comments and strings) to
+/// populate source locations.
 pub fn attribute_link_error(
     src_path: &str,
     src_text: &str,
@@ -321,22 +459,12 @@ pub fn attribute_link_error(
             .filter(|s| !s.is_empty());
         let Some(sym) = sym else { continue };
         let mut d = diag(Stage::Link, Class::Link, Some(src_path), line);
-        let (q, mut pos) = (format!("\"{sym}\""), 0usize);
-        while let Some(rel) = src_text[pos..].find("@[") {
-            let start = pos + rel;
-            let Some(len) = src_text[start..].find(']') else {
-                break;
-            };
-            let end = start + len + 1;
-            if src_text[start..end].contains("extern") && src_text[start..end].contains(&q) {
-                let pre = &src_text[..start];
-                let ls = pre.rfind('\n').map_or(0, |p| p + 1);
-                d.byte_range = Some(Utf8ByteRange { start, end });
-                d.line = Some(pre.bytes().filter(|&b| b == b'\n').count() as u32 + 1);
-                d.column = Some(pre[ls..].chars().filter(|&c| c != '\r').count() as u32);
-                break;
-            }
-            pos = end;
+        if let Some((start, end)) = find_extern_attr(src_text, sym) {
+            let pre = &src_text[..start];
+            let ls = pre.rfind('\n').map_or(0, |p| p + 1);
+            d.byte_range = Some(Utf8ByteRange { start, end });
+            d.line = Some(pre.bytes().filter(|&b| b == b'\n').count() as u32 + 1);
+            d.column = Some(pre[ls..].chars().filter(|&c| c != '\r').count() as u32);
         }
         (d.kind, d.symbol) = (Some("undefined_symbol".to_owned()), Some(sym.to_owned()));
         diags.push(d);

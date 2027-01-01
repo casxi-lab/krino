@@ -25,7 +25,8 @@ for = "IO Unit entry point reading standard input to EOF and echoing to standard
 [[case]]
 name = "uncaught_io"
 exit = 1
-expected_stderr_contains = "boom_io"
+expected_stdout = ""
+expected_stderr_contains = ["uncaught exception:", "boom_io"]
 for = "Uncaught IO.userError producing exit status 1 and diagnostic output on standard error."
 
 [[case]]
@@ -40,5 +41,5 @@ name = "panic_multi"
 exit = 0
 args = ["both", "2"]
 expected_stdout = "step=0 val=0\nstep=1 val=0\noob=0\n"
-expected_stderr_contains = "sample_panic_1"
+expected_stderr_contains = ["sample_panic_0", "sample_panic_1", "out of bounds"]
 for = "Runtime-driven repeated panic! calls and out-of-bounds array indexing without CSE collapse."

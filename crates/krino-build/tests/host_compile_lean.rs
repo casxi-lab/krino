@@ -7,17 +7,28 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use krino_build::{
-    BuildError, CANONICAL_PREFIX_MAP_OPTION, CompileErrorClass, CompileOutcome, CompileRequest,
-    CompileSeverity, CompileStage, HostCompileOptions, PinnedToolchain, ProgramDigests, SizeLimits,
-    compile_host, sha256_hex,
+    ArtifactFormat, BuildError, CANONICAL_PREFIX_MAP_OPTION, CompileErrorClass, CompileOutcome,
+    CompileRequest, CompileSeverity, CompileStage, HostCompileOptions, PinnedToolchain,
+    ProgramDigests, SizeLimits, compile_host, parse_json_lenient, sha256_hex,
 };
-use krino_job::{ExecRight, HandoffDir, JobBudget, ManualClock, OutputLimits, StreamLimit};
+use krino_job::{
+    CgroupPolicy, ExecRight, HandoffDir, JobBudget, ManualClock, OutputLimits, StreamLimit,
+};
 
-fn parse_lean_toml_pins() -> (String, String, String, BTreeMap<String, String>) {
+struct LeanPins {
+    version: String,
+    commit: String,
+    pkg_sha: String,
+    programs: BTreeMap<String, String>,
+    files: BTreeMap<String, String>,
+}
+
+fn parse_lean_toml_pins() -> LeanPins {
     let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../toolchain/lean.toml");
     let text = fs::read_to_string(&lock_path).expect("read toolchain/lean.toml");
     let mut section = String::new();
@@ -25,6 +36,7 @@ fn parse_lean_toml_pins() -> (String, String, String, BTreeMap<String, String>) 
     let mut commit = String::new();
     let mut pkg_sha = String::new();
     let mut programs = BTreeMap::new();
+    let mut files = BTreeMap::new();
 
     for raw in text.lines() {
         let line = raw.trim();
@@ -47,6 +59,9 @@ fn parse_lean_toml_pins() -> (String, String, String, BTreeMap<String, String>) 
             ("programs", name) => {
                 programs.insert(name.to_owned(), val.to_owned());
             }
+            ("files", rel) => {
+                files.insert(rel.to_owned(), val.to_owned());
+            }
             _ => {}
         }
     }
@@ -59,7 +74,17 @@ fn parse_lean_toml_pins() -> (String, String, String, BTreeMap<String, String>) 
         !pkg_sha.is_empty(),
         "missing package sha256 in toolchain/lean.toml"
     );
-    (version, commit, pkg_sha, programs)
+    assert!(
+        files.contains_key("include/lean/config.h"),
+        "missing [files].\"include/lean/config.h\" in toolchain/lean.toml"
+    );
+    LeanPins {
+        version,
+        commit,
+        pkg_sha,
+        programs,
+        files,
+    }
 }
 
 fn load_pinned_toolchain() -> PinnedToolchain {
@@ -71,105 +96,63 @@ fn load_pinned_toolchain() -> PinnedToolchain {
         !dir.as_os_str().is_empty(),
         "KRINO_LEAN_TOOLCHAIN_DIR must not be empty"
     );
-    let (version, commit, pkg_sha, programs) = parse_lean_toml_pins();
+    let pins = parse_lean_toml_pins();
     let expected = ProgramDigests {
-        lean: programs["lean"].clone(),
-        leanc: programs["leanc"].clone(),
-        clang: programs["clang"].clone(),
-        ld_lld: programs["ld.lld"].clone(),
+        lean: pins.programs["lean"].clone(),
+        leanc: pins.programs["leanc"].clone(),
+        clang: pins.programs["clang"].clone(),
+        ld_lld: pins.programs["ld.lld"].clone(),
     };
-    PinnedToolchain::load(&dir, version, commit, Vec::new(), pkg_sha, &expected)
-        .expect("load pinned Lean toolchain")
+    PinnedToolchain::load(
+        &dir,
+        pins.version,
+        pins.commit,
+        Vec::new(),
+        pins.pkg_sha,
+        &expected,
+        &pins.files["include/lean/config.h"],
+    )
+    .expect("load pinned Lean toolchain")
 }
 
 fn corpus_build_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build")
 }
 
-struct SampleSpec<'a> {
-    file: &'a str,
-    tag: &'a str,
-    args: &'a [&'a str],
-    stdin: Option<&'a [u8]>,
-    expected_exit: i32,
-    expected_stdout: Option<&'a str>,
-    expected_stderr_substrings: &'a [&'a str],
+#[derive(Debug, PartialEq, Eq)]
+struct CorpusCase {
+    tag: String,
+    file: String,
+    exit: i32,
+    args: Vec<String>,
+    stdin: Option<Vec<u8>>,
+    expected_stdout: Option<String>,
+    expected_stderr_contains: Vec<String>,
 }
 
-const FROZEN_SAMPLES: [SampleSpec<'static>; 6] = [
-    SampleSpec {
-        file: "fib_args.lean",
-        tag: "fib_args",
-        args: &["one", "two"],
-        stdin: None,
-        expected_exit: 0,
-        expected_stdout: Some("fib(10)=55\nargs=[one,two]\n"),
-        expected_stderr_substrings: &[],
-    },
-    SampleSpec {
-        file: "exit_code.lean",
-        tag: "exit_code",
-        args: &[],
-        stdin: None,
-        expected_exit: 7,
-        expected_stdout: Some("exit_seven\n"),
-        expected_stderr_substrings: &[],
-    },
-    SampleSpec {
-        file: "unit_io.lean",
-        tag: "unit_io",
-        args: &[],
-        stdin: Some(b"hello\n"),
-        expected_exit: 0,
-        expected_stdout: Some("stdin:hello\n"),
-        expected_stderr_substrings: &[],
-    },
-    SampleSpec {
-        file: "uncaught_io.lean",
-        tag: "uncaught_io",
-        args: &[],
-        stdin: None,
-        expected_exit: 1,
-        expected_stdout: None,
-        expected_stderr_substrings: &["boom_io"],
-    },
-    SampleSpec {
-        file: "mod_private.lean",
-        tag: "mod_private",
-        args: &["alpha"],
-        stdin: None,
-        expected_exit: 5,
-        expected_stdout: Some("mod_helper=41 args=[alpha]\n"),
-        expected_stderr_substrings: &[],
-    },
-    SampleSpec {
-        file: "panic_multi.lean",
-        tag: "panic_multi",
-        args: &["both", "2"],
-        stdin: None,
-        expected_exit: 0,
-        expected_stdout: Some("step=0 val=0\nstep=1 val=0\noob=0\n"),
-        expected_stderr_substrings: &["sample_panic_0", "sample_panic_1", "out of bounds"],
-    },
-];
+fn parse_toml_string(raw: &str) -> String {
+    parse_json_lenient(raw)
+        .expect("valid TOML basic string")
+        .as_str()
+        .expect("string value")
+        .to_owned()
+}
 
-#[test]
-fn frozen_samples_match_corpus_toml_filenames_and_exits() {
+fn parse_toml_string_array(raw: &str) -> Vec<String> {
+    parse_json_lenient(raw)
+        .expect("valid TOML string array")
+        .as_array()
+        .expect("array value")
+        .iter()
+        .map(|v| v.as_str().expect("string element").to_owned())
+        .collect()
+}
+
+fn load_corpus_cases() -> Vec<CorpusCase> {
     let manifest = fs::read_to_string(corpus_build_dir().join("corpus.toml"))
         .expect("read corpus/build/corpus.toml");
-    let mut from_toml: Vec<(String, i32)> = Vec::new();
-    let mut current_name: Option<String> = None;
-    let mut current_exit: Option<i32> = None;
-
-    let flush =
-        |name: &mut Option<String>, exit: &mut Option<i32>, out: &mut Vec<(String, i32)>| {
-            if let Some(n) = name.take() {
-                let code = exit
-                    .take()
-                    .unwrap_or_else(|| panic!("case '{n}' missing exit"));
-                out.push((format!("{n}.lean"), code));
-            }
-        };
+    let mut cases: Vec<CorpusCase> = Vec::new();
+    let mut cur: Option<CorpusCase> = None;
 
     for raw in manifest.lines() {
         let line = raw.trim();
@@ -177,23 +160,62 @@ fn frozen_samples_match_corpus_toml_filenames_and_exits() {
             continue;
         }
         if line == "[[case]]" {
-            flush(&mut current_name, &mut current_exit, &mut from_toml);
-        } else if let Some(rest) = line.strip_prefix("name = ") {
-            current_name = Some(rest.trim_matches('"').to_owned());
-        } else if let Some(rest) = line.strip_prefix("exit = ") {
-            current_exit = Some(rest.parse::<i32>().expect("integer exit"));
+            if let Some(done) = cur.take() {
+                cases.push(done);
+            }
+            cur = Some(CorpusCase {
+                tag: String::new(),
+                file: String::new(),
+                exit: -1,
+                args: Vec::new(),
+                stdin: None,
+                expected_stdout: None,
+                expected_stderr_contains: Vec::new(),
+            });
+        } else if let Some(case) = cur.as_mut() {
+            if let Some(rest) = line.strip_prefix("name = ") {
+                let name = parse_toml_string(rest);
+                case.file = format!("{name}.lean");
+                case.tag = name;
+            } else if let Some(rest) = line.strip_prefix("exit = ") {
+                case.exit = rest.parse::<i32>().expect("integer exit");
+            } else if let Some(rest) = line.strip_prefix("args = ") {
+                case.args = parse_toml_string_array(rest);
+            } else if let Some(rest) = line.strip_prefix("stdin = ") {
+                case.stdin = Some(parse_toml_string(rest).into_bytes());
+            } else if let Some(rest) = line.strip_prefix("expected_stdout = ") {
+                case.expected_stdout = Some(parse_toml_string(rest));
+            } else if let Some(rest) = line.strip_prefix("expected_stderr_contains = ") {
+                case.expected_stderr_contains = parse_toml_string_array(rest);
+            }
         }
     }
-    flush(&mut current_name, &mut current_exit, &mut from_toml);
+    if let Some(done) = cur.take() {
+        cases.push(done);
+    }
+    cases
+}
 
-    let from_frozen: Vec<(String, i32)> = FROZEN_SAMPLES
-        .iter()
-        .map(|s| (s.file.to_owned(), s.expected_exit))
-        .collect();
-    assert_eq!(
-        from_toml, from_frozen,
-        "FROZEN_SAMPLES (file, expected_exit) must match corpus/build/corpus.toml"
-    );
+#[test]
+fn corpus_build_toml_cases_are_complete_and_valid() {
+    let cases = load_corpus_cases();
+    assert_eq!(cases.len(), 6, "expected 6 frozen build corpus cases");
+    let dir = corpus_build_dir();
+    for case in &cases {
+        assert!(!case.tag.is_empty());
+        assert!(dir.join(&case.file).is_file(), "missing {}", case.file);
+        assert!(
+            !(129..=192).contains(&case.exit),
+            "case {} exit {} overlaps signal range",
+            case.tag,
+            case.exit
+        );
+        assert!(
+            case.expected_stdout.is_some(),
+            "case {} must declare expected_stdout",
+            case.tag
+        );
+    }
 }
 
 #[test]
@@ -206,11 +228,8 @@ fn compile_host_rejects_invalid_source_paths_before_launching() {
     for prog in ["lean", "leanc", "clang", "ld.lld"] {
         fs::write(bin_dir.join(prog), format!("placeholder-{prog}\n")).expect("write prog");
     }
-    fs::write(
-        inc_dir.join("config.h"),
-        "#pragma once\n#define LEAN_IS_STAGE0 0\n",
-    )
-    .expect("write config.h");
+    let cfg_text = "#pragma once\n#define LEAN_IS_STAGE0 0\n";
+    fs::write(inc_dir.join("config.h"), cfg_text).expect("write config.h");
     let expected = ProgramDigests {
         lean: sha256_hex(b"placeholder-lean\n"),
         leanc: sha256_hex(b"placeholder-leanc\n"),
@@ -224,6 +243,7 @@ fn compile_host_rejects_invalid_source_paths_before_launching() {
         Vec::new(),
         "a".repeat(64),
         &expected,
+        &sha256_hex(cfg_text.as_bytes()),
     )
     .expect("load mock toolchain");
     let mut work = HandoffDir::new("bad-source-paths").expect("handoff dir");
@@ -271,22 +291,104 @@ fn compile_host_rejects_invalid_source_paths_before_launching() {
 }
 
 #[test]
+fn compile_host_surfaces_cleanup_failed_when_scratch_parent_locked() {
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut tc_dir = HandoffDir::new("mock-tc-cleanup-fail").expect("mock tc");
+    let bin_dir = tc_dir.path().join("bin");
+    let inc_dir = tc_dir.path().join("include").join("lean");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&inc_dir).expect("mkdir inc");
+
+    let lean_script = b"#!/bin/sh\nchmod 500 \"$PWD/..\"\nexit 1\n";
+    fs::write(bin_dir.join("lean"), lean_script).expect("write lean");
+    fs::set_permissions(bin_dir.join("lean"), fs::Permissions::from_mode(0o755))
+        .expect("chmod lean");
+    for prog in ["leanc", "clang", "ld.lld"] {
+        fs::write(bin_dir.join(prog), format!("stub-{prog}\n")).expect("write stub");
+    }
+    let cfg_text = "#define LEAN_IS_STAGE0 0\n";
+    fs::write(inc_dir.join("config.h"), cfg_text).expect("write config.h");
+    let expected = ProgramDigests {
+        lean: sha256_hex(lean_script),
+        leanc: sha256_hex(b"stub-leanc\n"),
+        clang: sha256_hex(b"stub-clang\n"),
+        ld_lld: sha256_hex(b"stub-ld.lld\n"),
+    };
+    let tc = PinnedToolchain::load(
+        tc_dir.path(),
+        "4.37.1",
+        "0".repeat(40),
+        Vec::new(),
+        "a".repeat(64),
+        &expected,
+        &sha256_hex(cfg_text.as_bytes()),
+    )
+    .expect("load mock tc");
+
+    let mut work = HandoffDir::new("compile-cleanup-fail").expect("work");
+    let parent = work.path().join("parent");
+    fs::create_dir(&parent).expect("mkdir parent");
+    let _restore = RestoreMode(parent.clone());
+    let out = work.path().join("out_bin");
+    let req = CompileRequest::new(
+        "a.lean",
+        b"def main : IO Unit := pure ()\n".to_vec(),
+        JobBudget::new(1, 500),
+        &out,
+    );
+    let opts = HostCompileOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        scratch_parent: Some(parent.clone()),
+        scratch_dir_name: Some("s".to_owned()),
+        ..HostCompileOptions::default()
+    };
+    let res = compile_host(&tc, &req, &opts, ManualClock::new(0));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("unlock parent");
+    match res {
+        Err(BuildError::CleanupFailed {
+            artifact_written,
+            prior,
+            ..
+        }) => {
+            assert!(!artifact_written);
+            assert!(matches!(*prior, Ok(CompileOutcome::CompileError { .. })));
+        }
+        other => panic!("expected CleanupFailed preserving CompileError, got {other:?}"),
+    }
+    drop(_restore);
+    work.cleanup().expect("cleanup work");
+    tc_dir.cleanup().expect("cleanup tc");
+}
+
+#[test]
 #[ignore = "requires pinned Lean toolchain"]
 fn all_six_frozen_samples_reproducible_across_different_scratch_lengths_and_run() {
     let tc = load_pinned_toolchain();
     let corpus = corpus_build_dir();
+    let cases = load_corpus_cases();
+    assert_eq!(cases.len(), 6);
     let mut work = HandoffDir::new("repro-all-six").expect("handoff dir");
 
-    for spec in &FROZEN_SAMPLES {
-        let src_bytes = fs::read(corpus.join(spec.file)).expect("read sample");
+    for spec in &cases {
+        let src_bytes = fs::read(corpus.join(&spec.file)).expect("read sample");
         let out_a = work.path().join(format!("{}_alpha", spec.tag));
         let out_b = work.path().join(format!("{}_beta", spec.tag));
         let scratch_a_name = format!("build_alpha_{}", spec.tag);
         let scratch_b_name = format!("build_beta_with_a_much_longer_directory_name_{}", spec.tag);
 
-        let req_a =
-            CompileRequest::new(spec.file, src_bytes.clone(), JobBudget::new(2, 500), &out_a);
-        let req_b = CompileRequest::new(spec.file, src_bytes, JobBudget::new(2, 500), &out_b);
+        let req_a = CompileRequest::new(
+            &spec.file,
+            src_bytes.clone(),
+            JobBudget::new(2, 500),
+            &out_a,
+        );
+        let req_b = CompileRequest::new(&spec.file, src_bytes, JobBudget::new(2, 500), &out_b);
         let opts_a = HostCompileOptions {
             scratch_parent: Some(work.path().to_path_buf()),
             scratch_dir_name: Some(scratch_a_name.clone()),
@@ -346,6 +448,7 @@ fn all_six_frozen_samples_reproducible_across_different_scratch_lengths_and_run(
             ".o SHA-256 mismatch for {}",
             spec.file
         );
+        assert_eq!(id_a.artifact_format, ArtifactFormat::ElfExecutable);
         assert_eq!(
             id_a.artifact_sha256, id_b.artifact_sha256,
             "ELF SHA-256 mismatch for {}",
@@ -364,13 +467,13 @@ fn all_six_frozen_samples_reproducible_across_different_scratch_lengths_and_run(
         );
 
         let mut child = Command::new(&out_a)
-            .args(spec.args)
+            .args(&spec.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn sample");
-        if let Some(input) = spec.stdin {
+        if let Some(input) = &spec.stdin {
             child
                 .stdin
                 .as_mut()
@@ -382,12 +485,12 @@ fn all_six_frozen_samples_reproducible_across_different_scratch_lengths_and_run(
         let output = child.wait_with_output().expect("wait sample");
         assert_eq!(
             output.status.code(),
-            Some(spec.expected_exit),
+            Some(spec.exit),
             "sample {} exit mismatch; stderr={}",
             spec.file,
             String::from_utf8_lossy(&output.stderr)
         );
-        if let Some(exp_out) = spec.expected_stdout {
+        if let Some(exp_out) = spec.expected_stdout.as_deref() {
             assert_eq!(
                 String::from_utf8_lossy(&output.stdout),
                 exp_out,
@@ -396,12 +499,20 @@ fn all_six_frozen_samples_reproducible_across_different_scratch_lengths_and_run(
             );
         }
         let stderr_str = String::from_utf8_lossy(&output.stderr);
-        for needle in spec.expected_stderr_substrings {
+        if spec.expected_stderr_contains.is_empty() {
             assert!(
-                stderr_str.contains(needle),
-                "sample {} stderr missing '{needle}': {stderr_str}",
+                stderr_str.is_empty(),
+                "sample {} expected empty stderr, got: {stderr_str}",
                 spec.file
             );
+        } else {
+            for needle in &spec.expected_stderr_contains {
+                assert!(
+                    stderr_str.contains(needle.as_str()),
+                    "sample {} stderr missing '{needle}': {stderr_str}",
+                    spec.file
+                );
+            }
         }
     }
 
@@ -417,20 +528,29 @@ fn real_toolchain_noncomputable_ir_and_invalid_main_diagnostics() {
 
     // Noncomputable IR lowering failure.
     let nc_out = work.path().join("nc_bin");
-    let nc_src = b"noncomputable def nc : Nat := Classical.choice \xe2\x9f\xa80\xe2\x9f\xa9\ndef main : IO Unit := IO.println nc\n";
-    let nc_req = CompileRequest::new("nc.lean", nc_src.to_vec(), JobBudget::new(2, 500), &nc_out);
+    let nc_src_str =
+        "noncomputable def nc : Nat := Classical.choice ⟨0⟩\ndef main : IO Unit := IO.println nc\n";
+    let nc_req = CompileRequest::new(
+        "nc.lean",
+        nc_src_str.as_bytes().to_vec(),
+        JobBudget::new(2, 500),
+        &nc_out,
+    );
     let nc_outcome = compile_host(&tc, &nc_req, &opts, ManualClock::new(0)).expect("nc compile");
     match nc_outcome {
         CompileOutcome::CompileError {
             failed_stage,
             error_class,
             diagnostics,
+            diagnostics_complete,
             ..
         } => {
             assert_eq!(failed_stage, CompileStage::LowerIr);
             assert_eq!(error_class, CompileErrorClass::Source);
+            assert!(diagnostics_complete);
             assert!(!diagnostics.is_empty());
-            assert!(diagnostics[0].byte_range.is_some());
+            let range = diagnostics[0].byte_range.expect("nc byte range");
+            assert_eq!(&nc_src_str[range.start..range.end], "main");
         }
         other => panic!("expected LowerIr CompileError, got {other:?}"),
     }
@@ -491,10 +611,14 @@ fn real_toolchain_post_frontend_emit_c_failure() {
             failed_stage,
             error_class,
             diagnostics,
+            diagnostics_complete,
+            attribution_indeterminate,
             ..
         } => {
             assert_eq!(failed_stage, CompileStage::EmitC);
-            assert_eq!(error_class, CompileErrorClass::Toolchain);
+            assert_eq!(error_class, CompileErrorClass::Source);
+            assert!(diagnostics_complete);
+            assert!(!attribution_indeterminate);
             assert!(
                 diagnostics
                     .iter()
@@ -717,6 +841,35 @@ fn real_toolchain_size_limits_and_needs_exec_right() {
         "oversized intermediate must not create output binary"
     );
 
+    // Intermediate .o size ceiling rejection before linking or output.
+    let o_lim_out = work.path().join("o_lim_bin");
+    let o_lim_req = CompileRequest::new(
+        "fib_args.lean",
+        fib_src.clone(),
+        JobBudget::new(2, 500),
+        &o_lim_out,
+    )
+    .with_size_limits(SizeLimits::default().with_max_intermediate_bytes(24 * 1024));
+    let o_lim_outcome =
+        compile_host(&tc, &o_lim_req, &opts, ManualClock::new(0)).expect("o lim compile");
+    match o_lim_outcome {
+        CompileOutcome::SizeLimitExceeded {
+            stage,
+            actual_bytes,
+            limit_bytes,
+            ..
+        } => {
+            assert_eq!(stage, CompileStage::CCompile);
+            assert_eq!(limit_bytes, 24 * 1024);
+            assert!(actual_bytes > limit_bytes);
+        }
+        other => panic!("expected CCompile SizeLimitExceeded, got {other:?}"),
+    }
+    assert!(
+        !o_lim_out.exists(),
+        "oversized .o object must not create output binary"
+    );
+
     // Pre-start NeedsExecRight short-circuit on real host driver.
     let perm_out = work.path().join("perm_bin");
     let perm_req = CompileRequest::new("fib_args.lean", fib_src, JobBudget::new(2, 500), &perm_out)
@@ -730,6 +883,55 @@ fn real_toolchain_size_limits_and_needs_exec_right() {
     );
     assert!(!perm_out.exists());
 
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn real_toolchain_truncated_failure_marks_incomplete() {
+    let tc = load_pinned_toolchain();
+    let mut work = HandoffDir::new("neg-trunc-err").expect("handoff dir");
+    let out = work.path().join("trunc_err_bin");
+    let src = "\
+#check Nat
+#check String
+#check List
+theorem u1 : True := sorry
+theorem u2 : True := sorry
+theorem u3 : True := sorry
+def bad : Nat := \"this string is definitely not a natural number\"
+theorem u4 : True := sorry
+theorem u5 : True := sorry
+def main : IO Unit := IO.println \"ok\"
+";
+    let req = CompileRequest::new(
+        "trunc_err.lean",
+        src.as_bytes().to_vec(),
+        JobBudget::new(2, 500),
+        &out,
+    );
+    let opts = HostCompileOptions {
+        output_limits: OutputLimits::new(StreamLimit::new(256), 256, 4096, 64, 4096, 100),
+        ..HostCompileOptions::default()
+    };
+    let outcome = compile_host(&tc, &req, &opts, ManualClock::new(0)).expect("trunc err compile");
+    match outcome {
+        CompileOutcome::CompileError {
+            failed_stage,
+            error_class,
+            diagnostics_complete,
+            attribution_indeterminate,
+            ..
+        } => {
+            assert_eq!(failed_stage, CompileStage::Elaborate);
+            assert_ne!(error_class, CompileErrorClass::Toolchain);
+            assert_eq!(error_class, CompileErrorClass::Source);
+            assert!(!diagnostics_complete);
+            assert!(attribution_indeterminate);
+        }
+        other => panic!("expected truncated CompileError, got {other:?}"),
+    }
+    assert!(!out.exists());
     work.cleanup().expect("cleanup");
 }
 

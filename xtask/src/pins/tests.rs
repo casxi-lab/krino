@@ -27,6 +27,9 @@ leanchecker-paranoid = "55555555555555555555555555555555555555555555555555555555
 leanc = "6666666666666666666666666666666666666666666666666666666666666666"
 clang = "7777777777777777777777777777777777777777777777777777777777777777"
 "ld.lld" = "8888888888888888888888888888888888888888888888888888888888888888"
+
+[files]
+"include/lean/config.h" = "9999999999999999999999999999999999999999999999999999999999999999"
 "#;
 
 const WHITELIST_RS: &str = r#"pub const EXPORTER_NAME: &str = "lean4export";
@@ -204,6 +207,7 @@ fn an_unknown_or_missing_field_is_refused() {
         (LOCK, "\n[programs]\n", 13),
         (LOCK, "leanchecker-paranoid = ", 19),
         (LOCK, "\"ld.lld\" = ", 22),
+        (LOCK, "\"include/lean/config.h\" = ", 25),
         (UPSTREAM, "tag = ", 2),
         (PATCHES, "[[patch]]\nfile = \"0001", 1),
         (PATCHES, "file = \"0002", 8),
@@ -224,6 +228,7 @@ fn an_unknown_or_missing_field_is_refused() {
         ("leanc = ", "leanc"),
         ("clang = ", "clang"),
         ("\"ld.lld\" = ", "ld.lld"),
+        ("\"include/lean/config.h\" = ", "include/lean/config.h"),
     ] {
         let (result, _) = Fixture::new().change(LOCK, entry, "# ").check();
         let error = result.unwrap_err();
@@ -317,6 +322,7 @@ fn a_digest_that_is_not_complete_is_refused() {
         ('6', 20),
         ('7', 21),
         ('8', 22),
+        ('9', 25),
     ] {
         let digest = digit.to_string().repeat(64);
         for other in [&digest[1..], &format!("{digest}0")] {

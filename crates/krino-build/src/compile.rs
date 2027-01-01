@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::{fmt, fs, io};
+use std::{fmt, io};
 
 use krino_job::{
     CompileRoleConfig, ExecRight, JobBackend, JobBudget, JobClock, JobLayer, JobSpec, SessionId,
@@ -19,7 +19,10 @@ use crate::manifest::{
     ArtifactIdentity, CompileRecord, ManifestError, ProgramDigests, StageRecord, ToolchainIdentity,
     validate_relative_path,
 };
-use crate::sha256::{is_valid_sha256_hex, sha256_bytes, sha256_regular_file_bounded};
+use crate::sha256::{
+    is_valid_sha256_hex, read_regular_file_bounded, sha256_bytes, sha256_hex,
+    sha256_regular_file_bounded,
+};
 
 pub const DEFAULT_MAX_INTERMEDIATE_BYTES: u64 = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 32 * 1024 * 1024;
@@ -113,6 +116,8 @@ pub enum CompileOutcome {
         failed_stage: CompileStage,
         error_class: CompileErrorClass,
         diagnostics: Vec<CompileDiagnostic>,
+        diagnostics_complete: bool,
+        attribution_indeterminate: bool,
         stages: Vec<StageRecord>,
     },
     NeedsExecRight {
@@ -138,6 +143,8 @@ pub enum BuildError {
     CleanupFailed {
         path: PathBuf,
         source: io::Error,
+        artifact_written: bool,
+        prior: Box<Result<CompileOutcome, BuildError>>,
     },
     Io(io::Error),
     #[cfg(target_os = "linux")]
@@ -150,9 +157,16 @@ impl fmt::Display for BuildError {
             Self::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             Self::Toolchain(m) => write!(f, "invalid toolchain: {m}"),
             Self::Manifest(e) => write!(f, "manifest error: {e}"),
-            Self::CleanupFailed { path, source } => {
-                write!(f, "clean '{}': {source}", path.display())
-            }
+            Self::CleanupFailed {
+                path,
+                source,
+                artifact_written,
+                ..
+            } => write!(
+                f,
+                "clean '{}': {source} (artifact_written={artifact_written})",
+                path.display()
+            ),
             Self::Io(e) => write!(f, "build I/O: {e}"),
             #[cfg(target_os = "linux")]
             Self::Host(e) => write!(f, "host backend: {e}"),
@@ -205,8 +219,30 @@ pub fn validate_compile_source_path(path: &str) -> Result<String, BuildError> {
 /// launching any process, returning the derived scratch artifact stem.
 pub fn validate_compile_request(req: &CompileRequest) -> Result<String, BuildError> {
     let stem = validate_compile_source_path(&req.source_path)?;
+    if std::str::from_utf8(&req.source_bytes).is_err() {
+        return Err(bad_req("source_bytes must be valid UTF-8"));
+    }
+    if req.requires_plugin_exec && req.exec_right == ExecRight::Workspace {
+        return Err(bad_req("plugin compilation is not supported yet"));
+    }
     req.budget.validate().map_err(bad_req)?;
     Ok(stem)
+}
+
+fn is_valid_semver_xyz(v: &str) -> bool {
+    let mut parts = v.split('.');
+    let (Some(a), Some(b), Some(c), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [a, b, c]
+        .into_iter()
+        .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn is_valid_git_sha1_hex(s: &str) -> bool {
+    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Verified handle to an unpacked pinned Lean toolchain directory.
@@ -249,14 +285,15 @@ pub struct PinnedToolchain {
 
 impl PinnedToolchain {
     /// Loads an unpacked pinned Lean toolchain directory, verifies that its
-    /// path is valid UTF-8, verifies that all four compiler/linker binaries
-    /// are regular files whose SHA-256 digests match `expected_programs`, and
-    /// parses `include/lean/config.h`.
+    /// path is valid UTF-8, digest-verifies `bin/{lean,leanc,clang,ld.lld}`
+    /// against `expected_programs`, and performs a single bounded non-symlink
+    /// read of `include/lean/config.h` verified against
+    /// `expected_config_h_sha256` before parsing `#define LEAN_*` macros.
     ///
-    /// Because `package_sha256` is the archive digest of the upstream release
-    /// tarball and cannot be recomputed from an unpacked directory, callers
-    /// supply the archive digest already verified by the toolchain installation
-    /// step (`xtask` `lean` step) for recording into the build manifest.
+    /// `version`, `githash`, `patchset`, and `package_sha256` are validated
+    /// for format and transcribed from the `xtask`-verified `toolchain/lean.toml`
+    /// into the build manifest (an unpacked directory cannot recompute the
+    /// release tarball archive digest).
     pub fn load(
         dir: impl Into<PathBuf>,
         version: impl Into<String>,
@@ -264,16 +301,37 @@ impl PinnedToolchain {
         patchset: Vec<String>,
         package_sha256: impl Into<String>,
         expected_programs: &ProgramDigests,
+        expected_config_h_sha256: &str,
     ) -> Result<Self, BuildError> {
-        let (dir, package_sha256) = (dir.into(), package_sha256.into());
+        let (dir, version, githash, package_sha256) = (
+            dir.into(),
+            version.into(),
+            githash.into(),
+            package_sha256.into(),
+        );
         if dir.to_str().is_none() {
             return Err(BuildError::Toolchain(
                 "toolchain directory path must be valid UTF-8".to_owned(),
             ));
         }
+        if !is_valid_semver_xyz(&version) {
+            return Err(BuildError::Toolchain(format!(
+                "invalid toolchain version '{version}'"
+            )));
+        }
+        if !is_valid_git_sha1_hex(&githash) {
+            return Err(BuildError::Toolchain(format!(
+                "invalid toolchain githash '{githash}'"
+            )));
+        }
         if !is_valid_sha256_hex(&package_sha256) {
             return Err(BuildError::Toolchain(format!(
                 "invalid package_sha256 '{package_sha256}'"
+            )));
+        }
+        if !is_valid_sha256_hex(expected_config_h_sha256) {
+            return Err(BuildError::Toolchain(format!(
+                "invalid expected digest for include/lean/config.h: '{expected_config_h_sha256}'"
             )));
         }
         for (rel, exp) in [
@@ -308,9 +366,17 @@ impl PinnedToolchain {
             clang: verify("bin/clang", &expected_programs.clang)?,
             ld_lld: verify("bin/ld.lld", &expected_programs.ld_lld)?,
         };
-        let config_h_sha256 = hash("include/lean/config.h", 1 << 20)?;
-        let text = fs::read_to_string(dir.join("include/lean/config.h"))
-            .map_err(|e| BuildError::Toolchain(format!("config.h: {e}")))?;
+        let config_bytes =
+            read_regular_file_bounded(&dir.join("include/lean/config.h"), 1 << 20)
+                .map_err(|e| BuildError::Toolchain(format!("include/lean/config.h: {e}")))?;
+        let config_h_sha256 = sha256_hex(&config_bytes);
+        if config_h_sha256 != expected_config_h_sha256 {
+            return Err(BuildError::Toolchain(format!(
+                "include/lean/config.h digest mismatch: expected {expected_config_h_sha256}, got {config_h_sha256}"
+            )));
+        }
+        let text = String::from_utf8(config_bytes)
+            .map_err(|e| BuildError::Toolchain(format!("include/lean/config.h: {e}")))?;
         let runtime_config = text
             .lines()
             .filter_map(|l| l.trim().strip_prefix("#define "))
@@ -323,8 +389,8 @@ impl PinnedToolchain {
             .collect();
         Ok(Self {
             dir,
-            version: version.into(),
-            githash: githash.into(),
+            version,
+            githash,
             patchset,
             package_sha256,
             config_h_sha256,
@@ -405,7 +471,7 @@ use crate::{
         attribute_link_error, collect_lean_non_error_diagnostics,
     },
     manifest::{ArtifactFormat, BUILD_MANIFEST_SCHEMA, SourceEntry},
-    sha256::{FileHashError as Fhe, Sha256, sha256_hex},
+    sha256::{FileHashError as Fhe, Sha256},
 };
 #[cfg(target_os = "linux")]
 use krino_job::{
@@ -416,7 +482,7 @@ use krino_job::{
 #[cfg(target_os = "linux")]
 use std::{
     cell::RefCell,
-    fs::OpenOptions,
+    fs::{self, OpenOptions},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
@@ -448,6 +514,31 @@ impl Default for HostCompileOptions {
             output_limits: OutputLimits::new(s, 256, 4096, 64, 4096, 100),
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn create_private_scratch_dir(scratch: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).create(scratch)?;
+    fs::set_permissions(scratch, fs::Permissions::from_mode(0o700))
+}
+
+#[cfg(target_os = "linux")]
+fn finish_scratch_cleanup(
+    scratch: PathBuf,
+    artifact_written: bool,
+    res: Result<CompileOutcome, BuildError>,
+) -> Result<CompileOutcome, BuildError> {
+    if let Err(source) = fs::remove_dir_all(&scratch)
+        && source.kind() != io::ErrorKind::NotFound
+    {
+        return Err(BuildError::CleanupFailed {
+            path: scratch,
+            source,
+            artifact_written,
+            prior: Box::new(res),
+        });
+    }
+    res
 }
 
 /// Compiles a Lean source unit natively on Linux via `lean`, `leanc -c`, and
@@ -497,25 +588,18 @@ pub fn compile_host<C: JobClock + 'static>(
         return Ok(early);
     }
 
-    fs::DirBuilder::new().mode(0o700).create(&scratch)?;
+    create_private_scratch_dir(&scratch)?;
+    let mut artifact_written = false;
     let res = run_in_scratch(
         tc,
         req,
         opts,
         &mut layer,
         &slot,
-        (session, &scratch, mode, &stem),
+        (session, &scratch, mode, &stem, &mut artifact_written),
     );
     let _ = layer.shutdown();
-    if let Err(source) = fs::remove_dir_all(&scratch)
-        && source.kind() != io::ErrorKind::NotFound
-    {
-        return Err(BuildError::CleanupFailed {
-            path: scratch,
-            source,
-        });
-    }
-    res
+    finish_scratch_cleanup(scratch, artifact_written, res)
 }
 
 #[cfg(target_os = "linux")]
@@ -525,7 +609,13 @@ fn run_in_scratch<C: JobClock>(
     opts: &HostCompileOptions,
     layer: &mut JobLayer<HostBackend, C>,
     slot: &Rc<RefCell<Option<HostCommandSpec>>>,
-    (session, scratch, execution_mode, stem): (SessionId, &Path, ExecutionMode, &str),
+    (session, scratch, execution_mode, stem, artifact_written): (
+        SessionId,
+        &Path,
+        ExecutionMode,
+        &str,
+        &mut bool,
+    ),
 ) -> Result<CompileOutcome, BuildError> {
     use CompileOutcome as Out;
     let svec = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
@@ -543,7 +633,7 @@ fn run_in_scratch<C: JobClock>(
         .create_new(true)
         .open(&src_target)?;
     io::Write::write_all(&mut dst, &req.source_bytes)?;
-    let src_text = String::from_utf8_lossy(&req.source_bytes).into_owned();
+    let src_text = std::str::from_utf8(&req.source_bytes).map_err(bad_req)?;
     let digest = SnapshotDigest::new(sha256_bytes(&req.source_bytes));
     let budget_args = WorkerBudgetEnv::from_budget(&req.budget)
         .map_err(bad_req)?
@@ -631,28 +721,39 @@ fn run_in_scratch<C: JobClock>(
         let out_snap = rec.as_ref().and_then(|x| x.stdout_snapshot.as_ref());
         let out = snap(out_snap);
         if !term.is_succeeded() {
-            let err = snap(rec.as_ref().and_then(|x| x.stderr_snapshot.as_ref()));
+            let err_snap = rec.as_ref().and_then(|x| x.stderr_snapshot.as_ref());
+            let err = snap(err_snap);
             return Ok(match term {
                 Ts::Completed(Co::NeedsExecRight) => Out::NeedsExecRight { stages },
                 Ts::Completed(Co::SemanticError(Se::NonZeroExit(_))) => {
-                    let (failed_stage, error_class, diagnostics) = match st {
+                    let (failed_stage, error_class, diagnostics, err_complete, indet) = match st {
                         S::Elaborate => {
-                            let ok_fe = scratch.join(&ol).is_file();
-                            attribute_lean_diagnostics(sp, &src_text, &out, &err, ok_fe)
+                            let has_olean = scratch.join(&ol).is_file();
+                            let out_trunc = out_snap.is_none_or(|s| s.truncated);
+                            let (fs_st, cls, diags, indet) = attribute_lean_diagnostics(
+                                sp, src_text, &out, &err, has_olean, out_trunc,
+                            );
+                            (fs_st, cls, diags, !out_trunc, indet)
                         }
                         S::CCompile => {
+                            let err_trunc = err_snap.is_none_or(|s| s.truncated);
                             let (c, d) = attribute_c_compile_error(&cf, &err);
-                            (S::CCompile, c, d)
+                            let no_struct = d.iter().all(|x| x.line.is_none() && x.file.is_some());
+                            (S::CCompile, c, d, !err_trunc, err_trunc && no_struct)
                         }
                         _ => {
-                            let (c, d) = attribute_link_error(sp, &src_text, &err);
-                            (S::Link, c, d)
+                            let err_trunc = err_snap.is_none_or(|s| s.truncated);
+                            let (c, d) = attribute_link_error(sp, src_text, &err);
+                            let no_struct = d.iter().all(|x| x.symbol.is_none());
+                            (S::Link, c, d, !err_trunc, err_trunc && no_struct)
                         }
                     };
                     Out::CompileError {
                         failed_stage,
                         error_class,
                         diagnostics,
+                        diagnostics_complete: err_complete,
+                        attribution_indeterminate: indet,
                         stages,
                     }
                 }
@@ -661,7 +762,7 @@ fn run_in_scratch<C: JobClock>(
         }
         if st == S::Elaborate {
             diagnostics_complete = out_snap.is_some_and(|s| !s.truncated);
-            diagnostics = collect_lean_non_error_diagnostics(sp, &src_text, &out);
+            diagnostics = collect_lean_non_error_diagnostics(sp, src_text, &out);
         }
         match sha256_regular_file_bounded(&scratch.join(out_f), lim) {
             Ok(pair) => hashed.push(pair),
@@ -699,7 +800,7 @@ fn run_in_scratch<C: JobClock>(
         options,
         intermediate_c_sha256: c.1,
         intermediate_c_bytes: c.0,
-        artifact_format: ArtifactFormat::StaticElf,
+        artifact_format: ArtifactFormat::ElfExecutable,
         artifact_bytes: b.0,
         artifact_sha256: b.1,
         built_on: opts.built_on.clone(),
@@ -713,6 +814,7 @@ fn run_in_scratch<C: JobClock>(
         identity.artifact_bytes,
         &identity.artifact_sha256,
     )?;
+    *artifact_written = true;
     let record = CompileRecord {
         manifest_sha256,
         stages,
@@ -792,4 +894,105 @@ fn copy_verified_artifact(
         return Err(BuildError::Io(err));
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use krino_job::HandoffDir;
+
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    #[test]
+    fn copy_verified_artifact_and_scratch_mode_and_cleanup_failed() {
+        let mut dir = HandoffDir::new("compile-unit").expect("handoff dir");
+        let src = dir.path().join("art.bin");
+        let payload = b"krino-elf-payload";
+        fs::write(&src, payload).expect("src");
+        let sha = sha256_hex(payload);
+        let len = payload.len() as u64;
+
+        // Success sets 0o755 and preserves bytes.
+        let ok_dst = dir.path().join("ok_bin");
+        copy_verified_artifact(&src, &ok_dst, len, &sha).expect("copy ok");
+        assert_eq!(fs::read(&ok_dst).expect("read"), payload);
+        assert_eq!(
+            fs::symlink_metadata(&ok_dst).expect("m").mode() & 0o777,
+            0o755
+        );
+
+        // Size mismatch & SHA mismatch delete dst; AlreadyExists keeps existing; symlink fails.
+        let bad_sz = dir.path().join("bad_sz");
+        assert!(matches!(
+            copy_verified_artifact(&src, &bad_sz, len + 1, &sha),
+            Err(BuildError::Io(_))
+        ));
+        assert!(!bad_sz.exists());
+        let bad_sha = dir.path().join("bad_sha");
+        assert!(matches!(
+            copy_verified_artifact(&src, &bad_sha, len, &"0".repeat(64)),
+            Err(BuildError::Io(_))
+        ));
+        assert!(!bad_sha.exists());
+        let exists = dir.path().join("exists");
+        fs::write(&exists, b"keep").expect("keep");
+        assert!(matches!(
+            copy_verified_artifact(&src, &exists, len, &sha),
+            Err(BuildError::Io(e)) if e.kind() == io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(fs::read(&exists).expect("read keep"), b"keep");
+        let sym = dir.path().join("sym");
+        std::os::unix::fs::symlink(&src, &sym).expect("sym");
+        let from_sym = dir.path().join("from_sym");
+        assert!(matches!(
+            copy_verified_artifact(&sym, &from_sym, len, &sha),
+            Err(BuildError::InvalidRequest(_))
+        ));
+        assert!(!from_sym.exists());
+
+        // Scratch dir has exact 0o700 mode; CleanupFailed preserves prior & artifact_written.
+        let parent = dir.path().join("locked");
+        fs::create_dir(&parent).expect("parent");
+        let _restore = RestoreMode(parent.clone());
+        let scratch = parent.join("s");
+        create_private_scratch_dir(&scratch).expect("scratch");
+        assert_eq!(
+            fs::symlink_metadata(&scratch).expect("sm").mode() & 0o777,
+            0o700
+        );
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).expect("lock");
+        let ok_res = Ok(CompileOutcome::NeedsExecRight { stages: Vec::new() });
+        match finish_scratch_cleanup(scratch.clone(), true, ok_res) {
+            Err(BuildError::CleanupFailed {
+                artifact_written: true,
+                prior,
+                ..
+            }) => {
+                assert!(matches!(*prior, Ok(CompileOutcome::NeedsExecRight { .. })));
+            }
+            other => panic!("expected CleanupFailed(true), got {other:?}"),
+        }
+        let err_res = Err(BuildError::Io(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exists",
+        )));
+        match finish_scratch_cleanup(scratch, false, err_res) {
+            Err(BuildError::CleanupFailed {
+                artifact_written: false,
+                prior,
+                ..
+            }) => {
+                assert!(matches!(*prior, Err(BuildError::Io(_))));
+            }
+            other => panic!("expected CleanupFailed(false), got {other:?}"),
+        }
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("unlock");
+        drop(_restore);
+        dir.cleanup().expect("cleanup");
+    }
 }
