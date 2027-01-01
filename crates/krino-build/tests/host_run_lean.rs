@@ -254,7 +254,7 @@ fn wrap_spec_with_shell(spec: &mut HostCommandSpec, script: &str, extra_prefix: 
     let mut args = vec!["-c".to_owned(), script.to_owned(), "krino-wrap".to_owned()];
     args.extend(extra_prefix.iter().cloned());
     args.push(spec.program.to_string_lossy().into_owned());
-    args.extend(spec.args.drain(..));
+    args.append(&mut spec.args);
     spec.program = PathBuf::from("/bin/sh");
     spec.args = args;
 }
