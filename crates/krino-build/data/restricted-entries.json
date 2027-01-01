@@ -1,0 +1,181 @@
+{
+  "schema": "krino.restricted-entries/0",
+  "entries": [
+    {
+      "id": "run_native",
+      "category": "closed_entry",
+      "name": "Native binary execution",
+      "executes": "Compiled native ELF executable launched via RunMode::NativeCompiled",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "RunRoleConfig has no ExecRight field; gated by RunAdmissionPolicy",
+      "restricted_mode_disposition": "refused",
+      "disposition_note": "Unconditionally refused with ExitReason::LaunchRefused before spawn",
+      "enforced_by": "Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, and `run_host`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes`, `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch`, and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch`"
+    },
+    {
+      "id": "run_interpreted",
+      "category": "closed_entry",
+      "name": "Interpreted Lean execution",
+      "executes": "Lean IR interpreter via Lean.runMain (InterpretedRunMain) or lean --run (InterpretedSource), plus pre-interpretation elaboration via elaborate_unit_for_interpret",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "RunRoleConfig has no ExecRight field; gated by RunAdmissionPolicy and HostRunOptions::restricted_mode",
+      "restricted_mode_disposition": "refused",
+      "disposition_note": "Runs refused with ExitReason::LaunchRefused; elaborate_unit_for_interpret refused with BuildError::RestrictedModeRefused",
+      "enforced_by": "Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, `run_host`, and `elaborate_unit_for_interpret`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes`, `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch`, and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch`"
+    },
+    {
+      "id": "native_compile",
+      "category": "closed_entry",
+      "name": "Native host compilation",
+      "executes": "Host lean, leanc -c, and leanc link compilation pipeline producing native ELF binaries via compile_host",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "Toolchain binaries run under ExecRight::None; does not execute newly built output",
+      "restricted_mode_disposition": "refused",
+      "disposition_note": "Refused before scratch creation or process spawn with CompileOutcome::RestrictedModeRefused",
+      "enforced_by": "Refused by `compile_host` and `check_prestart_exec_right`; tested by `restricted_mode_refuses_compile_and_plugin_requests_without_launching` and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch`"
+    },
+    {
+      "id": "plugins_cli_flag",
+      "category": "closed_entry",
+      "name": "Lean CLI plugin flag (--plugin)",
+      "executes": "Dynamic native plugin loaded into lean via --plugin (CompileRequest::requires_plugin_exec)",
+      "blocked_by_revoking_exec_right": "yes",
+      "exec_right_note": "Short-circuits to Completed(NeedsExecRight) when ExecRight::None",
+      "restricted_mode_disposition": "refused",
+      "disposition_note": "Unconditionally refused with CompileOutcome::RestrictedModeRefused even when ExecRight::Workspace is granted",
+      "enforced_by": "Gated by `check_prestart_exec_right` and `compile_host`; tested by `needs_exec_right_prestart_short_circuits_with_zero_launches`, `restricted_mode_refuses_compile_and_plugin_requests_without_launching`, and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch`"
+    },
+    {
+      "id": "plugins_load_dynlib",
+      "category": "closed_entry",
+      "name": "Dynamic library loading (--load-dynlib)",
+      "executes": "Arbitrary shared library loaded into lean via --load-dynlib",
+      "blocked_by_revoking_exec_right": "yes",
+      "exec_right_note": "Requires ExecRight::Workspace when exposed; forbidden in check workers",
+      "restricted_mode_disposition": "refused",
+      "disposition_note": "Refused unconditionally in restricted mode once exposed",
+      "enforced_by": "not exposed in krino yet (specification / planned entry only)"
+    },
+    {
+      "id": "plugins_precompile_modules",
+      "category": "closed_entry",
+      "name": "Lake precompiled modules (precompileModules)",
+      "executes": "Native shared objects compiled and loaded during module elaboration via Lake precompileModules",
+      "blocked_by_revoking_exec_right": "yes",
+      "exec_right_note": "Requires ExecRight::Workspace when Lake builds are implemented",
+      "restricted_mode_disposition": "refused",
+      "disposition_note": "Refused unconditionally in restricted mode once Lake support is added",
+      "enforced_by": "not exposed in krino yet (specification / planned entry only)"
+    },
+    {
+      "id": "lake_scripts",
+      "category": "closed_entry",
+      "name": "Lake executables and scripts",
+      "executes": "lake exe, lake script run, and Lake build scripts invoking workspace code or subprocesses",
+      "blocked_by_revoking_exec_right": "yes",
+      "exec_right_note": "Requires ExecRight::Workspace when krino-lake is implemented",
+      "restricted_mode_disposition": "refused",
+      "disposition_note": "Refused unconditionally in restricted mode once krino-lake is added",
+      "enforced_by": "not exposed in krino yet (specification / planned entry only)"
+    },
+    {
+      "id": "check_job",
+      "category": "allowed_entry",
+      "name": "Independent proof checking",
+      "executes": "Restricted proof checker verifying sealed proof exports under WorkerRole::Check / CheckRoleConfig",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "CheckRoleConfig has no execution-right field and always enforces strict_clean_env",
+      "restricted_mode_disposition": "allowed",
+      "disposition_note": "Remains enabled in restricted mode without granting any program execution right",
+      "enforced_by": "Enforced by `CheckRoleConfig`, `validate_role_declaration`, and `validate_clean_check_launch`; tested by `check_role_remains_allowed_without_exec_right` and `clean_check_prelaunch_rejects_plugins_olean_prefixes_and_deep_dirs_without_spawning`"
+    },
+    {
+      "id": "elab_run_tac",
+      "category": "unclosable_elaboration",
+      "name": "Elaboration tactic execution (run_tac)",
+      "executes": "Tactic-monad metaprogramming executed inside lean during proof elaboration",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "Runs inside lean under ExecRight::None without OS isolation on host",
+      "restricted_mode_disposition": "unclosable_declared",
+      "disposition_note": "Honestly declared unclosable during host elaboration",
+      "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
+    },
+    {
+      "id": "elab_by_elab",
+      "category": "unclosable_elaboration",
+      "name": "Elaboration term metaprogramming (by_elab)",
+      "executes": "Term-elaborator metaprogramming executed inside lean during elaboration",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "Runs inside lean under ExecRight::None without OS isolation on host",
+      "restricted_mode_disposition": "unclosable_declared",
+      "disposition_note": "Honestly declared unclosable during host elaboration",
+      "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
+    },
+    {
+      "id": "elab_include_str",
+      "category": "unclosable_elaboration",
+      "name": "Compile-time file read (include_str)",
+      "executes": "Evaluates the path term, then reads the resulting host file (resolved against the source directory) during term elaboration (Lean 4.37.1 src/Lean/Elab/BuiltinTerm.lean:432,437-446)",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "Runs inside lean under ExecRight::None with the host process user's filesystem access",
+      "restricted_mode_disposition": "unclosable_declared",
+      "disposition_note": "Honestly declared unclosable during host elaboration",
+      "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
+    },
+    {
+      "id": "elab_native_decide",
+      "category": "unclosable_elaboration",
+      "name": "Native decision procedure (native_decide)",
+      "executes": "Compiles and evaluates a decidable proposition during elaboration and records the result as an added axiom",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "Runs inside lean under ExecRight::None; the resulting proof rests on the Lean compiler (see Lean version)",
+      "restricted_mode_disposition": "unclosable_declared",
+      "disposition_note": "Honestly declared unclosable during host elaboration",
+      "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
+    },
+    {
+      "id": "elab_bv_decide",
+      "category": "unclosable_elaboration",
+      "name": "Bit-vector decision procedure (bv_decide)",
+      "executes": "Runs bit-blasting and spawns an external SAT solver process configured by sat.solver (defaulting to cadical beside lean, then cadical from PATH, or any program set via set_option sat.solver) via IO.Process.spawn (Lean 4.37.1 Attr.lean:32-42, TacticContext.lean:55-65, External.lean:99-101,219-231), then records the verified result as an added axiom",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "Runs under ExecRight::None without host OS isolation; can launch arbitrary external processes via sat.solver and the resulting proof rests on the Lean compiler (see Lean version)",
+      "restricted_mode_disposition": "unclosable_declared",
+      "disposition_note": "Honestly declared unclosable during host elaboration",
+      "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
+    },
+    {
+      "id": "elab_initialize",
+      "category": "unclosable_elaboration",
+      "name": "Module initializer (initialize)",
+      "executes": "Executes user IO initializer hooks when a file imports the module that defines them, not when elaborating the defining file itself (Lean 4.37.1 src/Lean/Compiler/InitAttr.lean:104-105)",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "Runs inside lean under ExecRight::None when initializers are enabled and the defining module is imported",
+      "restricted_mode_disposition": "unclosable_declared",
+      "disposition_note": "Honestly declared unclosable during host elaboration",
+      "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
+    },
+    {
+      "id": "elab_builtin_initialize",
+      "category": "unclosable_elaboration",
+      "name": "Builtin module initializer (builtin_initialize)",
+      "executes": "Builtin IO initializer hook for Lean bootstrapping; registered with runAfterImport = false and not run when importing user modules in Lean 4.37.1 (InitAttr.lean:36,125, ir_interpreter.cpp:1365-1366), listed because the syntax is available",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "Not executed on user-module import in Lean 4.37.1; listed honestly alongside initialize",
+      "restricted_mode_disposition": "unclosable_declared",
+      "disposition_note": "Honestly declared unclosable during host elaboration",
+      "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
+    },
+    {
+      "id": "elab_user_tactics_macros",
+      "category": "unclosable_elaboration",
+      "name": "User-defined tactics and macros",
+      "executes": "Arbitrary Lean metaprograms during elaboration, including macros expanding to #eval after syntax inspection",
+      "blocked_by_revoking_exec_right": "no",
+      "exec_right_note": "Runs inside lean under ExecRight::None and bypasses pre-elaboration syntax checks",
+      "restricted_mode_disposition": "unclosable_declared",
+      "disposition_note": "Honestly declared unclosable during host elaboration; proves syntax check is auxiliary only",
+      "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
+    }
+  ]
+}

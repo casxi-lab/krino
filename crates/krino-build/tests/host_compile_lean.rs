@@ -10,6 +10,20 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+// Serialize non-ignored tests that spawn subprocesses in this test binary:
+// concurrent fork()/exec() across threads can briefly inherit another child's
+// stdout/stderr pipe write end (causing fallback-mode teardown to see open
+// pipes) or an open writable fd to a freshly written mock script (causing
+// ETXTBSY).
+static SUBPROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_subprocess_tests() -> MutexGuard<'static, ()> {
+    SUBPROCESS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 use krino_build::{
     ArtifactFormat, BuildError, CANONICAL_PREFIX_MAP_OPTION, CompileErrorClass, CompileOutcome,
@@ -331,6 +345,7 @@ fn compile_host_rejects_invalid_source_paths_before_launching() {
 
 #[test]
 fn compile_host_surfaces_cleanup_failed_when_scratch_parent_locked() {
+    let _subprocess_guard = lock_subprocess_tests();
     struct RestoreMode(PathBuf);
     impl Drop for RestoreMode {
         fn drop(&mut self) {
@@ -407,6 +422,7 @@ fn compile_host_surfaces_cleanup_failed_when_scratch_parent_locked() {
 
 #[test]
 fn compile_host_returns_stopped_when_worker_killed_by_signal() {
+    let _subprocess_guard = lock_subprocess_tests();
     let mut tc_dir = HandoffDir::new("mock-tc-signal-kill").expect("mock tc");
     let bin_dir = tc_dir.path().join("bin");
     let inc_dir = tc_dir.path().join("include").join("lean");
@@ -469,6 +485,7 @@ fn compile_host_returns_stopped_when_worker_killed_by_signal() {
 
 #[test]
 fn compile_host_enforces_c_compile_object_size_limit() {
+    let _subprocess_guard = lock_subprocess_tests();
     let mut tc_dir = HandoffDir::new("mock-tc-obj-limit").expect("mock tc");
     let bin_dir = tc_dir.path().join("bin");
     let inc_dir = tc_dir.path().join("include").join("lean");
@@ -567,6 +584,7 @@ exit 2\n";
 
 #[test]
 fn compile_host_cleanup_failed_preserves_built_and_artifact_written() {
+    let _subprocess_guard = lock_subprocess_tests();
     struct RestoreMode(PathBuf);
     impl Drop for RestoreMode {
         fn drop(&mut self) {
@@ -672,6 +690,7 @@ fi\n";
 
 #[test]
 fn compile_host_marks_c_compile_and_link_truncated_errors_incomplete() {
+    let _subprocess_guard = lock_subprocess_tests();
     let lean_script = b"#!/bin/sh\n\
 ofile=\"\"; cfile=\"\"\n\
 while [ $# -gt 0 ]; do\n\

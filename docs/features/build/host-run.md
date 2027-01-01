@@ -78,9 +78,12 @@ execution paths, all setting `HostCommandSpec::with_forward_budget_args(false)`:
   completed `RunRecord`, and `run_host` unconditionally calls
   `JobLayer::shutdown()` on every exit path. Similarly,
   `elaborate_unit_for_interpret` rejects pre-existing output artifacts or
-  symlinks, copies bounded regular files with `create_new`, rolls back partial
-  copies on error, and returns `BuildError::ElaborateCleanupFailed` preserving
-  `artifacts_written` if cleanup fails after output.
+  symlinks, refuses to copy artifacts when backend teardown is unconfirmed
+  (requiring `ProcessTreeConfirmed` or `ProcessGroupOnly`), copies bounded
+  regular files with `create_new`, rolls back partial copies on error (with
+  any backend shutdown error attached), and returns
+  `BuildError::ElaborateCleanupFailed` preserving `artifacts_written` if
+  cleanup fails after output.
 
 ### Interpreted `Lean.runMain`: Approach A vs Approach B
 
@@ -89,7 +92,7 @@ release:
 
 - **Approach A (implemented primary path — `InterpretedRunMain`).** Invokes
   `bin/lean <budget_args> --run KrinoRunMain.lean <module> -- <user_args...>`
-  using a fixed 16-line `module` driver (`public import Lean` +
+  using a fixed module driver (16 non-empty lines, `public import Lean` +
   `import all Lean.Shell`) that calls `Lean.initSearchPath`,
   `Lean.enableInitializersExecution`, `Lean.importModules` (at default
   `.private` level so `module` files load `.ir` and `.ir.sig`), and
@@ -135,9 +138,14 @@ carries no execution-right field):
   compiled execution is denied by default (`ExitReason::LaunchRefused` before
   any process spawns), while interpreted runs are permitted unless
   `restricted_mode` is `true`.
-- When `restricted_mode` is `true`, both native and interpreted runs are
-  unconditionally refused with `ExitReason::LaunchRefused`, even if
-  `allow_native_run` is `true`.
+- A run in `prepare_run_command` or `run_host` is restricted if **either**
+  `req.admission.restricted_mode` **or** `opts.restricted_mode` is `true`:
+  both native and interpreted runs are unconditionally refused with
+  `ExitReason::LaunchRefused` before scratch creation or process spawn, even
+  if `allow_native_run` is `true`. Likewise, `elaborate_unit_for_interpret`
+  refuses with `BuildError::RestrictedModeRefused` when `opts.restricted_mode`
+  is `true`; see [Restricted mode](restricted-mode.md) for the full entry
+  inventory and auxiliary pre-elaboration syntax check.
 - On host, admission checks declare, validate, and refuse launches inside
   `krino-build`; they do not claim OS-level confinement.
 
@@ -273,10 +281,15 @@ Managed runs execute through `krino_job::JobLayer` and accept any `JobClock`:
 
 - Deterministic cancellation, grace-period escalation, and deadline-vs-abort
   races use `ManualClock` via `create_run_backend`, `prepare_run_command`,
-  `submit_prepared_run`, and `finalize_run_record`. `PreparedHostRun::spec` is
-  private (exposed read-only via `PreparedHostRun::spec()`); host test wrappers
-  that mutate a prepared command (invalidating pre-launch checks and digests)
-  are explicitly separated from the normal API.
+  `submit_prepared_run`, and `finalize_run_record`. Callers driving `JobLayer`
+  directly must poll until both `layer.terminal(job).is_some()` and
+  `layer.backend().is_job_settled(job)` hold before calling
+  `finalize_run_record`, which otherwise returns `BuildError::InvalidRequest`
+  without mutating `pending` or removing its active scratch directory.
+  `PreparedHostRun::spec` is private (exposed read-only via
+  `PreparedHostRun::spec()`); host test wrappers that mutate a prepared
+  command (invalidating pre-launch checks and digests) are explicitly separated
+  from the normal API.
 - Real-time execution uses `krino_job::HostMonotonicClock::new()`, whose
   real-clock time-budget expiration and `TeardownScope::ProcessTreeConfirmed`
   teardown on a compiled infinite-loop Lean program are verified by

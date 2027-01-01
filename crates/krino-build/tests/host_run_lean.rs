@@ -13,7 +13,21 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+// Serialize non-ignored tests that spawn subprocesses in this test binary:
+// concurrent fork()/exec() across threads can briefly inherit another child's
+// stdout/stderr pipe write end (causing fallback-mode teardown to see open
+// pipes) or an open writable fd to a freshly written mock script (causing
+// ETXTBSY).
+static SUBPROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_subprocess_tests() -> MutexGuard<'static, ()> {
+    SUBPROCESS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 use krino_build::{
     BuildError, CompileOutcome, CompileRequest, CompileSeverity, ExitReason, HostCompileOptions,
@@ -1166,6 +1180,7 @@ fn missing_native_binary_returns_error_and_leaves_zero_scratch_dirs() {
 
 #[test]
 fn run_cleanup_failed_preserves_full_run_record_when_scratch_parent_locked() {
+    let _subprocess_guard = lock_subprocess_tests();
     struct RestoreMode(PathBuf);
     impl Drop for RestoreMode {
         fn drop(&mut self) {
@@ -1219,6 +1234,7 @@ fn run_cleanup_failed_preserves_full_run_record_when_scratch_parent_locked() {
 
 #[test]
 fn native_run_computes_binary_sha256_from_file_contents_and_tracks_changes() {
+    let _subprocess_guard = lock_subprocess_tests();
     let mut work = HandoffDir::new("run-binary-sha").expect("handoff");
     let bin = work.path().join("prog.sh");
     let v1 = b"#!/bin/sh\necho version_one\n";
@@ -1549,6 +1565,7 @@ fn prepare_run_command_enforces_admission_and_absolute_paths_without_scratch() {
 
 #[test]
 fn run_record_preserves_unenforced_memory_diagnostic_in_fallback_mode() {
+    let _subprocess_guard = lock_subprocess_tests();
     let mut work = HandoffDir::new("run-mem-enforce").expect("handoff");
     let bin = work.path().join("ok.sh");
     fs::write(&bin, b"#!/bin/sh\necho ok\n").expect("write");
@@ -1582,6 +1599,7 @@ fn run_record_preserves_unenforced_memory_diagnostic_in_fallback_mode() {
 
 #[test]
 fn native_non_executable_prechecked_and_post_prepare_unlink_modes_honest() {
+    let _subprocess_guard = lock_subprocess_tests();
     let mut work = HandoffDir::new("run-exec-bit").expect("handoff");
     let allow_native = RunAdmissionPolicy::default().with_allow_native_run(true);
 
@@ -1667,6 +1685,7 @@ fn native_non_executable_prechecked_and_post_prepare_unlink_modes_honest() {
 
 #[test]
 fn finalize_run_record_rejects_early_and_double_calls_preserving_scratch() {
+    let _subprocess_guard = lock_subprocess_tests();
     let mut work = HandoffDir::new("run-early-finalize").expect("handoff");
     let ready = work.path().join("ready");
     let gate = work.path().join("gate");
@@ -1750,6 +1769,7 @@ fn finalize_run_record_rejects_early_and_double_calls_preserving_scratch() {
 
 #[test]
 fn elaborate_unit_for_interpret_rejects_stale_symlinks_and_rolls_back_oversized() {
+    let _subprocess_guard = lock_subprocess_tests();
     let mut work = HandoffDir::new("elab-harden").expect("handoff");
     let tc_dir = work.path().join("mock_tc");
     let mock_lean = concat!(
@@ -1902,6 +1922,7 @@ fn interpreted_run_main_snapshot_digest_identifies_module_name_only() {
 
 #[test]
 fn user_program_sideband_report_file_writes_are_ignored_in_run_host() {
+    let _subprocess_guard = lock_subprocess_tests();
     let mut work = HandoffDir::new("run-ignore-report").expect("handoff");
     let allow_native = RunAdmissionPolicy::default().with_allow_native_run(true);
     let opts = HostRunOptions {
@@ -2085,6 +2106,8 @@ fn compile_host_ignores_user_eval_writes_to_report_file() {
         "  if let some p ← IO.getEnv \"KRINO_REPORT_FILE\" then\n",
         "    let fp : System.FilePath := p\n",
         "    IO.FS.writeFile fp \"final needs_exec_right\\n\"\n",
+        "  else\n",
+        "    throw <| IO.userError \"KRINO_REPORT_FILE not set\"\n",
         "\n",
         "def main : IO Unit := pure ()\n",
     );
@@ -2112,6 +2135,7 @@ fn compile_host_ignores_user_eval_writes_to_report_file() {
 
 #[test]
 fn finalize_run_record_rejects_terminal_unsettled_job_until_backend_reaps() {
+    let _subprocess_guard = lock_subprocess_tests();
     let mut work = HandoffDir::new("run-terminal-unsettled").expect("handoff");
     let script = work.path().join("stage_then_sleep.sh");
     fs::write(
