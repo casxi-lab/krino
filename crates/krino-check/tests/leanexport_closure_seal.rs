@@ -12,7 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use krino_check::export::{ExportErrorKind, ExportLimits, validate_export_stream};
+use krino_check::export::{
+    DeclKind, ExportErrorKind, ExportLimits, load_proof_from_handoff, validate_export_stream,
+};
 use krino_check::json::{JsonValue, parse_json_line};
 use krino_check::seal::{SealBundleRequest, open_for_check, seal_export_bundle};
 use krino_check::sha256::sha256;
@@ -339,6 +341,21 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
             ExportLimits::default(),
         )
         .unwrap_or_else(|e| panic!("open_for_check failed for {file_stem}: {e}"));
+
+        let parsed = load_proof_from_handoff(&handoff, ExportLimits::default())
+            .unwrap_or_else(|e| panic!("load_proof_from_handoff failed for {file_stem}: {e}"));
+        assert_eq!(parsed.summary(), &validated);
+        assert_eq!(parsed.targets().len(), targets.len());
+        for &tid in parsed.targets() {
+            assert!(
+                matches!(
+                    parsed.decl(tid).expect("target decl").kind(),
+                    DeclKind::Thm { .. }
+                ),
+                "expected theorem target in {file_stem}"
+            );
+        }
+        assert!(parsed.estimated_heap_bytes() > 0);
 
         tc.verify_closure_oracle(handoff.proof_path());
         handoff

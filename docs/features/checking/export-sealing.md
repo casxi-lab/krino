@@ -96,7 +96,17 @@ values.
 
 [export.rs](../../../crates/krino-check/src/export.rs) streams an export from
 line 1 through EOF while computing its exact byte count, line count, and
-SHA-256 digest on the fly (`validate_export_stream`):
+SHA-256 digest on the fly (`validate_export_stream`). Downstream analysis and
+statement comparison share this exact same single-pass reader through
+`parse_export_stream` (which optionally retains compact `u32`-indexed name,
+universe level, expression, declaration, and inductive-block tables in a
+`ParsedExport` without changing `validate_export_stream`'s behavior or memory
+footprint) and the `CheckedHandoff` loaders (`load_proof_from_handoff`,
+`load_statement_from_handoff`, `load_handoff_exports`), which open each private
+copy with `O_NOFOLLOW | O_NONBLOCK`, reject `.olean` paths and magic bytes,
+hash and parse in the same single streaming pass over the open file handle, and
+verify `(header, bytes, lines, sha256)` against the sealed manifest before
+returning:
 
 - **Framing and strict JSON.** Every line must be LF-terminated UTF-8 with no
   `0x0D` (`\r`), no blank lines, no trailing tokens, no duplicate keys (even
@@ -407,8 +417,14 @@ caller-owned `JobLayer<HostBackend, C>`:
 - [export.rs](../../../crates/krino-check/src/export.rs):
   `MAX_BODY_NESTING_DEPTH` (`32`), `DEFAULT_MAX_LINE_BYTES`,
   `DEFAULT_MAX_TOTAL_BYTES`, `ExportLimits`, `ValidatedExport`, `ExportError`,
-  `ExportErrorKind`, `ALL_EXPORT_ERROR_KINDS`, `is_valid_target_name`, and
-  `validate_export_stream`.
+  `ExportErrorKind`, `ALL_EXPORT_ERROR_KINDS`, `ExportLoadError`,
+  `ExportLoadErrorKind`, `NameId`, `LevelId`, `ExprId`, `BlockId`,
+  `LevelSlice`, `LitId`, `NameNode`, `NameComponent`, `LevelNode`,
+  `BinderInfo`, `ExprNode`, `QuotKind`, `ReducibilityHints`, `RecursorRule`,
+  `InductiveBlock`, `DeclKind`, `DeclRecord`, `ParsedExport`,
+  `is_valid_target_name`, `validate_export_stream`, `parse_export_stream`,
+  `load_proof_from_handoff`, `load_statement_from_handoff`, and
+  `load_handoff_exports`.
 - [seal.rs](../../../crates/krino-check/src/seal.rs): `SEAL_SCHEMA`,
   `OLEAN_MAGIC`, `MAX_MANIFEST_BYTES`, `is_forbidden_olean_path`,
   `ExportFileEntry`, `RewriteSpan`, `SealManifest`, `SealBundleRequest`,
@@ -495,12 +511,18 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   and the 1,000,000-byte vector), all 12 checked-in vectors in
   [canonical-json.json](../../../crates/test-vectors/canonical-json.json), and
   raw-byte canonical JCS negatives.
-- **Export body and closure tests** (`crates/krino-check/tests/export_closure.rs`):
+- **Export body, closure, and single-pass retention tests**
+  (`crates/krino-check/tests/export_closure.rs`,
+  `crates/krino-check/tests/export_retention.rs`):
   exercise every format 3.1.0 record and declaration kind, inductive block
   mutual references, `proj.typeName` and implicit `Nat` / `Char.ofNat` /
   `String.ofList` literal dependencies (including spoofed single-segment name
-  rejection), `all` sibling handling, linear-time exponential DAG walking, and
-  framing, schema, index, `mdata`, safety, duplicate, and target negatives.
+  rejection), `all` sibling handling, linear-time exponential DAG walking,
+  framing, schema, index, `mdata`, safety, duplicate, and target negatives,
+  compact `u32`-indexed table retention (`parse_export_stream`), checked `u32`
+  overflow rejection, canonical name component disambiguation, and single-pass
+  digest-verified `CheckedHandoff` loading (including post-load file swap,
+  `.olean` magic across split chunks, symlink, FIFO, and directory rejections).
 - **Sealing, handoff, and `.olean` tests**
   (`crates/krino-check/tests/seal_handoff.rs`): verify proof-only and
   proof-plus-statement round-trips, `0o700`/`0o400` permissions on Unix,
