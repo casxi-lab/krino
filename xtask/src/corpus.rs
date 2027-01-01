@@ -229,11 +229,19 @@ fn parse_ignored_test_summary(stdout: &str) -> Result<usize, String> {
     Ok(total_passed)
 }
 
+fn has_ignore_ident(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .any(|tok| tok == "ignore")
+}
+
 /// Discovers every package in `crates/` whose tracked `.rs` files declare
 /// `#[ignore = "requires pinned Lean toolchain"]`, returning
 /// `(package_name, declared_count)` sorted by package name.
 ///
-/// Fails if zero packages declare that attribute.
+/// Fails if zero packages declare that attribute, if any non-comment line in
+/// `crates/**/*.rs` carries an unrecognized `#[ignore]` or `cfg_attr(..., ignore)`
+/// attribute, or if a file declaring the attribute matches no package manifest
+/// in `crates/`.
 fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, String> {
     let mut manifests: Vec<(String, String)> = Vec::new();
     for (path, text) in tree.texts() {
@@ -262,9 +270,9 @@ fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, Stri
             if trimmed.starts_with("//") {
                 continue;
             }
-            if !(trimmed.contains("#[ignore")
-                || trimmed.contains("#[ ignore")
-                || trimmed.contains("ignore = \""))
+            if !((trimmed.contains("#[") && has_ignore_ident(trimmed))
+                || trimmed.contains("ignore = \"")
+                || trimmed.trim_end_matches(',') == "ignore")
             {
                 continue;
             }
@@ -670,6 +678,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             (
                 "crates/krino-job/src/lib.rs",
                 "//! Mentions #[ignore = \"requires pinned Lean toolchain\"] only in a comment.\n\
+                 #[allow(clippy::ignored_unit_patterns)]\n\
                  pub fn check_var() { let ignore = 1; let _ = ignore; }\n\
                  #[test]\nfn normal() {}\n",
             ),
@@ -683,7 +692,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             Ok(vec![("krino-a".to_string(), 1), ("krino-z".to_string(), 3)])
         );
 
-        // Misspelled reason, bare #[ignore], and cfg_attr(..., ignore = "...") are rejected with path and line.
+        // Misspelled reason, bare #[ignore], and cfg_attr ignore forms are rejected with path and line.
         for (source, expected_line) in [
             (
                 "#[test]\n#[ignore = \"requires the pinned Lean toolchain\"]\nfn typo() {}\n",
@@ -693,6 +702,14 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             (
                 "#[test]\n#[cfg_attr(target_os = \"linux\", ignore = \"other\")]\nfn gated() {}\n",
                 2,
+            ),
+            (
+                "#[test]\n#[cfg_attr(not(target_arch = \"aarch64\"), ignore)]\nfn gated_bare() {}\n",
+                2,
+            ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore,\n)]\nfn gated_multiline() {}\n",
+                4,
             ),
         ] {
             let bad = Tree::from_files(&[

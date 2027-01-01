@@ -106,3 +106,45 @@ commit = \"6be762c4573d467cf3159beda61a8e74cc269a36\"
             .contains("duplicate top-level key `exporter`")
     );
 }
+
+#[test]
+fn compiled_whitelist_rejects_mutation_of_every_pinned_key() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../toolchain/lean.toml");
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+    let independent = [
+        ("exporter", "meta.exporter.name"),
+        ("exporter-version", "meta.exporter.version"),
+        ("export-format", "meta.format.version"),
+        ("version", "meta.lean.version"),
+        ("commit", "meta.lean.githash"),
+    ];
+    for (key, expected_path) in independent {
+        let prefix = format!("{key} = \"");
+        let mut replaced = 0usize;
+        let mutated: String = text
+            .lines()
+            .map(|line| {
+                if let Some(rest) = line.strip_prefix(&prefix)
+                    && let Some(val) = rest.strip_suffix('"')
+                {
+                    replaced += 1;
+                    format!("{prefix}{val}-wrong\"\n")
+                } else {
+                    format!("{line}\n")
+                }
+            })
+            .collect();
+        assert_eq!(
+            replaced, 1,
+            "expected one top-level `{key}` entry in toolchain/lean.toml"
+        );
+        let err = verify_whitelist_matches_toml(&mutated).unwrap_err();
+        assert!(
+            err.contains("does not match")
+                && err.contains(&format!("`{key}`"))
+                && err.contains(expected_path),
+            "unexpected error for `{key}` ({expected_path}): {err}"
+        );
+    }
+}

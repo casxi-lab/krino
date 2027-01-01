@@ -650,31 +650,6 @@ struct Workspace {
     held: BTreeSet<(String, String)>,
 }
 
-/// Parses an ATX Markdown heading line into `(level, title)`.
-fn markdown_heading(line: &str) -> Option<(usize, &str)> {
-    let indent = line.len() - line.trim_start_matches(' ').len();
-    if indent > 3 {
-        return None;
-    }
-    let body = &line[indent..];
-    let level = body.chars().take_while(|c| *c == '#').count();
-    if !(1..=6).contains(&level) {
-        return None;
-    }
-    let rest = &body[level..];
-    if !rest.is_empty() && !rest.starts_with([' ', '\t']) {
-        return None;
-    }
-    let rest = rest.trim();
-    let without_closing = rest.trim_end_matches('#');
-    let title = if without_closing.is_empty() || without_closing.ends_with([' ', '\t']) {
-        without_closing.trim_end()
-    } else {
-        rest
-    };
-    Some((level, title))
-}
-
 fn split_table_row(line: &str) -> Option<Vec<&str>> {
     let trimmed = line.trim();
     let inner = trimmed.strip_prefix('|')?.strip_suffix('|')?;
@@ -807,7 +782,7 @@ fn parse_allowed_intra_deps(
             );
             continue;
         }
-        if let Some((level, title)) = markdown_heading(&outside) {
+        if let Some((level, title)) = crate::docs::heading_with_level(&outside) {
             if level == 2 && title == ALLOWED_DEPS_HEADING {
                 if section_line.is_some() {
                     add(
@@ -840,10 +815,11 @@ fn parse_allowed_intra_deps(
             }
             continue;
         }
-        let out_indent = outside.len() - outside.trim_start_matches(' ').len();
+        let lead_len = outside.len() - outside.trim_start().len();
+        let lead = &outside[..lead_len];
         let trimmed = outside.trim();
         if trimmed.starts_with('|') {
-            if outside.starts_with('\t') || out_indent >= 4 {
+            if lead.len() > 3 || lead.bytes().any(|b| b != b' ') {
                 add(
                     line_no,
                     "indented table row in allowed intra-workspace dependencies section"
@@ -1273,7 +1249,9 @@ struct Use<'a> {
     name: &'a str,
     /// Without one, the version is a problem already.
     version: Option<&'a str>,
-    /// A dependency with a path is a problem already too.
+    /// Permitted intra-workspace `path` dependencies in `crates/` are validated
+    /// by `check_crates_workspace` and exempt from `used-by`; all other `path`
+    /// dependencies are already reported as errors.
     has_path: bool,
 }
 

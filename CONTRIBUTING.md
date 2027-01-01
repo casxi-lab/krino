@@ -180,6 +180,21 @@ document states the technical content:
 Tests and fixtures stay in this repository, next to the code they test. Raw
 output belongs under the ignored `artifacts/` or `target/`.
 
+Test elaboration, proof checking, compiling and running as separate
+capabilities, each with its own supported range and results. Test that correct
+proofs are accepted and wrong or corrupted ones rejected, that unfinished
+items, axioms and assumptions are shown, that a successful compile or a
+program that returns true never yields a passed proof, and that goals,
+diagnostics and results of an older source version are never shown against
+newer input. Test errors, cancellation and resource limits beside the
+successful paths. Precompiling on a host computer or checking elsewhere does
+not replace tests of the local chain on the device, and the joint tests that
+run Lean and Lake on krepi belong to krepi.
+
+Tests produce observations; they do not admit a release. The release decision
+is recorded separately in the coordination records. Creating a tag or
+publishing is a separate authorized action.
+
 ### Pinned Lean toolchain tests
 
 Tests in `crates/` that invoke the pinned Lean release follow these rules so
@@ -197,21 +212,6 @@ the `lean` step of `cargo xtask check` discovers and runs them reliably:
   `lean` step runs
   `cargo test --manifest-path crates/Cargo.toml -p <pkg> --locked --lib --bins --tests -- --ignored`;
   doctests, examples, and benches are not run by this step.
-
-Test elaboration, proof checking, compiling and running as separate
-capabilities, each with its own supported range and results. Test that correct
-proofs are accepted and wrong or corrupted ones rejected, that unfinished
-items, axioms and assumptions are shown, that a successful compile or a
-program that returns true never yields a passed proof, and that goals,
-diagnostics and results of an older source version are never shown against
-newer input. Test errors, cancellation and resource limits beside the
-successful paths. Precompiling on a host computer or checking elsewhere does
-not replace tests of the local chain on the device, and the joint tests that
-run Lean and Lake on krepi belong to krepi.
-
-Tests produce observations; they do not admit a release. The release decision
-is recorded separately in the coordination records. Creating a tag or
-publishing is a separate authorized action.
 
 ## License
 

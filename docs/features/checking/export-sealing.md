@@ -4,8 +4,8 @@
 scope on the host checking bench is `partial`: today it implements the strict
 first-line export header parser and pinned whitelist verifier, while streaming
 body and dependency-closure validation, export sealing, statement-side rewrite
-and comparison, axiom and unfinished-item analysis, acceptance policy, and
-checker invocation are planned.
+and comparison, axiom and unfinished-item analysis, and acceptance policy are
+planned; running the proof checkers is planned outside this crate.
 
 ## Trust boundary
 
@@ -125,17 +125,22 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   verify canonical headers, reordered keys with RFC 8259 whitespace and valid
   `\uXXXX` escapes, multi-line reader positioning at byte 0 of line 2, exact
   4096-byte acceptance and 4097-byte rejection across single-slice and small
-  chunked `BufReader` boundaries, macro-generated exhaustiveness and uniqueness
+  chunked `BufReader` boundaries, `Interrupted` retries and I/O errors across
+  start, mid-line, and 4096-byte probe boundaries, exact depth-8 nesting and
+  sibling container depth decrements, escape and surrogate decoding plus raw
+  control byte rejection across `0x00..=0x1F`, single-edit syntax and
+  no-prefix-matching negatives, macro-generated exhaustiveness and uniqueness
   of `ALL_REJECTION_KINDS`, and deterministic rejection for every entry in
   `ALL_REJECTION_KINDS` (all 22 rejection kinds, including all five
   `WhitelistMismatch` fields and Unicode-escaped duplicate keys).
 - **Deterministic fixed-seed fuzz tests**
-  (`crates/krino-check/tests/header_fuzz.rs`): executes 16,384 deterministic
-  iterations from a fixed `SplitMix64` seed combining raw random bytes,
-  mutated valid headers, and structured grammar/schema/whitelist mutations;
-  asserts zero panics, asserts every accepted header equals
-  `ExportHeader::expected()`, and asserts every parse/whitelist kind in
-  `ALL_REJECTION_KINDS` (`kind.is_parse_rejection()`) is hit at least once.
+  (`crates/krino-check/tests/header_fuzz.rs`): verifies untouched template
+  acceptance directly, then executes 16,384 deterministic iterations from a
+  fixed `SplitMix64` seed combining raw random bytes, mutated valid headers,
+  and structured grammar/schema/whitelist mutations; asserts zero panics,
+  performs parser-independent template validation of every accepted sample
+  alongside `ExportHeader::expected()`, and asserts every parse/whitelist kind
+  in `ALL_REJECTION_KINDS` (`kind.is_parse_rejection()`) is hit at least once.
 - **Pinned-toolchain `leanexport` integration test**
   (`crates/krino-check/tests/leanexport_header.rs`): marked
   `#[ignore = "requires pinned Lean toolchain"]`, compiles a minimal Lean
@@ -146,7 +151,6 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   real `githash` or `version` is rejected. The `lean` step of
   `cargo xtask check` discovers and runs this test automatically on AArch64
   Linux.
-
 - **Compiled whitelist pin test**
   (`crates/krino-check/tests/whitelist_pins.rs`): reads `toolchain/lean.toml`
   directly and asserts that every compiled constant returned by

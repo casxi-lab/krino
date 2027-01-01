@@ -312,8 +312,8 @@ pub fn anchors(markdown: &str) -> BTreeSet<String> {
     anchors
 }
 
-/// The text of an ATX heading line.
-fn heading(line: &str) -> Option<&str> {
+/// The level (`1..=6`) and title text of an ATX heading line.
+pub(crate) fn heading_with_level(line: &str) -> Option<(usize, &str)> {
     let indent = line.len() - line.trim_start_matches(' ').len();
     if indent > 3 {
         return None;
@@ -334,7 +334,12 @@ fn heading(line: &str) -> Option<&str> {
     } else {
         rest
     };
-    Some(title)
+    Some((level, title))
+}
+
+/// The text of an ATX heading line.
+fn heading(line: &str) -> Option<&str> {
+    heading_with_level(line).map(|(_, title)| title)
 }
 
 /// Heading text as rendered: code, emphasis and link markup removed.

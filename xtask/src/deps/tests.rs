@@ -1503,7 +1503,7 @@ fn allowed_table_hardening_and_edge_cases_are_enforced() {
             "docs/layout.md:3: HTML comments are not permitted in the allowed intra-workspace dependencies section",
         ]);
 
-    // 4-space indented and tab-indented table rows.
+    // 4-space indented, tab-indented, mixed space+tab, and NBSP-indented table rows.
     Fixture::new()
         .file(
             LAYOUT,
@@ -1513,14 +1513,22 @@ fn allowed_table_hardening_and_edge_cases_are_enforced() {
             "docs/layout.md:1: the allowed intra-workspace dependencies table is missing or empty",
             "docs/layout.md:5: indented table row in allowed intra-workspace dependencies section",
         ]);
-    Fixture::new()
-        .file(
-            LAYOUT,
-            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none |\n\t| `extra` | none |\n",
-        )
-        .fails(&[
-            "docs/layout.md:6: indented table row in allowed intra-workspace dependencies section",
-        ]);
+    for bad_row in [
+        "\t| `extra` | none |",
+        " \t| `krino-check` | none |",
+        "\u{00A0}| `krino-check` | none |",
+    ] {
+        Fixture::new()
+            .file(
+                LAYOUT,
+                &format!(
+                    "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none |\n{bad_row}\n"
+                ),
+            )
+            .fails(&[
+                "docs/layout.md:6: indented table row in allowed intra-workspace dependencies section",
+            ]);
+    }
 
     // Table row after a fenced code block following the table.
     Fixture::new()

@@ -3,7 +3,7 @@
 //! Export files begin with a single newline-terminated UTF-8 JSON object line:
 //!
 //! ```json
-//! {"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},"format":{"version":"3.1.0"},"lean":{"version":"4.37.1","githash":"..."}}}
+//! {"meta":{"exporter":{"name":"lean4export","version":"..."},"format":{"version":"..."},"lean":{"version":"...","githash":"..."}}}
 //! ```
 //!
 //! Neither proof checker validates this header line on its own. This module
@@ -1266,5 +1266,161 @@ mod tests {
             );
         }
         assert_eq!(covered.len(), ALL_REJECTION_KINDS.len());
+    }
+
+    #[test]
+    fn rejects_additional_syntax_schema_and_prefix_mutations() {
+        let valid = canonical_header();
+        let trimmed = valid.trim_end_matches('\n');
+        let inner_meta = trimmed
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap();
+        let mutate = |from: &str, to: &str| -> Vec<u8> {
+            assert_eq!(valid.matches(from).count(), 1, "pattern {from:?}");
+            valid.replacen(from, to, 1).into_bytes()
+        };
+
+        let cases: Vec<(Vec<u8>, HeaderErrorKind)> = vec![
+            // Structural syntax mutations of a valid header.
+            (
+                format!("{}\n", trimmed.strip_suffix('}').unwrap()).into_bytes(),
+                HeaderErrorKind::MalformedJson,
+            ),
+            (
+                mutate(",\"format\"", ",,\"format\""),
+                HeaderErrorKind::MalformedJson,
+            ),
+            (
+                mutate(",\"format\"", ";\"format\""),
+                HeaderErrorKind::MalformedJson,
+            ),
+            (
+                mutate("{\"meta\"", "{,\"meta\""),
+                HeaderErrorKind::MalformedJson,
+            ),
+            (
+                mutate("{\"meta\"", "{\x0b\"meta\""),
+                HeaderErrorKind::MalformedJson,
+            ),
+            (
+                mutate("{\"meta\"", "{\x0c\"meta\""),
+                HeaderErrorKind::MalformedJson,
+            ),
+            (
+                format!("{trimmed}}}\n").into_bytes(),
+                HeaderErrorKind::TrailingContent,
+            ),
+            (
+                format!("{trimmed},\n").into_bytes(),
+                HeaderErrorKind::TrailingContent,
+            ),
+            // No-prefix-matching suffix negatives across all five pinned fields.
+            (
+                mutate(
+                    &format!("\"name\":\"{EXPORTER_NAME}\""),
+                    &format!("\"name\":\"{EXPORTER_NAME}-x\""),
+                ),
+                HeaderErrorKind::WhitelistMismatch(HeaderField::ExporterName),
+            ),
+            (
+                mutate(
+                    &format!(
+                        "\"exporter\":{{\"name\":\"{EXPORTER_NAME}\",\"version\":\"{EXPORTER_VERSION}\"}}"
+                    ),
+                    &format!(
+                        "\"exporter\":{{\"name\":\"{EXPORTER_NAME}\",\"version\":\"{EXPORTER_VERSION}-rc1\"}}"
+                    ),
+                ),
+                HeaderErrorKind::WhitelistMismatch(HeaderField::ExporterVersion),
+            ),
+            (
+                mutate(
+                    &format!("\"format\":{{\"version\":\"{FORMAT_VERSION}\"}}"),
+                    &format!("\"format\":{{\"version\":\"{FORMAT_VERSION}-rc1\"}}"),
+                ),
+                HeaderErrorKind::WhitelistMismatch(HeaderField::FormatVersion),
+            ),
+            (
+                mutate(
+                    &format!("\"version\":\"{LEAN_VERSION}\""),
+                    &format!("\"version\":\"{LEAN_VERSION}-rc1\""),
+                ),
+                HeaderErrorKind::WhitelistMismatch(HeaderField::LeanVersion),
+            ),
+            (
+                mutate(
+                    &format!("\"githash\":\"{LEAN_GITHASH}\""),
+                    &format!("\"githash\":\"{LEAN_GITHASH}0\""),
+                ),
+                HeaderErrorKind::WhitelistMismatch(HeaderField::LeanGithash),
+            ),
+            // Unknown keys inside nested exporter and lean objects.
+            (
+                mutate(
+                    &format!("\"name\":\"{EXPORTER_NAME}\""),
+                    &format!("\"name\":\"{EXPORTER_NAME}\",\"extra\":\"x\""),
+                ),
+                HeaderErrorKind::UnknownKey,
+            ),
+            (
+                mutate(
+                    &format!("\"githash\":\"{LEAN_GITHASH}\""),
+                    &format!("\"githash\":\"{LEAN_GITHASH}\",\"extra\":\"x\""),
+                ),
+                HeaderErrorKind::UnknownKey,
+            ),
+            // Duplicate keys at root and inside meta.
+            (
+                format!("{{{inner_meta},\"meta\":{{}}}}\n").into_bytes(),
+                HeaderErrorKind::DuplicateKey,
+            ),
+            (
+                mutate(
+                    &format!("\"format\":{{\"version\":\"{FORMAT_VERSION}\"}}"),
+                    &format!(
+                        "\"format\":{{\"version\":\"{FORMAT_VERSION}\"}},\"format\":{{\"version\":\"{FORMAT_VERSION}\"}}"
+                    ),
+                ),
+                HeaderErrorKind::DuplicateKey,
+            ),
+            // Lowercase non-hex digit in \uXXXX escape.
+            (
+                mutate(
+                    &format!("\"format\":{{\"version\":\"{FORMAT_VERSION}\"}}"),
+                    "\"format\":{\"version\":\"3.1.\\u003g\"}",
+                ),
+                HeaderErrorKind::InvalidEscape,
+            ),
+            // General JSON parser corner cases (array syntax, literals, numbers, surrogates).
+            (b"[1 2]\n".to_vec(), HeaderErrorKind::MalformedJson),
+            (b"[1}\n".to_vec(), HeaderErrorKind::MalformedJson),
+            (b"[1\n".to_vec(), HeaderErrorKind::MalformedJson),
+            (b"tru\n".to_vec(), HeaderErrorKind::MalformedJson),
+            (b"-\n".to_vec(), HeaderErrorKind::MalformedJson),
+            (b"{\"meta\":1E5}\n".to_vec(), HeaderErrorKind::NotAnObject),
+            (
+                b"{\"meta\":\"\\uDFFF\"}\n".to_vec(),
+                HeaderErrorKind::LoneSurrogate,
+            ),
+            (
+                b"{\"meta\":\"\\uD800\\uE000\"}\n".to_vec(),
+                HeaderErrorKind::LoneSurrogate,
+            ),
+            (
+                b"{\"meta\":\"\\uD800\\uDBFF\"}\n".to_vec(),
+                HeaderErrorKind::LoneSurrogate,
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let err = parse_and_verify_header_line(&input).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                expected,
+                "for input {:?}",
+                String::from_utf8_lossy(&input)
+            );
+        }
     }
 }
