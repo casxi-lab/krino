@@ -2,7 +2,7 @@ import Lean
 
 open Lean Elab Command
 
-private def hasPrivateModifier (mods : Syntax) : Bool :=
+private partial def hasPrivateModifier (mods : Syntax) : Bool :=
   if mods.getKind == ``Lean.Parser.Command.private then
     true
   else
@@ -79,13 +79,13 @@ def main (args : List String) : IO UInt32 := do
       pure Options.empty
     else
       match maxHbStr.toNat? with
-      | some hb => pure (Options.empty.setNat `maxHeartbeats hb)
+      | some hb => pure (Options.empty.set `maxHeartbeats hb)
       | none =>
         IO.eprintln s!"invalid maxHeartbeats argument: {maxHbStr}"
         return 64
 
   let rawBytes ← IO.FS.readBinFile srcPath
-  if rawBytes.any (· == 0x0d) then
+  if rawBytes.data.any (· == 0x0d) then
     IO.eprintln "source contains carriage return (0x0D)"
     return 65
   let some source := String.fromUTF8? rawBytes
@@ -117,6 +117,7 @@ def main (args : List String) : IO UInt32 := do
       currNamespace := scope.currNamespace
       openDecls := scope.openDecls
     }
+    let cmdPos := pState.pos
     let (cmd, nextPState, nextMessages) :=
       Parser.parseCommand inputCtx pmctx pState cmdState.messages
     pState := nextPState
@@ -126,8 +127,11 @@ def main (args : List String) : IO UInt32 := do
 
     let currNs := cmdState.scopes.head!.currNamespace
     let (_, nextCmdState) ← (elabCommandTopLevel cmd).run {
+      cmdPos := cmdPos
       fileName := srcPath
       fileMap := inputCtx.fileMap
+      snap? := none
+      cancelTk? := none
     } |>.run cmdState
     cmdState := nextCmdState
 

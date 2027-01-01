@@ -430,8 +430,9 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
             ExportErrorKind::UndeclaredConstant,
             "stripping {dep:?} must fail UndeclaredConstant"
         );
-        assert!(
-            err.message().starts_with("id ") || err.message() == "literal dep undeclared",
+        assert_eq!(
+            err.message(),
+            "literal dep undeclared",
             "unexpected string-literal dep rejection detail for {dep:?}: {:?}",
             err.message()
         );
