@@ -100,12 +100,12 @@ pub(crate) fn feed_canonical_name(h: &mut Sha256, export: &ParsedExport, id: Nam
     for comp in parts {
         match comp {
             NameComponent::Str(s) => {
-                h.update(&[b'S']);
+                h.update(b"S");
                 h.update(&(s.len() as u64).to_le_bytes());
                 h.update(s.as_bytes());
             }
             NameComponent::Num(n) => {
-                h.update(&[b'N']);
+                h.update(b"N");
                 h.update(&n.to_le_bytes());
             }
         }
@@ -1513,6 +1513,7 @@ mod tests {
             ("level_succ_depth", 14, r#""succ":1"#, r#""succ":0"#),
             ("level_param_pos_swap", 15, "[1,2]", "[2,1]"),
             ("expr_bvar_index", 19, r#""bvar":0"#, r#""bvar":1"#),
+            ("expr_lam_type", 22, r#""type":1"#, r#""type":0"#),
             ("expr_lam_vs_forallE", 22, r#""lam""#, r#""forallE""#),
             (
                 "expr_app_fn_arg_swap",
@@ -1580,6 +1581,33 @@ mod tests {
         assert_eq!(
             mut_def(35, base_def[35], op_base),
             mut_def(35, base_def[35], op_all)
+        );
+        // Separate checks for ForallE.ty, ForallE.body, and declaration's own name.
+        let fe_base = mut_def(22, r#""lam""#, r#""forallE""#);
+        assert_ne!(
+            mut_def(
+                22,
+                r#""lam":{"name":3,"type":1"#,
+                r#""forallE":{"name":3,"type":0"#
+            ),
+            fe_base,
+            "mutation expr_forallE_type"
+        );
+        assert_ne!(
+            mut_def(
+                22,
+                r#""lam":{"name":3,"type":1,"body":3"#,
+                r#""forallE":{"name":3,"type":1,"body":0"#
+            ),
+            fe_base,
+            "mutation expr_forallE_body"
+        );
+        let mut renamed = base_def;
+        renamed[11] = r#"{"in":12,"str":{"pre":0,"str":"D2"}}"#;
+        assert_ne!(
+            decl_digest(&renamed, "D2"),
+            d_base,
+            "mutation decl_own_name"
         );
 
         // 2. Complete field-by-field sensitivity for InductiveType, InductiveCtor, InductiveRec, and RecursorRule.
