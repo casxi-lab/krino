@@ -72,7 +72,10 @@ release:
   `Lean.runMain`. Pre-elaborated user modules are supplied strictly via
   `LEAN_PATH` (`olean_dir` contains zero user `.lean` files), stdout matches
   native execution byte-for-byte, and a missing `@[extern]` symbol is caught by
-  Lean's C++ shell driver and reported cleanly with exit status 1.
+  Lean's C++ shell driver and reported cleanly with exit status 1. Because
+  Approach A imports `Lean` and `Lean.Shell`, its job memory budget must be
+  large enough to map the `Lean` compiler library's `.olean`/`.ir` regions
+  (larger than `Init`-only modules or native executables).
 - **Approach B (evaluated alternative, not chosen as default).** Links a small
   compiled driver (~33 KiB) against `libleanshared` via `leanc -leanshared`,
   avoiding driver elaboration (~0.14 s vs ~0.70 s for Approach A). However, an

@@ -448,7 +448,7 @@ fn clean_user_argv_across_native_approach_a_and_lean_run_fallback_plus_missing_e
     ];
     let expected = "alpha|--|-j|9|--memory|1\n";
     let budget = JobBudget::new(2, 500)
-        .with_memory_limits(None, Some(512 * 1024 * 1024))
+        .with_memory_limits(None, Some(2048 * 1024 * 1024))
         .with_max_heartbeats(Some(200_000));
 
     // 1. Native compiled path.
@@ -464,7 +464,13 @@ fn clean_user_argv_across_native_approach_a_and_lean_run_fallback_plus_missing_e
     .with_args(user_args.clone())
     .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
     let nat = run_host(None, &nat_req, &run_opts, ManualClock::new(0)).expect("native");
-    assert_eq!(nat.exit, ExitReason::Exited(0));
+    assert_eq!(
+        nat.exit,
+        ExitReason::Exited(0),
+        "native failed: stdout={:?} stderr={:?}",
+        nat.stdout.as_ref().map(|s| s.head.as_str()),
+        nat.stderr.as_ref().map(|s| s.head.as_str())
+    );
     assert_eq!(nat.stdout.as_ref().expect("out").head, expected);
 
     // 2. Approach A (`Lean.runMain`) path.
@@ -488,7 +494,13 @@ fn clean_user_argv_across_native_approach_a_and_lean_run_fallback_plus_missing_e
     )
     .with_args(user_args.clone());
     let app_a = run_host(Some(&tc), &app_a_req, &run_opts, ManualClock::new(0)).expect("app A");
-    assert_eq!(app_a.exit, ExitReason::Exited(0));
+    assert_eq!(
+        app_a.exit,
+        ExitReason::Exited(0),
+        "Approach A failed: stdout={:?} stderr={:?}",
+        app_a.stdout.as_ref().map(|s| s.head.as_str()),
+        app_a.stderr.as_ref().map(|s| s.head.as_str())
+    );
     assert_eq!(app_a.stdout.as_ref().expect("out").head, expected);
 
     // 3. Fallback `lean --run <source>` path (records merged_stages = [Elaborate, Interpret]).
@@ -502,7 +514,13 @@ fn clean_user_argv_across_native_approach_a_and_lean_run_fallback_plus_missing_e
     )
     .with_args(user_args);
     let fb = run_host(Some(&tc), &fb_req, &run_opts, ManualClock::new(0)).expect("fallback");
-    assert_eq!(fb.exit, ExitReason::Exited(0));
+    assert_eq!(
+        fb.exit,
+        ExitReason::Exited(0),
+        "fallback failed: stdout={:?} stderr={:?}",
+        fb.stdout.as_ref().map(|s| s.head.as_str()),
+        fb.stderr.as_ref().map(|s| s.head.as_str())
+    );
     assert_eq!(
         fb.merged_stages,
         vec![RunStage::Elaborate, RunStage::Interpret]
