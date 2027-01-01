@@ -170,14 +170,17 @@ pub fn is_echild(err: &io::Error) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WaitExit {
     Exited(i32),
-    Signaled(i32),
+    Signaled { signal: i32, core_dumped: bool },
 }
 
 fn decode_wait_status(status: libc::c_int) -> Option<WaitExit> {
     if libc::WIFEXITED(status) {
         Some(WaitExit::Exited(libc::WEXITSTATUS(status)))
     } else if libc::WIFSIGNALED(status) {
-        Some(WaitExit::Signaled(libc::WTERMSIG(status)))
+        Some(WaitExit::Signaled {
+            signal: libc::WTERMSIG(status),
+            core_dumped: libc::WCOREDUMP(status),
+        })
     } else {
         None
     }
@@ -351,5 +354,68 @@ pub fn current_uid() -> u32 {
     #[allow(unsafe_code)]
     unsafe {
         libc::geteuid()
+    }
+}
+
+/// Computes the desired `RLIMIT_CORE` byte ceiling and optional caveat for
+/// spawned workers.
+///
+/// Per Linux `core(5)`, `RLIMIT_CORE = 0` is ignored when
+/// `/proc/sys/kernel/core_pattern` pipes core dumps to a program (`|...`),
+/// whereas Linux kernel `fs/coredump.c` aborts piped core dumps on the
+/// `limit == 1` sentinel. When `core_pattern` starts with `|` and the parent
+/// process hard `RLIMIT_CORE` is at least 1 byte, returns `(1, None)`; when
+/// `core_pattern` is piped while parent hard `RLIMIT_CORE == 0`, returns
+/// `(0, Some(caveat))`. If `/proc/sys/kernel/core_pattern` cannot be read or
+/// starts with `@` (socket target), returns `(0, Some(caveat))`. Otherwise
+/// returns `(0, None)`.
+pub fn desired_no_core_rlimit() -> (u64, Option<&'static str>) {
+    const READ_ERR_CAVEAT: &str =
+        "unable to read /proc/sys/kernel/core_pattern; core-dump suppression cannot be verified";
+    const SOCKET_CAVEAT: &str =
+        "core_pattern uses '@' socket target; RLIMIT_CORE=0 suppression is not guaranteed";
+    const PIPED_ZERO_CAVEAT: &str = "piped core_pattern with parent hard RLIMIT_CORE=0 cannot raise limit to 1; \
+         Linux still invokes the piped core handler, so no-core-file is not guaranteed";
+    let Ok(pattern) = fs::read_to_string("/proc/sys/kernel/core_pattern") else {
+        return (0, Some(READ_ERR_CAVEAT));
+    };
+    if pattern.starts_with('@') {
+        return (0, Some(SOCKET_CAVEAT));
+    }
+    if !pattern.starts_with('|') {
+        return (0, None);
+    }
+    // SAFETY: `libc::rlimit` is a plain C POD struct valid when zeroed.
+    #[allow(unsafe_code)]
+    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `RLIMIT_CORE` is valid and `&mut lim` points to writable stack storage.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) };
+    if rc == 0 && lim.rlim_max >= 1 {
+        (1, None)
+    } else {
+        (0, Some(PIPED_ZERO_CAVEAT))
+    }
+}
+
+/// Installs an async-signal-safe `pre_exec` hook setting both soft and hard
+/// `RLIMIT_CORE` to `limit_bytes` via `setrlimit(2)`.
+pub fn configure_no_core_dump(cmd: &mut std::process::Command, limit_bytes: u64) {
+    use std::os::unix::process::CommandExt;
+    let rlim = libc::rlimit {
+        rlim_cur: limit_bytes,
+        rlim_max: limit_bytes,
+    };
+    // SAFETY: `setrlimit` is async-signal-safe and accesses only stack POD data.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(move || {
+            let rc = libc::setrlimit(libc::RLIMIT_CORE, &rlim);
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
     }
 }

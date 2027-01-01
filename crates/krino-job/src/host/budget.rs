@@ -3,17 +3,60 @@
 #![forbid(unsafe_code)]
 
 use std::fmt;
+use std::time::Instant;
 
 use crate::host::report::HandoffReport;
 use crate::output::{OutputSummary, StreamSnapshot};
-use crate::port::{BudgetError, JobBudget};
+use crate::port::{BudgetError, JobBudget, JobClock};
 use crate::role::ExecutionMode;
 use crate::types::JobId;
 
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 
+/// Maximum bounded initial standard input size accepted by [`crate::HostCommandSpec`].
+pub const MAX_INITIAL_STDIN_BYTES: usize = 1024 * 1024;
+
 /// Exact phrase required whenever the host backend runs without enforced cgroup memory limits.
 pub const UNENFORCED_MEMORY_PHRASE: &str = "host has no enforced memory budget";
+
+/// Monotonic host clock backed by [`std::time::Instant`].
+///
+/// Cloning or [`JobClock::fork`] shares the same origin so deadlines computed
+/// by [`crate::JobLayer`] and observed by a host backend stay aligned.
+#[derive(Clone, Debug)]
+pub struct HostMonotonicClock {
+    origin: Instant,
+}
+
+impl Default for HostMonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostMonotonicClock {
+    /// Creates a monotonic host clock whose zero point is now.
+    pub fn new() -> Self {
+        Self {
+            origin: Instant::now(),
+        }
+    }
+
+    /// Returns elapsed nanoseconds since this clock's origin (saturating at `u64::MAX`).
+    pub fn elapsed_ns(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+}
+
+impl JobClock for HostMonotonicClock {
+    fn now_ns(&mut self) -> u64 {
+        self.elapsed_ns()
+    }
+
+    fn fork(&self) -> Box<dyn JobClock> {
+        Box::new(self.clone())
+    }
+}
 
 /// Monotonic four-point stop timeline recorded per host job.
 ///
@@ -232,6 +275,12 @@ pub struct HostJobRecord {
     pub scratch_path: Option<String>,
     pub scratch_cleanup: ScratchCleanup,
     pub handoff_report: Option<HandoffReport>,
+    /// POSIX signal number when the worker terminated by signal, if observed.
+    pub termination_signal: Option<i32>,
+    /// Whether `WCOREDUMP` reported a core dump (fallback `waitpid` only; `None` in cgroup wrapper mode).
+    pub core_dumped: Option<bool>,
+    /// Non-`None` when piped `core_pattern` and parent hard `RLIMIT_CORE == 0` prevent pipe bypass.
+    pub core_dump_caveat: Option<String>,
 }
 
 impl HostJobRecord {
@@ -255,6 +304,9 @@ impl HostJobRecord {
             scratch_path: None,
             scratch_cleanup: ScratchCleanup::Pending,
             handoff_report: None,
+            termination_signal: None,
+            core_dumped: None,
+            core_dump_caveat: None,
         }
     }
 }

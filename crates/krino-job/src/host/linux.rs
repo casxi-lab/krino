@@ -6,9 +6,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
-use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
+use std::os::unix::{
+    fs::{DirBuilderExt, OpenOptionsExt},
+    process::CommandExt,
+};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,8 +23,8 @@ use crate::channel::{
     drain_reader_to_channel,
 };
 use crate::host::budget::{
-    HostJobRecord, MemoryEnforcement, ScratchCleanup, TeardownScope, UNENFORCED_MEMORY_PHRASE,
-    WorkerBudgetEnv,
+    HostJobRecord, MAX_INITIAL_STDIN_BYTES, MemoryEnforcement, ScratchCleanup, TeardownScope,
+    UNENFORCED_MEMORY_PHRASE, WorkerBudgetEnv,
 };
 use crate::host::cgroup::{self, CgroupPolicy, DoneInfo, HostError, VerifiedScope};
 use crate::host::report::{self, HandoffReport, ProcessExitStatus};
@@ -168,6 +171,33 @@ pub(crate) fn validate_host_command_spec(spec: &HostCommandSpec) -> Result<(), S
             return Err(format!("invalid host command env entry '{k}'"));
         }
     }
+    if let Some(stdin) = &spec.initial_stdin
+        && stdin.len() > MAX_INITIAL_STDIN_BYTES
+    {
+        return Err(format!(
+            "initial_stdin size ({}) exceeds MAX_INITIAL_STDIN_BYTES ({MAX_INITIAL_STDIN_BYTES})",
+            stdin.len()
+        ));
+    }
+    for prefix in spec
+        .stdout_line_prefixes
+        .iter()
+        .chain(spec.stderr_line_prefixes.iter())
+    {
+        if prefix.is_empty() || prefix.contains(&b'\n') {
+            return Err(
+                "invalid line prefix: must be non-empty and must not contain '\\n'".to_owned(),
+            );
+        }
+    }
+    if !spec.parse_sideband_report
+        && (spec.require_structured_report || spec.handoff_root.is_some())
+    {
+        return Err(
+            "parse_sideband_report=false is incompatible with require_structured_report or handoff_root"
+                .to_owned(),
+        );
+    }
     Ok(())
 }
 
@@ -236,6 +266,12 @@ pub struct HostCommandSpec {
     /// Whether [`HostBackend`] appends [`WorkerBudgetEnv::cli_args`] at the tail
     /// of `args` (set `false` when flags must precede positional args or `--`).
     pub forward_budget_args: bool,
+    /// Whether [`HostBackend`] polls and parses `KRINO_REPORT_FILE` for
+    /// structured stage and final reports (default `true`). Set `false` for
+    /// untrusted user programs or plain compilers that do not speak the
+    /// sideband protocol; incompatible with `WorkerRole::Check`,
+    /// `require_structured_report`, or `handoff_root`.
+    pub parse_sideband_report: bool,
     /// When `true`, the worker must write a valid structured sideband report
     /// to `KRINO_REPORT_FILE`; missing or malformed reports fail with
     /// [`FailureReason::ProtocolError`].
@@ -245,6 +281,12 @@ pub struct HostCommandSpec {
     pub handoff_root: Option<PathBuf>,
     /// Maximum size in bytes allowed for a worker-declared export artifact.
     pub max_export_bytes: u64,
+    /// Optional bounded initial standard input bytes (at most [`MAX_INITIAL_STDIN_BYTES`]).
+    pub initial_stdin: Option<Vec<u8>>,
+    /// Optional domain-agnostic raw-byte line prefixes counted on `stdout`.
+    pub stdout_line_prefixes: Vec<Vec<u8>>,
+    /// Optional domain-agnostic raw-byte line prefixes counted on `stderr`.
+    pub stderr_line_prefixes: Vec<Vec<u8>>,
 }
 
 impl HostCommandSpec {
@@ -255,9 +297,13 @@ impl HostCommandSpec {
             extra_env: Vec::new(),
             working_dir: None,
             forward_budget_args: true,
+            parse_sideband_report: true,
             require_structured_report: false,
             handoff_root: None,
             max_export_bytes: report::DEFAULT_MAX_EXPORT_BYTES,
+            initial_stdin: None,
+            stdout_line_prefixes: Vec::new(),
+            stderr_line_prefixes: Vec::new(),
         }
     }
 
@@ -287,6 +333,11 @@ impl HostCommandSpec {
         self
     }
 
+    pub const fn with_parse_sideband_report(mut self, parse: bool) -> Self {
+        self.parse_sideband_report = parse;
+        self
+    }
+
     pub const fn with_require_structured_report(mut self, require: bool) -> Self {
         self.require_structured_report = require;
         self
@@ -299,6 +350,27 @@ impl HostCommandSpec {
 
     pub const fn with_max_export_bytes(mut self, max_bytes: u64) -> Self {
         self.max_export_bytes = max_bytes;
+        self
+    }
+
+    pub fn with_initial_stdin(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.initial_stdin = Some(bytes.into());
+        self
+    }
+
+    pub fn with_stdout_line_prefixes(
+        mut self,
+        prefixes: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Self {
+        self.stdout_line_prefixes = prefixes.into_iter().collect();
+        self
+    }
+
+    pub fn with_stderr_line_prefixes(
+        mut self,
+        prefixes: impl IntoIterator<Item = Vec<u8>>,
+    ) -> Self {
+        self.stderr_line_prefixes = prefixes.into_iter().collect();
         self
     }
 }
@@ -355,6 +427,8 @@ struct JobState {
     state_prefix: Option<PathBuf>,
     scratch_dir: Option<PathBuf>,
     report_path: Option<PathBuf>,
+    stdin_path: Option<PathBuf>,
+    parse_sideband_report: bool,
     require_structured_report: bool,
     handoff_root: Option<PathBuf>,
     max_export_bytes: u64,
@@ -398,6 +472,8 @@ impl JobState {
             state_prefix: None,
             scratch_dir: None,
             report_path: None,
+            stdin_path: None,
+            parse_sideband_report: true,
             require_structured_report: false,
             handoff_root: None,
             max_export_bytes: 0,
@@ -471,6 +547,9 @@ impl ActiveHostJob {
         }
         if let Some(report) = &self.st.report_path {
             let _ = fs::remove_file(report);
+        }
+        if let Some(stdin) = &self.st.stdin_path {
+            let _ = fs::remove_file(stdin);
         }
     }
 
@@ -698,8 +777,58 @@ fn create_private_runtime_dir() -> io::Result<PathBuf> {
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     let seq = RUNTIME_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("krino-host-{}-{seq}-{hex}", std::process::id()));
+    if !dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "host runtime directory must be absolute",
+        ));
+    }
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     Ok(dir)
+}
+
+fn prepare_initial_stdin_file(
+    runtime_dir: &Path,
+    job_id: JobId,
+    seq: u64,
+    bytes: &[u8],
+) -> io::Result<(PathBuf, fs::File)> {
+    let path = runtime_dir.join(format!("job-{}-{seq}.stdin", job_id.get()));
+    let mut writer = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(sys::O_NOFOLLOW_FLAG)
+        .open(&path)?;
+    let reopened = (|| -> io::Result<fs::File> {
+        writer.write_all(bytes)?;
+        drop(writer);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "initial stdin path is not a regular file",
+            ));
+        }
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(sys::O_NOFOLLOW_FLAG)
+            .open(&path)?;
+        if !reader.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reopened initial stdin is not a regular file",
+            ));
+        }
+        Ok(reader)
+    })();
+    match reopened {
+        Ok(reader) => Ok((path, reader)),
+        Err(err) => {
+            let _ = fs::remove_file(&path);
+            Err(err)
+        }
+    }
 }
 
 /// Linux host [`JobBackend`] running single- and multi-stage structured
@@ -716,6 +845,8 @@ pub struct HostBackend {
     #[cfg(test)]
     proc_cgroup_override: Option<String>,
     self_cgroup: String,
+    core_rlimit_bytes: u64,
+    core_dump_caveat: Option<&'static str>,
     runtime_dir: PathBuf,
     runtime_dir_cleanup_error: Option<String>,
     channel: OutputChannel,
@@ -765,6 +896,7 @@ impl HostBackend {
         if !uses_cgroup_v2 {
             sys::enable_child_subreaper()?;
         }
+        let (core_rlimit_bytes, core_dump_caveat) = sys::desired_no_core_rlimit();
         Ok(Self {
             clock,
             config,
@@ -779,6 +911,8 @@ impl HostBackend {
             } else {
                 String::new()
             },
+            core_rlimit_bytes,
+            core_dump_caveat,
             runtime_dir: create_private_runtime_dir()?,
             runtime_dir_cleanup_error: None,
             channel: OutputChannel::new(config.channel_max_chunks, config.channel_max_bytes),
@@ -812,6 +946,23 @@ impl HostBackend {
 
     pub const fn uses_cgroup_v2(&self) -> bool {
         self.uses_cgroup_v2
+    }
+
+    /// Returns the `RLIMIT_CORE` byte ceiling applied to every spawned worker.
+    pub const fn core_rlimit_bytes(&self) -> u64 {
+        self.core_rlimit_bytes
+    }
+
+    /// Returns a caveat when piped `core_pattern` and parent hard
+    /// `RLIMIT_CORE == 0` prevent bypassing the userspace core handler.
+    pub const fn core_dump_suppression_caveat(&self) -> Option<&'static str> {
+        self.core_dump_caveat
+    }
+
+    /// Returns `true` when `id` is no longer active in this backend (settled
+    /// after finalization or rejected before spawning).
+    pub fn is_job_settled(&self, id: JobId) -> bool {
+        !self.active.contains_key(&id)
     }
 
     /// Returns any error observed while removing the backend's `runtime_dir`
@@ -1066,7 +1217,7 @@ impl HostBackend {
                 Some(ReapedExit::Known(sys::WaitExit::Exited(code))) => {
                     Some(ProcessExitStatus::Exited(code))
                 }
-                Some(ReapedExit::Known(sys::WaitExit::Signaled(_))) => {
+                Some(ReapedExit::Known(sys::WaitExit::Signaled { .. })) => {
                     Some(ProcessExitStatus::Signaled)
                 }
                 _ => None,
@@ -1079,7 +1230,8 @@ impl HostBackend {
             let Some(job) = self.active.get_mut(&id) else {
                 return;
             };
-            if !job.st.started_emitted
+            if !job.st.parse_sideband_report
+                || !job.st.started_emitted
                 || job.st.kill_req
                 || job.st.unverified_scope
                 || job.st.report_protocol_error.is_some()
@@ -1177,7 +1329,8 @@ impl HostBackend {
 
         let mut remaining_stages = Vec::new();
         let mut handoff_report = None;
-        if let Some(BackendEvent::Finished { job: ev_job, .. }) = ev
+        if job.st.parse_sideband_report
+            && let Some(BackendEvent::Finished { job: ev_job, .. }) = ev
             && !killed
             && !job.st.coop_req
             && !job.st.unverified_scope
@@ -1222,6 +1375,22 @@ impl HostBackend {
             }
         }
 
+        let (termination_signal, core_dumped) = if self.uses_cgroup_v2 {
+            let done = job.st.saved_done.or_else(|| {
+                job.state_file(".done")
+                    .and_then(|p| cgroup::read_done_file(&p).ok().flatten())
+            });
+            (done.and_then(DoneInfo::signal_number), None)
+        } else {
+            match job.st.launcher_exit {
+                Some(ReapedExit::Known(sys::WaitExit::Signaled {
+                    signal,
+                    core_dumped,
+                })) => (Some(signal), Some(core_dumped)),
+                _ => (None, None),
+            }
+        };
+
         if let Some(rec) = self.records.get_mut(&id) {
             if killed {
                 rec.stop_timeline.mark_killed();
@@ -1241,6 +1410,9 @@ impl HostBackend {
             if handoff_report.is_some() {
                 rec.handoff_report = handoff_report;
             }
+            rec.termination_signal = termination_signal;
+            rec.core_dumped = core_dumped;
+            rec.core_dump_caveat = self.core_dump_caveat.map(str::to_owned);
             (rec.stdout_snapshot, rec.stderr_snapshot) = (Some(out_s), Some(err_s));
             rec.output_summary = Some(summary.clone());
         }
@@ -1460,7 +1632,7 @@ impl HostBackend {
                 Some(ReapedExit::Known(sys::WaitExit::Exited(c))) => {
                     FinishReport::SemanticError(SemanticError::NonZeroExit(c))
                 }
-                Some(ReapedExit::Known(sys::WaitExit::Signaled(_))) => {
+                Some(ReapedExit::Known(sys::WaitExit::Signaled { .. })) => {
                     FinishReport::Failed(FailureReason::WorkerCrash)
                 }
                 _ => FinishReport::Failed(FailureReason::InternalError),
@@ -1586,9 +1758,7 @@ impl HostBackend {
         req: &BackendJobRequest,
         spec: &HostCommandSpec,
         env: &WorkerBudgetEnv,
-        seq: u64,
-        scratch_dir: &Path,
-        report_path: &Path,
+        (seq, scratch_dir, report_path, stdin_file): (u64, &Path, &Path, Option<fs::File>),
     ) -> (Command, Option<String>, Option<PathBuf>) {
         let is_check = req.role.role() == WorkerRole::Check;
         let (mut cmd, unit, prefix) = if self.uses_cgroup_v2 {
@@ -1654,9 +1824,14 @@ impl HostBackend {
         } else if is_check {
             cmd.current_dir(scratch_dir);
         }
-        cmd.stdin(Stdio::null())
+        let stdin_stdio = match stdin_file {
+            Some(file) => Stdio::from(file),
+            None => Stdio::null(),
+        };
+        cmd.stdin(stdin_stdio)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        sys::configure_no_core_dump(&mut cmd, self.core_rlimit_bytes);
         (cmd, unit, prefix)
     }
 
@@ -1700,7 +1875,8 @@ impl JobBackend for HostBackend {
             Ok(e) if e.assert_env_ready().is_ok() => e,
             _ => return self.emit_internal_error(request.id),
         };
-        let Ok(pipeline) = OutputPipeline::for_budget(self.config.output_limits, &request.budget)
+        let Ok(mut pipeline) =
+            OutputPipeline::for_budget(self.config.output_limits, &request.budget)
         else {
             return self.emit_internal_error(request.id);
         };
@@ -1709,6 +1885,20 @@ impl JobBackend for HostBackend {
             .insert(request.id, HostJobRecord::new(request.id, enf, env));
 
         let spec = (self.resolver)(&request);
+        if request.role.role() == WorkerRole::Check && !spec.parse_sideband_report {
+            if let Some(rec) = self.records.get_mut(&request.id) {
+                rec.teardown_note = Some(
+                    "clean check launch rejected: WorkerRole::Check requires parse_sideband_report=true"
+                        .to_owned(),
+                );
+            }
+            self.finished_jobs.insert(request.id);
+            self.send_ev(BackendEvent::Finished {
+                job: request.id,
+                report: FinishReport::Failed(FailureReason::InvalidRoleDeclaration),
+            });
+            return;
+        }
         if request.role.role() == WorkerRole::Check
             && let Err(reason) = validate_clean_check_launch(&spec)
         {
@@ -1728,6 +1918,17 @@ impl JobBackend for HostBackend {
             }
             return self.emit_internal_error(request.id);
         }
+        if (!spec.stdout_line_prefixes.is_empty()
+            && pipeline
+                .set_stream_line_prefixes(StreamKind::Stdout, spec.stdout_line_prefixes.clone())
+                .is_err())
+            || (!spec.stderr_line_prefixes.is_empty()
+                && pipeline
+                    .set_stream_line_prefixes(StreamKind::Stderr, spec.stderr_line_prefixes.clone())
+                    .is_err())
+        {
+            return self.emit_internal_error(request.id);
+        }
 
         let seq = SCOPE_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);
         let Ok(scratch_dir) =
@@ -1741,18 +1942,48 @@ impl JobBackend for HostBackend {
         let report_path = self
             .runtime_dir
             .join(format!("job-{}-{seq}.report", request.id.get()));
-
-        let (mut cmd, unit_name, state_prefix) =
-            self.build_command(&request, &spec, &env, seq, &scratch_dir, &report_path);
-        let Ok(mut child) = cmd.spawn() else {
-            let cleanup = scratch::cleanup_job_scratch(&scratch_dir, true);
-            if let Some(rec) = self.records.get_mut(&request.id) {
-                rec.scratch_cleanup = cleanup;
+        let (stdin_path, stdin_file) = match &spec.initial_stdin {
+            Some(bytes) => {
+                match prepare_initial_stdin_file(&self.runtime_dir, request.id, seq, bytes) {
+                    Ok((path, file)) => (Some(path), Some(file)),
+                    Err(err) => {
+                        let cleanup = scratch::cleanup_job_scratch(&scratch_dir, true);
+                        if let Some(rec) = self.records.get_mut(&request.id) {
+                            rec.scratch_cleanup = cleanup;
+                            rec.teardown_note = Some(format!("initial stdin setup failed: {err}"));
+                        }
+                        return self.emit_internal_error(request.id);
+                    }
+                }
             }
-            return self.emit_internal_error(request.id);
+            None => (None, None),
+        };
+
+        let (mut cmd, unit_name, state_prefix) = self.build_command(
+            &request,
+            &spec,
+            &env,
+            (seq, &scratch_dir, &report_path, stdin_file),
+        );
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                if let Some(p) = &stdin_path {
+                    let _ = fs::remove_file(p);
+                }
+                let cleanup = scratch::cleanup_job_scratch(&scratch_dir, true);
+                if let Some(rec) = self.records.get_mut(&request.id) {
+                    rec.scratch_cleanup = cleanup;
+                    rec.teardown_note = Some(format!("worker spawn failed: {err}"));
+                }
+                return self.emit_internal_error(request.id);
+            }
         };
         let pid = child.id();
         let Ok(launcher_pidfd) = sys::PidFd::open(pid) else {
+            if let Some(p) = &stdin_path {
+                let _ = fs::remove_file(p);
+            }
             self.cleanup_failed_pidfd_open(request.id, child, pid, Some(&scratch_dir));
             return;
         };
@@ -1776,6 +2007,8 @@ impl JobBackend for HostBackend {
             (Some(launcher_pidfd), unit_name, state_prefix);
         job.st.scratch_dir = Some(scratch_dir);
         job.st.report_path = Some(report_path);
+        job.st.stdin_path = stdin_path;
+        job.st.parse_sideband_report = spec.parse_sideband_report;
         job.st.require_structured_report =
             spec.require_structured_report || request.role.role() == WorkerRole::Check;
         job.st.handoff_root = spec.handoff_root;

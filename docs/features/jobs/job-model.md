@@ -314,7 +314,7 @@ or unbounded buffering:
     once, driving cooperative stop and injected-clock grace escalation to
     `TerminalState::ResourceExhausted` (or preserving a prior user cancel with
     `budget_note: Some(BudgetKind::Output)`).
-- **UTF-8, invalid-UTF-8 byte units, and exact conservation.**
+- **UTF-8, invalid-UTF-8 byte units, exact conservation, and line-prefix counting.**
   `BoundedStreamBuffer` handles multi-byte UTF-8 codepoints split across
   arbitrary chunk boundaries (holding at most 3 incomplete trailing bytes until
   the next chunk or `finish()`) and replaces invalid byte sequences with
@@ -327,7 +327,20 @@ or unbounded buffering:
   `dropped_bytes = stream_dropped_bytes + line_dropped_bytes + discarded_raw_bytes`,
   maintaining the exact conservation identity
   `head.len() + tail.len() + dropped_bytes == decoded_bytes + discarded_raw_bytes`
-  across valid UTF-8, invalid UTF-8, and post-budget raw discards.
+  across valid UTF-8, invalid UTF-8, and post-budget raw discards. Callers can
+  also attach domain-agnostic raw-byte line prefixes via
+  `BoundedStreamBuffer::set_line_prefixes` / `OutputPipeline::set_stream_line_prefixes`
+  (or `HostCommandSpec::with_stdout_line_prefixes` /
+  `with_stderr_line_prefixes`, rejecting empty prefixes or prefixes containing
+  `\n` with `OutputLimitError::InvalidLinePrefix`), keeping `StreamLimit` and
+  `OutputLimits` `Copy`. The streaming matcher runs across both `push_bytes`
+  and `discard_raw_bytes` without double-scanning, across arbitrary chunk
+  splits, invalid UTF-8 elsewhere on a line, CRLF endings, and final lines
+  without a trailing newline. Explicit stream EOF is tracked separately via
+  `mark_eof` / `mark_stream_eof` (called by `drain_reader_bounded` and
+  `drain_reader_to_channel` strictly on `DrainStopReason::Eof`, and never by
+  `finish()`) and exposed in `LinePrefixSummary { counts, total_lines, complete }`
+  and `StreamSnapshot::{eof_reached, line_prefix_counts, line_prefix_total}`.
 - **Diagnostics, goals, and logical-clock progress coalescing.**
   - `DiagnosticLog` always maintains exact `SeverityCounts` (`error`, `warning`,
     `info`) across every diagnostic, truncates oversized messages at UTF-8
@@ -459,15 +472,55 @@ supports single- and multi-stage structured workers alongside three-stage
     when cancellation was accepted first, never `WorkerCrash`.
   - Exit-code versus signal classification in the scope wrapper inspects
     POSIX `sh` status codes in `129..=192` via `kill -l` so signal termination
-    maps to `WorkerCrash`, while user exit codes outside `129..=192` (for
-    example `exit 200`) map consistently to `SemanticError::NonZeroExit` in
-    both cgroup v2 and fallback modes. Because POSIX `sh` encodes signal `N` as
-    `128 + N`, a worker that explicitly exits with a status in `129..=192` (for
-    example `exit 137`) maps to `WorkerCrash` under the cgroup shell wrapper
-    versus `SemanticError::NonZeroExit(137)` under direct fallback `waitpid`
-    (`WIFEXITED` / `WIFSIGNALED`). Missing `.done` metadata or `ECHILD` on a
-    known launcher PID always maps to `FailureReason::InternalError`, never
-    `CompletedOk`.
+    maps to `WorkerCrash` and populates `HostJobRecord::termination_signal`
+    via `DoneInfo::signal_number` (`exit_code - 128`, with
+    `core_dumped: None` because the shell wrapper cannot observe `WCOREDUMP`),
+    while user exit codes outside `129..=192` (for example `exit 200`) map
+    consistently to `SemanticError::NonZeroExit` with `termination_signal: None`
+    in both cgroup v2 and fallback modes. Because POSIX `sh` encodes signal `N`
+    as `128 + N`, a worker that explicitly exits with a status in `129..=192`
+    (for example `exit 134` or `exit 137`) maps to `WorkerCrash` with
+    `termination_signal: Some(N)` under the cgroup shell wrapper versus
+    `SemanticError::NonZeroExit(128 + N)` with `termination_signal: None` under
+    direct fallback `waitpid` (`WIFEXITED` / `WIFSIGNALED`, which also reports
+    `core_dumped: Some(WCOREDUMP(status))`). Similarly, if a target executable
+    is missing, non-executable, or lacks its dynamic loader when invoked, the
+    cgroup wrapper (`exec /usr/bin/env -i -- "$@"`) exits with POSIX status
+    `126` or `127` (`SemanticError::NonZeroExit(126 | 127)`), whereas fallback
+    direct `Command::spawn` fails with `FailureReason::InternalError` and
+    records the OS `io::Error` in `HostJobRecord::teardown_note`. Missing
+    `.done` metadata or `ECHILD` on a known launcher PID always maps to
+    `FailureReason::InternalError`, never `CompletedOk`.
+  - **Bounded initial stdin, core-dump suppression (`RLIMIT_CORE`) and piped
+    `core_pattern` caveat, and `HostMonotonicClock`.**
+    `HostCommandSpec::with_initial_stdin` optionally delivers up to
+    `MAX_INITIAL_STDIN_BYTES` (`1_048_576` B / 1 MiB) of initial standard input
+    through a private `0o600` regular file (`create_new`, `O_NOFOLLOW`,
+    reopened read-only and cleaned up on any error, spawn failure, or exit);
+    oversized payloads are rejected before creating scratch or spawning. Inside
+    the cgroup scope wrapper, `exec 3<&0` preserves stdin across the background
+    subshell (`(...) <&3 3<&- &`) before closing fd 3 in the parent shell, and
+    default `initial_stdin: None` (`Stdio::null()`) still yields immediate EOF
+    in both cgroup and fallback modes. For every spawned worker in both modes,
+    `HostBackend` installs a `pre_exec` `setrlimit(RLIMIT_CORE, ...)` hook
+    (never shell `ulimit -c`) computed once in `HostBackend::new`: per Linux
+    `core(5)`, `RLIMIT_CORE = 0` is ignored when `/proc/sys/kernel/core_pattern`
+    pipes core dumps to a program starting with `|`, whereas Linux kernel
+    `fs/coredump.c` (the piped coredump `limit == 1` sentinel check) aborts
+    core dumping when `RLIMIT_CORE == 1` to prevent recursive handler dumps.
+    Accordingly, when `/proc/sys/kernel/core_pattern` starts with `|` and the
+    parent hard `RLIMIT_CORE` is at least 1 byte, the limit is set to `1` byte;
+    otherwise it is set to `0`. Under a piped `core_pattern`, if the parent
+    hard limit is already `0`, the child cannot raise `RLIMIT_CORE` to `1`,
+    Linux still invokes the piped core handler, no-core-file is **not**
+    guaranteed, core dumps may still be written by the handler, `SIGABRT`
+    teardown may be slower, and `HostBackend::core_dump_suppression_caveat()` /
+    `HostJobRecord::core_dump_caveat` surfaces that condition explicitly (and
+    likewise surfaces a conservative caveat when `/proc/sys/kernel/core_pattern`
+    cannot be read or uses an `@` socket target). Outside the pure core, `HostMonotonicClock` in
+    [budget.rs](../../../crates/krino-job/src/host/budget.rs) implements
+    `JobClock` over `std::time::Instant` with a shared origin across `fork()`
+    for real-time host runners.
   - Forced termination writes `1` to `cgroup.kill` (retrying transient errors
     and falling back to the direct worker/launcher `pidfd`s with `teardown_note`
     if retries are exhausted), atomically killing the wrapper, worker, and any
@@ -693,7 +746,12 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
   `exit 137` / `exit 200` cross-mode classification, real worker propagation
   of `LEAN_NUM_THREADS`, `--memory`, and `-DmaxHeartbeats`, verified scope
   `CgroupV2` recording while live, finalized-only `HostBackend::take_record`
-  release, and rejection of unverified cgroup scope paths — plus the Linux unit
+  release, `HostBackend::is_job_settled`, bounded initial stdin (`None` EOF and
+  `Some` delivery/bounds), cgroup `128+N` vs fallback `waitpid` signal folding,
+  `RLIMIT_CORE` no-core-dump checks, `parse_sideband_report = false` rejection
+  on `Check`/`require_structured_report`/`handoff_root`, `HostMonotonicClock`
+  portability (in `host_budget_portable.rs`), and rejection of unverified
+  cgroup scope paths — plus the Linux unit
   tests in `host::linux::tests` covering externally reaped `ECHILD`, forged
   `.start` unverified-scope teardown and reason differentiation (start-file
   parse, path, and ceiling failures), `/proc`-attached unverified sweep and
@@ -727,7 +785,16 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     (never parsed from truncatable stdout/stderr), read safely with
     `read_regular_file_bounded` (`symlink_metadata` + `O_NOFOLLOW | O_NONBLOCK`,
     `16 KiB` ceiling, never blocking on FIFOs or symlinks). Structured
-    reporting is unconditionally mandatory for `WorkerRole::Check`, and strict
+    reporting is unconditionally mandatory for `WorkerRole::Check`. Callers
+    running untrusted user code or plain compilers that do not speak the
+    sideband protocol may set `HostCommandSpec::with_parse_sideband_report(false)`
+    so `HostBackend` skips both stage polling and final report parsing while
+    still cleaning up the report path; `parse_sideband_report = false` is
+    rejected before spawning for `WorkerRole::Check` (`InvalidRoleDeclaration`)
+    and whenever `require_structured_report` or `handoff_root` is set
+    (`InternalError`). Callers driving `JobLayer` directly can check
+    `HostBackend::is_job_settled(id)` (`!active.contains_key(&id)`) before
+    finalizing or removing external scratch. Strict
     per-role whitelists apply to both `stage` and `final` lines (`Compile`:
     `stage` allows `ok`/`needs_exec_right`/`semantic_error elaboration` and
     `final` allows `ok`/`elaboration_error`/`needs_exec_right`; `Run`: `stage`

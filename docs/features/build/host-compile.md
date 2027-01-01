@@ -7,10 +7,12 @@ hashing, and stage-attributed compile diagnostics on 64-bit Arm Linux
 crate `krino-job` ([Cargo.toml](../../../crates/krino-build/Cargo.toml)) and
 enforces `#![forbid(unsafe_code)]` across its library and tests.
 
-This document describes what is implemented today in `crates/krino-build/`.
-Managed user-binary execution, interpreted execution, and restricted runtime
-modes are planned as separate follow-up work and are not implemented in this
-crate yet.
+This document describes host native compilation in `crates/krino-build/`.
+Managed native and interpreted execution are described in
+[Host program execution](host-run.md), and artifact formats and semantic
+declarations are summarized in
+[Artifact formats and semantics](artifact-semantics.md); restricted-mode entry
+inventories and pre-elaboration syntax checks are planned follow-up work.
 
 ## Purpose and host honesty boundary
 
@@ -312,7 +314,7 @@ and `CompileErrorClass`, returning `CompileOutcome::CompileError` with both
 
 | `CompileErrorClass` | Typical trigger | Attribution details |
 | --- | --- | --- |
-| `Source` | Lean type/syntax error (`Elaborate`), IR/compiler lowering failure (`LowerIr`), or known user-declaration `EmitC` error (`EmitC`, e.g. extern `opaque main`) | Parses `lean --json` NDJSON diagnostics, mapping 1-based line and 0-based Unicode column to half-open UTF-8 byte ranges (`Utf8ByteRange`) across LF and CRLF sources. Uses `kind` first (`dependsOnNoncomputable` -> `LowerIr`; other named frontend kinds -> `Elaborate`), then anchored Lean 4.37.1 IR prefixes (`failed to compile definition`, ``failed to compile ` ``, `code generator does not support `). Known post-frontend `EmitC` user-declaration errors (`Expected Lean function declaration`, `invalid main function, incorrect arity when generating code`, `invalid export name '`, `failed to emit extern application '`) classify as `EmitC` / `Source`. |
+| `Source` | Lean type/syntax error (`Elaborate`), IR/compiler lowering failure (`LowerIr`), or known user-declaration `EmitC` error (`EmitC`, e.g. extern `opaque main`) | Parses `lean --json` NDJSON diagnostics, mapping 1-based line and 0-based Unicode column to half-open UTF-8 byte ranges (`Utf8ByteRange`) across LF and CRLF sources. Uses `kind` first (`dependsOnNoncomputable` -> `LowerIr`; other named frontend kinds -> `Elaborate`), then anchored Lean 4.37.1 IR prefixes (`failed to compile definition`, ``failed to compile ` ``, `code generator does not support `). Known post-frontend `EmitC` user-declaration errors (`Expected Lean function declaration`, `invalid main function, incorrect arity when generating code`, `invalid export name '`, `failed to emit extern application '`) classify as `EmitC` / `Source`. Errors thrown by environment extensions and `[init]` code at the end of module import (`Environment.lean` from line 2374) have no fixed upstream message prefix and currently classify under `Source`. |
 | `Dependency` | Missing module prefix, missing/corrupt/incompatible `.olean` or `.ir` module file, or duplicate import symbol (`Elaborate`) | Checked ahead of IR prefixes using exact Lean 4.37.1 import/module-load patterns (`unknown module prefix '`, `object file '...' of module ... does not exist`, `failed to open file '`, `failed to stat file '`, `failed to read file '`, or `failed to read '` whose quoted filename ends in `.olean`, `.olean.server`, `.olean.private`, `.ir`, or `.ir.sig`, `missing data file for module `, `missing IR data file for module `, and `import ... failed, environment already contains '`). |
 | `ExternC` | Compiler `error:` or `fatal error:` in a user-supplied C file (`CCompile`) | Parses `file:line:col: error:` and `file:line:col: fatal error:` lines from `clang`/`leanc` whose path is neither the generated `<stem>.c` nor a toolchain header under `include/lean/` or `include/clang/`. |
 | `Link` | Undefined symbol or linker error (`Link`) | Extracts symbols from `ld.lld: error: undefined symbol: <sym>` (and `undefined reference to`), then reverse-searches the Lean source for `@[extern "<sym>"]` (skipping `--` line comments, nested `/- ... -/` block comments, char literals, raw strings, and quoted string literals) to populate `symbol`, `line`, `column`, and `byte_range`. |

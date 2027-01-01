@@ -15,7 +15,8 @@ pub mod session_io;
 pub(crate) mod sys;
 
 pub use budget::{
-    HostJobRecord, MemoryEnforcement, ScratchCleanup, StopTimeline, TeardownScope, WorkerBudgetEnv,
+    HostJobRecord, HostMonotonicClock, MAX_INITIAL_STDIN_BYTES, MemoryEnforcement, ScratchCleanup,
+    StopTimeline, TeardownScope, WorkerBudgetEnv,
 };
 #[cfg(target_os = "linux")]
 pub use cgroup::{CgroupPolicy, HostError};
