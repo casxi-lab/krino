@@ -18,8 +18,8 @@ use krino_check::sha256::sha256;
 use krino_job::{
     BackendJobRequest, CancelDetail, CancelReason, CompileRoleConfig, CompletedOutcome,
     CompletionKind, FinalReportKind, HandoffDir, HostBackend, HostCommandSpec, HostJobRecord,
-    JobClock, JobId, JobLayer, JobSpec, SemanticError, SessionId, SnapshotDigest, TeardownScope,
-    TerminalState, Versions, WorkerRoleConfig,
+    JobClock, JobId, JobLayer, JobSpec, ScratchCleanup, SemanticError, SessionId, SnapshotDigest,
+    TeardownScope, TerminalState, Versions, WorkerRoleConfig,
 };
 
 use crate::{
@@ -113,10 +113,25 @@ fn extract_bounded_diagnostics(
     {
         push_line(&mut combined, format!("protocol_error: {pe}").as_bytes());
     }
-    if (include_routine_teardown || rec.teardown_scope == TeardownScope::Unconfirmed)
-        && let Some(note) = rec.teardown_note.as_deref()
+    let cleanup_failed = matches!(rec.scratch_cleanup, ScratchCleanup::CleanupFailed { .. });
+    if include_routine_teardown
+        || rec.teardown_scope == TeardownScope::Unconfirmed
+        || cleanup_failed
     {
-        push_line(&mut combined, format!("teardown: {note}").as_bytes());
+        if let Some(note) = rec.teardown_note.as_deref() {
+            push_line(&mut combined, format!("teardown: {note}").as_bytes());
+        }
+        if let ScratchCleanup::CleanupFailed { path, error } = &rec.scratch_cleanup
+            && !rec
+                .teardown_note
+                .as_deref()
+                .is_some_and(|n| n.contains("scratch cleanup failed"))
+        {
+            push_line(
+                &mut combined,
+                format!("teardown: scratch cleanup failed for '{path}': {error}").as_bytes(),
+            );
+        }
     }
     for snap in [&rec.stderr_snapshot, &rec.stdout_snapshot]
         .into_iter()
@@ -687,4 +702,94 @@ pub fn export_and_seal<C: JobClock>(
         rewrite_spans,
         statement_source,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use krino_job::{JobBudget, MemoryEnforcement, WorkerBudgetEnv};
+
+    fn base_record() -> HostJobRecord {
+        HostJobRecord::new(
+            JobId::new(1).expect("non-zero job id"),
+            MemoryEnforcement::UnenforcedNoCgroup {
+                reason: "unit test".to_owned(),
+            },
+            WorkerBudgetEnv::from_budget(&JobBudget::new(1, 1024)).expect("budget env"),
+        )
+    }
+
+    #[test]
+    fn extract_bounded_diagnostics_reports_scratch_cleanup_failure_on_non_job_failed_errors() {
+        // Confirmed teardown + clean scratch omits routine teardown note when include_routine=false.
+        let mut clean = base_record();
+        clean.teardown_scope = TeardownScope::ProcessTreeConfirmed;
+        clean.scratch_cleanup = ScratchCleanup::Cleaned;
+        clean.teardown_note = Some("routine fallback note".to_owned());
+        let diag_clean = extract_bounded_diagnostics(Some(&clean), false);
+        assert!(
+            !diag_clean.contains("routine fallback note"),
+            "routine note should stay omitted: {diag_clean:?}"
+        );
+
+        // Confirmed teardown + CleanupFailed attaches teardown_note even when include_routine=false.
+        let mut failed_with_note = base_record();
+        failed_with_note.teardown_scope = TeardownScope::ProcessTreeConfirmed;
+        failed_with_note.scratch_cleanup = ScratchCleanup::CleanupFailed {
+            path: "work-scratch-1".to_owned(),
+            error: "permission denied".to_owned(),
+        };
+        failed_with_note.teardown_note =
+            Some("scratch cleanup failed for 'work-scratch-1': permission denied".to_owned());
+        let diag_failed = extract_bounded_diagnostics(Some(&failed_with_note), false);
+        assert!(
+            diag_failed.contains("teardown: scratch cleanup failed for 'work-scratch-1'"),
+            "expected cleanup failure note in {diag_failed:?}"
+        );
+        assert_eq!(
+            diag_failed.matches("scratch cleanup failed").count(),
+            1,
+            "existing cleanup failure note must not be duplicated: {diag_failed:?}"
+        );
+
+        // Defensive fallback: CleanupFailed with teardown_note == None still reports path & error.
+        let mut failed_no_note = base_record();
+        failed_no_note.teardown_scope = TeardownScope::ProcessTreeConfirmed;
+        failed_no_note.scratch_cleanup = ScratchCleanup::CleanupFailed {
+            path: "work-scratch-2".to_owned(),
+            error: "device busy".to_owned(),
+        };
+        failed_no_note.teardown_note = None;
+        let diag_fallback = extract_bounded_diagnostics(Some(&failed_no_note), false);
+        assert!(
+            diag_fallback
+                .contains("teardown: scratch cleanup failed for 'work-scratch-2': device busy"),
+            "expected fallback cleanup failure detail in {diag_fallback:?}"
+        );
+
+        // When teardown_note carries unrelated text (e.g. spawn failure), CleanupFailed still
+        // appends the cleanup path and error without dropping the original note.
+        let mut failed_other_note = base_record();
+        failed_other_note.teardown_scope = TeardownScope::ProcessTreeConfirmed;
+        failed_other_note.scratch_cleanup = ScratchCleanup::CleanupFailed {
+            path: "work-scratch-3".to_owned(),
+            error: "read-only fs".to_owned(),
+        };
+        failed_other_note.teardown_note = Some("worker spawn failed: ENOENT".to_owned());
+        let diag_both = extract_bounded_diagnostics(Some(&failed_other_note), false);
+        assert!(
+            diag_both.contains("teardown: worker spawn failed: ENOENT"),
+            "original teardown note missing in {diag_both:?}"
+        );
+        assert!(
+            diag_both
+                .contains("teardown: scratch cleanup failed for 'work-scratch-3': read-only fs"),
+            "appended cleanup failure missing in {diag_both:?}"
+        );
+        assert_eq!(
+            diag_both.matches("scratch cleanup failed").count(),
+            1,
+            "expected single cleanup failure note in {diag_both:?}"
+        );
+    }
 }

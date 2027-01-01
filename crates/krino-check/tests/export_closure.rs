@@ -6,7 +6,8 @@ use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 
 use krino_check::export::{
-    ALL_EXPORT_ERROR_KINDS, ExportErrorKind, ExportLimits, validate_export_stream,
+    ALL_EXPORT_ERROR_KINDS, ExportError, ExportErrorKind, ExportLimits, ValidatedExport,
+    parse_export_stream, validate_export_stream,
 };
 use krino_check::header::{HeaderErrorKind, parse_and_verify_header_line};
 use krino_check::sha256::sha256;
@@ -31,12 +32,33 @@ fn export_with(lines: &[&str]) -> String {
     out
 }
 
-fn run(
+fn run_both_modes(
     data: &[u8],
     targets: &[&str],
-) -> Result<krino_check::export::ValidatedExport, ExportErrorKind> {
-    let mut reader = BufReader::new(Cursor::new(data));
-    validate_export_stream(&mut reader, targets, ExportLimits::default()).map_err(|e| e.kind())
+    limits: ExportLimits,
+) -> Result<ValidatedExport, ExportError> {
+    let mut r_val = BufReader::new(Cursor::new(data));
+    let validated = validate_export_stream(&mut r_val, targets, limits);
+    let mut r_parse = BufReader::new(Cursor::new(data));
+    let parsed = parse_export_stream(&mut r_parse, targets, limits);
+    match (validated, parsed) {
+        (Ok(v), Ok(p)) => {
+            assert_eq!(p.summary(), &v, "validate vs parse summary mismatch");
+            Ok(v)
+        }
+        (Err(e1), Err(e2)) => {
+            assert_eq!(e1, e2, "validate vs parse error mismatch");
+            Err(e1)
+        }
+        (v, p) => panic!(
+            "validate vs parse mode divergence: {v:?} / {:?}",
+            p.map(|x| x.summary().clone())
+        ),
+    }
+}
+
+fn run(data: &[u8], targets: &[&str]) -> Result<ValidatedExport, ExportErrorKind> {
+    run_both_modes(data, targets, ExportLimits::default()).map_err(|e| e.kind())
 }
 
 #[test]
@@ -296,11 +318,9 @@ fn rejects_all_body_framing_schema_index_safety_and_target_negatives() {
         r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
     ]);
 
-    // Exact max_total_bytes boundary is accepted.
-    let mut exact_cur = Cursor::new(minimal.as_bytes());
-    let mut exact_br = BufReader::new(&mut exact_cur);
-    let ok = validate_export_stream(
-        &mut exact_br,
+    // Exact max_total_bytes boundary is accepted in both modes.
+    let ok = run_both_modes(
+        minimal.as_bytes(),
         &["T"],
         ExportLimits {
             max_line_bytes: 4096,
@@ -391,11 +411,9 @@ fn rejects_all_body_framing_schema_index_safety_and_target_negatives() {
         "blank line",
     );
 
-    let mut cur = Cursor::new(minimal.as_bytes());
-    let mut br = BufReader::new(&mut cur);
     expect_err(
-        validate_export_stream(
-            &mut br,
+        run_both_modes(
+            minimal.as_bytes(),
             &["T"],
             ExportLimits {
                 max_line_bytes: 10,
@@ -408,11 +426,9 @@ fn rejects_all_body_framing_schema_index_safety_and_target_negatives() {
     );
 
     for cap in [10u64, (minimal.len() - 1) as u64] {
-        let mut c = Cursor::new(minimal.as_bytes());
-        let mut b = BufReader::new(&mut c);
         expect_err(
-            validate_export_stream(
-                &mut b,
+            run_both_modes(
+                minimal.as_bytes(),
                 &["T"],
                 ExportLimits {
                     max_line_bytes: 4096,
@@ -714,11 +730,11 @@ fn rejects_all_body_framing_schema_index_safety_and_target_negatives() {
         }
     }
     let mut failing = BufReader::new(FailAfterHeader(header_line().into_bytes(), 0));
-    expect_err(
-        validate_export_stream(&mut failing, &["T"], ExportLimits::default()).map_err(|e| e.kind()),
-        ExportErrorKind::IoError,
-        "io error",
-    );
+    let err_v = validate_export_stream(&mut failing, &["T"], ExportLimits::default()).unwrap_err();
+    let mut failing_p = BufReader::new(FailAfterHeader(header_line().into_bytes(), 0));
+    let err_p = parse_export_stream(&mut failing_p, &["T"], ExportLimits::default()).unwrap_err();
+    assert_eq!(err_v, err_p);
+    expect_err(Err(err_v.kind()), ExportErrorKind::IoError, "io error");
 
     // ALL_EXPORT_ERROR_KINDS has no duplicates and every non-InvalidHeader kind was hit.
     let set: BTreeSet<_> = ALL_EXPORT_ERROR_KINDS.iter().copied().collect();
@@ -746,9 +762,12 @@ fn enforces_unambiguous_targets_control_chars_and_decl_undeclared_refs() {
         r#"{"ie":0,"sort":0}"#,
         r#"{"axiom":{"name":4,"levelParams":[],"type":0,"isUnsafe":false}}"#,
     ]);
-    let mut reader = BufReader::new(Cursor::new(only_str_zero.as_bytes()));
-    let err = validate_export_stream(&mut reader, &["_private.M.0.foo"], ExportLimits::default())
-        .unwrap_err();
+    let err = run_both_modes(
+        only_str_zero.as_bytes(),
+        &["_private.M.0.foo"],
+        ExportLimits::default(),
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), ExportErrorKind::MissingTarget);
     assert!(err.message().contains("_private.M.0.foo"));
 
@@ -809,8 +828,8 @@ fn enforces_unambiguous_targets_control_chars_and_decl_undeclared_refs() {
         r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
     ]);
     for bad_t in ["A\0B", "A\nB", "A\tB", "A\x7fB"] {
-        let mut r = BufReader::new(Cursor::new(minimal.as_bytes()));
-        let err = validate_export_stream(&mut r, &[bad_t], ExportLimits::default()).unwrap_err();
+        let err =
+            run_both_modes(minimal.as_bytes(), &[bad_t], ExportLimits::default()).unwrap_err();
         assert_eq!(err.kind(), ExportErrorKind::InvalidTarget, "for {bad_t:?}");
     }
 
@@ -977,6 +996,14 @@ fn covers_header_order_mutual_inductives_streaming_io_hints_bounds_and_extra_key
         };
         let mut br = BufReader::with_capacity(cap, src);
         let res = validate_export_stream(&mut br, &["T"], ExportLimits::default()).unwrap();
+        let src_p = InterruptedReader {
+            data: sample.as_bytes(),
+            pos: 0,
+            step: 0,
+        };
+        let mut br_p = BufReader::with_capacity(cap, src_p);
+        let parsed = parse_export_stream(&mut br_p, &["T"], ExportLimits::default()).unwrap();
+        assert_eq!(parsed.summary(), &res, "cap={cap}");
         assert_eq!(res.bytes, sample.len() as u64, "cap={cap}");
         assert_eq!(res.lines, 4, "cap={cap}");
         assert_eq!(res.sha256, sha256(sample.as_bytes()), "cap={cap}");
@@ -1010,12 +1037,16 @@ fn covers_header_order_mutual_inductives_streaming_io_hints_bounds_and_extra_key
         pos: 0,
         fill_calls: 0,
     };
-    assert_eq!(
-        validate_export_stream(&mut bad_buf, &["T"], ExportLimits::default())
-            .unwrap_err()
-            .kind(),
-        ExportErrorKind::IoError
-    );
+    let e_bad_v =
+        validate_export_stream(&mut bad_buf, &["T"], ExportLimits::default()).unwrap_err();
+    let mut bad_buf_p = FailOnConsumeBufRead {
+        data: sample.as_bytes(),
+        pos: 0,
+        fill_calls: 0,
+    };
+    let e_bad_p = parse_export_stream(&mut bad_buf_p, &["T"], ExportLimits::default()).unwrap_err();
+    assert_eq!(e_bad_v, e_bad_p);
+    assert_eq!(e_bad_v.kind(), ExportErrorKind::IoError);
 
     // Custom BufRead whose fill_buf shrinks during CountingReader::consume fails closed.
     struct ShortOnConsumeBufRead<'a> {
@@ -1046,12 +1077,17 @@ fn covers_header_order_mutual_inductives_streaming_io_hints_bounds_and_extra_key
         pos: 0,
         fill_calls: 0,
     };
-    assert_eq!(
-        validate_export_stream(&mut short_buf, &["T"], ExportLimits::default())
-            .unwrap_err()
-            .kind(),
-        ExportErrorKind::IoError
-    );
+    let e_short_v =
+        validate_export_stream(&mut short_buf, &["T"], ExportLimits::default()).unwrap_err();
+    let mut short_buf_p = ShortOnConsumeBufRead {
+        data: sample.as_bytes(),
+        pos: 0,
+        fill_calls: 0,
+    };
+    let e_short_p =
+        parse_export_stream(&mut short_buf_p, &["T"], ExportLimits::default()).unwrap_err();
+    assert_eq!(e_short_v, e_short_p);
+    assert_eq!(e_short_v.kind(), ExportErrorKind::IoError);
 
     // 4. def.hints {"regular": n} enforces u32 bounds.
     let hints_u32_max = export_with(&[

@@ -69,9 +69,14 @@ const WORKER_PER_STREAM_DIAG_CAP: usize =
 /// Drains `reader` completely until EOF (preventing child SIGPIPE), retaining
 /// both head and tail slices within `cap` UTF-8 bytes so trailing diagnostics survive floods.
 fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
-    let marker = "\n...[omitted]\n";
-    let head_cap = cap / 2;
-    let tail_cap = cap.saturating_sub(head_cap).saturating_sub(marker.len());
+    const MARKER: &str = "\n...[omitted]\n";
+    let avail = cap.saturating_sub(MARKER.len());
+    let head_cap = if cap >= MARKER.len() { avail / 2 } else { cap };
+    let tail_cap = if cap >= MARKER.len() {
+        avail - head_cap
+    } else {
+        0
+    };
     let mut head = Vec::new();
     let mut tail = Vec::new();
     let mut truncated = false;
@@ -112,33 +117,39 @@ fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
             Err(_) => break,
         }
     }
+    let slice_head_tail = |head_s: &str, tail_s: &str| -> Vec<u8> {
+        if cap < MARKER.len() {
+            let mut end = cap.min(head_s.len());
+            while end > 0 && !head_s.is_char_boundary(end) {
+                end -= 1;
+            }
+            return head_s.as_bytes()[..end].to_vec();
+        }
+        let mut head_end = head_cap.min(head_s.len());
+        while head_end > 0 && !head_s.is_char_boundary(head_end) {
+            head_end -= 1;
+        }
+        let mut tail_start = tail_s.len().saturating_sub(tail_cap);
+        while tail_start < tail_s.len() && !tail_s.is_char_boundary(tail_start) {
+            tail_start += 1;
+        }
+        let mut out = String::with_capacity(head_end + MARKER.len() + (tail_s.len() - tail_start));
+        out.push_str(&head_s[..head_end]);
+        out.push_str(MARKER);
+        out.push_str(&tail_s[tail_start..]);
+        out.into_bytes()
+    };
     if !truncated {
         head.extend_from_slice(&tail);
         let text = String::from_utf8_lossy(&head);
         if text.len() <= cap {
             return text.into_owned().into_bytes();
         }
-        let mut start = text.len().saturating_sub(cap);
-        while start < text.len() && !text.is_char_boundary(start) {
-            start += 1;
-        }
-        return text[start..].as_bytes().to_vec();
+        return slice_head_tail(&text, &text);
     }
     let head_s = String::from_utf8_lossy(&head);
-    let mut head_end = head_cap.min(head_s.len());
-    while head_end > 0 && !head_s.is_char_boundary(head_end) {
-        head_end -= 1;
-    }
     let tail_s = String::from_utf8_lossy(&tail);
-    let mut tail_start = tail_s.len().saturating_sub(tail_cap);
-    while tail_start < tail_s.len() && !tail_s.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    let mut out = String::with_capacity(head_end + marker.len() + (tail_s.len() - tail_start));
-    out.push_str(&head_s[..head_end]);
-    out.push_str(marker);
-    out.push_str(&tail_s[tail_start..]);
-    out.into_bytes()
+    slice_head_tail(&head_s, &tail_s)
 }
 
 /// Runs `cmd` while draining both stdout and stderr completely to EOF with a
@@ -590,5 +601,99 @@ fn main() -> ExitCode {
             eprintln!("unknown krino-export-worker mode {other:?}");
             exit_code(WORKER_EXIT_USAGE)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::drain_bounded;
+    use std::io::Cursor;
+
+    #[test]
+    fn drain_bounded_keeps_head_marker_and_tail_when_lossy_utf8_expands_past_cap() {
+        // Raw bytes stay within cap - MARKER.len() (86 bytes for cap = 100), so `truncated`
+        // is false during read, yet invalid 0xFF bytes expand 3x to U+FFFD and exceed cap.
+        let mut raw = b"HEAD_START:".to_vec();
+        raw.extend(std::iter::repeat_n(0xFFu8, 40));
+        raw.extend_from_slice(b":TAIL_END");
+        assert!(raw.len() <= 86);
+
+        let out = drain_bounded(Cursor::new(&raw), 100);
+        assert!(out.len() <= 100, "output {} exceeded cap 100", out.len());
+        let text = std::str::from_utf8(&out).expect("valid UTF-8");
+        assert!(text.starts_with("HEAD_START:"), "missing head in {text:?}");
+        assert!(
+            text.contains("\n...[omitted]\n"),
+            "missing omission marker in {text:?}"
+        );
+        assert!(text.ends_with(":TAIL_END"), "missing tail in {text:?}");
+    }
+
+    #[test]
+    fn drain_bounded_respects_small_caps_and_large_floods() {
+        // Small caps below and around marker length (14 bytes) must never exceed cap.
+        assert_eq!("\n...[omitted]\n".len(), 14);
+        let mixed: Vec<u8> = [b"abc".as_slice(), &[0xFF; 12], b"xyz".as_slice()].concat();
+        for cap in [0usize, 1, 2, 10, 13, 14, 15, 16, 20, 27, 28, 30] {
+            let out = drain_bounded(Cursor::new(&mixed), cap);
+            assert!(
+                out.len() <= cap,
+                "cap={cap}: output len {} exceeded cap",
+                out.len()
+            );
+            let s = std::str::from_utf8(&out).expect("valid utf8");
+            if cap == 14 {
+                assert_eq!(s, "\n...[omitted]\n", "cap=14 must emit exact marker");
+            } else if cap < 14 {
+                assert!(
+                    "abc".starts_with(&s[..s.len().min(3)]),
+                    "cap={cap}: expected head prefix, got {s:?}"
+                );
+            }
+        }
+
+        // Exact raw-length boundary around cap - 14 (verbatim) vs cap - 13 (omission marker).
+        let cap = 40usize;
+        let exact_fit = "a".repeat(cap - 14);
+        assert_eq!(
+            drain_bounded(Cursor::new(exact_fit.as_bytes()), cap),
+            exact_fit.as_bytes()
+        );
+        let one_over = "a".repeat(cap - 13);
+        let out_over = drain_bounded(Cursor::new(one_over.as_bytes()), cap);
+        assert!(out_over.len() <= cap);
+        assert!(
+            std::str::from_utf8(&out_over)
+                .unwrap()
+                .contains("\n...[omitted]\n"),
+            "expected omission marker at cap - 13"
+        );
+
+        // Real multi-byte UTF-8 (3-byte and 4-byte scalars) straddling head_cap/tail_cap boundaries.
+        let mut mb = "A".to_owned();
+        for _ in 0..40 {
+            mb.push_str("\u{20AC}\u{1F389}");
+        }
+        mb.push('Z');
+        for mb_cap in [15usize, 18, 21, 25, 31, 40] {
+            let out = drain_bounded(Cursor::new(mb.as_bytes()), mb_cap);
+            assert!(out.len() <= mb_cap, "mb_cap={mb_cap}: len={}", out.len());
+            let s = std::str::from_utf8(&out).expect("valid utf8 across multibyte boundary");
+            assert!(
+                s.contains("\n...[omitted]\n"),
+                "mb_cap={mb_cap}: missing marker in {s:?}"
+            );
+        }
+
+        // Large flood drains to EOF and retains head + marker + tail within cap.
+        let mut flood = b"FIRST_LINE\n".to_vec();
+        flood.extend(std::iter::repeat_n(b'x', 64 * 1024));
+        flood.extend_from_slice(b"\nLAST_ERROR");
+        let out = drain_bounded(Cursor::new(&flood), 120);
+        assert!(out.len() <= 120);
+        let text = std::str::from_utf8(&out).unwrap();
+        assert!(text.starts_with("FIRST_LINE\n"), "{text:?}");
+        assert!(text.contains("\n...[omitted]\n"), "{text:?}");
+        assert!(text.ends_with("\nLAST_ERROR"), "{text:?}");
     }
 }
