@@ -786,32 +786,43 @@ mod linux_host_mock_tests {
             expected_leanexport_sha256: sha256(&fs::read(&export_bin).unwrap()),
         };
 
-        // Inject poisoned PATH (leading with fake `lean`), poisoned LEAN_PATH, and host marker
-        // directly into every compile worker's environment to prove the worker strips them via
-        // `env_clear()` before spawning `lean` or `leanexport`.
+        // Wrap `krino-export-worker` in a thin script that injects a poisoned PATH (leading with
+        // fake `lean`), poisoned LEAN_PATH, and host marker directly into the worker's own process
+        // environment (since `HostBackend` itself strips inherited env and pins PATH=/usr/bin:/bin)
+        // and records what the worker received, proving the worker's own `env_clear()` strips all
+        // three before spawning `lean` or `leanexport`.
         let dispatch = ExportDispatch::new();
         let clock = MonotonicClock::new();
         let base_resolver = make_export_resolver(&dispatch);
         let poisoned_path = format!("{}:/usr/bin:/bin", fake_path_dir.display());
+        let wrapper_env_log = log_dir.join("wrapper-env.log");
+        let poisoned_worker = tc_root.join("poisoned-worker-wrapper");
+        let real_worker = PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker"));
+        write_exec_script(
+            &poisoned_worker,
+            &format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 export PATH=\"{}\"\n\
+                 export KRINO_HOST_MARKER=\"secret-host-value\"\n\
+                 export LEAN_PATH=\"/poisoned/proof-olean-dir\"\n\
+                 {{\n\
+                   echo \"PATH=$PATH\"\n\
+                   echo \"KRINO_HOST_MARKER=$KRINO_HOST_MARKER\"\n\
+                   echo \"LEAN_PATH=$LEAN_PATH\"\n\
+                   echo \"---\"\n\
+                 }} >> \"{}\"\n\
+                 exec \"{}\" \"$@\"\n",
+                poisoned_path,
+                wrapper_env_log.display(),
+                real_worker.display()
+            ),
+        );
         let cfg = HostBackendConfig {
             cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
             ..HostBackendConfig::default()
         };
-        let backend = HostBackend::new(clock.fork(), cfg, move |req| {
-            let mut spec = base_resolver(req);
-            spec.extra_env
-                .push(("PATH".to_owned(), poisoned_path.clone()));
-            spec.extra_env.push((
-                "KRINO_HOST_MARKER".to_owned(),
-                "secret-host-value".to_owned(),
-            ));
-            spec.extra_env.push((
-                "LEAN_PATH".to_owned(),
-                "/poisoned/proof-olean-dir".to_owned(),
-            ));
-            spec
-        })
-        .expect("HostBackend::new");
+        let backend = HostBackend::new(clock.fork(), cfg, base_resolver).expect("HostBackend::new");
         let mut layer = JobLayer::new(backend, clock);
         let session = layer.open_session().unwrap();
         let options = ExportOptions {
@@ -819,7 +830,7 @@ mod linux_host_mock_tests {
                 .with_memory_limits(None, Some(512 * 1024 * 1024))
                 .with_max_heartbeats(Some(200_000)),
             limits: ExportLimits::default(),
-            worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+            worker_bin: poisoned_worker,
         };
         let src = b"theorem Demo : True := trivial\n";
         let out_dir = tmp.path().join("sealed-out");
@@ -886,6 +897,31 @@ mod linux_host_mock_tests {
                 .collect()
         };
         let tc_root_str = tc_root.to_string_lossy().into_owned();
+
+        let wrapper_logged = fs::read_to_string(&wrapper_env_log).unwrap();
+        let wrapper_recs = parse_records(&wrapper_logged);
+        assert_eq!(
+            wrapper_recs.len(),
+            3,
+            "expected 3 poisoned-worker invocations: {wrapper_logged}"
+        );
+        for (i, rec) in wrapper_recs.iter().enumerate() {
+            assert_eq!(
+                rec.get("PATH").map(String::as_str),
+                Some(poisoned_path.as_str()),
+                "worker invocation #{i} did not observe poisoned PATH: {rec:?}"
+            );
+            assert_eq!(
+                rec.get("KRINO_HOST_MARKER").map(String::as_str),
+                Some("secret-host-value"),
+                "worker invocation #{i} did not observe host marker: {rec:?}"
+            );
+            assert_eq!(
+                rec.get("LEAN_PATH").map(String::as_str),
+                Some("/poisoned/proof-olean-dir"),
+                "worker invocation #{i} did not observe poisoned LEAN_PATH: {rec:?}"
+            );
+        }
 
         let lean_logged = fs::read_to_string(&lean_log).unwrap();
         assert!(!lean_logged.contains("/poisoned/"), "{lean_logged}");
