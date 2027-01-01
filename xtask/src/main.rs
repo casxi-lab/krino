@@ -7,6 +7,7 @@ mod corpus;
 mod deps;
 mod docs;
 mod engine;
+mod mutation_probe;
 mod pins;
 mod problems;
 mod receipt;

@@ -421,6 +421,7 @@ fn run_crates_lean_tests(
 
 /// The lean step.
 pub fn run(root: &Path, facts: &mut Facts) -> Result<(), String> {
+    crate::mutation_probe::run(root, facts)?;
     let tree = Tree::load(root)?;
     let mut problems = Problems::default();
     let cases = cases(&tree, &mut problems);
