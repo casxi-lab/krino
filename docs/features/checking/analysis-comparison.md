@@ -81,11 +81,11 @@ The three standard axioms are matched only when **both** the exact canonical
 constant name and the transitive `krino.canon/0` bundle digest match the
 compiled constants in `crates/krino-check/src/analyze.rs`:
 
-| Standard axiom | Constant | `krino.canon/0` SHA-256 digest (Lean 4.37.1) |
-| --- | --- | --- |
-| `propext` | `STD_PROPEXT_DIGEST` | `pending-empirical-pin` |
-| `Classical.choice` | `STD_CLASSICAL_CHOICE_DIGEST` | `pending-empirical-pin` |
-| `Quot.sound` | `STD_QUOT_SOUND_DIGEST` | `pending-empirical-pin` |
+| Standard axiom | Constant | Transitive type-closure dependencies | `krino.canon/0` SHA-256 digest (Lean 4.37.1) |
+| --- | --- | --- | --- |
+| `propext` | `STD_PROPEXT_DIGEST` | `Eq`, `Eq.rec`, `Eq.refl`, `Iff`, `Iff.intro`, `Iff.rec` | `76ba9c6266db41a5322c3b1d06d4a99e4c83125b14262d90492a44677a3be987` |
+| `Classical.choice` | `STD_CLASSICAL_CHOICE_DIGEST` | `Nonempty`, `Nonempty.intro`, `Nonempty.rec` | `1428851423ad42304a5e0a6710662ca718efe7a377312ea5d53340ed2cee5cfd` |
+| `Quot.sound` | `STD_QUOT_SOUND_DIGEST` | `Eq`, `Eq.rec`, `Eq.refl`, `Quot`, `Quot.mk` | `61bb9443c5d90079af7a344540c50dfb36b8243080d43071e89a493409629364` |
 
 Pinned-toolchain integration testing (`crates/krino-check/tests/leanexport_analyze.rs`)
 verifies that each standard axiom produces one identical canonical digest

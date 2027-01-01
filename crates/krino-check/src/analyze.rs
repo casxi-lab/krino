@@ -20,16 +20,15 @@ use crate::sha256::Digest;
 /// Versioned schema identifier for canonical standard-axiom bundle digests.
 pub const CANON_DIGEST_SCHEMA: &str = canon::CANON_SCHEMA;
 
-// Pinned transitive `krino.canon/0` SHA-256 digests for the three standard
-// Lean 4.37.1 axioms (covering each axiom's level parameter count, canonical
-// type, and every transitively read declaration in its type closure).
-// Placeholder values until empirically pinned on Lean 4.37.1 positives.
+// Empirically pinned transitive `krino.canon/0` SHA-256 digests for the three
+// standard Lean 4.37.1 axioms (covering each axiom's level parameter count,
+// canonical type, and every transitively read declaration in its type closure).
 pub const STD_PROPEXT_DIGEST: &str =
-    "0000000000000000000000000000000000000000000000000000000000000001";
+    "76ba9c6266db41a5322c3b1d06d4a99e4c83125b14262d90492a44677a3be987";
 pub const STD_CLASSICAL_CHOICE_DIGEST: &str =
-    "0000000000000000000000000000000000000000000000000000000000000002";
+    "1428851423ad42304a5e0a6710662ca718efe7a377312ea5d53340ed2cee5cfd";
 pub const STD_QUOT_SOUND_DIGEST: &str =
-    "0000000000000000000000000000000000000000000000000000000000000003";
+    "61bb9443c5d90079af7a344540c50dfb36b8243080d43071e89a493409629364";
 
 define_unit_enum! {
     "One of the three standard Lean axioms matched by exact name plus transitive canonical digest.",
