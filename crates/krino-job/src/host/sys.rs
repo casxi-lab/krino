@@ -360,20 +360,29 @@ pub fn current_uid() -> u32 {
 /// Computes the desired `RLIMIT_CORE` byte ceiling and optional caveat for
 /// spawned workers.
 ///
-/// When `/proc/sys/kernel/core_pattern` starts with `|` (piped core handler)
-/// and the parent process hard `RLIMIT_CORE` is at least 1 byte, returns
-/// `(1, None)` to trigger Linux's `fs/coredump.c` pipe-abort fast path without
-/// invoking userspace core handlers. If `core_pattern` is piped while parent
-/// hard `RLIMIT_CORE == 0`, returns `(0, Some(caveat))` because Linux still
-/// invokes the piped handler under `RLIMIT_CORE = 0` and the child cannot raise
-/// its hard limit to `1`. Otherwise returns `(0, None)`.
+/// Per Linux `core(5)`, `RLIMIT_CORE = 0` is ignored when
+/// `/proc/sys/kernel/core_pattern` pipes core dumps to a program (`|...`),
+/// whereas Linux kernel `fs/coredump.c` aborts piped core dumps on the
+/// `limit == 1` sentinel. When `core_pattern` starts with `|` and the parent
+/// process hard `RLIMIT_CORE` is at least 1 byte, returns `(1, None)`; when
+/// `core_pattern` is piped while parent hard `RLIMIT_CORE == 0`, returns
+/// `(0, Some(caveat))`. If `/proc/sys/kernel/core_pattern` cannot be read or
+/// starts with `@` (socket target), returns `(0, Some(caveat))`. Otherwise
+/// returns `(0, None)`.
 pub fn desired_no_core_rlimit() -> (u64, Option<&'static str>) {
+    const READ_ERR_CAVEAT: &str =
+        "unable to read /proc/sys/kernel/core_pattern; core-dump suppression cannot be verified";
+    const SOCKET_CAVEAT: &str =
+        "core_pattern uses '@' socket target; RLIMIT_CORE=0 suppression is not guaranteed";
     const PIPED_ZERO_CAVEAT: &str = "piped core_pattern with parent hard RLIMIT_CORE=0 cannot raise limit to 1; \
          Linux still invokes the piped core handler, so no-core-file is not guaranteed";
-    let piped = fs::read_to_string("/proc/sys/kernel/core_pattern")
-        .map(|s| s.starts_with('|'))
-        .unwrap_or(false);
-    if !piped {
+    let Ok(pattern) = fs::read_to_string("/proc/sys/kernel/core_pattern") else {
+        return (0, Some(READ_ERR_CAVEAT));
+    };
+    if pattern.starts_with('@') {
+        return (0, Some(SOCKET_CAVEAT));
+    }
+    if !pattern.starts_with('|') {
         return (0, None);
     }
     // SAFETY: `libc::rlimit` is a plain C POD struct valid when zeroed.

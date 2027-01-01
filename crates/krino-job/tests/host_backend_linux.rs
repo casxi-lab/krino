@@ -2614,7 +2614,9 @@ fn termination_signal_locks_cgroup_shell_folding_vs_fallback_waitpid() {
 
 #[test]
 fn no_core_dump_rlimit_applied_and_sigabrt_leaves_no_core_files() {
-    let core_pattern = fs::read_to_string("/proc/sys/kernel/core_pattern").unwrap_or_default();
+    let core_pattern_res = fs::read_to_string("/proc/sys/kernel/core_pattern");
+    let core_pattern_err = core_pattern_res.is_err();
+    let core_pattern = core_pattern_res.unwrap_or_default();
     let self_limits = fs::read_to_string("/proc/self/limits").expect("read /proc/self/limits");
     let parent_hard_str = self_limits
         .lines()
@@ -2623,8 +2625,10 @@ fn no_core_dump_rlimit_applied_and_sigabrt_leaves_no_core_files() {
         .expect("Max core file size hard limit in /proc/self/limits");
     let parent_hard_allows_one =
         parent_hard_str == "unlimited" || parent_hard_str.parse::<u64>().is_ok_and(|n| n >= 1);
-    let piped = core_pattern.starts_with('|');
+    let piped = !core_pattern_err && core_pattern.starts_with('|');
+    let socket_target = !core_pattern_err && core_pattern.starts_with('@');
     let computed_expected = u64::from(piped && parent_hard_allows_one);
+    let expect_caveat = core_pattern_err || socket_target || (piped && !parent_hard_allows_one);
     eprintln!(
         "no-core check: core_pattern={:?}, parent_hard={}, expected_rlimit={}",
         core_pattern.trim(),
@@ -2657,7 +2661,7 @@ fn no_core_dump_rlimit_applied_and_sigabrt_leaves_no_core_files() {
         );
         assert_eq!(
             backend.core_dump_suppression_caveat().is_some(),
-            piped && !parent_hard_allows_one
+            expect_caveat
         );
         let mut layer = JobLayer::new(backend, clock);
         let session = layer.open_session().expect("session");
@@ -2752,5 +2756,116 @@ fn no_core_dump_rlimit_applied_and_sigabrt_leaves_no_core_files() {
         assert!(layer.shutdown().is_empty());
     }
 
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn check_role_rejects_parse_sideband_report_false_before_spawn() {
+    let mut work = HandoffDir::new("check-no-sideband").expect("handoff");
+    let marker = work.path().join("spawned");
+    let marker_str = marker.to_string_lossy().into_owned();
+    let clock = ManualClock::new(10);
+    let backend = HostBackend::new(
+        clock.fork(),
+        HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
+        move |_| {
+            HostCommandSpec::new("/bin/sh")
+                .with_args(["-c", &format!("touch '{marker_str}' && exit 0")])
+                .with_forward_budget_args(false)
+                .with_parse_sideband_report(false)
+        },
+    )
+    .expect("backend");
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Check(CheckRoleConfig::new()),
+            JobBudget::new(1, 500),
+            sample_digest(0x73),
+        )
+        .expect("submit");
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(job).is_some()
+    });
+    assert!(layer.backend().is_job_settled(job));
+    assert_eq!(
+        layer.terminal(job),
+        Some(TerminalState::Failed(FailureReason::InvalidRoleDeclaration))
+    );
+    let rec = layer.backend().record(job).expect("record");
+    assert!(
+        rec.teardown_note
+            .as_deref()
+            .is_some_and(|n| n.contains("parse_sideband_report")),
+        "expected parse_sideband_report rejection note, got {:?}",
+        rec.teardown_note
+    );
+    assert!(!marker.exists(), "check worker must never spawn");
+    assert!(layer.shutdown().is_empty());
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn parse_sideband_report_false_rejects_structured_report_and_handoff_root() {
+    let mut work = HandoffDir::new("no-sideband-incompat").expect("handoff");
+    let marker = work.path().join("spawned");
+    let handoff = work.path().join("handoff");
+    fs::create_dir(&handoff).expect("mkdir handoff");
+
+    for (idx, use_handoff) in [false, true].into_iter().enumerate() {
+        let marker_str = marker.to_string_lossy().into_owned();
+        let handoff_clone = handoff.clone();
+        let clock = ManualClock::new(10);
+        let backend = HostBackend::new(
+            clock.fork(),
+            HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
+            move |_| {
+                let mut spec = HostCommandSpec::new("/bin/sh")
+                    .with_args(["-c", &format!("touch '{marker_str}' && exit 0")])
+                    .with_forward_budget_args(false)
+                    .with_parse_sideband_report(false);
+                if use_handoff {
+                    spec = spec.with_handoff_root(&handoff_clone);
+                } else {
+                    spec = spec.with_require_structured_report(true);
+                }
+                spec
+            },
+        )
+        .expect("backend");
+        let mut layer = JobLayer::new(backend, clock);
+        let session = layer.open_session().expect("session");
+        let job = layer
+            .submit_single(
+                JobSpec::single(session, Versions::new(idx as u64 + 1, 0, 0)),
+                WorkerRoleConfig::Run(RunRoleConfig::new()),
+                JobBudget::new(1, 500),
+                sample_digest(0x74 + idx as u8),
+            )
+            .expect("submit");
+        drain_until(&mut layer, Duration::from_secs(10), |l| {
+            l.terminal(job).is_some()
+        });
+        assert!(layer.backend().is_job_settled(job));
+        assert_eq!(
+            layer.terminal(job),
+            Some(TerminalState::Failed(FailureReason::InternalError))
+        );
+        let rec = layer.backend().record(job).expect("record");
+        assert!(
+            rec.teardown_note
+                .as_deref()
+                .is_some_and(|n| n.contains("parse_sideband_report")),
+            "expected incompatibility note for use_handoff={use_handoff}, got {:?}",
+            rec.teardown_note
+        );
+        assert!(
+            !marker.exists(),
+            "incompatible spec must never spawn (use_handoff={use_handoff})"
+        );
+        assert!(layer.shutdown().is_empty());
+    }
     work.cleanup().expect("cleanup");
 }

@@ -506,18 +506,18 @@ supports single- and multi-stage structured workers alongside three-stage
     (never shell `ulimit -c`) computed once in `HostBackend::new`: per Linux
     `core(5)`, `RLIMIT_CORE = 0` is ignored when `/proc/sys/kernel/core_pattern`
     pipes core dumps to a program starting with `|`, whereas Linux kernel
-    `fs/coredump.c` (`umh_coredump_setup()` and the piped coredump `limit == 1`
-    sentinel check) aborts core dumping when `RLIMIT_CORE == 1` to prevent
-    recursive handler dumps. Accordingly, when `/proc/sys/kernel/core_pattern`
-    starts with `|` and the parent hard `RLIMIT_CORE` is at least 1 byte, the
-    limit is set to `1` byte; otherwise it is set to `0`. Under a piped
-    `core_pattern`, if the parent hard limit is already `0`, the child cannot
-    raise `RLIMIT_CORE` to `1`, Linux still invokes the piped core handler,
-    no-core-file is **not** guaranteed, core dumps may still be written by the
-    handler, `SIGABRT` teardown may be slower, and
-    `HostBackend::core_dump_suppression_caveat()` /
-    `HostJobRecord::core_dump_caveat` surfaces that condition explicitly.
-    Outside the pure core, `HostMonotonicClock` in
+    `fs/coredump.c` (the piped coredump `limit == 1` sentinel check) aborts
+    core dumping when `RLIMIT_CORE == 1` to prevent recursive handler dumps.
+    Accordingly, when `/proc/sys/kernel/core_pattern` starts with `|` and the
+    parent hard `RLIMIT_CORE` is at least 1 byte, the limit is set to `1` byte;
+    otherwise it is set to `0`. Under a piped `core_pattern`, if the parent
+    hard limit is already `0`, the child cannot raise `RLIMIT_CORE` to `1`,
+    Linux still invokes the piped core handler, no-core-file is **not**
+    guaranteed, core dumps may still be written by the handler, `SIGABRT`
+    teardown may be slower, and `HostBackend::core_dump_suppression_caveat()` /
+    `HostJobRecord::core_dump_caveat` surfaces that condition explicitly (and
+    likewise surfaces a conservative caveat when `/proc/sys/kernel/core_pattern`
+    cannot be read or uses an `@` socket target). Outside the pure core, `HostMonotonicClock` in
     [budget.rs](../../../crates/krino-job/src/host/budget.rs) implements
     `JobClock` over `std::time::Instant` with a shared origin across `fork()`
     for real-time host runners.
@@ -746,7 +746,12 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
   `exit 137` / `exit 200` cross-mode classification, real worker propagation
   of `LEAN_NUM_THREADS`, `--memory`, and `-DmaxHeartbeats`, verified scope
   `CgroupV2` recording while live, finalized-only `HostBackend::take_record`
-  release, and rejection of unverified cgroup scope paths — plus the Linux unit
+  release, `HostBackend::is_job_settled`, bounded initial stdin (`None` EOF and
+  `Some` delivery/bounds), cgroup `128+N` vs fallback `waitpid` signal folding,
+  `RLIMIT_CORE` no-core-dump checks, `parse_sideband_report = false` rejection
+  on `Check`/`require_structured_report`/`handoff_root`, `HostMonotonicClock`
+  portability (in `host_budget_portable.rs`), and rejection of unverified
+  cgroup scope paths — plus the Linux unit
   tests in `host::linux::tests` covering externally reaped `ECHILD`, forged
   `.start` unverified-scope teardown and reason differentiation (start-file
   parse, path, and ceiling failures), `/proc`-attached unverified sweep and
@@ -780,7 +785,16 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     (never parsed from truncatable stdout/stderr), read safely with
     `read_regular_file_bounded` (`symlink_metadata` + `O_NOFOLLOW | O_NONBLOCK`,
     `16 KiB` ceiling, never blocking on FIFOs or symlinks). Structured
-    reporting is unconditionally mandatory for `WorkerRole::Check`, and strict
+    reporting is unconditionally mandatory for `WorkerRole::Check`. Callers
+    running untrusted user code or plain compilers that do not speak the
+    sideband protocol may set `HostCommandSpec::with_parse_sideband_report(false)`
+    so `HostBackend` skips both stage polling and final report parsing while
+    still cleaning up the report path; `parse_sideband_report = false` is
+    rejected before spawning for `WorkerRole::Check` (`InvalidRoleDeclaration`)
+    and whenever `require_structured_report` or `handoff_root` is set
+    (`InternalError`). Callers driving `JobLayer` directly can check
+    `HostBackend::is_job_settled(id)` (`!active.contains_key(&id)`) before
+    finalizing or removing external scratch. Strict
     per-role whitelists apply to both `stage` and `final` lines (`Compile`:
     `stage` allows `ok`/`needs_exec_right`/`semantic_error elaboration` and
     `final` allows `ok`/`elaboration_error`/`needs_exec_right`; `Run`: `stage`

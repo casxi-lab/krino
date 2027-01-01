@@ -190,6 +190,14 @@ pub(crate) fn validate_host_command_spec(spec: &HostCommandSpec) -> Result<(), S
             );
         }
     }
+    if !spec.parse_sideband_report
+        && (spec.require_structured_report || spec.handoff_root.is_some())
+    {
+        return Err(
+            "parse_sideband_report=false is incompatible with require_structured_report or handoff_root"
+                .to_owned(),
+        );
+    }
     Ok(())
 }
 
@@ -258,6 +266,12 @@ pub struct HostCommandSpec {
     /// Whether [`HostBackend`] appends [`WorkerBudgetEnv::cli_args`] at the tail
     /// of `args` (set `false` when flags must precede positional args or `--`).
     pub forward_budget_args: bool,
+    /// Whether [`HostBackend`] polls and parses `KRINO_REPORT_FILE` for
+    /// structured stage and final reports (default `true`). Set `false` for
+    /// untrusted user programs or plain compilers that do not speak the
+    /// sideband protocol; incompatible with `WorkerRole::Check`,
+    /// `require_structured_report`, or `handoff_root`.
+    pub parse_sideband_report: bool,
     /// When `true`, the worker must write a valid structured sideband report
     /// to `KRINO_REPORT_FILE`; missing or malformed reports fail with
     /// [`FailureReason::ProtocolError`].
@@ -283,6 +297,7 @@ impl HostCommandSpec {
             extra_env: Vec::new(),
             working_dir: None,
             forward_budget_args: true,
+            parse_sideband_report: true,
             require_structured_report: false,
             handoff_root: None,
             max_export_bytes: report::DEFAULT_MAX_EXPORT_BYTES,
@@ -315,6 +330,11 @@ impl HostCommandSpec {
 
     pub const fn with_forward_budget_args(mut self, forward: bool) -> Self {
         self.forward_budget_args = forward;
+        self
+    }
+
+    pub const fn with_parse_sideband_report(mut self, parse: bool) -> Self {
+        self.parse_sideband_report = parse;
         self
     }
 
@@ -408,6 +428,7 @@ struct JobState {
     scratch_dir: Option<PathBuf>,
     report_path: Option<PathBuf>,
     stdin_path: Option<PathBuf>,
+    parse_sideband_report: bool,
     require_structured_report: bool,
     handoff_root: Option<PathBuf>,
     max_export_bytes: u64,
@@ -452,6 +473,7 @@ impl JobState {
             scratch_dir: None,
             report_path: None,
             stdin_path: None,
+            parse_sideband_report: true,
             require_structured_report: false,
             handoff_root: None,
             max_export_bytes: 0,
@@ -755,6 +777,12 @@ fn create_private_runtime_dir() -> io::Result<PathBuf> {
     let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
     let seq = RUNTIME_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!("krino-host-{}-{seq}-{hex}", std::process::id()));
+    if !dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "host runtime directory must be absolute",
+        ));
+    }
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     Ok(dir)
 }
@@ -929,6 +957,12 @@ impl HostBackend {
     /// `RLIMIT_CORE == 0` prevent bypassing the userspace core handler.
     pub const fn core_dump_suppression_caveat(&self) -> Option<&'static str> {
         self.core_dump_caveat
+    }
+
+    /// Returns `true` when `id` is no longer active in this backend (settled
+    /// after finalization or rejected before spawning).
+    pub fn is_job_settled(&self, id: JobId) -> bool {
+        !self.active.contains_key(&id)
     }
 
     /// Returns any error observed while removing the backend's `runtime_dir`
@@ -1196,7 +1230,8 @@ impl HostBackend {
             let Some(job) = self.active.get_mut(&id) else {
                 return;
             };
-            if !job.st.started_emitted
+            if !job.st.parse_sideband_report
+                || !job.st.started_emitted
                 || job.st.kill_req
                 || job.st.unverified_scope
                 || job.st.report_protocol_error.is_some()
@@ -1294,7 +1329,8 @@ impl HostBackend {
 
         let mut remaining_stages = Vec::new();
         let mut handoff_report = None;
-        if let Some(BackendEvent::Finished { job: ev_job, .. }) = ev
+        if job.st.parse_sideband_report
+            && let Some(BackendEvent::Finished { job: ev_job, .. }) = ev
             && !killed
             && !job.st.coop_req
             && !job.st.unverified_scope
@@ -1849,6 +1885,20 @@ impl JobBackend for HostBackend {
             .insert(request.id, HostJobRecord::new(request.id, enf, env));
 
         let spec = (self.resolver)(&request);
+        if request.role.role() == WorkerRole::Check && !spec.parse_sideband_report {
+            if let Some(rec) = self.records.get_mut(&request.id) {
+                rec.teardown_note = Some(
+                    "clean check launch rejected: WorkerRole::Check requires parse_sideband_report=true"
+                        .to_owned(),
+                );
+            }
+            self.finished_jobs.insert(request.id);
+            self.send_ev(BackendEvent::Finished {
+                job: request.id,
+                report: FinishReport::Failed(FailureReason::InvalidRoleDeclaration),
+            });
+            return;
+        }
         if request.role.role() == WorkerRole::Check
             && let Err(reason) = validate_clean_check_launch(&spec)
         {
@@ -1958,6 +2008,7 @@ impl JobBackend for HostBackend {
         job.st.scratch_dir = Some(scratch_dir);
         job.st.report_path = Some(report_path);
         job.st.stdin_path = stdin_path;
+        job.st.parse_sideband_report = spec.parse_sideband_report;
         job.st.require_structured_report =
             spec.require_structured_report || request.role.role() == WorkerRole::Check;
         job.st.handoff_root = spec.handoff_root;
