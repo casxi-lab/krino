@@ -96,7 +96,7 @@ fn assert_independent_valid_header(sample: &[u8]) {
         .position(|&b| b == b'\n')
         .expect("accepted header must contain a terminating newline");
     assert!(
-        nl_pos + 1 <= MAX_HEADER_LINE_BYTES,
+        nl_pos < MAX_HEADER_LINE_BYTES,
         "accepted header exceeds {MAX_HEADER_LINE_BYTES} bytes"
     );
     let raw_line = &sample[..nl_pos];
