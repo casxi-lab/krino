@@ -262,6 +262,10 @@ fn run_worker(cfg: WorkerConfig) -> ExitCode {
         }
     };
 
+    if let Err(err) = write_launch_marker(&cfg.result_file) {
+        eprintln!("krino-check-worker failed to write launch marker: {err}");
+    }
+
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let (out_cap, err_cap) = (cfg.stdout_cap, cfg.stderr_cap);

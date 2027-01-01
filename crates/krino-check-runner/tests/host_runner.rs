@@ -274,26 +274,36 @@ fn pre_stage_bad_binary_refused_with_zero_launches() {
         (
             CheckerBinarySpec::with_digest(&symlink_path, valid_bin.expected_sha256),
             None,
+            None,
         ),
         (
             CheckerBinarySpec::with_digest(&valid_bin.path, wrong_digest),
             None,
+            Some("digest_mismatch"),
         ),
         (
             CheckerBinarySpec::with_digest(&missing_path, valid_bin.expected_sha256),
+            None,
             None,
         ),
         (
             CheckerBinarySpec::with_digest(&oversized_path, valid_bin.expected_sha256),
             None,
+            None,
         ),
         (
             CheckerBinarySpec::pinned(CheckerKind::ConRon, &missing_path),
             Some(CheckerKind::ConRon.pinned_revision()),
+            None,
+        ),
+        (
+            CheckerBinarySpec::pinned(CheckerKind::ConRon, &valid_bin.path),
+            Some(CheckerKind::ConRon.pinned_revision()),
+            Some("digest_mismatch"),
         ),
     ];
 
-    for (bad_cr, expected_pinned_rev) in cases {
+    for (bad_cr, expected_pinned_rev, expected_note) in cases {
         let (mut layer, dispatch, session) = make_layer(ManualClock::new(0));
         let options = make_options(dir.path(), real_worker_bin());
         let binaries = CheckerBinaries {
@@ -320,8 +330,73 @@ fn pre_stage_bad_binary_refused_with_zero_launches() {
         assert_eq!(report.synthesis.verdict(), CombinedVerdict::Error);
         assert!(!report.conclusion_committed);
         assert!(report.con_ron.job_id.is_none());
+        assert!(!report.con_ron.checker_launched);
+        assert!(report.leanchecker_paranoid.checker_launched);
         assert_eq!(report.con_ron.pinned_revision, expected_pinned_rev);
         assert!(report.con_ron.verified_binary_sha256.is_none());
+        if let Some(substr) = expected_note {
+            assert!(
+                report
+                    .con_ron
+                    .diagnostic_notes
+                    .iter()
+                    .any(|n| n.contains(substr)),
+                "expected diagnostic note containing {substr:?}, got {:?}",
+                report.con_ron.diagnostic_notes
+            );
+        }
+        assert!(layer.committed_conclusions().is_empty());
+        assert!(layer.shutdown().is_empty());
+    }
+
+    // Pinned `leanchecker-paranoid` pointing at an existing executable with a
+    // non-matching digest must also refuse pre-stage with zero launches.
+    {
+        let (mut layer, dispatch, session) = make_layer(ManualClock::new(0));
+        let options = make_options(dir.path(), real_worker_bin());
+        let binaries = CheckerBinaries {
+            con_ron: par_ok,
+            leanchecker_paranoid: CheckerBinarySpec::pinned(
+                CheckerKind::LeanCheckerParanoid,
+                &valid_bin.path,
+            ),
+        };
+        let req = CheckRunRequest {
+            session,
+            versions: Versions::new(1, 0, 0),
+            handoff: &handoff,
+            binaries: &binaries,
+            options: &options,
+        };
+        let out = run_dual_check(&mut layer, &dispatch, &req, &AtomicBool::new(false))
+            .expect("pinned paranoid mismatch run");
+        let CheckRunOutcome::Synthesized(report) = out else {
+            panic!("expected Synthesized, got {out:?}");
+        };
+        assert_eq!(report.synthesis.con_ron(), ConRonOutcome::Accepted);
+        assert_eq!(
+            report.synthesis.leanchecker_paranoid(),
+            ParanoidOutcome::Error
+        );
+        assert_eq!(report.synthesis.verdict(), CombinedVerdict::Error);
+        assert!(!report.conclusion_committed);
+        assert!(report.leanchecker_paranoid.job_id.is_none());
+        assert!(report.con_ron.checker_launched);
+        assert!(!report.leanchecker_paranoid.checker_launched);
+        assert_eq!(
+            report.leanchecker_paranoid.pinned_revision,
+            Some(CheckerKind::LeanCheckerParanoid.pinned_revision())
+        );
+        assert!(report.leanchecker_paranoid.verified_binary_sha256.is_none());
+        assert!(
+            report
+                .leanchecker_paranoid
+                .diagnostic_notes
+                .iter()
+                .any(|n| n.contains("digest_mismatch")),
+            "expected digest_mismatch diagnostic note, got {:?}",
+            report.leanchecker_paranoid.diagnostic_notes
+        );
         assert!(layer.committed_conclusions().is_empty());
         assert!(layer.shutdown().is_empty());
     }
@@ -383,6 +458,8 @@ fn post_stage_pre_exec_swap_aborts_with_zero_launches_and_classifies_error() {
         panic!("expected Synthesized, got {out:?}");
     };
     assert!(!marker.exists(), "swapped staged binary must never launch");
+    assert!(!report.con_ron.checker_launched);
+    assert!(report.leanchecker_paranoid.checker_launched);
     assert_eq!(report.synthesis.con_ron(), ConRonOutcome::Error);
     assert_eq!(
         report.synthesis.leanchecker_paranoid(),
@@ -1001,6 +1078,8 @@ fn dual_accept_commits_parent_once_and_checks_commit_gate() {
     assert_eq!(layer.committed_conclusions(), &[report.parent_job_id]);
     assert!(report.con_ron.pinned_revision.is_none());
     assert!(report.leanchecker_paranoid.pinned_revision.is_none());
+    assert!(report.con_ron.checker_launched);
+    assert!(report.leanchecker_paranoid.checker_launched);
     assert_eq!(
         report.con_ron.verified_binary_sha256,
         Some(binaries.con_ron.expected_sha256)
@@ -2065,6 +2144,101 @@ fn relative_worker_bin_and_staging_parent_rejected_before_job_submission() {
 }
 
 #[test]
+fn invalid_staging_parent_rejected_before_job_submission() {
+    let _guard = lock_subprocess_tests();
+    let mut dir = test_handoff_dir("invalid-staging-parent");
+    let handoff = make_sealed_handoff(dir.path());
+    let launch_marker = dir.path().join("checker.launched");
+    let marker_script = format!(
+        "#!/bin/sh\necho hit > '{}'\nexit 0\n",
+        launch_marker.display()
+    );
+    let cr_ok = write_fake_checker(&dir.path().join("cr-ok"), &marker_script);
+    let par_ok = write_fake_checker(&dir.path().join("par-ok"), &marker_script);
+    let binaries = CheckerBinaries {
+        con_ron: cr_ok.clone(),
+        leanchecker_paranoid: par_ok,
+    };
+
+    let missing_staging = dir.path().join("missing-staging");
+    let file_staging = dir.path().join("file-staging");
+    fs::write(&file_staging, b"not a directory").expect("write regular file");
+    let real_dir = dir.path().join("real-staging-dir");
+    fs::create_dir(&real_dir).expect("create real staging dir");
+    let symlink_staging = dir.path().join("symlink-staging");
+    std::os::unix::fs::symlink(&real_dir, &symlink_staging).expect("create staging symlink");
+    let trailing_slash_symlink = PathBuf::from(format!("{}/", symlink_staging.display()));
+
+    for (label, bad_path) in [
+        ("missing", missing_staging),
+        ("regular-file", file_staging),
+        ("symlink-dir", symlink_staging),
+        ("symlink-dir-trailing-slash", trailing_slash_symlink),
+    ] {
+        let (mut layer, dispatch, session) = make_layer(ManualClock::new(0));
+        let dual_opts = CheckRunOptions {
+            worker_bin: real_worker_bin(),
+            budgets: DualCheckBudgets::default(),
+            staging_parent: Some(bad_path.clone()),
+        };
+        let dual_req = CheckRunRequest {
+            session,
+            versions: Versions::new(1, 0, 0),
+            handoff: &handoff,
+            binaries: &binaries,
+            options: &dual_opts,
+        };
+        let dual_res = run_dual_check(&mut layer, &dispatch, &dual_req, &AtomicBool::new(false));
+        assert!(
+            matches!(
+                &dual_res,
+                Err(CheckRunnerError::InvalidConfig(msg)) if msg.contains("staging_parent")
+            ),
+            "{label} dual: expected InvalidConfig mentioning staging_parent, got {dual_res:?}"
+        );
+        assert!(
+            layer.machine().job_ids().is_empty(),
+            "{label} dual: must submit zero jobs on invalid staging_parent"
+        );
+
+        let single_opts = SingleCheckOptions {
+            worker_bin: real_worker_bin(),
+            budget: CheckerBudget::con_ron_default(),
+            staging_parent: Some(bad_path),
+        };
+        let single_req = SingleCheckRequest {
+            session,
+            versions: Versions::new(1, 0, 0),
+            handoff: &handoff,
+            checker: CheckerKind::ConRon,
+            binary: &cr_ok,
+            options: &single_opts,
+        };
+        let single_res =
+            run_single_checker(&mut layer, &dispatch, &single_req, &AtomicBool::new(false));
+        assert!(
+            matches!(
+                &single_res,
+                Err(CheckRunnerError::InvalidConfig(msg)) if msg.contains("staging_parent")
+            ),
+            "{label} single: expected InvalidConfig mentioning staging_parent, got {single_res:?}"
+        );
+        assert!(
+            layer.machine().job_ids().is_empty(),
+            "{label} single: must submit zero jobs on invalid staging_parent"
+        );
+        assert!(layer.shutdown().is_empty());
+    }
+    assert!(
+        !launch_marker.exists(),
+        "checkers must never launch when staging_parent is invalid"
+    );
+
+    handoff.close().expect("close handoff");
+    dir.cleanup().expect("cleanup");
+}
+
+#[test]
 fn cancel_after_second_checker_and_single_checker_terminal_skips_commit_and_completion() {
     let _guard = lock_subprocess_tests();
     let mut dir = test_handoff_dir("post-terminal-cancel");
@@ -2556,6 +2730,8 @@ fn cgroup_v2_hard_memory_limit_oom_maps_to_resource_exhausted_and_runs_second_ch
         started_marker.is_file(),
         "OOM checker must have started before tripping memory limit"
     );
+    assert!(report.con_ron.checker_launched);
+    assert!(report.leanchecker_paranoid.checker_launched);
     assert_eq!(report.synthesis.con_ron(), ConRonOutcome::ResourceExhausted);
     assert!(matches!(
         report.con_ron.host_record.as_ref().map(|r| &r.memory_enforcement),
