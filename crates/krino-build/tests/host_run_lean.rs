@@ -1324,9 +1324,9 @@ fn make_mock_toolchain(root: &Path, lean_script: &[u8]) -> PinnedToolchain {
 
 #[test]
 #[ignore = "requires pinned Lean toolchain"]
-fn d3_real_toolchain_eval_proof_passed_and_sorry_never_produce_check_conclusions() {
+fn real_toolchain_eval_proof_passed_and_sorry_never_produce_check_conclusions() {
     let tc = load_pinned_toolchain();
-    let mut work = HandoffDir::new("host-run-d3-real").expect("handoff");
+    let mut work = HandoffDir::new("host-run-labels-real").expect("handoff");
     let compile_opts = HostCompileOptions::default();
     let run_opts = HostRunOptions::default();
     let allow_native = RunAdmissionPolicy::default().with_allow_native_run(true);
