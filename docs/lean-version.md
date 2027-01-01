@@ -40,11 +40,29 @@ move to it.
 
 - `leanchecker-paranoid` is the kernel of Lean itself, the same code that runs
   in `lean`, linked with a memory allocator that detects more errors. Its
-  answer rests on the Lean compiler, the Lean runtime and GMP.
+  answer rests on the Lean compiler, the Lean runtime and GMP. On `linux_aarch64`,
+  `readelf -d` lists `libc.so.6`, `ld-linux-aarch64.so.1`, `libpthread.so.0`,
+  `libdl.so.2`, `librt.so.1`, and `libm.so.6` (not `libleanshared.so`), along
+  with `DT_RUNPATH: [$ORIGIN/../lib:$ORIGIN/../lib/lean]`, and `ldd`
+  additionally shows `linux-vdso.so.1`.
 - `con-ron` is a second kernel, written in Rust. It shares neither the compiler
   nor the runtime nor GMP with Lean. Its authors prove in Lean, on a
   translation of its Rust source, that a file it accepts in its default mode
-  proves no theorem of type `False`.
+  proves no theorem of type `False`. On `linux_aarch64`, `readelf -d` lists
+  `libgcc_s.so.1`, `libpthread.so.0`, `libm.so.6`, `libdl.so.2`, and
+  `libc.so.6` (`BIND_NOW`, `PIE`, no `RUNPATH`/`RPATH`), `ldd` additionally
+  shows `linux-vdso.so.1` and `/lib/ld-linux-aarch64.so.1`, and `con-ron --help`
+  reports `mimalloc` as its global allocator.
+
+On a mutable host filesystem, pre-launch SHA-256 verification and private
+staging (`D/bin/<program>` with `D/lib` absent) narrow risk against
+`leanchecker-paranoid`'s `$ORIGIN/../lib` `RUNPATH` and concurrent tampering
+but cannot eliminate TOCTOU or replace OS-level isolation; immutable, signed
+read-only binary delivery belongs to the device build. See
+[Dual proof checkers and synthesis](features/checking/dual-checkers.md)
+for the compiled checker pins, exit-code classification, exhaustive 5x4
+six-state synthesis table, binary verification and private staging, and
+measured host budgets.
 
 ## Export format
 
@@ -58,11 +76,15 @@ against all five pinned fields (`exporter`, `exporter-version`,
 `toolchain/lean.toml`. `krino-check` now implements export header whitelisting,
 streaming format 3.1.0 body and closure validation, canonical `krino.seal/0`
 sealing, safe private handoff opening and reverification, `.olean` rejection,
-and pure-byte statement-side source rewriting and verification, while
-`krino-export` orchestrates bounded proof-side and independent statement-side
-exports through `krino-job`; proof-checker invocation, statement comparison,
-analysis, and acceptance policy remain planned; see
-[Export and sealing](features/checking/export-sealing.md). When
+and pure-byte statement-side source rewriting and verification, plus compiled
+proof-checker pins, exit-code classification, exhaustive 5x4 six-state
+synthesis, and no-follow binary verification/staging
+(`crates/krino-check/src/checker.rs`, whose three pinned constants are checked
+against `toolchain/lean.toml` by `xtask/src/pins.rs`), while `krino-export` orchestrates bounded proof-side and independent statement-side
+exports through `krino-job`; proof-checker process runners, statement
+comparison, analysis, and acceptance policy remain planned; see
+[Export and sealing](features/checking/export-sealing.md) and
+[Dual proof checkers and synthesis](features/checking/dual-checkers.md). When
 the release changes, the accepted format changes with it; two formats are never
 accepted at the same time.
 
@@ -79,13 +101,14 @@ add its result as an axiom. A proof that uses one of them rests on the Lean
 compiler, not only on a kernel.
 
 The two checkers treat axioms differently. `leanchecker-paranoid` accepts every
-axiom. `con-ron` accepts the standard axioms `propext`, `Classical.choice` and
-`Quot.sound`, and refuses a proof that uses another one, such as those of
-`native_decide` and `bv_decide`. The exceptions are `Lean.trustCompiler`,
-`Lean.ofReduceBool` and `Lean.ofReduceNat`, which older releases of Lean had
-and this one does not: `con-ron` accepts them when an export declares them.
-Neither checker lists the axioms that an accepted proof uses; krino will list
-them, and its acceptance policy will decide.
+axiom (and exits `0`). `con-ron` accepts the standard axioms `propext`,
+`Classical.choice` and `Quot.sound`, and declines (exit `2`) proofs that use
+custom axioms, `native_decide`/`bv_decide` axioms, or `sorryAx` — sharing exit
+code `2` with `Native` internal table limits. The exceptions are
+`Lean.trustCompiler`, `Lean.ofReduceBool` and `Lean.ofReduceNat`, which older
+releases of Lean had and this one does not: `con-ron` accepts them when an
+export declares them. Neither checker lists the axioms that an accepted proof
+uses; krino will list them, and its acceptance policy will decide.
 
 ## When the release changes
 
@@ -105,9 +128,10 @@ krino uses. It is planned.
 
 A change of the release updates these together:
 
-1. `toolchain/lean.toml`, `engine/upstream.toml` and
-   `crates/krino-check/src/whitelist.rs`. The `pins` step of `cargo xtask
-   check` compares all three files and refuses a last day of use that is not
+1. `toolchain/lean.toml`, `engine/upstream.toml`,
+   `crates/krino-check/src/whitelist.rs`, and
+   `crates/krino-check/src/checker.rs`. The `pins` step of `cargo xtask
+   check` compares all four files and refuses a last day of use that is not
    six months after the release. It downloads nothing. The `lean` step
    downloads the package and compares its digest, those of the programs
    (`[programs]`), those of the checked files (`[files]`), and the commit that
@@ -119,8 +143,11 @@ A change of the release updates these together:
    of use with the current date and fails when it has passed. It runs once a
    month, so it says so up to a month late, or later when a run is dropped or
    the schedule is disabled. Nothing else compares the date.
-2. The table and the text of this page, and the pinned whitelist table and
-   example in [Export and sealing](features/checking/export-sealing.md).
+2. The table and the text of this page, the pinned whitelist table and
+   example in [Export and sealing](features/checking/export-sealing.md), and
+   the pinned binary table, dynamic library lists, exit-code contract, and
+   measured host budgets in
+   [Dual proof checkers and synthesis](features/checking/dual-checkers.md).
 3. The entry of GMP in `third-party.toml`.
 4. The output that `corpus/core/` and `corpus/build/` expect, and
    `corpus/upstream-failures.toml`, when the new release gives another result

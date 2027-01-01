@@ -7,13 +7,12 @@
 
 use std::collections::HashSet;
 use std::fmt::{self, Write as _};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::export::{self, ExportErrorKind, ExportLimits};
+use crate::fs_util::{self, FsError, FsErrorKind};
 use crate::jcs::{self, JCS_MAX_SAFE_INT, JcsError, JcsErrorKind};
 use crate::json::{self, JsonObj, JsonValue};
 use crate::sha256::{Digest, Sha256};
@@ -101,6 +100,15 @@ fn io_err(p: &Path, e: io::Error) -> SealError {
 }
 fn map_jcs(e: JcsError) -> SealError {
     SealError::new(S::InvalidCanonicalJson(e.kind()), e.message())
+}
+fn map_fs(e: FsError) -> SealError {
+    let kind = match e.kind {
+        FsErrorKind::SymlinkRejected => S::SymlinkRejected,
+        FsErrorKind::DirectoryRejected => S::DirectoryRejected,
+        FsErrorKind::NotRegularFile => S::NotRegularFile,
+        FsErrorKind::NotFound | FsErrorKind::NotDirectory | FsErrorKind::IoError => S::IoError,
+    };
+    SealError::new(kind, e.message())
 }
 fn take_digest(o: &mut JsonObj, k: &str) -> Result<Digest, SealError> {
     Digest::from_hex(&bad(o.str(k), k)?).map_err(|_| SealError::new(S::InvalidManifest, k))
@@ -613,87 +621,17 @@ fn read_manifest(path: &Path) -> Result<Vec<u8>, SealError> {
     Ok(raw)
 }
 fn open_no_follow(path: &Path) -> Result<File, SealError> {
-    let check_ft = |m: io::Result<fs::Metadata>| -> Result<(), SealError> {
-        let ft = m.map_err(|e| io_err(path, e))?.file_type();
-        reqp(!ft.is_symlink(), S::SymlinkRejected, path)?;
-        reqp(!ft.is_dir(), S::DirectoryRejected, path)?;
-        reqp(ft.is_file(), S::NotRegularFile, path)
-    };
     reqp(!is_forbidden_olean_path(path), S::OleanPathRejected, path)?;
-    #[cfg(not(unix))]
-    check_ft(fs::symlink_metadata(path))?;
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    }
-    let file = opts.open(path).map_err(|e| {
-        #[cfg(unix)]
-        if e.raw_os_error() == Some(libc::ELOOP) {
-            return perr(S::SymlinkRejected, path);
-        }
-        io_err(path, e)
-    })?;
-    check_ft(file.metadata())?;
-    Ok(file)
+    fs_util::open_no_follow(path).map_err(map_fs)
 }
 fn ensure_dir(path: &Path, create: bool) -> Result<PathBuf, SealError> {
-    let norm: PathBuf = path.components().collect();
-    match fs::symlink_metadata(&norm) {
-        Ok(m) if m.file_type().is_symlink() => Err(perr(S::SymlinkRejected, &norm)),
-        Ok(m) if !m.is_dir() => Err(SealError::new(
-            S::IoError,
-            format!("{}: not a directory", norm.display()),
-        )),
-        Ok(_) => Ok(norm),
-        Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(&norm).map_err(|err| io_err(&norm, err))?;
-            Ok(norm)
-        }
-        Err(e) => Err(io_err(&norm, e)),
-    }
+    fs_util::ensure_dir(path, create).map_err(map_fs)
 }
 fn create_private_dir(parent: &Path) -> Result<PathBuf, SealError> {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    let ns = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    for _ in 0..1024 {
-        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = parent.join(format!("krino-check-{pid}-{ns:x}-{seq}"));
-        let mut b = DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            b.mode(0o700);
-        }
-        match b.create(&dir) {
-            Ok(()) => {
-                if let Err(e) = set_mode(&dir, 0o700) {
-                    let _ = fs::remove_dir(&dir);
-                    return Err(e);
-                }
-                return Ok(dir);
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(io_err(&dir, e)),
-        }
-    }
-    Err(perr(S::IoError, parent))
+    fs_util::create_private_dir(parent, "krino-check").map_err(map_fs)
 }
-
 fn create_priv_file(path: &Path) -> Result<File, SealError> {
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    opts.open(path).map_err(|e| io_err(path, e))
+    fs_util::create_priv_file(path).map_err(map_fs)
 }
 fn write_new_file_with(
     path: &Path,
@@ -721,56 +659,15 @@ fn write_new_file(path: &Path, bytes: &[u8], read_only: bool) -> Result<PathBuf,
     write_new_file_with(path, read_only, |f| f.write_all(bytes))
 }
 fn set_file_mode(file: &File, path: &Path, mode: u32) -> Result<(), SealError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(mode))
-            .map_err(|e| io_err(path, e))
-    }
-    #[cfg(not(unix))]
-    if mode == 0o400 {
-        let mut perms = file.metadata().map_err(|e| io_err(path, e))?.permissions();
-        perms.set_readonly(true);
-        file.set_permissions(perms).map_err(|e| io_err(path, e))
-    } else {
-        Ok(())
-    }
-}
-fn set_mode(path: &Path, mode: u32) -> Result<(), SealError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| io_err(path, e))
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-        Ok(())
-    }
+    fs_util::set_file_mode(file, path, mode).map_err(map_fs)
 }
 fn remove_private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(not(unix))]
-    if let Ok(entries) = fs::read_dir(dir) {
-        for p in entries.flatten().map(|e| e.path()) {
-            if let Ok(mut perms) = fs::symlink_metadata(&p).map(|m| m.permissions())
-                && perms.readonly()
-            {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(&p, perms);
-            }
-        }
-    }
-    fs::remove_dir_all(dir)
+    fs_util::remove_private_dir(dir)
 }
 fn validate_filename(name: &str) -> Result<(), SealError> {
-    let path = Path::new(name);
-    let mut c = path.components();
-    let bad_ch = name.is_empty()
-        || matches!(name, "." | ".." | MANIFEST_FILENAME)
-        || name.contains(['/', '\\', '\0'])
-        || name.chars().any(char::is_control);
-    let ok = !bad_ch && matches!((c.next(), c.next()), (Some(Component::Normal(_)), None));
+    let ok = name != MANIFEST_FILENAME && fs_util::is_single_normal_filename(name);
     req(ok, S::InvalidManifest, format!("filename {name:?}"))?;
+    let path = Path::new(name);
     reqp(!is_forbidden_olean_path(path), S::OleanPathRejected, path)
 }
 fn validate_entry(e: &ExportFileEntry) -> Result<(), SealError> {
