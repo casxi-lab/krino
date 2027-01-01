@@ -7,10 +7,12 @@ hashing, and stage-attributed compile diagnostics on 64-bit Arm Linux
 crate `krino-job` ([Cargo.toml](../../../crates/krino-build/Cargo.toml)) and
 enforces `#![forbid(unsafe_code)]` across its library and tests.
 
-This document describes what is implemented today in `crates/krino-build/`.
-Managed user-binary execution, interpreted execution, and restricted runtime
-modes are planned as separate follow-up work and are not implemented in this
-crate yet.
+This document describes host native compilation in `crates/krino-build/`.
+Managed native and interpreted execution are described in
+[Host program execution](host-run.md), and artifact formats and semantic
+declarations are summarized in
+[Artifact formats and semantics](artifact-semantics.md); restricted-mode entry
+inventories and pre-elaboration syntax checks are planned follow-up work.
 
 ## Purpose and host honesty boundary
 
