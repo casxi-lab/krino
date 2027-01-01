@@ -343,17 +343,27 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
             CompileErrorClass::Source,
         ),
         (
+            r#"{"data":"cannot import non-`module` LegacyMod from `module`","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Source,
+        ),
+        (
+            r#"{"data":"code generator does not support recursor `Nat.rec` yet, consider using `match ... with` and/or structural recursion","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::LowerIr,
+            CompileErrorClass::Source,
+        ),
+        (
+            r#"{"data":"failed to allocate 1048576 bytes for file '/opt/lean/Foo.olean' after mapping it failed: Cannot allocate memory","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Toolchain,
+        ),
+        (
             r#"{"data":"unknown module prefix 'LCNF'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::Elaborate,
             CompileErrorClass::Dependency,
         ),
         (
-            r#"{"data":"failed to read file '/opt/lean/Foo.olean', incompatible header","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
-            CompileStage::Elaborate,
-            CompileErrorClass::Dependency,
-        ),
-        (
-            r#"{"data":"failed to read file '/opt/lean/Foo.olean', invalid header","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            r#"{"data":"object file '/opt/lean/Foo.olean' of module Foo does not exist","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::Elaborate,
             CompileErrorClass::Dependency,
         ),
@@ -363,7 +373,47 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
             CompileErrorClass::Dependency,
         ),
         (
-            r#"{"data":"object file '/opt/lean/Foo.olean' of module Foo does not exist","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            r#"{"data":"failed to stat file '/opt/lean/Foo.olean': Input/output error","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read file '/opt/lean/Foo.olean': Input/output error","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read file '/opt/lean/Foo.olean', invalid header","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read file '/opt/lean/Foo.olean', incompatible header","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read file '/opt/lean/Foo.olean'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read '/opt/lean/Foo.olean': library required for closure relocation is not loaded in this process: 'foo'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"missing data file for module Foo","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"missing IR data file for module Foo","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"import Foo failed, environment already contains 'Bar.x' from Bar","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::Elaborate,
             CompileErrorClass::Dependency,
         ),
@@ -437,22 +487,27 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
     assert!(!ind_dep);
 
     // 4. EmitC: unexpected failure -> Toolchain; known user-declaration error -> Source.
-    let (stage_emit, class_emit, _, ind_emit) = attribute_lean_diagnostics(
-        "ok.lean",
-        "def main : IO Unit := pure ()\n",
-        "",
-        "write failed: disk full",
-        true,
-        false,
-    );
-    assert_eq!(stage_emit, CompileStage::EmitC);
-    assert_eq!(class_emit, CompileErrorClass::Toolchain);
-    assert!(!ind_emit);
+    for tc_emit_err in ["invalid jump", "write failed: disk full"] {
+        let (stage_emit, class_emit, _, ind_emit) = attribute_lean_diagnostics(
+            "ok.lean",
+            "def main : IO Unit := pure ()\n",
+            "",
+            tc_emit_err,
+            true,
+            false,
+        );
+        assert_eq!(
+            (stage_emit, class_emit, ind_emit),
+            (CompileStage::EmitC, CompileErrorClass::Toolchain, false),
+            "EmitC toolchain error '{tc_emit_err}' must classify as EmitC/Toolchain"
+        );
+    }
 
     for user_emit_err in [
         "Expected Lean function declaration as `main`",
-        "invalid main function, incorrect arity",
+        "invalid main function, incorrect arity when generating code",
         "invalid export name 'bad'",
+        "failed to emit extern application 'foo'",
     ] {
         let (st, cls, _, ind) = attribute_lean_diagnostics(
             "ok.lean",

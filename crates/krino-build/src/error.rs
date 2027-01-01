@@ -115,16 +115,27 @@ fn same_basename(a: &str, b: &str) -> bool {
 }
 
 fn is_lean_dependency_msg(low: &str) -> bool {
-    low.starts_with("unknown module prefix")
-        || low.starts_with("invalid object file")
-        || low.starts_with("incompatible header")
-        || low.starts_with("unknown package")
+    // Lean 4.37.1: src/Lean/Util/Path.lean:153,163; src/Lean/Environment.lean:2472,2482,2804,2808;
+    // src/library/module.cpp:447,453,461,465,472,562,610.
+    low.starts_with("unknown module prefix '")
+        || (low.starts_with("object file '")
+            && low.contains(" of module ")
+            && low.contains(" does not exist"))
         || (low.contains(".olean")
-            && (low.starts_with("object file '")
-                || low.starts_with("no directory '")
-                || low.starts_with("file '")
+            && (low.starts_with("failed to open file '")
+                || low.starts_with("failed to stat file '")
                 || low.starts_with("failed to read file '")
-                || low.starts_with("failed to open file '")))
+                || low.starts_with("failed to read '")))
+        || low.starts_with("missing data file for module ")
+        || low.starts_with("missing ir data file for module ")
+        || (low.starts_with("import ") && low.contains(" failed, environment already contains '"))
+}
+
+fn is_lean_import_toolchain_msg(low: &str) -> bool {
+    // Lean 4.37.1: src/library/module.cpp:540 (host allocation/mmap failure while loading .olean).
+    low.starts_with("failed to allocate ")
+        && low.contains(" bytes for file '")
+        && low.contains(".olean")
 }
 
 fn classify_lean_msg(kind: Option<&str>, msg: &str, fb: Class) -> (Stage, Class) {
@@ -138,11 +149,12 @@ fn classify_lean_msg(kind: Option<&str>, msg: &str, fb: Class) -> (Stage, Class)
     if is_lean_dependency_msg(&low) {
         return (Stage::Elaborate, Class::Dependency);
     }
+    if is_lean_import_toolchain_msg(&low) {
+        return (Stage::Elaborate, Class::Toolchain);
+    }
+    // Lean 4.37.1: src/Lean/Compiler/IR/Checker.lean:29 and src/Lean/CoreM.lean:941.
     let is_ir = low.starts_with("failed to compile definition")
-        || low.starts_with("failed to compile `")
-        || low.starts_with("(compiler)")
-        || low.starts_with("compiler ir")
-        || low.starts_with("code generator");
+        || low.starts_with("code generator does not support ");
     if is_ir {
         return (Stage::LowerIr, Class::Source);
     }
@@ -243,9 +255,11 @@ pub fn attribute_lean_diagnostics(
             .find(|s| !s.is_empty())
             .unwrap_or("C emission failed");
         let low = detail.to_ascii_lowercase();
+        // Lean 4.37.1: src/Lean/Compiler/LCNF/EmitC.lean:235,663,1099,1102.
         let is_user_decl = low.contains("expected lean function declaration")
-            || low.contains("invalid main function")
-            || low.contains("invalid export name");
+            || low.contains("invalid main function, incorrect arity when generating code")
+            || low.contains("invalid export name '")
+            || low.contains("failed to emit extern application '");
         let cls = if is_user_decl {
             Class::Source
         } else {
