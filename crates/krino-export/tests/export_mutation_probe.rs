@@ -125,10 +125,9 @@ fn run_suite(
             "krino-export",
             "--locked",
             "--offline",
+            "--no-fail-fast",
             "--test",
             "export_unit",
-            "--",
-            "--no-fail-fast",
         ],
         Suite::LeanPipeline => &[
             "test",
