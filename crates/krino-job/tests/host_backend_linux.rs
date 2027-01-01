@@ -21,10 +21,10 @@ use krino_job::{
     CancelReason, CgroupPolicy, CheckRoleConfig, CompileRoleConfig, CompletedOutcome,
     CompletionKind, ControllableBackend, ExecutionMode, ExhaustionDetail, FailureReason,
     FinishReport, HandoffDir, HostBackend, HostBackendConfig, HostCommandSpec, HostError,
-    JobBackend, JobBudget, JobClock, JobId, JobLayer, JobPhase, JobSpec, ManualClock,
-    MemoryEnforcement, OutputLimits, RunRoleConfig, SemanticError, SessionPort, SnapshotDigest,
-    StopCause, StreamLimit, TeardownScope, TerminalState, Versions, WorkerRole, WorkerRoleConfig,
-    format_digest_hex,
+    JobBackend, JobBudget, JobClock, JobId, JobLayer, JobPhase, JobSpec, MAX_INITIAL_STDIN_BYTES,
+    ManualClock, MemoryEnforcement, OutputLimits, RunRoleConfig, SemanticError, SessionId,
+    SessionPort, SnapshotDigest, StopCause, StreamLimit, TeardownScope, TerminalState, Versions,
+    WorkerRole, WorkerRoleConfig, format_digest_hex,
 };
 
 static TEST_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2424,4 +2424,487 @@ fn invalid_host_command_spec_rejected_with_zero_launch() {
             }
         }
     }
+}
+
+#[test]
+fn initial_stdin_none_gives_eof_and_some_delivers_exact_bytes_in_both_modes() {
+    assert_eq!(MAX_INITIAL_STDIN_BYTES, 1_048_576);
+    let payload = b"line one\nline two\n".to_vec();
+
+    for policy in [
+        CgroupPolicy::RequireSystemdUserScope,
+        CgroupPolicy::ForceFallbackNoCgroup,
+    ] {
+        // 1. Default initial_stdin: None must yield immediate EOF.
+        let clock = ManualClock::new(10);
+        let backend = HostBackend::new(
+            clock.fork(),
+            HostBackendConfig::new(policy, default_limits()),
+            |_| {
+                HostCommandSpec::new("/bin/sh")
+                    .with_args(["-c", r#"data=$(cat); printf "len=%d" "${#data}""#])
+                    .with_forward_budget_args(false)
+            },
+        )
+        .expect("backend");
+        let mut layer = JobLayer::new(backend, clock);
+        let session = layer.open_session().expect("session");
+        let job = layer
+            .submit_single(
+                JobSpec::single(session, Versions::new(1, 0, 0)),
+                WorkerRoleConfig::Run(RunRoleConfig::new()),
+                JobBudget::new(1, 500),
+                sample_digest(0x51),
+            )
+            .expect("submit");
+        drain_until(&mut layer, Duration::from_secs(10), |l| {
+            l.terminal(job).is_some()
+        });
+        assert_eq!(
+            layer.terminal(job),
+            Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+                CompletionKind::Standard
+            )))
+        );
+        let rec = layer.backend().record(job).expect("record");
+        assert_eq!(
+            rec.stdout_snapshot.as_ref().map(|s| s.head.as_str()),
+            Some("len=0"),
+            "default None stdin must read immediate EOF under {policy:?}"
+        );
+        assert!(layer.shutdown().is_empty());
+
+        // 2. Bounded initial_stdin: Some(...) delivers exact bytes and cleans up .stdin file.
+        let clock = ManualClock::new(10);
+        let p = payload.clone();
+        let backend = HostBackend::new(
+            clock.fork(),
+            HostBackendConfig::new(policy, default_limits()),
+            move |_| {
+                HostCommandSpec::new("/bin/cat")
+                    .with_forward_budget_args(false)
+                    .with_initial_stdin(p.clone())
+            },
+        )
+        .expect("backend");
+        let mut layer = JobLayer::new(backend, clock);
+        let session = layer.open_session().expect("session");
+        let job = layer
+            .submit_single(
+                JobSpec::single(session, Versions::new(1, 0, 0)),
+                WorkerRoleConfig::Run(RunRoleConfig::new()),
+                JobBudget::new(1, 500),
+                sample_digest(0x52),
+            )
+            .expect("submit");
+        drain_until(&mut layer, Duration::from_secs(10), |l| {
+            l.terminal(job).is_some()
+        });
+        assert_eq!(
+            layer.terminal(job),
+            Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+                CompletionKind::Standard
+            )))
+        );
+        let rec = layer.backend().record(job).expect("record");
+        let snap = rec.stdout_snapshot.as_ref().expect("stdout");
+        assert_eq!(snap.head.as_bytes(), payload.as_slice());
+        assert!(snap.eof_reached);
+        let runtime_dir = Path::new(rec.scratch_path.as_deref().expect("scratch"))
+            .parent()
+            .expect("runtime dir");
+        let remaining_stdin: Vec<_> = fs::read_dir(runtime_dir)
+            .expect("read runtime dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".stdin"))
+            .collect();
+        assert!(
+            remaining_stdin.is_empty(),
+            "stale .stdin files left behind under {policy:?}: {remaining_stdin:?}"
+        );
+        assert!(layer.shutdown().is_empty());
+
+        // 3. Oversized initial_stdin (> MAX_INITIAL_STDIN_BYTES) rejected before spawn.
+        let clock = ManualClock::new(10);
+        let backend = HostBackend::new(
+            clock.fork(),
+            HostBackendConfig::new(policy, default_limits()),
+            |_| {
+                HostCommandSpec::new("/bin/cat")
+                    .with_forward_budget_args(false)
+                    .with_initial_stdin(vec![b'a'; MAX_INITIAL_STDIN_BYTES + 1])
+            },
+        )
+        .expect("backend");
+        let mut layer = JobLayer::new(backend, clock);
+        let session = layer.open_session().expect("session");
+        let job = layer
+            .submit_single(
+                JobSpec::single(session, Versions::new(1, 0, 0)),
+                WorkerRoleConfig::Run(RunRoleConfig::new()),
+                JobBudget::new(1, 500),
+                sample_digest(0x53),
+            )
+            .expect("submit");
+        drain_until(&mut layer, Duration::from_secs(5), |l| {
+            l.terminal(job).is_some()
+        });
+        assert_eq!(
+            layer.terminal(job),
+            Some(TerminalState::Failed(FailureReason::InternalError))
+        );
+        let rec = layer.backend().record(job).expect("record");
+        assert!(rec.scratch_path.is_none());
+        assert!(
+            rec.teardown_note
+                .as_deref()
+                .is_some_and(|n| n.contains("MAX_INITIAL_STDIN_BYTES"))
+        );
+        assert!(layer.shutdown().is_empty());
+    }
+}
+
+#[test]
+fn termination_signal_locks_cgroup_shell_folding_vs_fallback_waitpid() {
+    for (policy, expected_term, expected_sig) in [
+        (
+            CgroupPolicy::RequireSystemdUserScope,
+            TerminalState::Failed(FailureReason::WorkerCrash),
+            Some(libc::SIGABRT),
+        ),
+        (
+            CgroupPolicy::ForceFallbackNoCgroup,
+            TerminalState::Completed(CompletedOutcome::SemanticError(SemanticError::NonZeroExit(
+                134,
+            ))),
+            None,
+        ),
+    ] {
+        let clock = ManualClock::new(10);
+        let backend = HostBackend::new(
+            clock.fork(),
+            HostBackendConfig::new(policy, default_limits()),
+            |_| {
+                HostCommandSpec::new("/bin/sh")
+                    .with_args(["-c", "exit 134"])
+                    .with_forward_budget_args(false)
+            },
+        )
+        .expect("backend");
+        let mut layer = JobLayer::new(backend, clock);
+        let session = layer.open_session().expect("session");
+        let job = layer
+            .submit_single(
+                JobSpec::single(session, Versions::new(1, 0, 0)),
+                WorkerRoleConfig::Run(RunRoleConfig::new()),
+                JobBudget::new(1, 500),
+                sample_digest(0x61),
+            )
+            .expect("submit");
+        drain_until(&mut layer, Duration::from_secs(10), |l| {
+            l.terminal(job).is_some()
+        });
+        assert_eq!(layer.terminal(job), Some(expected_term));
+        let rec = layer.backend().record(job).expect("record");
+        assert_eq!(rec.termination_signal, expected_sig);
+        assert_eq!(rec.core_dumped, None);
+        assert!(layer.shutdown().is_empty());
+    }
+}
+
+#[test]
+fn no_core_dump_rlimit_applied_and_sigabrt_leaves_no_core_files() {
+    let core_pattern_res = fs::read_to_string("/proc/sys/kernel/core_pattern");
+    let core_pattern_err = core_pattern_res.is_err();
+    let core_pattern = core_pattern_res.unwrap_or_default();
+    let self_limits = fs::read_to_string("/proc/self/limits").expect("read /proc/self/limits");
+    let parent_hard_str = self_limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max core file size"))
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .expect("Max core file size hard limit in /proc/self/limits");
+    let parent_hard_allows_one =
+        parent_hard_str == "unlimited" || parent_hard_str.parse::<u64>().is_ok_and(|n| n >= 1);
+    let piped = !core_pattern_err && core_pattern.starts_with('|');
+    let socket_target = !core_pattern_err && core_pattern.starts_with('@');
+    let computed_expected = u64::from(piped && parent_hard_allows_one);
+    let expect_caveat = core_pattern_err || socket_target || (piped && !parent_hard_allows_one);
+    eprintln!(
+        "no-core check: core_pattern={:?}, parent_hard={}, expected_rlimit={}",
+        core_pattern.trim(),
+        parent_hard_str,
+        computed_expected
+    );
+
+    let mut work = HandoffDir::new("no-core-dump").expect("handoff dir");
+
+    for policy in [
+        CgroupPolicy::RequireSystemdUserScope,
+        CgroupPolicy::ForceFallbackNoCgroup,
+    ] {
+        // 1. Verify worker /proc/self/limits Max core file size equals configured limit.
+        let clock = ManualClock::new(10);
+        let backend = HostBackend::new(
+            clock.fork(),
+            HostBackendConfig::new(policy, default_limits()),
+            |_| {
+                HostCommandSpec::new("/bin/sh")
+                    .with_args(["-c", r#"grep "^Max core file size" /proc/self/limits"#])
+                    .with_forward_budget_args(false)
+            },
+        )
+        .expect("backend");
+        let expected_limit = backend.core_rlimit_bytes();
+        assert_eq!(
+            expected_limit, computed_expected,
+            "core_rlimit_bytes mismatch (core_pattern={core_pattern:?}, parent_hard={parent_hard_str})"
+        );
+        assert_eq!(
+            backend.core_dump_suppression_caveat().is_some(),
+            expect_caveat
+        );
+        let mut layer = JobLayer::new(backend, clock);
+        let session = layer.open_session().expect("session");
+        let job = layer
+            .submit_single(
+                JobSpec::single(session, Versions::new(1, 0, 0)),
+                WorkerRoleConfig::Run(RunRoleConfig::new()),
+                JobBudget::new(1, 500),
+                sample_digest(0x71),
+            )
+            .expect("submit");
+        drain_until(&mut layer, Duration::from_secs(20), |l| {
+            l.terminal(job).is_some()
+        });
+        assert_eq!(
+            layer.terminal(job),
+            Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+                CompletionKind::Standard
+            )))
+        );
+        let line = layer
+            .backend()
+            .record(job)
+            .and_then(|r| r.stdout_snapshot.as_ref())
+            .map(|s| s.head.clone())
+            .unwrap_or_default();
+        let rest = line
+            .strip_prefix("Max core file size")
+            .unwrap_or_else(|| panic!("missing core limit line under {policy:?}: {line:?}"));
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        assert!(
+            fields.len() >= 2,
+            "unexpected /proc/self/limits format under {policy:?}: {line:?}"
+        );
+        let expected_str = expected_limit.to_string();
+        assert_eq!(
+            (fields[0], fields[1]),
+            (expected_str.as_str(), expected_str.as_str()),
+            "core rlimit mismatch under {policy:?} (core_pattern={core_pattern:?}): {line:?}"
+        );
+        assert!(layer.shutdown().is_empty());
+
+        // 2. Abort worker with SIGABRT and verify signal, core_dumped, and zero core* files.
+        let run_dir = work.path().join(format!("{policy:?}"));
+        fs::create_dir(&run_dir).expect("mkdir run_dir");
+        let clock = ManualClock::new(10);
+        let wd = run_dir.clone();
+        let backend = HostBackend::new(
+            clock.fork(),
+            HostBackendConfig::new(policy, default_limits()),
+            move |_| {
+                HostCommandSpec::new("/bin/sh")
+                    .with_args(["-c", "kill -ABRT $$"])
+                    .with_working_dir(&wd)
+                    .with_forward_budget_args(false)
+            },
+        )
+        .expect("backend");
+        let mut layer = JobLayer::new(backend, clock);
+        let session = layer.open_session().expect("session");
+        let job = layer
+            .submit_single(
+                JobSpec::single(session, Versions::new(1, 0, 0)),
+                WorkerRoleConfig::Run(RunRoleConfig::new()),
+                JobBudget::new(1, 500),
+                sample_digest(0x72),
+            )
+            .expect("submit");
+        drain_until(&mut layer, Duration::from_secs(20), |l| {
+            l.terminal(job).is_some()
+        });
+        assert_eq!(
+            layer.terminal(job),
+            Some(TerminalState::Failed(FailureReason::WorkerCrash))
+        );
+        let rec = layer.backend().record(job).expect("record");
+        assert_eq!(rec.termination_signal, Some(libc::SIGABRT));
+        if policy == CgroupPolicy::ForceFallbackNoCgroup {
+            assert_eq!(rec.core_dumped, Some(false));
+        } else {
+            assert_eq!(rec.core_dumped, None);
+        }
+        let core_files: Vec<_> = fs::read_dir(&run_dir)
+            .expect("read run_dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("core"))
+            .collect();
+        assert!(
+            core_files.is_empty(),
+            "unexpected core files created under {policy:?}: {core_files:?}"
+        );
+        assert!(layer.shutdown().is_empty());
+    }
+
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn check_role_rejects_parse_sideband_report_false_before_spawn() {
+    let mut work = HandoffDir::new("check-no-sideband").expect("handoff");
+    let marker = work.path().join("spawned");
+    let marker_str = marker.to_string_lossy().into_owned();
+    let clock = ManualClock::new(10);
+    let backend = HostBackend::new(
+        clock.fork(),
+        HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
+        move |_| {
+            HostCommandSpec::new("/bin/sh")
+                .with_args(["-c", &format!("touch '{marker_str}' && exit 0")])
+                .with_forward_budget_args(false)
+                .with_parse_sideband_report(false)
+        },
+    )
+    .expect("backend");
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Check(CheckRoleConfig::new()),
+            JobBudget::new(1, 500),
+            sample_digest(0x73),
+        )
+        .expect("submit");
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(job).is_some()
+    });
+    assert!(layer.backend().is_job_settled(job));
+    assert_eq!(
+        layer.terminal(job),
+        Some(TerminalState::Failed(FailureReason::InvalidRoleDeclaration))
+    );
+    let rec = layer.backend().record(job).expect("record");
+    assert!(
+        rec.teardown_note
+            .as_deref()
+            .is_some_and(|n| n.contains("parse_sideband_report")),
+        "expected parse_sideband_report rejection note, got {:?}",
+        rec.teardown_note
+    );
+    assert!(!marker.exists(), "check worker must never spawn");
+    assert!(layer.shutdown().is_empty());
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn parse_sideband_report_false_rejects_structured_report_and_handoff_root() {
+    let mut work = HandoffDir::new("no-sideband-incompat").expect("handoff");
+    let marker = work.path().join("spawned");
+    let handoff = work.path().join("handoff");
+    fs::create_dir(&handoff).expect("mkdir handoff");
+
+    for (idx, use_handoff) in [false, true].into_iter().enumerate() {
+        let marker_str = marker.to_string_lossy().into_owned();
+        let handoff_clone = handoff.clone();
+        let clock = ManualClock::new(10);
+        let backend = HostBackend::new(
+            clock.fork(),
+            HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
+            move |_| {
+                let mut spec = HostCommandSpec::new("/bin/sh")
+                    .with_args(["-c", &format!("touch '{marker_str}' && exit 0")])
+                    .with_forward_budget_args(false)
+                    .with_parse_sideband_report(false);
+                if use_handoff {
+                    spec = spec.with_handoff_root(&handoff_clone);
+                } else {
+                    spec = spec.with_require_structured_report(true);
+                }
+                spec
+            },
+        )
+        .expect("backend");
+        let mut layer = JobLayer::new(backend, clock);
+        let session = layer.open_session().expect("session");
+        let job = layer
+            .submit_single(
+                JobSpec::single(session, Versions::new(idx as u64 + 1, 0, 0)),
+                WorkerRoleConfig::Run(RunRoleConfig::new()),
+                JobBudget::new(1, 500),
+                sample_digest(0x74 + idx as u8),
+            )
+            .expect("submit");
+        drain_until(&mut layer, Duration::from_secs(10), |l| {
+            l.terminal(job).is_some()
+        });
+        assert!(layer.backend().is_job_settled(job));
+        assert_eq!(
+            layer.terminal(job),
+            Some(TerminalState::Failed(FailureReason::InternalError))
+        );
+        let rec = layer.backend().record(job).expect("record");
+        assert!(
+            rec.teardown_note
+                .as_deref()
+                .is_some_and(|n| n.contains("parse_sideband_report")),
+            "expected incompatibility note for use_handoff={use_handoff}, got {:?}",
+            rec.teardown_note
+        );
+        assert!(
+            !marker.exists(),
+            "incompatible spec must never spawn (use_handoff={use_handoff})"
+        );
+        assert!(layer.shutdown().is_empty());
+    }
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn is_job_settled_true_on_pre_record_submit_failure() {
+    let clock = ManualClock::new(10);
+    let mut backend = HostBackend::new(
+        clock.fork(),
+        HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
+        |_| HostCommandSpec::new("/bin/true").with_forward_budget_args(false),
+    )
+    .expect("backend");
+    let job = JobId::new(1).expect("job id");
+    let session = SessionId::new(1).expect("session id");
+    let req = BackendJobRequest::new(
+        job,
+        session,
+        Versions::new(1, 0, 0),
+        WorkerRoleConfig::Run(RunRoleConfig::new()),
+        JobBudget::new(0, 500),
+        sample_digest(0x76),
+        1,
+    );
+    backend.submit(req);
+    assert!(
+        backend.record(job).is_none(),
+        "pre-record budget rejection must not insert a HostJobRecord"
+    );
+    assert!(
+        backend.is_job_settled(job),
+        "pre-record submit rejection must immediately report is_job_settled"
+    );
+    assert_eq!(
+        backend.try_next_event(),
+        Some(BackendEvent::Finished {
+            job,
+            report: FinishReport::Failed(FailureReason::InternalError),
+        })
+    );
+    backend.shutdown();
 }

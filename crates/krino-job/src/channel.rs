@@ -462,6 +462,7 @@ fn drain_reader_impl<R: Read, F: FnMut(&[u8], OutputBudgetCrossing)>(
         }
         match reader.read(&mut buf) {
             Ok(0) => {
+                pipeline.mark_stream_eof(options.stream);
                 return DrainReport {
                     reason: DrainStopReason::Eof,
                     bytes_read,

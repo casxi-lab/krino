@@ -53,6 +53,8 @@ pub enum OutputLimitError {
         /// Configured total retention budget in bytes.
         max_bytes: usize,
     },
+    /// Configured raw-byte line prefix was empty or contained `\n`.
+    InvalidLinePrefix,
 }
 
 impl fmt::Display for OutputLimitError {
@@ -74,6 +76,9 @@ impl fmt::Display for OutputLimitError {
                 f,
                 "stream head_bytes ({head_bytes}) exceeds max_bytes ({max_bytes})"
             ),
+            Self::InvalidLinePrefix => {
+                f.write_str("line prefix must be non-empty and must not contain '\\n'")
+            }
         }
     }
 }
@@ -282,6 +287,99 @@ const fn validate_stream_limit(
     Ok(())
 }
 
+/// Domain-agnostic raw-byte line-prefix counts observed over a stream.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinePrefixSummary {
+    /// Match counts per configured prefix in registration order.
+    pub counts: Vec<u64>,
+    /// Total lines matching any configured prefix (at most one match per line).
+    pub total_lines: u64,
+    /// `true` iff the stream reached explicit EOF via [`BoundedStreamBuffer::mark_eof`].
+    pub complete: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LinePrefixMatcher {
+    prefixes: Vec<Vec<u8>>,
+    counts: Vec<u64>,
+    total_lines: u64,
+    line_pos: usize,
+    active: Vec<bool>,
+    any_active: bool,
+    matched_this_line: bool,
+}
+
+impl LinePrefixMatcher {
+    fn set_prefixes(&mut self, prefixes: Vec<Vec<u8>>) -> Result<(), OutputLimitError> {
+        for prefix in &prefixes {
+            if prefix.is_empty() || prefix.contains(&b'\n') {
+                return Err(OutputLimitError::InvalidLinePrefix);
+            }
+        }
+        let n = prefixes.len();
+        self.prefixes = prefixes;
+        self.counts = vec![0; n];
+        self.total_lines = 0;
+        self.line_pos = 0;
+        self.active = vec![true; n];
+        self.any_active = n > 0;
+        self.matched_this_line = false;
+        Ok(())
+    }
+
+    fn reset_line(&mut self) {
+        self.line_pos = 0;
+        self.active.fill(true);
+        self.any_active = !self.prefixes.is_empty();
+        self.matched_this_line = false;
+    }
+
+    fn scan(&mut self, bytes: &[u8]) {
+        if self.prefixes.is_empty() || bytes.is_empty() {
+            return;
+        }
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if !self.any_active || self.matched_this_line {
+                match bytes[i..].iter().position(|&b| b == b'\n') {
+                    Some(off) => {
+                        i += off + 1;
+                        self.reset_line();
+                    }
+                    None => return,
+                }
+                continue;
+            }
+            let b = bytes[i];
+            i += 1;
+            if b == b'\n' {
+                self.reset_line();
+                continue;
+            }
+            for (idx, prefix) in self.prefixes.iter().enumerate() {
+                if !self.active[idx] {
+                    continue;
+                }
+                if prefix[self.line_pos] == b {
+                    if self.line_pos + 1 == prefix.len() {
+                        self.counts[idx] = self.counts[idx].saturating_add(1);
+                        self.total_lines = self.total_lines.saturating_add(1);
+                        self.matched_this_line = true;
+                        self.any_active = false;
+                        break;
+                    }
+                } else {
+                    self.active[idx] = false;
+                }
+            }
+            if !self.matched_this_line {
+                self.line_pos += 1;
+                self.any_active = self.active.iter().any(|&a| a);
+            }
+        }
+    }
+}
+
 /// Summary of bytes and lines dropped or discarded from a single truncated stream.
 ///
 /// `dropped_bytes` equals `stream_dropped_bytes + line_dropped_bytes + discarded_raw_bytes`,
@@ -349,6 +447,12 @@ pub struct StreamSnapshot {
     pub truncated: bool,
     /// Plain non-terminal output marker (never interpreted as control signals).
     pub non_terminal_output: bool,
+    /// `true` iff the stream reached explicit EOF (`mark_eof` called).
+    pub eof_reached: bool,
+    /// Per-prefix raw-byte line match counts configured on this stream.
+    pub line_prefix_counts: Vec<u64>,
+    /// Total lines matching any configured prefix on this stream.
+    pub line_prefix_total: u64,
 }
 
 impl StreamSnapshot {
@@ -428,6 +532,8 @@ pub struct BoundedStreamBuffer {
     dropped_lines: u64,
     discarded_lines: u64,
     truncated_lines: u64,
+    eof_reached: bool,
+    prefix_matcher: LinePrefixMatcher,
 }
 
 impl BoundedStreamBuffer {
@@ -462,7 +568,37 @@ impl BoundedStreamBuffer {
             dropped_lines: 0,
             discarded_lines: 0,
             truncated_lines: 0,
+            eof_reached: false,
+            prefix_matcher: LinePrefixMatcher::default(),
         })
+    }
+
+    /// Configures domain-agnostic raw-byte line prefixes counted across all
+    /// incoming bytes (both retained and post-budget discarded chunks).
+    pub fn set_line_prefixes(&mut self, prefixes: Vec<Vec<u8>>) -> Result<(), OutputLimitError> {
+        self.prefix_matcher.set_prefixes(prefixes)
+    }
+
+    /// Marks this stream as having reached explicit EOF.
+    ///
+    /// Note that [`Self::finish`] never sets `eof_reached`, because `finish`
+    /// runs even when a stream was aborted early by kill or stop.
+    pub fn mark_eof(&mut self) {
+        self.eof_reached = true;
+    }
+
+    /// Returns `true` iff [`Self::mark_eof`] has been called on this stream.
+    pub const fn eof_reached(&self) -> bool {
+        self.eof_reached
+    }
+
+    /// Returns the raw-byte line-prefix summary observed on this stream so far.
+    pub fn line_prefix_summary(&self) -> LinePrefixSummary {
+        LinePrefixSummary {
+            counts: self.prefix_matcher.counts.clone(),
+            total_lines: self.prefix_matcher.total_lines,
+            complete: self.eof_reached,
+        }
     }
 
     /// Appends raw bytes from an arbitrary chunk boundary into the buffer.
@@ -475,6 +611,7 @@ impl BoundedStreamBuffer {
             self.discard_raw_bytes(slice);
             return;
         }
+        self.prefix_matcher.scan(slice);
         self.total_bytes = self.total_bytes.saturating_add(slice.len() as u64);
 
         while self.pending_len > 0 && !slice.is_empty() {
@@ -564,6 +701,7 @@ impl BoundedStreamBuffer {
         if bytes.is_empty() {
             return;
         }
+        self.prefix_matcher.scan(bytes);
         let len = bytes.len() as u64;
         self.total_bytes = self.total_bytes.saturating_add(len);
         self.discarded_raw_bytes = self.discarded_raw_bytes.saturating_add(len);
@@ -691,6 +829,9 @@ impl BoundedStreamBuffer {
             line_truncated: self.line_truncated,
             truncated: self.truncated,
             non_terminal_output: true,
+            eof_reached: self.eof_reached,
+            line_prefix_counts: self.prefix_matcher.counts.clone(),
+            line_prefix_total: self.prefix_matcher.total_lines,
         }
     }
 
@@ -1460,6 +1601,28 @@ impl OutputPipeline {
     /// ceiling in `limits` when `budget.max_output_bytes` is `None`).
     pub fn for_budget(limits: OutputLimits, budget: &JobBudget) -> Result<Self, OutputLimitError> {
         Self::new(limits.with_job_budget(budget))
+    }
+
+    /// Configures domain-agnostic raw-byte line prefixes counted on `stream`.
+    pub fn set_stream_line_prefixes(
+        &mut self,
+        stream: StreamKind,
+        prefixes: Vec<Vec<u8>>,
+    ) -> Result<(), OutputLimitError> {
+        match stream {
+            StreamKind::Stdout => self.stdout.set_line_prefixes(prefixes),
+            StreamKind::Stderr => self.stderr.set_line_prefixes(prefixes),
+            StreamKind::CheckerLog => self.checker_log.set_line_prefixes(prefixes),
+        }
+    }
+
+    /// Marks `stream` as having reached explicit EOF.
+    pub fn mark_stream_eof(&mut self, stream: StreamKind) {
+        match stream {
+            StreamKind::Stdout => self.stdout.mark_eof(),
+            StreamKind::Stderr => self.stderr.mark_eof(),
+            StreamKind::CheckerLog => self.checker_log.mark_eof(),
+        }
     }
 
     /// Pushes raw bytes into `stream` and checks the job-level output byte budget.
