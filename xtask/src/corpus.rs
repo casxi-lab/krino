@@ -204,7 +204,7 @@ fn run_build_run_probe(root: &Path, package_dir: &Path) -> Result<(), String> {
 }
 
 const PROBE_SCRIPT: &str = r####"
-import hashlib, json, os, shutil, subprocess, sys, time
+import hashlib, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
 pkg = Path(sys.argv[1]).resolve()
@@ -233,12 +233,19 @@ def run(cmd, cwd=None, env=None, stdin_bytes=b"", timeout=120):
     dt = time.monotonic() - t0
     return r.returncode, r.stdout, r.stderr, dt
 
+def format_clip(data: bytes, limit: int = 8000) -> str:
+    if len(data) <= limit:
+        return repr(data)
+    half = limit // 2
+    omitted = len(data) - 2 * half
+    return f"{data[:half]!r} ...<{omitted} bytes omitted>... {data[-half:]!r}"
+
 def show(label, rc, out, err, dt):
     print(f"  [{label}] rc={rc} dt={dt:.3f}s out_len={len(out)} err_len={len(err)}", flush=True)
     if out:
-        print("    stdout:", repr(out[:600]), flush=True)
+        print("    stdout:", format_clip(out), flush=True)
     if err:
-        print("    stderr:", repr(err[:600]), flush=True)
+        print("    stderr:", format_clip(err), flush=True)
 
 lean = pkg / "bin" / "lean"
 leanc = pkg / "bin" / "leanc"
@@ -326,16 +333,16 @@ try:
     for k in a_rep:
         print(f"  repro   {k}: alpha={a_rep[k]} beta={b_rep[k]} equal={a_rep[k] == b_rep[k]}", flush=True)
 
-    if a_def["Sample_def"] != b_def["Sample_def"]:
-        ba = (dir_alpha / "Sample_def").read_bytes()
-        bb = (dir_beta / "Sample_def").read_bytes()
+    def diff_elf_sections(tag, pa, pb):
+        ba, bb = pa.read_bytes(), pb.read_bytes()
         diffs = [i for i in range(min(len(ba), len(bb))) if ba[i] != bb[i]]
-        print(f"  default binary diff count={len(diffs)} len_a={len(ba)} len_b={len(bb)} first10={diffs[:10]}", flush=True)
+        print(f"  {tag} binary diff count={len(diffs)} len_a={len(ba)} len_b={len(bb)} first10={diffs[:10]}", flush=True)
         if shutil.which("readelf"):
-            rc_s, out_s, _, _ = run(["readelf", "-SW", str(dir_alpha / "Sample_def")], env={"PATH": "/usr/bin:/bin"})
+            rc_s, out_s, _, _ = run(["readelf", "-SW", str(pa)], env={"PATH": "/usr/bin:/bin"})
             if rc_s == 0:
-                for line in out_s.decode("utf-8", errors="replace").splitlines():
-                    parts = line.split()
+                for raw_line in out_s.decode("utf-8", errors="replace").splitlines():
+                    norm = re.sub(r"\[\s*(\d+)\]", r"[\1]", raw_line)
+                    parts = norm.split()
                     if len(parts) >= 7 and parts[0].startswith("[") and parts[0].endswith("]"):
                         sec_name = parts[1]
                         try:
@@ -346,39 +353,33 @@ try:
                         if sz > 0 and off + sz <= min(len(ba), len(bb)):
                             sa, sb = ba[off:off+sz], bb[off:off+sz]
                             if sa != sb:
-                                print(f"    DIFF section {sec_name} off=0x{off:x} sz={sz} a={sa[:64].hex()} b={sb[:64].hex()}", flush=True)
-    if a_rep["Sample_rep"] != b_rep["Sample_rep"]:
-        ba = (dir_alpha / "Sample_rep").read_bytes()
-        bb = (dir_beta / "Sample_rep").read_bytes()
-        diffs = [i for i in range(min(len(ba), len(bb))) if ba[i] != bb[i]]
-        print(f"  repro binary diff count={len(diffs)} len_a={len(ba)} len_b={len(bb)} first10={diffs[:10]}", flush=True)
-        if shutil.which("readelf"):
-            rc_s, out_s, _, _ = run(["readelf", "-SW", str(dir_alpha / "Sample_rep")], env={"PATH": "/usr/bin:/bin"})
-            if rc_s == 0:
-                for line in out_s.decode("utf-8", errors="replace").splitlines():
-                    parts = line.split()
-                    if len(parts) >= 7 and parts[0].startswith("[") and parts[0].endswith("]"):
-                        sec_name = parts[1]
-                        try:
-                            off = int(parts[4], 16)
-                            sz = int(parts[5], 16)
-                        except ValueError:
-                            continue
-                        if sz > 0 and off + sz <= min(len(ba), len(bb)):
-                            sa, sb = ba[off:off+sz], bb[off:off+sz]
-                            if sa != sb:
-                                print(f"    DIFF repro section {sec_name} off=0x{off:x} sz={sz} a={sa[:64].hex()} b={sb[:64].hex()}", flush=True)
+                                print(f"    DIFF {tag} section {sec_name} off=0x{off:x} sz={sz} a={sa[:64].hex()} b={sb[:64].hex()}", flush=True)
 
-    # Thread count observation for lean CLI (-j vs LEAN_NUM_THREADS) and native binary.
+    if a_def["Sample_def"] != b_def["Sample_def"]:
+        diff_elf_sections("default", dir_alpha / "Sample_def", dir_beta / "Sample_def")
+    if a_rep["Sample_rep"] != b_rep["Sample_rep"]:
+        diff_elf_sections("repro", dir_alpha / "Sample_rep", dir_beta / "Sample_rep")
+
+    # Thread count observation for lean CLI (-j vs LEAN_NUM_THREADS vs unset) and native binary.
     tdir = work / "thread_probe"
     tdir.mkdir()
-    (tdir / "SleepElab.lean").write_text("#eval IO.sleep 500\n", encoding="utf-8")
-    (tdir / "SleepBin.lean").write_text("def main : IO Unit := IO.sleep 500\n", encoding="utf-8")
-    run([lean, "-j", "1", "-o", "SleepBin.olean", "-c", "SleepBin.c", "SleepBin.lean"], cwd=tdir, env={})
-    run([leanc, "-c", "SleepBin.c", "-o", "SleepBin.o"], cwd=tdir, env={"TMPDIR": str(tdir)})
-    run([leanc, "SleepBin.o", "-o", "SleepBin"], cwd=tdir, env={"TMPDIR": str(tdir)})
+    PARALLEL_BODY = """def runParallel : IO Unit := do
+  let mut tasks : Array (Task (Except IO.Error Unit)) := #[]
+  for _ in List.range 8 do
+    tasks := tasks.push (← IO.asTask (IO.sleep 300))
+  for t in tasks do
+    match t.get with
+    | .ok () => pure ()
+    | .error e => throw e
+"""
+    (tdir / "SleepElab.lean").write_text(PARALLEL_BODY + "\n#eval runParallel\n", encoding="utf-8")
+    (tdir / "SleepBin.lean").write_text(PARALLEL_BODY + "\ndef main : IO Unit := runParallel\n", encoding="utf-8")
+    show("thread-bin-lean", *run([lean, "-j", "1", "-o", "SleepBin.olean", "-c", "SleepBin.c", "SleepBin.lean"], cwd=tdir, env={}))
+    show("thread-bin-cc", *run([leanc, "-c", "SleepBin.c", "-o", "SleepBin.o"], cwd=tdir, env={"TMPDIR": str(tdir)}))
+    show("thread-bin-ld", *run([leanc, "SleepBin.o", "-o", "SleepBin"], cwd=tdir, env={"TMPDIR": str(tdir)}))
 
     def sample_threads(label, cmd, env):
+        t0 = time.monotonic()
         p = subprocess.Popen([str(c) for c in cmd], cwd=str(tdir), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         counts = []
         while p.poll() is None:
@@ -388,15 +389,20 @@ try:
                 pass
             time.sleep(0.02)
         out, err = p.communicate(timeout=30)
+        dt = time.monotonic() - t0
         mx = max(counts) if counts else 0
-        print(f"  [threads:{label}] rc={p.returncode} samples={len(counts)} max_tasks={mx} min_tasks={min(counts) if counts else 0} err={err[:120]!r}", flush=True)
+        print(f"  [threads:{label}] rc={p.returncode} dt={dt:.3f}s samples={len(counts)} max_tasks={mx} min_tasks={min(counts) if counts else 0} err={err[:200]!r}", flush=True)
 
     print(f"  host cpu_count={os.cpu_count()}", flush=True)
+    sample_threads("lean-unset", [lean, "SleepElab.lean"], {})
     sample_threads("lean-env-only-1", [lean, "SleepElab.lean"], {"LEAN_NUM_THREADS": "1"})
     sample_threads("lean-j1", [lean, "-j", "1", "SleepElab.lean"], {})
     sample_threads("lean-j4", [lean, "-j", "4", "SleepElab.lean"], {})
+    sample_threads("lean-j8", [lean, "-j", "8", "SleepElab.lean"], {})
+    sample_threads("native-unset", [tdir / "SleepBin"], {})
     sample_threads("native-env-1", [tdir / "SleepBin"], {"LEAN_NUM_THREADS": "1"})
     sample_threads("native-env-4", [tdir / "SleepBin"], {"LEAN_NUM_THREADS": "4"})
+    sample_threads("native-env-8", [tdir / "SleepBin"], {"LEAN_NUM_THREADS": "8"})
 
     native_bin_path = dir_alpha / "Sample_rep"
     if native_bin_path.is_file():
