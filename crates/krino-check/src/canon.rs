@@ -667,6 +667,59 @@ pub(crate) fn canonical_decl_digest(
     Ok(h.finalize())
 }
 
+/// Non-recursive declaration/block worklist with per-block deduplication.
+pub(crate) struct DeclWalk {
+    visited_decls: Vec<bool>,
+    visited_blocks: Vec<bool>,
+    stack: Vec<NameId>,
+}
+
+impl DeclWalk {
+    pub(crate) fn new(export: &ParsedExport) -> Self {
+        Self {
+            visited_decls: vec![false; export.unique_name_count()],
+            visited_blocks: vec![false; export.inductive_block_count()],
+            stack: Vec::new(),
+        }
+    }
+
+    pub(crate) fn mark_visited(&mut self, id: NameId) {
+        self.visited_decls[id.raw() as usize] = true;
+    }
+
+    pub(crate) fn push(&mut self, id: NameId) {
+        let idx = id.raw() as usize;
+        if !self.visited_decls[idx] {
+            self.visited_decls[idx] = true;
+            self.stack.push(id);
+        }
+    }
+
+    pub(crate) fn pop(&mut self) -> Option<NameId> {
+        self.stack.pop()
+    }
+
+    /// Enqueues an inductive block's `types`/`ctors`/`recs` slices once per
+    /// walk. Safe because every member is enqueued on first sight while each
+    /// declaration's `all`/`ctors`/`induct`/`rule.ctor`/`rule.rhs` are still
+    /// walked individually when popped.
+    pub(crate) fn push_block(&mut self, export: &ParsedExport, block: crate::export::BlockId) {
+        let bidx = block.raw() as usize;
+        if !self.visited_blocks[bidx] {
+            self.visited_blocks[bidx] = true;
+            let blk = export.inductive_block(block);
+            for &m in blk
+                .types()
+                .iter()
+                .chain(blk.ctors().iter())
+                .chain(blk.recs().iter())
+            {
+                self.push(m);
+            }
+        }
+    }
+}
+
 /// Computes the transitive `krino.canon/0` SHA-256 digest of an axiom together
 /// with every declaration transitively read from its type (including full
 /// inductive blocks, recursor rules, `def`/`opaque` values, `proj.typeName`,
@@ -680,21 +733,11 @@ pub(crate) fn canonical_axiom_bundle_digest(
         return Err(CanonError::UndeclaredConstant { name: axiom });
     };
 
-    let mut visited_decls = vec![false; export.unique_name_count()];
+    let mut walk = DeclWalk::new(export);
     let mut visited_exprs = vec![false; export.expr_count()];
-    let mut decl_stack: Vec<NameId> = Vec::new();
     let mut expr_stack: Vec<ExprId> = vec![ax_decl.ty()];
     let mut deps: Vec<NameId> = Vec::new();
-
-    visited_decls[axiom.raw() as usize] = true;
-
-    let enqueue_decl = |id: NameId, visited: &mut [bool], stack: &mut Vec<NameId>| {
-        let idx = id.raw() as usize;
-        if !visited[idx] {
-            visited[idx] = true;
-            stack.push(id);
-        }
-    };
+    walk.mark_visited(axiom);
 
     loop {
         while let Some(eid) = expr_stack.pop() {
@@ -705,9 +748,7 @@ pub(crate) fn canonical_axiom_bundle_digest(
             visited_exprs[idx] = true;
             match export.expr(eid) {
                 ExprNode::BVar(_) | ExprNode::Sort(_) => {}
-                ExprNode::Const { name, .. } => {
-                    enqueue_decl(name, &mut visited_decls, &mut decl_stack);
-                }
+                ExprNode::Const { name, .. } => walk.push(name),
                 ExprNode::App { func, arg } => {
                     expr_stack.push(arg);
                     expr_stack.push(func);
@@ -728,14 +769,14 @@ pub(crate) fn canonical_axiom_bundle_digest(
                     struct_expr,
                     ..
                 } => {
-                    enqueue_decl(type_name, &mut visited_decls, &mut decl_stack);
+                    walk.push(type_name);
                     expr_stack.push(struct_expr);
                 }
                 ExprNode::NatVal(_) => {
                     let Some(nat) = export.implicit_nat() else {
                         return Err(CanonError::MissingImplicitLiteralDep { label: "Nat" });
                     };
-                    enqueue_decl(nat, &mut visited_decls, &mut decl_stack);
+                    walk.push(nat);
                 }
                 ExprNode::StrVal(_) => {
                     let Some(char_of_nat) = export.implicit_char_of_nat() else {
@@ -748,13 +789,13 @@ pub(crate) fn canonical_axiom_bundle_digest(
                             label: "String.ofList",
                         });
                     };
-                    enqueue_decl(char_of_nat, &mut visited_decls, &mut decl_stack);
-                    enqueue_decl(str_of_list, &mut visited_decls, &mut decl_stack);
+                    walk.push(char_of_nat);
+                    walk.push(str_of_list);
                 }
             }
         }
 
-        let Some(dep_id) = decl_stack.pop() else {
+        let Some(dep_id) = walk.pop() else {
             break;
         };
         let Some(dep_decl) = export.decl(dep_id) else {
@@ -769,45 +810,24 @@ pub(crate) fn canonical_axiom_bundle_digest(
             DeclKind::InductiveType {
                 block, all, ctors, ..
             } => {
-                let blk = export.inductive_block(*block);
-                for &m in blk
-                    .types()
-                    .iter()
-                    .chain(blk.ctors().iter())
-                    .chain(blk.recs().iter())
-                    .chain(all.iter())
-                    .chain(ctors.iter())
-                {
-                    enqueue_decl(m, &mut visited_decls, &mut decl_stack);
+                walk.push_block(export, *block);
+                for &m in all.iter().chain(ctors.iter()) {
+                    walk.push(m);
                 }
             }
             DeclKind::InductiveCtor { block, induct, .. } => {
-                let blk = export.inductive_block(*block);
-                for &m in blk
-                    .types()
-                    .iter()
-                    .chain(blk.ctors().iter())
-                    .chain(blk.recs().iter())
-                {
-                    enqueue_decl(m, &mut visited_decls, &mut decl_stack);
-                }
-                enqueue_decl(*induct, &mut visited_decls, &mut decl_stack);
+                walk.push_block(export, *block);
+                walk.push(*induct);
             }
             DeclKind::InductiveRec {
                 block, all, rules, ..
             } => {
-                let blk = export.inductive_block(*block);
-                for &m in blk
-                    .types()
-                    .iter()
-                    .chain(blk.ctors().iter())
-                    .chain(blk.recs().iter())
-                    .chain(all.iter())
-                {
-                    enqueue_decl(m, &mut visited_decls, &mut decl_stack);
+                walk.push_block(export, *block);
+                for &m in all {
+                    walk.push(m);
                 }
                 for rule in rules {
-                    enqueue_decl(rule.ctor(), &mut visited_decls, &mut decl_stack);
+                    walk.push(rule.ctor());
                     expr_stack.push(rule.rhs());
                 }
             }
@@ -1443,6 +1463,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(d1, d2);
+
+        // Bundle digest hashes deps strictly in NameRanks order (DFS pops Z before A).
+        let ez = parse(
+            &[
+                r#"{"in":1,"str":{"pre":0,"str":"A"}}"#,
+                r#"{"in":2,"str":{"pre":0,"str":"Z"}}"#,
+                r#"{"in":3,"str":{"pre":0,"str":"Ax"}}"#,
+                r#"{"in":4,"str":{"pre":0,"str":""}}"#,
+                r#"{"in":5,"num":{"pre":0,"i":0}}"#,
+                r#"{"ie":0,"sort":0}"#,
+                r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+                r#"{"ie":2,"const":{"name":2,"us":[]}}"#,
+                r#"{"ie":3,"app":{"fn":1,"arg":2}}"#,
+                r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+                r#"{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+                r#"{"axiom":{"name":3,"levelParams":[],"type":3,"isUnsafe":false}}"#,
+            ],
+            &["Ax"],
+        );
+        let [ax, a, z] = ["Ax", "A", "Z"].map(|n| ez.resolve_target(n).unwrap());
+        let mut h = Sha256::new();
+        h.update(DOMAIN_PREFIX);
+        h.update(&[KIND_AXIOM_BUNDLE]);
+        h.update(
+            canonical_decl_digest(&ez, ez.decl(ax).unwrap())
+                .unwrap()
+                .as_bytes(),
+        );
+        h.update(&2u64.to_le_bytes());
+        for dep in [a, z] {
+            h.update(
+                canonical_decl_digest(&ez, ez.decl(dep).unwrap())
+                    .unwrap()
+                    .as_bytes(),
+            );
+        }
+        assert_eq!(
+            canonical_axiom_bundle_digest(&ez, ax, &NameRanks::build(&ez)).unwrap(),
+            h.finalize()
+        );
+        // Same-length 9-byte Str("") vs Num(0) must differ via tag byte b"S"/b"N".
+        let [mut hs, mut hn] = [Sha256::new(), Sha256::new()];
+        feed_canonical_name(&mut hs, &ez, NameId::from_raw(4));
+        feed_canonical_name(&mut hn, &ez, NameId::from_raw(5));
+        assert_ne!(hs.finalize(), hn.finalize());
     }
 
     #[test]
@@ -1616,10 +1681,10 @@ mod tests {
         let c1 = r#"{"name":3,"levelParams":[],"type":0,"induct":1,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}"#;
         let c2 = r#"{"name":4,"levelParams":[],"type":0,"induct":2,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}"#;
         let r1 = r#"{"name":5,"levelParams":[],"type":0,"all":[1,2],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{"ctor":3,"nfields":0,"rhs":0}],"k":false,"isUnsafe":false}"#;
-        let ind_digest = |parts: [&str; 3], target: &str| {
+        let r2 = r#"{"name":6,"levelParams":[],"type":0,"all":[1,2],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{"ctor":4,"nfields":0,"rhs":0}],"k":false,"isUnsafe":false}"#;
+        let ind_digest_raw = |types: &str, ctors: &str, recs: &str, target: &str| {
             let ind = format!(
-                r#"{{"inductive":{{"types":[{},{}],"ctors":[{},{}],"recs":[{}]}}}}"#,
-                parts[0], t2, parts[1], c2, parts[2]
+                r#"{{"inductive":{{"types":[{types}],"ctors":[{ctors}],"recs":[{recs}]}}}}"#
             );
             decl_digest(
                 &[
@@ -1628,10 +1693,19 @@ mod tests {
                     r#"{"in":3,"str":{"pre":1,"str":"c1"}}"#,
                     r#"{"in":4,"str":{"pre":2,"str":"c2"}}"#,
                     r#"{"in":5,"str":{"pre":1,"str":"rec"}}"#,
+                    r#"{"in":6,"str":{"pre":2,"str":"rec"}}"#,
                     r#"{"ie":0,"sort":0}"#,
                     r#"{"ie":1,"bvar":0}"#,
                     &ind,
                 ],
+                target,
+            )
+        };
+        let ind_digest = |parts: [&str; 3], target: &str| {
+            ind_digest_raw(
+                &format!("{},{}", parts[0], t2),
+                &format!("{},{}", parts[1], c2),
+                &format!("{},{}", parts[2], r2),
                 target,
             )
         };
@@ -1741,6 +1815,34 @@ mod tests {
                 ind_digest(parts, target),
                 base_digests[slot],
                 "inductive mutation {label}"
+            );
+        }
+        // Block-level member list order sensitivity (blk.types, blk.ctors, blk.recs) on all 3 decl kinds.
+        let (ts, cs, rs) = (
+            format!("{t1},{t2}"),
+            format!("{c1},{c2}"),
+            format!("{r1},{r2}"),
+        );
+        let (ts_sw, cs_sw, rs_sw) = (
+            format!("{t2},{t1}"),
+            format!("{c2},{c1}"),
+            format!("{r2},{r1}"),
+        );
+        for (slot, target) in [(0, "I"), (1, "I.c1"), (2, "I.rec")] {
+            assert_ne!(
+                ind_digest_raw(&ts_sw, &cs, &rs, target),
+                base_digests[slot],
+                "blk.types {target}"
+            );
+            assert_ne!(
+                ind_digest_raw(&ts, &cs_sw, &rs, target),
+                base_digests[slot],
+                "blk.ctors {target}"
+            );
+            assert_ne!(
+                ind_digest_raw(&ts, &cs, &rs_sw, target),
+                base_digests[slot],
+                "blk.recs {target}"
             );
         }
     }

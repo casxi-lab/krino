@@ -664,6 +664,11 @@ impl ParsedExport {
             .map(|&idx| &self.decls[idx as usize])
     }
 
+    /// Returns the number of retained inductive declaration blocks.
+    pub fn inductive_block_count(&self) -> usize {
+        self.inductive_blocks.len()
+    }
+
     /// Returns the inductive block members for `id`.
     pub fn inductive_block(&self, id: BlockId) -> &InductiveBlock {
         &self.inductive_blocks[id.0 as usize]

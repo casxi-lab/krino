@@ -603,6 +603,7 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
 - **Pinned-toolchain integration tests**
   (`crates/krino-check/tests/leanexport_header.rs`,
   `crates/krino-check/tests/leanexport_closure_seal.rs`,
+  `crates/krino-check/tests/leanexport_analyze.rs`,
   `crates/krino-export/tests/leanexport_pipeline.rs`,
   `crates/krino-check-runner/tests/pinned_corpus_e2e.rs`): marked
   `#[ignore = "requires pinned Lean toolchain"]` and executed automatically by
@@ -618,7 +619,7 @@ Run the ignored pinned-toolchain integration tests on 64-bit Arm Linux after
 the release package has been unpacked under `target/lean/package`:
 
 ```sh
-KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path crates/Cargo.toml -p krino-check -p krino-export --locked --lib --bins --tests -- --ignored
+KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path crates/Cargo.toml -p krino-check -p krino-export -p krino-check-runner --locked --lib --bins --tests -- --ignored
 ```
 
 ## Limits and planned work
@@ -626,10 +627,13 @@ KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path c
 - Host orchestration and pinned-toolchain frozen-sample end-to-end runs of
   `con-ron` and `leanchecker-paranoid` are implemented outside `krino-check`
   (which starts no process) in `krino-check-runner`; see
-  [Dual proof checkers and synthesis](dual-checkers.md). Statement comparison
-  (including verifying that depended-on definitions match between proof and
-  statement exports), axiom and unfinished-item analysis, and acceptance policy
-  evaluation remain planned. See [Scope](../../scope.md),
+  [Dual proof checkers and synthesis](dual-checkers.md). Proof-side axiom,
+  `sorryAx`, `_native`, legacy-native, and standard-axiom canonical digest
+  analysis are implemented in `krino-check`; see
+  [Proof analysis and statement comparison](analysis-comparison.md). Statement
+  comparison (including verifying that depended-on definitions match between
+  proof and statement exports) and acceptance policy evaluation remain
+  planned. See [Scope](../../scope.md),
   [Repository layout](../../layout.md), and
   [Third-party code and data](../../third-party.md).
 - Sealed manifests currently accept only uncompressed exports

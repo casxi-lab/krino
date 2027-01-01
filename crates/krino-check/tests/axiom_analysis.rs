@@ -389,6 +389,7 @@ fn classifies_sorry_shared_dag_native_legacy_native_and_standard_impersonators()
             r#"{"in":27,"str":{"pre":0,"str":"native_mix"}}"#,
             r#"{"in":28,"str":{"pre":0,"str":"legacy_mix"}}"#,
             r#"{"in":29,"str":{"pre":0,"str":"spoof_mix"}}"#,
+            r#"{"in":30,"str":{"pre":0,"str":"native_only"}}"#,
             // Expressions
             r#"{"ie":0,"sort":0}"#,
             r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
@@ -449,13 +450,20 @@ fn classifies_sorry_shared_dag_native_legacy_native_and_standard_impersonators()
             r#"{"axiom":{"name":24,"levelParams":[],"type":0,"isUnsafe":false}}"#,
             r#"{"axiom":{"name":26,"levelParams":[],"type":0,"isUnsafe":false}}"#,
             r#"{"thm":{"name":29,"levelParams":[],"type":0,"value":29,"all":[29]}}"#,
+            r#"{"thm":{"name":30,"levelParams":[],"type":0,"value":11,"all":[30]}}"#,
         ],
-        &["top_sorry", "native_mix", "legacy_mix", "spoof_mix"],
+        &[
+            "top_sorry",
+            "native_mix",
+            "native_only",
+            "legacy_mix",
+            "spoof_mix",
+        ],
     );
 
     let analysis = analyze_export(&export).expect("classification export should analyze");
 
-    // 1. sorryAx shared-DAG direct users (RecSorry.rec, leaf_a, leaf_b, leaf_ty) — NOT mid / top_sorry!
+    // 1. sorryAx shared-DAG direct users (RecSorry.rec, leaf_a, leaf_b, leaf_ty) -- NOT mid / top_sorry!
     let t_sorry = analysis
         .target(export.resolve_target("top_sorry").unwrap())
         .unwrap();
@@ -507,6 +515,18 @@ fn classifies_sorry_shared_dag_native_legacy_native_and_standard_impersonators()
         t_native.other()[1].name(),
         export.resolve_target("my_native").unwrap()
     );
+
+    // 2b. Native-only target (empty `other`, no `sorryAx`) must still fail `has_only_standard_axioms`.
+    let t_native_only = analysis
+        .target(export.resolve_target("native_only").unwrap())
+        .unwrap();
+    assert_eq!(
+        t_native_only.native(),
+        &[export.resolve_target("_native.bv_decide").unwrap()]
+    );
+    assert!(t_native_only.other().is_empty());
+    assert!(t_native_only.sorry_ax().is_none());
+    assert!(!t_native_only.has_only_standard_axioms());
 
     // 3. Legacy native axioms flagged inside Other; near-miss not flagged.
     let t_legacy = analysis
@@ -648,4 +668,251 @@ fn deep_shared_dag_analyzes_linearly_without_stack_overflow() {
         t.other()[0].name(),
         export.resolve_target("deep_ax").unwrap()
     );
+}
+
+#[test]
+fn sorry_direct_users_covers_every_expr_position_and_excludes_indirect() {
+    let export = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"d_app_arg"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"d_lam_ty"}}"#,
+            r#"{"in":4,"str":{"pre":0,"str":"d_lam_body"}}"#,
+            r#"{"in":5,"str":{"pre":0,"str":"d_forall_ty"}}"#,
+            r#"{"in":6,"str":{"pre":0,"str":"d_forall_body"}}"#,
+            r#"{"in":7,"str":{"pre":0,"str":"d_let_ty"}}"#,
+            r#"{"in":8,"str":{"pre":0,"str":"d_let_val"}}"#,
+            r#"{"in":9,"str":{"pre":0,"str":"d_let_body"}}"#,
+            r#"{"in":10,"str":{"pre":0,"str":"d_proj_struct"}}"#,
+            r#"{"in":11,"str":{"pre":0,"str":"d_proj_type"}}"#,
+            r#"{"in":12,"str":{"pre":0,"str":"indirect_mid"}}"#,
+            r#"{"in":13,"str":{"pre":0,"str":"Top"}}"#,
+            r#"{"in":14,"str":{"pre":0,"str":"Struct"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+            r#"{"ie":2,"app":{"fn":0,"arg":1}}"#,
+            r#"{"ie":3,"lam":{"name":14,"type":1,"body":0,"binderInfo":"default"}}"#,
+            r#"{"ie":4,"lam":{"name":14,"type":0,"body":1,"binderInfo":"default"}}"#,
+            r#"{"ie":5,"forallE":{"name":14,"type":1,"body":0,"binderInfo":"default"}}"#,
+            r#"{"ie":6,"forallE":{"name":14,"type":0,"body":1,"binderInfo":"default"}}"#,
+            r#"{"ie":7,"letE":{"name":14,"type":1,"value":0,"body":0,"nondep":false}}"#,
+            r#"{"ie":8,"letE":{"name":14,"type":0,"value":1,"body":0,"nondep":false}}"#,
+            r#"{"ie":9,"letE":{"name":14,"type":0,"value":0,"body":1,"nondep":false}}"#,
+            r#"{"ie":10,"proj":{"typeName":14,"idx":0,"struct":1}}"#,
+            r#"{"ie":11,"proj":{"typeName":1,"idx":0,"struct":0}}"#,
+            r#"{"ie":12,"const":{"name":2,"us":[]}}"#,
+            r#"{"ie":13,"const":{"name":3,"us":[]}}"#,
+            r#"{"ie":14,"const":{"name":4,"us":[]}}"#,
+            r#"{"ie":15,"const":{"name":5,"us":[]}}"#,
+            r#"{"ie":16,"const":{"name":6,"us":[]}}"#,
+            r#"{"ie":17,"const":{"name":7,"us":[]}}"#,
+            r#"{"ie":18,"const":{"name":8,"us":[]}}"#,
+            r#"{"ie":19,"const":{"name":9,"us":[]}}"#,
+            r#"{"ie":20,"const":{"name":10,"us":[]}}"#,
+            r#"{"ie":21,"const":{"name":11,"us":[]}}"#,
+            r#"{"ie":22,"app":{"fn":12,"arg":13}}"#,
+            r#"{"ie":23,"app":{"fn":22,"arg":14}}"#,
+            r#"{"ie":24,"app":{"fn":23,"arg":15}}"#,
+            r#"{"ie":25,"app":{"fn":24,"arg":16}}"#,
+            r#"{"ie":26,"app":{"fn":25,"arg":17}}"#,
+            r#"{"ie":27,"app":{"fn":26,"arg":18}}"#,
+            r#"{"ie":28,"app":{"fn":27,"arg":19}}"#,
+            r#"{"ie":29,"app":{"fn":28,"arg":20}}"#,
+            r#"{"ie":30,"app":{"fn":29,"arg":21}}"#,
+            r#"{"ie":31,"const":{"name":12,"us":[]}}"#,
+            r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"def":{"name":14,"levelParams":[],"type":0,"value":0,"hints":"abbrev","safety":"safe","all":[14]}}"#,
+            r#"{"def":{"name":2,"levelParams":[],"type":0,"value":2,"hints":"abbrev","safety":"safe","all":[2]}}"#,
+            r#"{"def":{"name":3,"levelParams":[],"type":0,"value":3,"hints":"abbrev","safety":"safe","all":[3]}}"#,
+            r#"{"def":{"name":4,"levelParams":[],"type":0,"value":4,"hints":"abbrev","safety":"safe","all":[4]}}"#,
+            r#"{"def":{"name":5,"levelParams":[],"type":0,"value":5,"hints":"abbrev","safety":"safe","all":[5]}}"#,
+            r#"{"def":{"name":6,"levelParams":[],"type":0,"value":6,"hints":"abbrev","safety":"safe","all":[6]}}"#,
+            r#"{"def":{"name":7,"levelParams":[],"type":0,"value":7,"hints":"abbrev","safety":"safe","all":[7]}}"#,
+            r#"{"def":{"name":8,"levelParams":[],"type":0,"value":8,"hints":"abbrev","safety":"safe","all":[8]}}"#,
+            r#"{"def":{"name":9,"levelParams":[],"type":0,"value":9,"hints":"abbrev","safety":"safe","all":[9]}}"#,
+            r#"{"def":{"name":10,"levelParams":[],"type":0,"value":10,"hints":"abbrev","safety":"safe","all":[10]}}"#,
+            r#"{"def":{"name":11,"levelParams":[],"type":0,"value":11,"hints":"abbrev","safety":"safe","all":[11]}}"#,
+            r#"{"def":{"name":12,"levelParams":[],"type":0,"value":30,"hints":"abbrev","safety":"safe","all":[12]}}"#,
+            r#"{"thm":{"name":13,"levelParams":[],"type":0,"value":31,"all":[13]}}"#,
+        ],
+        &["Top", "sorryAx"],
+    );
+    let analysis = analyze_export(&export).expect("analyze sorry positions");
+    let top = analysis
+        .target(export.resolve_target("Top").unwrap())
+        .unwrap();
+    let expected: Vec<NameId> = [
+        "d_app_arg",
+        "d_forall_body",
+        "d_forall_ty",
+        "d_lam_body",
+        "d_lam_ty",
+        "d_let_body",
+        "d_let_ty",
+        "d_let_val",
+        "d_proj_struct",
+        "d_proj_type",
+    ]
+    .into_iter()
+    .map(|n| export.resolve_target(n).unwrap())
+    .collect();
+    assert_eq!(top.sorry_ax().unwrap().direct_users(), expected.as_slice());
+
+    // Target equal to sorryAx itself reports SorryAx with empty direct_users.
+    let self_sorry = analysis
+        .target(export.resolve_target("sorryAx").unwrap())
+        .unwrap();
+    assert!(self_sorry.sorry_ax().unwrap().direct_users().is_empty());
+}
+
+#[test]
+fn multi_inductive_block_closure_reaches_second_block_axiom() {
+    let export = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"ax_in_b2"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"B1"}}"#,
+            r#"{"in":3,"str":{"pre":2,"str":"c"}}"#,
+            r#"{"in":4,"str":{"pre":2,"str":"rec"}}"#,
+            r#"{"in":5,"str":{"pre":0,"str":"B2"}}"#,
+            r#"{"in":6,"str":{"pre":5,"str":"c"}}"#,
+            r#"{"in":7,"str":{"pre":5,"str":"rec"}}"#,
+            r#"{"in":8,"str":{"pre":0,"str":"Top"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+            r#"{"ie":2,"const":{"name":6,"us":[]}}"#,
+            r#"{"ie":3,"const":{"name":3,"us":[]}}"#,
+            r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"inductive":{"types":[{"name":5,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[5],"ctors":[6],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":6,"levelParams":[],"type":0,"induct":5,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}],"recs":[{"name":7,"levelParams":[],"type":0,"all":[5],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{"ctor":6,"nfields":0,"rhs":1}],"k":false,"isUnsafe":false}]}}"#,
+            r#"{"inductive":{"types":[{"name":2,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[2],"ctors":[3],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":3,"levelParams":[],"type":2,"induct":2,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}],"recs":[{"name":4,"levelParams":[],"type":0,"all":[2],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{"ctor":3,"nfields":0,"rhs":0}],"k":false,"isUnsafe":false}]}}"#,
+            r#"{"thm":{"name":8,"levelParams":[],"type":0,"value":3,"all":[8]}}"#,
+        ],
+        &["Top"],
+    );
+    let analysis = analyze_export(&export).expect("two-block closure");
+    let rec = &analysis.targets()[0];
+    assert_eq!(rec.other().len(), 1);
+    assert_eq!(
+        rec.other()[0].name(),
+        export.resolve_target("ax_in_b2").unwrap()
+    );
+}
+
+#[test]
+fn canonical_axiom_bundle_digest_sensitive_to_every_traversal_edge() {
+    // Mutating ONLY Leaf's type (sort 0 -> sort 1) across all 7 bundle-walk
+    // edges (def/opaque values, proj.typeName, natVal, strVal Char/String,
+    // rec.rules[0].rhs) plus a second inductive block must change the
+    // canonical bundle digest reported for `propext`.
+    let ind = |t: u32, c: u32, r: u32, cty: u32, rhs: u32| -> String {
+        format!(
+            r#"{{"inductive":{{"types":[{{"name":{t},"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[{t}],"ctors":[{c}],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}}],"ctors":[{{"name":{c},"levelParams":[],"type":{cty},"induct":{t},"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}}],"recs":[{{"name":{r},"levelParams":[],"type":0,"all":[{t}],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{c},"nfields":0,"rhs":{rhs}}}],"k":false,"isUnsafe":false}}]}}}}"#
+        )
+    };
+    let mk = |extra: &[String], ax_ty: u32, leaf_ty: u32| {
+        let mut lines: Vec<String> = [
+            r#"{"in":1,"str":{"pre":0,"str":"Leaf"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"propext"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"Nat"}}"#,
+            r#"{"in":4,"str":{"pre":0,"str":"Char"}}"#,
+            r#"{"in":5,"str":{"pre":4,"str":"ofNat"}}"#,
+            r#"{"in":6,"str":{"pre":0,"str":"String"}}"#,
+            r#"{"in":7,"str":{"pre":6,"str":"ofList"}}"#,
+            r#"{"in":8,"str":{"pre":0,"str":"Mid"}}"#,
+            r#"{"in":9,"str":{"pre":8,"str":"c"}}"#,
+            r#"{"in":10,"str":{"pre":8,"str":"rec"}}"#,
+            r#"{"in":11,"str":{"pre":0,"str":"B2"}}"#,
+            r#"{"in":12,"str":{"pre":11,"str":"c"}}"#,
+            r#"{"in":13,"str":{"pre":11,"str":"rec"}}"#,
+            r#"{"il":1,"succ":0}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"sort":1}"#,
+            r#"{"ie":2,"const":{"name":1,"us":[]}}"#,
+            r#"{"ie":3,"const":{"name":8,"us":[]}}"#,
+            r#"{"ie":4,"proj":{"typeName":8,"idx":0,"struct":0}}"#,
+            r#"{"ie":5,"natVal":"1"}"#,
+            r#"{"ie":6,"strVal":"x"}"#,
+            r#"{"ie":7,"const":{"name":9,"us":[]}}"#,
+            r#"{"ie":8,"const":{"name":12,"us":[]}}"#,
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        lines.push(format!(
+            r#"{{"axiom":{{"name":1,"levelParams":[],"type":{leaf_ty},"isUnsafe":false}}}}"#
+        ));
+        lines.extend(extra.iter().cloned());
+        lines.push(format!(
+            r#"{{"axiom":{{"name":2,"levelParams":[],"type":{ax_ty},"isUnsafe":false}}}}"#
+        ));
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let e = parse(&refs, &["propext"]);
+        let analysis = analyze_export(&e).expect("propext bundle analysis");
+        let propext_id = e.resolve_target("propext").unwrap();
+        let rec = analysis.targets()[0]
+            .other()
+            .iter()
+            .find(|o| o.name() == propext_id)
+            .expect("impersonated propext record");
+        assert!(rec.impersonated_standard());
+        rec.canonical_digest().expect("observed bundle digest")
+    };
+    let cases: [(&str, u32, Vec<String>); 8] = [
+        (
+            "def_val",
+            3,
+            vec![
+                r#"{"def":{"name":8,"levelParams":[],"type":0,"value":2,"hints":"abbrev","safety":"safe","all":[8]}}"#.into(),
+            ],
+        ),
+        (
+            "opaque_val",
+            3,
+            vec![
+                r#"{"opaque":{"name":8,"levelParams":[],"type":0,"value":2,"all":[8],"isUnsafe":false}}"#.into(),
+            ],
+        ),
+        (
+            "proj_typeName",
+            4,
+            vec![
+                r#"{"def":{"name":8,"levelParams":[],"type":2,"value":0,"hints":"abbrev","safety":"safe","all":[8]}}"#.into(),
+            ],
+        ),
+        (
+            "natVal",
+            5,
+            vec![
+                r#"{"def":{"name":3,"levelParams":[],"type":0,"value":2,"hints":"abbrev","safety":"safe","all":[3]}}"#.into(),
+            ],
+        ),
+        (
+            "strVal_char",
+            6,
+            vec![
+                r#"{"def":{"name":5,"levelParams":[],"type":0,"value":2,"hints":"abbrev","safety":"safe","all":[5]}}"#.into(),
+                r#"{"axiom":{"name":7,"levelParams":[],"type":0,"isUnsafe":false}}"#.into(),
+            ],
+        ),
+        (
+            "strVal_string",
+            6,
+            vec![
+                r#"{"axiom":{"name":5,"levelParams":[],"type":0,"isUnsafe":false}}"#.into(),
+                r#"{"def":{"name":7,"levelParams":[],"type":0,"value":2,"hints":"abbrev","safety":"safe","all":[7]}}"#.into(),
+            ],
+        ),
+        ("rec_rhs", 7, vec![ind(8, 9, 10, 0, 2)]),
+        (
+            "second_ind_block",
+            7,
+            vec![ind(11, 12, 13, 0, 2), ind(8, 9, 10, 8, 0)],
+        ),
+    ];
+    for (label, ax_ty, extra) in &cases {
+        assert_ne!(
+            mk(extra, *ax_ty, 0),
+            mk(extra, *ax_ty, 1),
+            "bundle edge {label}"
+        );
+    }
 }

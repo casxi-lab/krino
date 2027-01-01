@@ -3,8 +3,9 @@
 //! Pinned-toolchain integration test verifying proof-side axiom analysis
 //! against Lean 4.37.1 exports, `Lean.collectAxioms`, empirical invariance of
 //! the three canonical standard-axiom bundle digests (`krino.canon/0`),
-//! `sorryAx`, `_native`, legacy-native axioms, standard-axiom impersonators,
-//! and recursor-rule-only axioms.
+//! `sorryAx`, `_native`, legacy-native axioms, and standard-axiom
+//! impersonators (recursor-rule-only axioms are covered by generated exports in
+//! `axiom_analysis.rs`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -402,6 +403,7 @@ fn pinned_toolchain_axiom_analysis_matches_collect_axioms_and_verifies_all_class
         "  let sysroot <- Lean.findSysroot\n",
         "  Lean.initSearchPath sysroot\n",
         "  let env <- importModules #[{ module := modStr.toName }] {}\n",
+        "  if !env.contains constStr.toName then throw (IO.userError s!\"missing constant {constStr}\")\n",
         "  let (axs, _) <- ((Lean.collectAxioms constStr.toName : CoreM (Array Name)).toIO { fileName := \"<check>\", fileMap := default } { env })\n",
         "  let sorted := axs.qsort Name.lt\n",
         "  IO.println (String.intercalate \", \" (sorted.toList.map toString))\n",
@@ -881,7 +883,8 @@ fn pinned_toolchain_axiom_analysis_matches_collect_axioms_and_verifies_all_class
         );
     }
 
-    // 6. Synthetic _native.bv_decide axiom and recursor-rule-only axiom.
+    // 6. Synthetic _native.bv_decide axiom (recursor-rule-only axioms are tested
+    //    via generated format 3.1.0 exports in `axiom_analysis.rs`).
     {
         let d = tmp.path().join("synthetic-bv-rec");
         fs::create_dir(&d).unwrap();

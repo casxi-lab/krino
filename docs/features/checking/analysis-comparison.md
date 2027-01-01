@@ -58,7 +58,8 @@ type closure:
   undeclared `LevelNode::Param` (`UndeclaredLevelParam`). Within each
   declaration, expressions and universe levels are hashed bottom-up with
   explicit stacks and per-declaration memoization so shared DAGs remain linear
-  in node count per declaration (`validate_decl_level_params` additionally
+  in node count per declaration, subject to the worst-case boundaries noted
+  under Guarantees and non-guarantees (`validate_decl_level_params` additionally
   caches validated declarations across targets in an `analyze_export` call and
   prunes ground subtrees in `O(1)` via `LevelParamMask`).
 - **Alpha-equivalence and semantic fields.** Expression digests ignore binder
@@ -102,7 +103,7 @@ order:
 | Class | Matching rule | Notes |
 | --- | --- | --- |
 | `AxiomClass::Standard(kind)` | Exact name (`propext`, `Classical.choice`, `Quot.sound`) **and** transitive `krino.canon/0` digest matches compiled constant | Only class permitted by `TargetAxiomAnalysis::has_only_standard_axioms()` |
-| `AxiomClass::SorryAx` | Exact name `sorryAx` | Populates `SorryAxReport` listing every declaration in the target's closure whose own type, value, or recursor rule `rhs` directly references `sorryAx` (computed by an `O(E)` topological bottom-up pass so shared DAG nodes attribute every direct user accurately) |
+| `AxiomClass::SorryAx` | Exact name `sorryAx` | Populates `SorryAxReport` listing every declaration in the target's closure whose own type, value, or recursor rule `rhs` directly references `sorryAx` (including `proj.typeName`, computed by an `O(E)` topological bottom-up pass so shared DAG nodes attribute every direct user accurately). Targeting `sorryAx` itself yields an empty `direct_users` list, and inductive-block metadata links pull declarations into the closure without counting as expression-level direct users |
 | `AxiomClass::Native` | Any text component equals `"_native"` (e.g. `foo._native.native_decide.ax_1_1`, `foo._native.decide.ax_1_1`, `foo._native.bv_decide.ax_1`) | **Report-only classification, never an allowlist.** Proofs depending on `_native` axioms rest on the Lean compiler / external decision procedures; substring near-misses such as `my_native` or `_native_like` are classified as `Other`, not `Native` |
 | `AxiomClass::Other { impersonated_standard, legacy_native }` | All remaining axioms | Sets `impersonated_standard = true` (and records the observed digest) when a standard name's canonical digest disagrees with the pinned constant; sets `legacy_native = true` for `Lean.trustCompiler`, `Lean.ofReduceNat`, and `Lean.ofReduceBool` |
 
@@ -114,9 +115,9 @@ or `Lean.ofReduceBool`. Only `krino-check`'s proof-side analyzer flags them as
 `AxiomClass::Other { impersonated_standard: false, legacy_native: true }`.
 Downstream acceptance-policy evaluation must explicitly combine checker
 verdicts with `TargetAxiomAnalysis` and reject (or apply explicit policy to)
-any proof whose axiom list contains non-standard axioms — including
+any proof whose axiom list contains non-standard axioms -- including
 `legacy_native`, `impersonated_standard`, `Native`, `SorryAx`, and ordinary
-custom `Other` axioms — rather than accepting on checker exit code `0` alone.
+custom `Other` axioms -- rather than accepting on checker exit code `0` alone.
 
 ### Separating "axiom-free" from "uncomputed" and fail-closed errors
 
@@ -137,8 +138,8 @@ axiom summary.
 | `MissingTarget` | Target absent from name table or present as a non-declared name (e.g. binder/level param) | Reachable via `analyze_export_targets` |
 | `DuplicateLevelParam` | Reachable declaration repeats a name in `levelParams` | Reachable on valid format 3.1.0 exports |
 | `UndeclaredLevelParam` | Reachable declaration's `ty`, `value`, or `rec.rules[i].rhs` references a `LevelNode::Param` absent from `levelParams` | Reachable on valid format 3.1.0 exports |
-| `ExportLoad(ExportLoadErrorKind)` | `analyze_handoff_proof` fails single-pass digest-verified proof loading from `CheckedHandoff` | Reachable via `analyze_handoff_proof` |
-| `UndeclaredConstant` | Constant or implicit literal dependency missing from `ParsedExport::decl` | Defensive invariant (unreachable on exports constructed by `parse_export_stream`, which validates constant and implicit literal closure; covered by direct unit tests) |
+| `ExportLoad(ExportLoadErrorKind)` | `analyze_handoff_proof` fails single-pass digest-verified proof loading from `CheckedHandoff`; see [Export and sealing](export-sealing.md#single-pass-handoff-load-rejection-table) | Reachable via `analyze_handoff_proof` |
+| `UndeclaredConstant` | Constant or implicit literal dependency missing from `ParsedExport::decl` | Defensive invariant (unreachable on exports constructed by `parse_export_stream`, which validates constant and implicit literal closure; error-kind mapping and root-constant lookup are unit-tested directly, with remaining defensive branches scheduled for follow-on coverage) |
 
 ## Guarantees and non-guarantees
 
@@ -150,16 +151,27 @@ axiom summary.
     never pollutes another target's `TargetAxiomAnalysis`.
   - Proof-side closure matches Lean 4.37.1's `Lean.collectAxioms` across all
     seven frozen core corpus theorems and `unfinished/later`, and additionally
-    covers recursor-rule `rhs`, constructor types, `proj.typeName`, and
-    implicit `natVal`/`strVal` dependencies.
-  - Non-recursive traversal and per-declaration memoized hashing handle deeply
-    shared DAGs in linear time per declaration without stack overflow (and
-    `validate_decl_level_params` caches validated declarations per analysis
-    call while pruning ground subtrees in `O(1)`).
+    covers recursor-rule `rhs`, full inductive blocks (including recursors and
+    mutual members reached from a constructor or recursor), `quot` declaration
+    types, `proj.typeName`, and implicit `natVal`/`strVal` dependencies.
+  - Non-recursive traversal (with per-block deduplication across inductive
+    members) and per-declaration memoized hashing handle deeply shared DAGs
+    without stack overflow (`validate_decl_level_params` caches validated
+    declarations per analysis call while pruning ground subtrees in `O(1)`),
+    subject to the worst-case complexity boundaries below.
 - **Not guaranteed by `analyze.rs` alone:**
   - `analyze.rs` does not verify that the exported proof's target statement
     matches the source file's statement; statement comparison is a separate
     step (planned).
+  - Three adversarial worst-case inputs exceed strict linear work in export
+    size and rely on enclosing job time/memory budgets: (1) deeply nested
+    hierarchical names whose full component chains are encoded on each
+    constant/projection occurrence; (2) canonical digest encoding of an
+    inductive block of `B` members, which hashes the block's member lists once
+    per member declaration (`O(B^2)`); and (3) many distinct declarations
+    sharing one large expression DAG that contains universe level parameters,
+    where each declaration hashes the shared parametric DAG under its own
+    `levelParams` positional mapping.
   - On a mutable host filesystem, `analyze_handoff_proof` inherits the
     host-side TOCTOU boundary documented in
     [Export and sealing](export-sealing.md).
@@ -169,19 +181,24 @@ axiom summary.
 ## Verification
 
 - `crates/krino-check/src/canon.rs` unit tests: `NameRanks` exact agreement
-  with `ParsedExport::cmp_names`, `krino.canon/0` alpha-equivalence and
-  field-by-field sensitivity, transitive inductive/recursor-rule bundle digest
-  sensitivity, duplicate/undeclared `levelParams` detection across all
+  with `ParsedExport::cmp_names`, `NameComponent::Str("")` vs `Num(0)` tag
+  separation, `krino.canon/0` alpha-equivalence and field-by-field sensitivity
+  (including inductive block `types`/`ctors`/`recs` tables), transitive bundle
+  digest sorting, duplicate/undeclared `levelParams` detection across all
   expression positions, and defensive error paths.
 - `crates/krino-check/src/analyze.rs` unit tests: `ALL_ANALYSIS_ERROR_KINDS`
   catalogue, `StandardAxiomKind` helpers, and defensive `CanonError` mapping.
 - `crates/krino-check/tests/axiom_analysis.rs`: `AnalysisState` separation,
   fail-closed error kinds, recursor-rule / ctor-type / `proj.typeName` /
-  `natVal` / `strVal` / `def` / `opaque` reachability, per-target unused-axiom
-  isolation, shared-DAG `sorryAx` direct-user attribution, `_native` vs
-  near-miss names, legacy-native flags, standard-axiom impersonators,
-  single-pass `CheckedHandoff` proof analysis and tamper rejection, and
-  100,000-deep shared DAG handling without stack overflow.
+  `natVal` / `strVal` / `def` / `opaque` / multi-block inductive reachability,
+  transitive bundle digest edge-by-edge sensitivity across `def`/`opaque`
+  values, `proj.typeName`, `natVal`/`strVal`, `rec.rules[i].rhs`, and
+  multi-block inductive closures, per-target unused-axiom isolation, shared-DAG
+  `sorryAx` direct-user attribution across all expression positions (including
+  `proj.typeName` and `sorryAx` self-target), pure `_native` and mixed
+  `_native` vs near-miss names, legacy-native flags, standard-axiom
+  impersonators, single-pass `CheckedHandoff` proof analysis and tamper
+  rejection, and 100,000-deep shared DAG handling without stack overflow.
 - `crates/krino-check/tests/leanexport_analyze.rs` (pinned Lean 4.37.1 CI):
   8/8 `Lean.collectAxioms` cross-check over frozen `corpus/core/` targets plus
   `unfinished/later`, empirical single-digest invariance for all three standard

@@ -443,7 +443,11 @@ fn compute_expr_uses_sorry(export: &ParsedExport, sorry_id: Option<NameId>) -> V
             ExprNode::LetE {
                 ty, value, body, ..
             } => uses[ty.raw() as usize] || uses[value.raw() as usize] || uses[body.raw() as usize],
-            ExprNode::Proj { struct_expr, .. } => uses[struct_expr.raw() as usize],
+            ExprNode::Proj {
+                type_name,
+                struct_expr,
+                ..
+            } => type_name == sid || uses[struct_expr.raw() as usize],
             ExprNode::BVar(_) | ExprNode::Sort(_) | ExprNode::NatVal(_) | ExprNode::StrVal(_) => {
                 false
             }
@@ -495,24 +499,14 @@ impl AnalysisCtx<'_> {
             ));
         }
 
-        let mut visited_decls = vec![false; export.unique_name_count()];
+        let mut walk = canon::DeclWalk::new(export);
         let mut visited_exprs = vec![false; export.expr_count()];
-        let mut decl_stack: Vec<NameId> = vec![target];
         let mut expr_stack: Vec<ExprId> = Vec::new();
         let mut reached_axioms: Vec<NameId> = Vec::new();
         let mut direct_sorry_users: Vec<NameId> = Vec::new();
+        walk.push(target);
 
-        visited_decls[target.raw() as usize] = true;
-
-        let enqueue_decl = |id: NameId, visited: &mut [bool], stack: &mut Vec<NameId>| {
-            let idx = id.raw() as usize;
-            if !visited[idx] {
-                visited[idx] = true;
-                stack.push(id);
-            }
-        };
-
-        while let Some(cid) = decl_stack.pop() {
+        while let Some(cid) = walk.pop() {
             let Some(decl) = export.decl(cid) else {
                 return Err(AnalysisError::new(
                     AnalysisErrorKind::UndeclaredConstant,
@@ -546,45 +540,24 @@ impl AnalysisCtx<'_> {
                 DeclKind::InductiveType {
                     block, all, ctors, ..
                 } => {
-                    let blk = export.inductive_block(*block);
-                    for &m in blk
-                        .types()
-                        .iter()
-                        .chain(blk.ctors().iter())
-                        .chain(blk.recs().iter())
-                        .chain(all.iter())
-                        .chain(ctors.iter())
-                    {
-                        enqueue_decl(m, &mut visited_decls, &mut decl_stack);
+                    walk.push_block(export, *block);
+                    for &m in all.iter().chain(ctors.iter()) {
+                        walk.push(m);
                     }
                 }
                 DeclKind::InductiveCtor { block, induct, .. } => {
-                    let blk = export.inductive_block(*block);
-                    for &m in blk
-                        .types()
-                        .iter()
-                        .chain(blk.ctors().iter())
-                        .chain(blk.recs().iter())
-                    {
-                        enqueue_decl(m, &mut visited_decls, &mut decl_stack);
-                    }
-                    enqueue_decl(*induct, &mut visited_decls, &mut decl_stack);
+                    walk.push_block(export, *block);
+                    walk.push(*induct);
                 }
                 DeclKind::InductiveRec {
                     block, all, rules, ..
                 } => {
-                    let blk = export.inductive_block(*block);
-                    for &m in blk
-                        .types()
-                        .iter()
-                        .chain(blk.ctors().iter())
-                        .chain(blk.recs().iter())
-                        .chain(all.iter())
-                    {
-                        enqueue_decl(m, &mut visited_decls, &mut decl_stack);
+                    walk.push_block(export, *block);
+                    for &m in all {
+                        walk.push(m);
                     }
                     for rule in rules {
-                        enqueue_decl(rule.ctor(), &mut visited_decls, &mut decl_stack);
+                        walk.push(rule.ctor());
                         expr_stack.push(rule.rhs());
                     }
                 }
@@ -598,9 +571,7 @@ impl AnalysisCtx<'_> {
                 visited_exprs[idx] = true;
                 match export.expr(eid) {
                     ExprNode::BVar(_) | ExprNode::Sort(_) => {}
-                    ExprNode::Const { name, .. } => {
-                        enqueue_decl(name, &mut visited_decls, &mut decl_stack);
-                    }
+                    ExprNode::Const { name, .. } => walk.push(name),
                     ExprNode::App { func, arg } => {
                         expr_stack.push(arg);
                         expr_stack.push(func);
@@ -621,7 +592,7 @@ impl AnalysisCtx<'_> {
                         struct_expr,
                         ..
                     } => {
-                        enqueue_decl(type_name, &mut visited_decls, &mut decl_stack);
+                        walk.push(type_name);
                         expr_stack.push(struct_expr);
                     }
                     ExprNode::NatVal(_) => {
@@ -631,7 +602,7 @@ impl AnalysisCtx<'_> {
                                 "missing implicit Nat declaration for natVal literal",
                             ));
                         };
-                        enqueue_decl(nat, &mut visited_decls, &mut decl_stack);
+                        walk.push(nat);
                     }
                     ExprNode::StrVal(_) => {
                         let Some(char_of_nat) = export.implicit_char_of_nat() else {
@@ -646,8 +617,8 @@ impl AnalysisCtx<'_> {
                                 "missing implicit String.ofList declaration for strVal literal",
                             ));
                         };
-                        enqueue_decl(char_of_nat, &mut visited_decls, &mut decl_stack);
-                        enqueue_decl(str_of_list, &mut visited_decls, &mut decl_stack);
+                        walk.push(char_of_nat);
+                        walk.push(str_of_list);
                     }
                 }
             }

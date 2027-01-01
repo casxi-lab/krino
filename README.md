@@ -59,18 +59,20 @@ relies on from the other parts of casξ.
 ## Status
 
 krino is under early development. The repository holds documentation, the krino
-logo, a commit hook, the repository checks in `xtask/`, and four packages in
+logo, a commit hook, the repository checks in `xtask/`, and five packages in
 `crates/`: `krino-job`, which runs jobs on a Linux host for development;
 `krino-check`, which verifies export headers, streaming format 3.1.0 closure,
 single-pass retained export loading, canonical JCS/SHA-256 sealing, safe
 private check handoff, `.olean` rejection, pure-byte statement-side source
-rewriting, and proof-side axiom and standard-axiom canonical digest analysis; `krino-export`, which runs
-pinned `lean` and `leanexport` jobs through `krino-job` to produce sealed
-proof and statement exports; and `krino-build`, which provides host native Lean
-compilation, canonical JCS build manifests, and stage-attributed compile
-diagnostics on a Linux host for development. CI runs the repository checks,
-which cover both
-Cargo workspaces, on every pull request to `main` and every push to `main`.
+rewriting, and proof-side axiom and standard-axiom canonical digest analysis;
+`krino-check-runner`, which runs the pinned dual proof checkers (`con-ron` and
+`leanchecker-paranoid`) through `krino-job` on a Linux host for development;
+`krino-export`, which runs pinned `lean` and `leanexport` jobs through
+`krino-job` to produce sealed proof and statement exports; and `krino-build`,
+which provides host native Lean compilation, canonical JCS build manifests, and
+stage-attributed compile diagnostics on a Linux host for development. CI runs
+the repository checks, which cover both Cargo workspaces, on every pull request
+to `main` and every push to `main`.
 None of the workbench features above work today.
 
 The repository checks run from the repository root:
