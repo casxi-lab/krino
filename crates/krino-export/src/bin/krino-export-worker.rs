@@ -727,6 +727,7 @@ mod tests {
             120,
         );
         assert!(chunked_out.len() <= 120);
+        assert_eq!(chunked_out, out);
         let chunked_text = std::str::from_utf8(&chunked_out).unwrap();
         assert!(chunked_text.starts_with("FIRST_LINE\n"), "{chunked_text:?}");
         assert!(

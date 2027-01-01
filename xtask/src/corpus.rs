@@ -434,9 +434,9 @@ impl AttrIgnoreScanner {
 ///
 /// Fails if zero packages declare that attribute, if any non-comment line in
 /// `crates/**/*.rs` carries an unrecognized `#[ignore]`, `#![ignore]`, or
-/// `cfg_attr(..., ignore)` attribute, if any tracked `.rs` file ends at EOF
-/// with an unclosed comment, string, raw string, or attribute bracket, or if a
-/// file declaring the attribute matches no package manifest in `crates/`.
+/// `cfg_attr(..., ignore)` attribute, if any tracked `crates/**/*.rs` file ends
+/// at EOF with an unclosed comment, string, raw string, or attribute bracket,
+/// or if a file declaring the attribute matches no package manifest in `crates/`.
 fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, String> {
     let mut manifests: Vec<(String, String)> = Vec::new();
     for (path, text) in tree.texts() {
@@ -992,6 +992,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "#\n[ignore = \"x\"]\nfn newline_between_hash_and_bracket() {}\n",
                 2,
             ),
+            ("#!\n[ignore]\nfn bang_newline_attr() {}\n", 2),
             (
                 "#/*c*/[ignore = \"x\"]\nfn comment_between_hash_and_bracket_eq() {}\n",
                 1,
@@ -1092,7 +1093,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                     "    );\n",
                     "    ignore == other\n",
                     "}\n",
-                    "fn macro_hash_reset() { m!(#name [ignore]); m!(# \"s\" [ignore]); m!(# 'a' [ignore]); }\n",
+                    "fn macro_hash_reset() { m!(#name [ignore]); m!(# \"s\" [ignore]); m!(# 'a' [ignore]); m!(# r\"s\" [ignore]); m!(# '\\n' [ignore]); m!(#!![ignore]); }\n",
                     "fn read_mode() -> bool { false }\n",
                     "#[test]\n",
                     "#[ignore = \"requires pinned Lean toolchain\"]\n",
