@@ -1065,11 +1065,38 @@ fn first_child_succeeded_with_bad_result_cancels_parent_and_runs_paranoid_standa
             binaries: &binaries,
             options: &options,
         };
-        let out =
-            run_dual_check(&mut layer, &dispatch, &req, &AtomicBool::new(false)).expect("run");
-        let krino_check_runner::CheckRunOutcome::Synthesized(report) = out else {
+        let mut parent_id = None;
+        let mut paranoid_polls = 0usize;
+        let out = run_dual_check_with_hook(
+            &mut layer,
+            &dispatch,
+            &req,
+            &AtomicBool::new(false),
+            |l, checker, jid| match checker {
+                CheckerKind::ConRon => {
+                    parent_id = parent_id.or_else(|| l.machine().parent(jid));
+                }
+                CheckerKind::LeanCheckerParanoid => {
+                    let pid = parent_id.expect("parent id captured during child 1");
+                    assert!(
+                        matches!(
+                            l.terminal(pid),
+                            Some(TerminalState::Cancelled(d))
+                                if d.reason == CancelReason::SessionClosed
+                        ),
+                        "{label}: parent {pid} must be Cancelled(SessionClosed) while paranoid runs, got {:?}",
+                        l.terminal(pid)
+                    );
+                    paranoid_polls += 1;
+                }
+            },
+        )
+        .expect("run");
+        let CheckRunOutcome::Synthesized(report) = out else {
             panic!("{label}: expected Synthesized, got {out:?}");
         };
+        assert!(paranoid_polls > 0, "{label}: paranoid must be polled");
+        assert_eq!(parent_id, Some(report.parent_job_id));
         assert_eq!(report.synthesis.con_ron(), ConRonOutcome::Error);
         assert_eq!(
             report.synthesis.leanchecker_paranoid(),
@@ -1491,7 +1518,7 @@ fn job_failed_and_contradictory_or_oversized_result_file_map_to_error() {
         };
         let out =
             run_dual_check(&mut layer, &dispatch, &req, &AtomicBool::new(false)).expect("run");
-        let krino_check_runner::CheckRunOutcome::Synthesized(report) = out else {
+        let CheckRunOutcome::Synthesized(report) = out else {
             panic!("{label}: expected Synthesized, got {out:?}");
         };
         assert_eq!(
@@ -2756,6 +2783,95 @@ fn job_scratch_cleanup_failure_propagates_across_synthesized_and_cancelled() {
         drop(guard);
         assert!(layer.shutdown().is_empty());
     }
+
+    handoff.close().expect("close handoff");
+    dir.cleanup().expect("cleanup");
+}
+
+#[test]
+fn single_checker_external_cancel_returns_cancelled() {
+    let _guard = lock_subprocess_tests();
+    let mut dir = test_handoff_dir("single-ext-cancel");
+    let handoff = make_sealed_handoff(dir.path());
+    let pid_file = dir.path().join("single-ext.pid");
+    let cr_hang = write_fake_checker(
+        &dir.path().join("cr-hang"),
+        &format!(
+            "#!/bin/sh\n\
+             trap '' TERM\n\
+             echo $$ > '{}.tmp' && /bin/mv '{}.tmp' '{}'\n\
+             /bin/sleep 60\n",
+            pid_file.display(),
+            pid_file.display(),
+            pid_file.display()
+        ),
+    );
+
+    let clock = ManualClock::new(0);
+    let (mut layer, dispatch, session) = make_layer(clock.clone());
+    let staging = dir.path().join("staging");
+    fs::create_dir_all(&staging).expect("create staging");
+    let opts = SingleCheckOptions {
+        worker_bin: real_worker_bin(),
+        budget: CheckerBudget::con_ron_default().with_grace_period_ns(500),
+        staging_parent: Some(staging),
+    };
+    let req = SingleCheckRequest {
+        session,
+        versions: Versions::new(1, 0, 0),
+        handoff: &handoff,
+        checker: CheckerKind::ConRon,
+        binary: &cr_hang,
+        options: &opts,
+    };
+    let cancel = AtomicBool::new(false);
+    let poll_started = Instant::now();
+    let mut live_pid: Option<u32> = None;
+    let mut grace_advanced = false;
+    let out = run_single_checker_with_hook(&mut layer, &dispatch, &req, &cancel, |l, _, jid| {
+        assert!(
+            poll_started.elapsed() < Duration::from_secs(30),
+            "single_checker_external_cancel poll exceeded 30s"
+        );
+        if live_pid.is_none()
+            && let Ok(text) = fs::read_to_string(&pid_file)
+            && let Ok(pid) = text.trim().parse::<u32>()
+        {
+            assert!(
+                is_pid_alive(pid),
+                "checker {pid} must be alive before external cancel"
+            );
+            live_pid = Some(pid);
+            l.cancel_session(session);
+        } else if live_pid.is_some()
+            && !grace_advanced
+            && matches!(l.machine().phase(jid), Some(JobPhase::Stopping { .. }))
+        {
+            clock.advance_ns(500);
+            grace_advanced = true;
+        }
+    })
+    .expect("single external cancel run");
+
+    assert!(
+        matches!(
+            &out,
+            SingleCheckOutcome::Cancelled { detail, cleanup_errors }
+                if detail.reason == CancelReason::SessionClosed && cleanup_errors.is_empty()
+        ),
+        "expected Cancelled(SessionClosed), got {out:?}"
+    );
+    assert!(layer.committed_conclusions().is_empty());
+    let pid = live_pid.expect("live checker PID recorded");
+    let wait_until = Instant::now() + Duration::from_secs(2);
+    while is_pid_alive(pid) && Instant::now() < wait_until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        !is_pid_alive(pid),
+        "live checker pid {pid} survived external cancel teardown"
+    );
+    assert!(layer.shutdown().is_empty());
 
     handoff.close().expect("close handoff");
     dir.cleanup().expect("cleanup");
