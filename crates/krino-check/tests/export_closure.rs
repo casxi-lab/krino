@@ -3,12 +3,12 @@
 //! Streaming export format 3.1.0 body and dependency-closure validation tests.
 
 use std::collections::BTreeSet;
-use std::io::{self, BufReader, Cursor, Read};
+use std::io::{self, BufRead, BufReader, Cursor, Read};
 
 use krino_check::export::{
     ALL_EXPORT_ERROR_KINDS, ExportErrorKind, ExportLimits, validate_export_stream,
 };
-use krino_check::header::HeaderErrorKind;
+use krino_check::header::{HeaderErrorKind, parse_and_verify_header_line};
 use krino_check::sha256::sha256;
 use krino_check::whitelist::{
     EXPORTER_NAME, EXPORTER_VERSION, ExportHeader, FORMAT_VERSION, LEAN_GITHASH, LEAN_VERSION,
@@ -861,6 +861,216 @@ fn enforces_unambiguous_targets_control_chars_and_decl_undeclared_refs() {
             run(data.as_bytes(), &["T"]),
             Err(ExportErrorKind::UndeclaredConstant),
             "expected UndeclaredConstant for {label}"
+        );
+    }
+}
+
+#[test]
+fn covers_header_order_mutual_inductives_streaming_io_hints_bounds_and_extra_keys() {
+    // 1. Header multi-error extraction order: exporter -> format -> lean.
+    let err1 = parse_and_verify_header_line(
+        b"{\"meta\":{\"exporter\":{\"name\":1,\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"}}}\n",
+    )
+    .unwrap_err();
+    assert_eq!(err1.kind(), HeaderErrorKind::InvalidFieldType);
+    let err2 = parse_and_verify_header_line(
+        b"{\"meta\":{\"exporter\":{\"name\":\"lean4export\",\"version\":\"3.1.0\"},\"format\":{\"version\":1}}}\n",
+    )
+    .unwrap_err();
+    assert_eq!(err2.kind(), HeaderErrorKind::InvalidFieldType);
+
+    // 2. Positive mutual inductive block (Even and Odd cross-referencing each other).
+    let mutual_ind = export_with(&[
+        r#"{"in":1,"str":{"pre":0,"str":"Even"}}"#,
+        r#"{"in":2,"str":{"pre":0,"str":"Odd"}}"#,
+        r#"{"in":3,"str":{"pre":1,"str":"zero"}}"#,
+        r#"{"in":4,"str":{"pre":1,"str":"succ"}}"#,
+        r#"{"in":5,"str":{"pre":2,"str":"succ"}}"#,
+        r#"{"in":6,"str":{"pre":1,"str":"rec"}}"#,
+        r#"{"in":7,"str":{"pre":2,"str":"rec"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+        r#"{"ie":2,"const":{"name":2,"us":[]}}"#,
+        r#"{"ie":3,"forallE":{"name":0,"type":2,"body":1,"binderInfo":"default"}}"#,
+        r#"{"ie":4,"forallE":{"name":0,"type":1,"body":2,"binderInfo":"default"}}"#,
+        r#"{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[1,2],"ctors":[3,4],"numNested":0,"isRec":true,"isReflexive":false,"isUnsafe":false},{"name":2,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[1,2],"ctors":[5],"numNested":0,"isRec":true,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":3,"levelParams":[],"type":1,"induct":1,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false},{"name":4,"levelParams":[],"type":3,"induct":1,"cidx":1,"numParams":0,"numFields":1,"isUnsafe":false},{"name":5,"levelParams":[],"type":4,"induct":2,"cidx":0,"numParams":0,"numFields":1,"isUnsafe":false}],"recs":[{"name":6,"levelParams":[],"type":1,"all":[1,2],"numParams":0,"numIndices":0,"numMotives":2,"numMinors":3,"rules":[{"ctor":3,"nfields":0,"rhs":1},{"ctor":4,"nfields":1,"rhs":2}],"k":false,"isUnsafe":false},{"name":7,"levelParams":[],"type":2,"all":[1,2],"numParams":0,"numIndices":0,"numMotives":2,"numMinors":3,"rules":[{"ctor":5,"nfields":1,"rhs":1}],"k":false,"isUnsafe":false}]}}"#,
+    ]);
+    assert!(
+        run(
+            mutual_ind.as_bytes(),
+            &["Even", "Odd", "Even.rec", "Odd.rec"]
+        )
+        .is_ok()
+    );
+
+    // Four inductive UndeclaredConstant negatives: types[].all, types[].ctors, ctors[].induct, recs[].all.
+    let ind_undeclared: &[(&str, &str)] = &[
+        (
+            "types[].all",
+            r#"{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[1,4],"ctors":[],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[],"recs":[]}}"#,
+        ),
+        (
+            "types[].ctors",
+            r#"{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[1],"ctors":[4],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[],"recs":[]}}"#,
+        ),
+        (
+            "ctors[].induct",
+            r#"{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[1],"ctors":[2],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":2,"levelParams":[],"type":0,"induct":4,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}],"recs":[]}}"#,
+        ),
+        (
+            "recs[].all",
+            r#"{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[1],"ctors":[],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[],"recs":[{"name":3,"levelParams":[],"type":0,"all":[1,4],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":0,"rules":[],"k":false,"isUnsafe":false}]}}"#,
+        ),
+    ];
+    for &(label, ind_line) in ind_undeclared {
+        let data = export_with(&[
+            r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+            r#"{"in":2,"str":{"pre":1,"str":"mk"}}"#,
+            r#"{"in":3,"str":{"pre":1,"str":"rec"}}"#,
+            r#"{"in":4,"str":{"pre":0,"str":"Missing"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            ind_line,
+        ]);
+        assert_eq!(
+            run(data.as_bytes(), &["T"]),
+            Err(ExportErrorKind::UndeclaredConstant),
+            "expected UndeclaredConstant for inductive {label}"
+        );
+    }
+
+    // 3. Small BufReader capacities (1 and 7) with Interrupted injection + consume fill_buf error.
+    let sample = export_with(&[
+        r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+    ]);
+    struct InterruptedReader<'a> {
+        data: &'a [u8],
+        pos: usize,
+        step: usize,
+    }
+    impl Read for InterruptedReader<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.step += 1;
+            if self.step.is_multiple_of(2) {
+                return Err(io::Error::from(io::ErrorKind::Interrupted));
+            }
+            if self.pos >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - self.pos).min(3);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    for cap in [1usize, 7] {
+        let src = InterruptedReader {
+            data: sample.as_bytes(),
+            pos: 0,
+            step: 0,
+        };
+        let mut br = BufReader::with_capacity(cap, src);
+        let res = validate_export_stream(&mut br, &["T"], ExportLimits::default()).unwrap();
+        assert_eq!(res.bytes, sample.len() as u64, "cap={cap}");
+        assert_eq!(res.lines, 4, "cap={cap}");
+        assert_eq!(res.sha256, sha256(sample.as_bytes()), "cap={cap}");
+    }
+
+    // Custom BufRead whose fill_buf fails on the call inside CountingReader::consume.
+    struct FailOnConsumeBufRead<'a> {
+        data: &'a [u8],
+        pos: usize,
+        fill_calls: usize,
+    }
+    impl Read for FailOnConsumeBufRead<'_> {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("unused"))
+        }
+    }
+    impl BufRead for FailOnConsumeBufRead<'_> {
+        fn fill_buf(&mut self) -> io::Result<&[u8]> {
+            self.fill_calls += 1;
+            if self.fill_calls == 2 {
+                return Err(io::Error::other("injected consume fill_buf error"));
+            }
+            Ok(&self.data[self.pos..])
+        }
+        fn consume(&mut self, amt: usize) {
+            self.pos = (self.pos + amt).min(self.data.len());
+        }
+    }
+    let mut bad_buf = FailOnConsumeBufRead {
+        data: sample.as_bytes(),
+        pos: 0,
+        fill_calls: 0,
+    };
+    assert_eq!(
+        validate_export_stream(&mut bad_buf, &["T"], ExportLimits::default())
+            .unwrap_err()
+            .kind(),
+        ExportErrorKind::IoError
+    );
+
+    // 4. def.hints {"regular": n} enforces u32 bounds.
+    let hints_u32_max = export_with(&[
+        r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"def":{"name":1,"levelParams":[],"type":0,"value":0,"hints":{"regular":4294967295},"safety":"safe","all":[1]}}"#,
+    ]);
+    assert!(run(hints_u32_max.as_bytes(), &["T"]).is_ok());
+
+    let hints_u32_over = export_with(&[
+        r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"def":{"name":1,"levelParams":[],"type":0,"value":0,"hints":{"regular":4294967296},"safety":"safe","all":[1]}}"#,
+    ]);
+    assert_eq!(
+        run(hints_u32_over.as_bytes(), &["T"]),
+        Err(ExportErrorKind::InvalidSchema)
+    );
+
+    // 5. Unknown/extra-key and missing-key body negatives.
+    let schema_cases: &[(&str, &[&str])] = &[
+        (
+            "extra key in decl body",
+            &[
+                r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+                r#"{"ie":0,"sort":0}"#,
+                r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false,"extra":1}}"#,
+            ],
+        ),
+        (
+            "extra key in name sub-object",
+            &[r#"{"in":1,"str":{"pre":0,"str":"T","extra":1}}"#],
+        ),
+        (
+            "extra key on table record root",
+            &[r#"{"in":1,"str":{"pre":0,"str":"T"},"extra":0}"#],
+        ),
+        (
+            "extra key on decl record root",
+            &[
+                r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+                r#"{"ie":0,"sort":0}"#,
+                r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false},"extra":1}"#,
+            ],
+        ),
+        (
+            "missing required key in decl body",
+            &[
+                r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+                r#"{"ie":0,"sort":0}"#,
+                r#"{"axiom":{"name":1,"levelParams":[],"type":0}}"#,
+            ],
+        ),
+    ];
+    for &(label, lines) in schema_cases {
+        let data = export_with(lines);
+        assert_eq!(
+            run(data.as_bytes(), &["T"]),
+            Err(ExportErrorKind::InvalidSchema),
+            "expected InvalidSchema for {label}"
         );
     }
 }

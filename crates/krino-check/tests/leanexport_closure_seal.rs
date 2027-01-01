@@ -150,6 +150,24 @@ impl Toolchain {
             String::from_utf8_lossy(&out.stderr),
         );
     }
+
+    fn verify_closure_oracle_rejects(&self, export_path: &Path) {
+        let out = Command::new(&self.paranoid)
+            .arg("--from-export")
+            .arg(export_path)
+            .env_clear()
+            .env("LEAN_ABORT_ON_PANIC", "1")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("failed to run {}: {e}", self.paranoid.display()));
+        assert!(
+            !out.status.success(),
+            "leanchecker-paranoid unexpectedly accepted broken export {}: stdout={:?} stderr={:?}",
+            export_path.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
 }
 
 /// Removes the declaration line defining `target_path` (e.g. `&["Nat"]` or
@@ -336,16 +354,17 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
     // Negative: deleting the real Nat inductive declaration from numbers.lean breaks closure.
     let broken_nat = strip_declaration(&numbers_export.expect("numbers export"), &["Nat"]);
     let mut r_nat = BufReader::new(Cursor::new(broken_nat.as_slice()));
-    assert_eq!(
-        validate_export_stream(
-            &mut r_nat,
-            &["factors_of_mersenne_67", "remainder"],
-            ExportLimits::default()
-        )
-        .unwrap_err()
-        .kind(),
-        ExportErrorKind::UndeclaredConstant
-    );
+    let err_nat = validate_export_stream(
+        &mut r_nat,
+        &["factors_of_mersenne_67", "remainder"],
+        ExportLimits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_nat.kind(), ExportErrorKind::UndeclaredConstant);
+    assert!(!err_nat.message().is_empty());
+    let broken_nat_file = tmp.path().join("broken-nat.ndjson");
+    fs::write(&broken_nat_file, &broken_nat).unwrap();
+    tc.verify_closure_oracle_rejects(&broken_nat_file);
 
     // String-literal closure: real export passes validator and oracle; stripping Char.ofNat or String.ofList fails.
     let str_work = tmp.path().join("work-strlit");
@@ -362,12 +381,17 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
     for dep in [&["Char", "ofNat"][..], &["String", "ofList"][..]] {
         let broken = strip_declaration(&str_export, dep);
         let mut r = BufReader::new(Cursor::new(broken.as_slice()));
+        let err = validate_export_stream(&mut r, &["t"], ExportLimits::default()).unwrap_err();
         assert_eq!(
-            validate_export_stream(&mut r, &["t"], ExportLimits::default())
-                .unwrap_err()
-                .kind(),
+            err.kind(),
             ExportErrorKind::UndeclaredConstant,
             "stripping {dep:?} must fail UndeclaredConstant"
         );
+        assert!(!err.message().is_empty());
+        if dep == ["Char", "ofNat"] {
+            let broken_char_file = str_work.join("broken-char.ndjson");
+            fs::write(&broken_char_file, &broken).unwrap();
+            tc.verify_closure_oracle_rejects(&broken_char_file);
+        }
     }
 }

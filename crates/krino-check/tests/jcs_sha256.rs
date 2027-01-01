@@ -64,6 +64,25 @@ fn sha256_matches_nist_fips_180_4_vectors_and_streaming_chunks() {
         million.finalize().to_hex(),
         "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
     );
+
+    // Padding-boundary known-answer vectors for repeated 'a' (55, 56, 64 bytes).
+    let boundary_vectors: &[(&[u8], &str)] = &[
+        (
+            &[b'a'; 55],
+            "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318",
+        ),
+        (
+            &[b'a'; 56],
+            "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a",
+        ),
+        (
+            &[b'a'; 64],
+            "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb",
+        ),
+    ];
+    for &(input, expected_hex) in boundary_vectors {
+        assert_eq!(sha256(input).to_hex(), expected_hex, "len={}", input.len());
+    }
 }
 
 #[test]
@@ -265,4 +284,10 @@ fn verify_canonical_jcs_bytes_rejects_every_non_canonical_form() {
         JcsErrorKind::NotCanonical,
     ]);
     assert_eq!(hit, all_kinds, "every JcsErrorKind variant must be covered");
+
+    // canonicalize_json_bytes normalizes unsorted keys and extra whitespace.
+    let (canon, digest) =
+        canonicalize_json_bytes(b" { \"b\" : 1 , \"a\" : [ 2 , 3 ] } \n").unwrap();
+    assert_eq!(canon, "{\"a\":[2,3],\"b\":1}");
+    assert_eq!(digest, sha256(b"{\"a\":[2,3],\"b\":1}"));
 }

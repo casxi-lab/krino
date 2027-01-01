@@ -188,6 +188,7 @@ pub fn validate_export_stream<R: BufRead>(
         bytes: 0,
         max: limits.max_total_bytes,
         exceeded: false,
+        io_failed: false,
     };
     let header = match header::read_and_verify_header(&mut ctr) {
         Ok(h) => h,
@@ -216,6 +217,7 @@ pub fn validate_export_stream<R: BufRead>(
         st.process_line(&buf)?;
     }
 
+    req(!ctr.io_failed, E::IoError, "buffer failed during consume")?;
     req(st.decls > 0, E::EmptyExport, "zero declarations")?;
     for &t in targets {
         let ok = st.is_target_declared(t);
@@ -239,6 +241,7 @@ struct CountingReader<'a, R> {
     bytes: u64,
     max: u64,
     exceeded: bool,
+    io_failed: bool,
 }
 
 impl<R: BufRead> Read for CountingReader<'_, R> {
@@ -253,6 +256,9 @@ impl<R: BufRead> Read for CountingReader<'_, R> {
 
 impl<R: BufRead> BufRead for CountingReader<'_, R> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.io_failed {
+            return Err(io::Error::other("underlying buffer failed during consume"));
+        }
         if self.exceeded {
             return Err(io::Error::other("byte limit exceeded"));
         }
@@ -265,13 +271,16 @@ impl<R: BufRead> BufRead for CountingReader<'_, R> {
         Ok(&buf[..buf.len().min(rem)])
     }
     fn consume(&mut self, amt: usize) {
-        if amt > 0
-            && let Ok(buf) = self.inner.fill_buf()
-        {
-            let take = amt.min(buf.len());
-            self.hasher.update(&buf[..take]);
-            self.bytes = self.bytes.saturating_add(take as u64);
-            self.exceeded |= self.bytes > self.max;
+        if amt > 0 {
+            match self.inner.fill_buf() {
+                Ok(buf) => {
+                    let take = amt.min(buf.len());
+                    self.hasher.update(&buf[..take]);
+                    self.bytes = self.bytes.saturating_add(take as u64);
+                    self.exceeded |= self.bytes > self.max;
+                }
+                Err(_) => self.io_failed = true,
+            }
         }
         self.inner.consume(amt);
     }
@@ -614,7 +623,8 @@ impl State {
                     match self.bad(o.take("hints"))? {
                         JsonValue::String(s) if s == "opaque" || s == "abbrev" => {}
                         v => {
-                            self.o_u64(&mut self.obj(v, "regular")?, "regular")?;
+                            let n = self.o_u64(&mut self.obj(v, "regular")?, "regular")?;
+                            self.bad(u32::try_from(n).ok())?;
                         }
                     }
                     match self.bad(o.str("safety"))?.as_str() {

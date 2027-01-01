@@ -1226,7 +1226,7 @@ fn rejects_same_length_valid_tamper_revalidation_limits_schema_symlinks_and_cove
 
 #[test]
 fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context() {
-    let tmp = TempDir::new("krino-seal-followups");
+    let tmp = TempDir::new("krino-seal-invariants");
     let proof = minimal_export("Demo");
     let priv_parent = tmp.path().join("priv");
     fs::create_dir(&priv_parent).unwrap();
@@ -1343,4 +1343,354 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
     .unwrap_err();
     assert_eq!(err_olean.kind(), SealErrorKind::OleanPathRejected);
     assert!(err_olean.message().contains("forbidden.olean"));
+
+    // 6. Manifest field-level validation via BOTH from_canonical_json_bytes and open_for_check,
+    //    verifying private_parent stays empty on every failure.
+    let priv_empty = tmp.path().join("priv-empty");
+    fs::create_dir(&priv_empty).unwrap();
+    let check_mutated = |mutated: &str, expected: SealErrorKind, label: &str| {
+        assert_ne!(mutated, valid_str, "mutation had no effect for {label}");
+        assert_eq!(
+            SealManifest::from_canonical_json_bytes(mutated.as_bytes())
+                .unwrap_err()
+                .kind(),
+            expected,
+            "from_canonical_json_bytes: {label}"
+        );
+        let m_path = tmp.path().join("mutated-manifest.json");
+        fs::write(&m_path, mutated.as_bytes()).unwrap();
+        assert_eq!(
+            open_for_check(
+                &m_path,
+                &dir_valid,
+                &priv_empty,
+                sha256(mutated.as_bytes()),
+                ExportLimits::default(),
+            )
+            .unwrap_err()
+            .kind(),
+            expected,
+            "open_for_check: {label}"
+        );
+        assert_eq!(
+            fs::read_dir(&priv_empty).unwrap().count(),
+            0,
+            "priv_empty must stay empty after {label}"
+        );
+    };
+
+    for bad_olean in [
+        ".olean",
+        "Foo.olean",
+        "Foo.olean.server",
+        "Foo.olean.private",
+        "FOO.OLEAN.extra",
+    ] {
+        let mutated = valid_str.replacen(
+            "\"file\":\"proof.ndjson\"",
+            &format!("\"file\":\"{bad_olean}\""),
+            1,
+        );
+        check_mutated(&mutated, SealErrorKind::OleanPathRejected, bad_olean);
+    }
+    for bad_file in [
+        "../proof.ndjson",
+        "/abs.ndjson",
+        "sub/proof.ndjson",
+        "manifest.json",
+        "bad\u{0085}.ndjson",
+    ] {
+        let mutated = valid_str.replacen(
+            "\"file\":\"proof.ndjson\"",
+            &format!("\"file\":\"{bad_file}\""),
+            1,
+        );
+        check_mutated(&mutated, SealErrorKind::InvalidManifest, bad_file);
+    }
+    let bytes_zero = valid_str.replacen(
+        &format!("\"bytes\":{}", bundle.manifest.proof.bytes),
+        "\"bytes\":0",
+        1,
+    );
+    check_mutated(&bytes_zero, SealErrorKind::InvalidManifest, "bytes: 0");
+    let lines_one = valid_str.replacen("\"lines\":4", "\"lines\":1", 1);
+    check_mutated(&lines_one, SealErrorKind::InvalidManifest, "lines: 1");
+    let empty_targets = valid_str.replacen("\"targets\":[\"Demo\"]", "\"targets\":[]", 1);
+    check_mutated(
+        &empty_targets,
+        SealErrorKind::InvalidManifest,
+        "targets: []",
+    );
+    let dup_targets = valid_str.replacen(
+        "\"targets\":[\"Demo\"]",
+        "\"targets\":[\"Demo\",\"Demo\"]",
+        1,
+    );
+    check_mutated(&dup_targets, SealErrorKind::InvalidManifest, "dup targets");
+
+    // Unknown/extra keys in root and proof sub-object (canonical key order preserved).
+    let root_extra = format!("{},\"z_extra\":1}}", &valid_str[..valid_str.len() - 1]);
+    check_mutated(&root_extra, SealErrorKind::InvalidManifest, "root z_extra");
+    let proof_sha = bundle.manifest.proof.sha256.to_hex();
+    let proof_extra = valid_str.replacen(
+        &format!("\"sha256\":\"{proof_sha}\"}}"),
+        &format!("\"sha256\":\"{proof_sha}\",\"z_extra\":1}}"),
+        1,
+    );
+    check_mutated(
+        &proof_extra,
+        SealErrorKind::InvalidManifest,
+        "proof z_extra",
+    );
+
+    // statement.file == proof.file on a proof+statement canonical manifest.
+    let stmt = second_export("Demo");
+    let dir_ps = tmp.path().join("ps-same-file");
+    let ps_bundle = seal_sample(&dir_ps, &proof, Some(("statement.ndjson", &stmt)));
+    let ps_str = std::str::from_utf8(&ps_bundle.manifest_bytes).unwrap();
+    let ps_dup_file = ps_str.replacen(
+        "\"file\":\"statement.ndjson\"",
+        "\"file\":\"proof.ndjson\"",
+        1,
+    );
+    assert_ne!(ps_dup_file, ps_str);
+    assert_eq!(
+        SealManifest::from_canonical_json_bytes(ps_dup_file.as_bytes())
+            .unwrap_err()
+            .kind(),
+        SealErrorKind::InvalidManifest
+    );
+    let ps_dup_path = tmp.path().join("ps-dup-manifest.json");
+    fs::write(&ps_dup_path, ps_dup_file.as_bytes()).unwrap();
+    assert_eq!(
+        open_for_check(
+            &ps_dup_path,
+            &dir_ps,
+            &priv_empty,
+            sha256(ps_dup_file.as_bytes()),
+            ExportLimits::default(),
+        )
+        .unwrap_err()
+        .kind(),
+        SealErrorKind::InvalidManifest
+    );
+    assert_eq!(fs::read_dir(&priv_empty).unwrap().count(), 0);
+
+    // 7. Oversized manifest (> MAX_MANIFEST_BYTES) rejected by to_canonical_json and seal_export_bundle.
+    let many_spans: Vec<RewriteSpan> = (0..40_000u64)
+        .map(|i| RewriteSpan {
+            start: i * 2,
+            end: i * 2 + 1,
+        })
+        .collect();
+    let mut big_manifest = ps_bundle.manifest.clone();
+    big_manifest.rewrite_spans = Some(many_spans.clone());
+    assert_eq!(
+        big_manifest.to_canonical_json().unwrap_err().kind(),
+        SealErrorKind::ManifestTooLarge
+    );
+    assert_eq!(
+        seal_export_bundle(&SealBundleRequest {
+            output_dir: &tmp.path().join("oversized-seal"),
+            proof_filename: "proof.ndjson",
+            proof_bytes: &proof,
+            statement: Some(("statement.ndjson", &stmt)),
+            targets: &["Demo"],
+            rewrite_spans: Some(many_spans),
+            source_sha256: sha256(b"src"),
+            exporter_sha256: sha256(b"exp"),
+            compile_job_id: 1,
+            limits: ExportLimits::default(),
+        })
+        .unwrap_err()
+        .kind(),
+        SealErrorKind::ManifestTooLarge
+    );
+
+    // 8. Pre-copy size cap rejects BEFORE opening proof.ndjson on disk, leaving priv_empty clean.
+    let dir_cap = tmp.path().join("pre-copy-cap");
+    let cap_bundle = seal_sample(&dir_cap, &proof, None);
+    fs::remove_file(&cap_bundle.proof_path).unwrap();
+    assert_eq!(
+        open_for_check(
+            &cap_bundle.manifest_path,
+            &dir_cap,
+            &priv_empty,
+            cap_bundle.seal_digest,
+            ExportLimits {
+                max_line_bytes: 4096,
+                max_total_bytes: cap_bundle.manifest.proof.bytes - 1,
+            },
+        )
+        .unwrap_err()
+        .kind(),
+        SealErrorKind::ExportValidation(ExportErrorKind::TotalSizeExceeded)
+    );
+    assert_eq!(fs::read_dir(&priv_empty).unwrap().count(), 0);
+
+    // Failed open_for_check after copy tamper also leaves priv_empty clean.
+    let dir_tamper = tmp.path().join("cleanup-on-tamper");
+    let t_bundle = seal_sample(&dir_tamper, &tagged_export("Demo", 'A'), None);
+    fs::write(&t_bundle.proof_path, tagged_export("Demo", 'B')).unwrap();
+    assert_eq!(
+        open_for_check(
+            &t_bundle.manifest_path,
+            &dir_tamper,
+            &priv_empty,
+            t_bundle.seal_digest,
+            ExportLimits::default(),
+        )
+        .unwrap_err()
+        .kind(),
+        SealErrorKind::ExportMismatch
+    );
+    assert_eq!(fs::read_dir(&priv_empty).unwrap().count(), 0);
+
+    // 9. Positive round-trip with TWO sorted non-overlapping rewrite_spans + statement + close.
+    let dir_two_spans = tmp.path().join("two-spans-rt");
+    let two_spans = vec![
+        RewriteSpan { start: 10, end: 24 },
+        RewriteSpan { start: 30, end: 45 },
+    ];
+    let b_two = seal_export_bundle(&SealBundleRequest {
+        output_dir: &dir_two_spans,
+        proof_filename: "proof.ndjson",
+        proof_bytes: &proof,
+        statement: Some(("statement.ndjson", &stmt)),
+        targets: &["Demo"],
+        rewrite_spans: Some(two_spans.clone()),
+        source_sha256: sha256(b"src"),
+        exporter_sha256: sha256(b"exp"),
+        compile_job_id: 42,
+        limits: ExportLimits::default(),
+    })
+    .unwrap();
+    let checked_two = open_for_check(
+        &b_two.manifest_path,
+        &dir_two_spans,
+        &priv_empty,
+        b_two.seal_digest,
+        ExportLimits::default(),
+    )
+    .unwrap();
+    assert_eq!(checked_two.manifest().rewrite_spans, Some(two_spans));
+    checked_two.reverify_after_check().unwrap();
+    checked_two.close().unwrap();
+    assert_eq!(fs::read_dir(&priv_empty).unwrap().count(), 0);
+
+    // 10. .olean component in handoff_dir / private_parent and b"olean" magic in reverify_after_check.
+    let olean_handoff = tmp.path().join("handoff.olean");
+    assert_eq!(
+        open_for_check(
+            &bundle.manifest_path,
+            &olean_handoff,
+            &priv_empty,
+            bundle.seal_digest,
+            ExportLimits::default(),
+        )
+        .unwrap_err()
+        .kind(),
+        SealErrorKind::OleanPathRejected
+    );
+    let olean_priv = tmp.path().join("priv.olean");
+    assert_eq!(
+        open_for_check(
+            &bundle.manifest_path,
+            &dir_valid,
+            &olean_priv,
+            bundle.seal_digest,
+            ExportLimits::default(),
+        )
+        .unwrap_err()
+        .kind(),
+        SealErrorKind::OleanPathRejected
+    );
+    let checked_magic = open_for_check(
+        &bundle.manifest_path,
+        &dir_valid,
+        &priv_empty,
+        bundle.seal_digest,
+        ExportLimits::default(),
+    )
+    .unwrap();
+    fs::remove_file(checked_magic.proof_path()).unwrap();
+    fs::write(checked_magic.proof_path(), b"olean-replaced-mid-check").unwrap();
+    assert_eq!(
+        checked_magic.reverify_after_check().unwrap_err().kind(),
+        SealErrorKind::OleanMagicRejected
+    );
+    checked_magic.close().unwrap();
+    assert_eq!(fs::read_dir(&priv_empty).unwrap().count(), 0);
+
+    // 11. Unix trailing-slash / dot symlink dir rejection and symlinked private_dir on close().
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let sym_dir = tmp.path().join("sym-trail");
+        symlink(&dir_valid, &sym_dir).unwrap();
+        let sym_slash = PathBuf::from(format!("{}/", sym_dir.display()));
+        let sym_dot = sym_dir.join(".");
+        for p in [&sym_slash, &sym_dot] {
+            assert_eq!(
+                open_for_check(
+                    &bundle.manifest_path,
+                    p,
+                    &priv_empty,
+                    bundle.seal_digest,
+                    ExportLimits::default(),
+                )
+                .unwrap_err()
+                .kind(),
+                SealErrorKind::SymlinkRejected,
+                "open_for_check handoff_dir {}",
+                p.display()
+            );
+            assert_eq!(
+                seal_export_bundle(&SealBundleRequest {
+                    output_dir: p,
+                    proof_filename: "proof.ndjson",
+                    proof_bytes: &proof,
+                    statement: None,
+                    targets: &["Demo"],
+                    rewrite_spans: None,
+                    source_sha256: sha256(b"src"),
+                    exporter_sha256: sha256(b"exp"),
+                    compile_job_id: 1,
+                    limits: ExportLimits::default(),
+                })
+                .unwrap_err()
+                .kind(),
+                SealErrorKind::SymlinkRejected,
+                "seal_export_bundle output_dir {}",
+                p.display()
+            );
+        }
+
+        let checked_sym_close = open_for_check(
+            &bundle.manifest_path,
+            &dir_valid,
+            &priv_empty,
+            bundle.seal_digest,
+            ExportLimits::default(),
+        )
+        .unwrap();
+        let orig_priv = checked_sym_close.private_dir().to_path_buf();
+        let moved_priv = tmp.path().join("moved-priv-for-close");
+        fs::rename(&orig_priv, &moved_priv).unwrap();
+        symlink(&moved_priv, &orig_priv).unwrap();
+        assert_eq!(
+            checked_sym_close.close().unwrap_err().kind(),
+            SealErrorKind::SymlinkRejected
+        );
+        assert!(
+            fs::symlink_metadata(&orig_priv)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        fs::remove_file(&orig_priv).unwrap();
+        fs::remove_dir_all(&moved_priv).unwrap();
+        assert_eq!(fs::read_dir(&priv_empty).unwrap().count(), 0);
+    }
 }

@@ -284,14 +284,19 @@ fn extract_header(root: JsonValue) -> Result<ExportHeader, HeaderError> {
     let mut r = expect_obj(root, "header", &["meta"])?;
     let mut m = take_obj(&mut r, "meta", "header", &["exporter", "format", "lean"])?;
     let mut exp = take_obj(&mut m, "exporter", "meta", &["name", "version"])?;
+    let exporter_name = take_str(&mut exp, "name", "meta.exporter")?;
+    let exporter_version = take_str(&mut exp, "version", "meta.exporter")?;
     let mut fmt = take_obj(&mut m, "format", "meta", &["version"])?;
+    let format_version = take_str(&mut fmt, "version", "meta.format")?;
     let mut lean = take_obj(&mut m, "lean", "meta", &["version", "githash"])?;
+    let lean_version = take_str(&mut lean, "version", "meta.lean")?;
+    let lean_githash = take_str(&mut lean, "githash", "meta.lean")?;
     Ok(ExportHeader {
-        exporter_name: take_str(&mut exp, "name", "meta.exporter")?,
-        exporter_version: take_str(&mut exp, "version", "meta.exporter")?,
-        format_version: take_str(&mut fmt, "version", "meta.format")?,
-        lean_version: take_str(&mut lean, "version", "meta.lean")?,
-        lean_githash: take_str(&mut lean, "githash", "meta.lean")?,
+        exporter_name,
+        exporter_version,
+        format_version,
+        lean_version,
+        lean_githash,
     })
 }
 

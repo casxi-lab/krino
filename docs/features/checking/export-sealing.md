@@ -47,8 +47,12 @@ running the proof checkers is planned outside this crate.
   `MAX_HEADER_NESTING_DEPTH` (8). Streaming body validation bounds every body
   line (`ExportLimits::max_line_bytes`, default 16 MiB), total stream size
   (`ExportLimits::max_total_bytes`, default 256 MiB), and body JSON nesting
-  depth (`MAX_BODY_NESTING_DEPTH`, 32). Manifest reads are capped at
-  `MAX_MANIFEST_BYTES` (1 MiB).
+  depth (`MAX_BODY_NESTING_DEPTH`, 32). Each body line is parsed into a
+  `JsonValue` AST before schema validation, so peak in-memory usage per line is
+  bounded by the line cap but larger than the raw line byte limit (empirical
+  memory profiling is planned alongside body fuzzing). JCS canonicalization and
+  raw-byte verification cap nesting at `MAX_JCS_NESTING_DEPTH` (32), and
+  manifest reads and writes are capped at `MAX_MANIFEST_BYTES` (1 MiB).
 
 ## Pinned first-line export whitelist
 
@@ -144,16 +148,14 @@ check operates on the exact artifact that was sealed.
   `null`). Absent optional fields (`statement`, `rewrite_spans`, `compression`)
   are always serialized as explicit `null` and never omitted, preventing
   canonical byte ambiguity. The seal digest is `SHA-256(JCS(manifest))`.
-  - **Caller-supplied provenance fields.** `source_sha256`, `exporter_sha256`,
-    and `compile_job_id` are caller-supplied provenance fields that
-    `krino-check` validates structurally (64-character lowercase hex or safe
-    integer) and binds into the canonical seal digest, but does not verify
-    against files or jobs on disk: `exporter_sha256` is verified against
-    `toolchain/lean.toml` by the toolchain installation / orchestration layer
-    (`krino-export`) before running `leanexport`, `source_sha256` is computed
-    from the input source by the caller/orchestrator and checked against the
-    source under review, and `compile_job_id` is assigned and tracked by the
-    job orchestration layer (`krino-job` / `krino-export`).
+  - **Caller-supplied provenance fields.** No component currently verifies
+    `source_sha256`, `exporter_sha256`, or `compile_job_id` against files or
+    jobs on disk: `krino-check` validates their structure (64-character
+    lowercase hex or safe integer) and binds them into the canonical seal
+    digest, while verification is the caller's responsibility today.
+    Integrating `exporter_sha256` verification against `toolchain/lean.toml`,
+    `source_sha256` computation from the input source, and `compile_job_id`
+    tracking into `krino-export` and `krino-job` is planned.
 - **Opening for check (`open_for_check`).** Opens the manifest and each export
   file using `O_NOFOLLOW | O_NONBLOCK` on Unix (rejecting symlinks, FIFOs,
   directories, and other non-regular files without blocking), rejects `.olean`
@@ -173,10 +175,13 @@ check operates on the exact artifact that was sealed.
   `reverify_after_check` re-checks `private_dir`, re-opens the private manifest
   and export copies with no-follow opens, rejects `.olean` paths and magic, and
   re-verifies canonical JCS manifest bytes, seal digest, byte lengths, and
-  SHA-256 digests so mid-check file replacement or tampering is detected before
-  any conclusion is accepted. Callers can call `CheckedHandoff::close` for
-  error-checked removal of the private directory (dropping performs best-effort
-  cleanup when `close` was not called).
+  SHA-256 digests so tampering or replacement still present when reverification
+  runs is detected before any conclusion is accepted (consistent with host race
+  limits, a swap-and-swap-back while checking is in progress is not guaranteed
+  to be detected). Callers can call `CheckedHandoff::close` for error-checked
+  removal of the private directory (checking that `private_dir` is still a real
+  directory before removal; dropping performs best-effort cleanup when `close`
+  was not called).
 
 ## Cache-only `.olean` rule and two-layer defense
 
@@ -208,8 +213,9 @@ checking boundary. Two distinct layers enforce this rule:
 - [sha256.rs](../../../crates/krino-check/src/sha256.rs): `Digest`,
   `DigestParseError`, `Sha256`, and `sha256`.
 - [jcs.rs](../../../crates/krino-check/src/jcs.rs): `JCS_MAX_SAFE_INT`,
-  `JCS_MIN_SAFE_INT`, `JcsError`, `JcsErrorKind`, `canonicalize_value`,
-  `canonicalize_json_bytes`, and `verify_canonical_jcs_bytes`.
+  `JCS_MIN_SAFE_INT`, `MAX_JCS_NESTING_DEPTH` (`32`), `JcsError`,
+  `JcsErrorKind`, `canonicalize_value`, `canonicalize_json_bytes`, and
+  `verify_canonical_jcs_bytes`.
 - [export.rs](../../../crates/krino-check/src/export.rs): `ExportLimits`,
   `ValidatedExport`, `ExportError`, `ExportErrorKind`,
   `ALL_EXPORT_ERROR_KINDS`, and `validate_export_stream`.

@@ -200,6 +200,11 @@ impl SealManifest {
         put_kv(&mut o, ",\"version\":", &self.toolchain_version);
         o.push_str("}}");
         let (_, digest) = jcs::verify_canonical_jcs_bytes(o.as_bytes()).map_err(map_jcs)?;
+        req(
+            o.len() <= MAX_MANIFEST_BYTES,
+            S::ManifestTooLarge,
+            "manifest",
+        )?;
         Ok((o, digest))
     }
     /// Requires `raw` to equal canonical JCS byte-for-byte, parses the exact
@@ -481,6 +486,7 @@ impl CheckedHandoff {
     /// Removes the private handoff directory and reports any cleanup I/O error.
     pub fn close(mut self) -> Result<(), SealError> {
         self.closed = true;
+        ensure_dir(&self.private_dir, false)?;
         remove_private_dir(&self.private_dir).map_err(|e| io_err(&self.private_dir, e))
     }
 }
@@ -534,8 +540,8 @@ pub fn open_for_check(
                 S::ExportMismatch,
             )?;
             dest.flush().map_err(|err| io_err(&dst_p, err))?;
+            set_file_mode(&dest, &dst_p, 0o400)?;
             drop(dest);
-            set_mode(&dst_p, 0o400)?;
             reqp(b == e.bytes && d == e.sha256, S::ExportMismatch, &src_p)?;
             let mut r = BufReader::new(open_no_follow(&dst_p)?);
             let v = export::validate_export_stream(&mut r, &tgs, limits)
@@ -634,14 +640,18 @@ fn open_no_follow(path: &Path) -> Result<File, SealError> {
     Ok(file)
 }
 fn ensure_dir(path: &Path, create: bool) -> Result<(), SealError> {
-    match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(perr(S::SymlinkRejected, path)),
-        Ok(m) if !m.is_dir() => Err(perr(S::IoError, path)),
+    let norm: PathBuf = path.components().collect();
+    match fs::symlink_metadata(&norm) {
+        Ok(m) if m.file_type().is_symlink() => Err(perr(S::SymlinkRejected, &norm)),
+        Ok(m) if !m.is_dir() => Err(SealError::new(
+            S::IoError,
+            format!("{}: not a directory", norm.display()),
+        )),
         Ok(_) => Ok(()),
         Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(path).map_err(|err| io_err(path, err))
+            fs::create_dir_all(&norm).map_err(|err| io_err(&norm, err))
         }
-        Err(e) => Err(io_err(path, e)),
+        Err(e) => Err(io_err(&norm, e)),
     }
 }
 fn create_private_dir(parent: &Path) -> Result<PathBuf, SealError> {
@@ -694,13 +704,13 @@ fn write_new_file_with(
         .and_then(|()| f.flush())
         .map_err(|e| io_err(path, e))
         .and_then(|()| {
-            drop(f);
             if read_only {
-                set_mode(path, 0o400)
+                set_file_mode(&f, path, 0o400)
             } else {
                 Ok(())
             }
         });
+    drop(f);
     res.inspect_err(|_| {
         let _ = fs::remove_file(path);
     })?;
@@ -709,6 +719,22 @@ fn write_new_file_with(
 fn write_new_file(path: &Path, bytes: &[u8], read_only: bool) -> Result<PathBuf, SealError> {
     write_new_file_with(path, read_only, |f| f.write_all(bytes))
 }
+fn set_file_mode(file: &File, path: &Path, mode: u32) -> Result<(), SealError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| io_err(path, e))
+    }
+    #[cfg(not(unix))]
+    if mode == 0o400 {
+        let mut perms = file.metadata().map_err(|e| io_err(path, e))?.permissions();
+        perms.set_readonly(true);
+        file.set_permissions(perms).map_err(|e| io_err(path, e))
+    } else {
+        Ok(())
+    }
+}
 fn set_mode(path: &Path, mode: u32) -> Result<(), SealError> {
     #[cfg(unix)]
     {
@@ -716,13 +742,8 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), SealError> {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| io_err(path, e))
     }
     #[cfg(not(unix))]
-    if mode == 0o400 {
-        let mut perms = fs::metadata(path)
-            .map_err(|e| io_err(path, e))?
-            .permissions();
-        perms.set_readonly(true);
-        fs::set_permissions(path, perms).map_err(|e| io_err(path, e))
-    } else {
+    {
+        let _ = (path, mode);
         Ok(())
     }
 }
@@ -746,7 +767,7 @@ fn validate_filename(name: &str) -> Result<(), SealError> {
     let bad_ch = name.is_empty()
         || matches!(name, "." | ".." | MANIFEST_FILENAME)
         || name.contains(['/', '\\', '\0'])
-        || name.bytes().any(|b| b < 0x20 || b == 0x7F);
+        || name.chars().any(char::is_control);
     let ok = !bad_ch && matches!((c.next(), c.next()), (Some(Component::Normal(_)), None));
     req(ok, S::InvalidManifest, format!("filename {name:?}"))?;
     reqp(!is_forbidden_olean_path(path), S::OleanPathRejected, path)
