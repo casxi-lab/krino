@@ -6,9 +6,7 @@ krino validates exported Lean proofs with two independent, pinned checkers:
 The combined checker verdict is `Accepted` if and only if both checkers accept
 the sealed proof-side export and post-check handoff reverification succeeds.
 This verdict is not the final acceptance decision: statement-side comparison,
-axiom analysis, and the acceptance policy are separate planned stages, and
-end-to-end frozen-sample runs against the real pinned toolchain in CI remain
-planned.
+axiom analysis, and the acceptance policy are separate planned stages.
 
 This document specifies the pinned binary contract, exact command-line
 invocations, exit-code classification rules, the exhaustive 5x4 six-state
@@ -34,8 +32,16 @@ rules, and the host trust boundary.
   parent orchestration with post-check reverification and commit-gate
   verification, named default host budgets, and a single-checker API over
   `CheckedHandoff`.
-- Planned: end-to-end frozen-sample execution against the real pinned
-  `con-ron` and `leanchecker-paranoid` binaries in CI.
+- Implemented in `crates/krino-check-runner/tests/pinned_corpus_e2e.rs`:
+  end-to-end frozen-sample runs against the real pinned `con-ron` and
+  `leanchecker-paranoid` binaries, executed automatically by the `lean` step
+  of `cargo xtask check` on 64-bit Arm Linux under
+  `CgroupPolicy::RequireSystemdUserScope`. The suite covers 14 frozen cases:
+  7 accepted core theorems, 3 declined cases (`native_decide`, custom axiom,
+  and `sorry`), 2 rejected cases (a bad proof term and a tampered `Quot.mk`
+  quotient post-check), and 2 cgroup v2 memory-OOM cases.
+- Planned: statement-side comparison, axiom and unfinished-item analysis, and
+  acceptance policy evaluation.
 
 ## Pinned Binaries and Dynamic Libraries
 
@@ -247,8 +253,11 @@ through `krino-job`'s `WorkerRole::Check` jobs using the dedicated
   malformed, mismatched, or contradictory result file degrades that side to
   `Error`; `TerminalState::ResourceExhausted` maps to `ResourceExhausted` even
   when the worker was OOM-killed before writing a result file (preserving
-  diagnostics if a valid result file exists); `TerminalState::Cancelled` ends
-  the whole run as `CheckRunOutcome::Cancelled` without entering synthesis.
+  diagnostics if a valid result file exists), and intentionally leaves
+  `CheckerRunRecord.exit_code` and `CheckerRunRecord.signal` as `None` (inspect
+  `host_record.termination_signal` for any host-observed worker signal);
+  `TerminalState::Cancelled` ends the whole run as `CheckRunOutcome::Cancelled`
+  without entering synthesis.
 - **Serial composite-parent orchestration and post-check reverification.**
   `run_dual_check` submits a composite checking parent `P` (expecting 2
   children, no parent wall-time ceiling so per-checker budgets govern) and runs
@@ -282,7 +291,10 @@ through `krino-job`'s `WorkerRole::Check` jobs using the dedicated
   `verified_binary_sha256` (`Some` means both staging and pre-exec digest
   checks were confirmed; `None` means no confirmed verification result,
   including verification failure, `ResourceExhausted`, or missing/contradictory
-  worker results).
+  worker results). `CheckerRunRecord.checker_launched` is a diagnostic-only
+  boolean derived from the untrusted worker's post-spawn `create_new(true)`
+  launch marker (`checker.launched`); it never participates in exit-code
+  classification, synthesis, or acceptance.
 - **Non-cgroup fallback mode caveats.** Under non-cgroup process-group
   fallback mode, two host boundaries apply: (1) memory budgets are **not
   enforced** — `krino-job` records `MemoryEnforcement::UnenforcedNoCgroup`
@@ -294,6 +306,23 @@ through `krino-job`'s `WorkerRole::Check` jobs using the dedicated
   occasionally cause teardown to be reported as `Unconfirmed`, turning a job
   whose checkers both accepted into `Failed(ProtocolError)` and degrading the
   run to `Error` (strictly fail-closed in the safe direction).
+- **Staging parent validation (`staging_parent`).** `staging_parent` must be
+  an absolute path to an existing directory whose final component (after
+  normalizing trailing slashes) is a real directory; final-component symlinks
+  and non-directories are rejected with `CheckRunnerError::InvalidConfig`
+  before submitting any job. When `staging_parent` is `None`, the default
+  fallback (`std::env::temp_dir()`) follows the same rule, so if `TMPDIR`
+  resolves to a symlink the runner returns `InvalidConfig` prior to job
+  submission.
+- **Pinned binary specs vs. test doubles (`CheckerBinarySpec::with_digest`).**
+  `CheckerBinarySpec::with_digest` is public for deterministic test doubles.
+  When passed a non-pinned digest, `CheckerBinarySpec::with_digest` can still
+  commit and yield `CombinedVerdict::Accepted` with `pinned_revision: None`
+  and a non-pinned `verified_binary_sha256`. Production callers must construct
+  binary specs via `CheckerBinarySpec::pinned` or
+  `CheckerBinaries::from_toolchain_dir`, and downstream acceptance policy must
+  verify that both `CheckerRunRecord` entries have `pinned_revision.is_some()`
+  and `verified_binary_sha256 == Some(checker.expected_digest())`.
 - **Single-checker API.** `run_single_checker` accepts `&CheckedHandoff` only,
   performs outside-cgroup staging, worker pre-exec double verification, and
   post-check `handoff.reverify_after_check()`, and returns
@@ -346,3 +375,19 @@ Named default per-checker budgets enforced via `krino-job` cgroup v2
 | --- | --- | --- | --- | --- |
 | `con-ron` | `--jobs=1` (configurable `>= 1`) | `30 s` | `384 MiB` / `512 MiB` | `64 KiB` / `64 KiB` |
 | `leanchecker-paranoid` | `LEAN_NUM_THREADS=1` | `30 s` | `192 MiB` / `256 MiB` | `64 KiB` / `64 KiB` |
+
+## Verification
+
+Run the non-toolchain test suite for `krino-check-runner` with:
+
+```sh
+cargo test --manifest-path crates/Cargo.toml -p krino-check-runner --locked
+```
+
+Run the ignored pinned-toolchain frozen-sample tests on 64-bit Arm Linux
+after the release package has been unpacked under `target/lean/package` (the
+`lean` step of `cargo xtask check` executes these automatically):
+
+```sh
+KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path crates/Cargo.toml -p krino-check-runner --locked --lib --bins --tests -- --ignored
+```
