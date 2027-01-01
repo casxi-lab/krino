@@ -14,9 +14,10 @@ rewriting and verification (`rewrite`), bounded proof-side plus independent
 statement-side export orchestration (`krino-export`), and compiled proof-checker
 pins, exit-code classification, exhaustive 5x4 six-state synthesis, and
 no-follow binary verification and private staging (`checker`; see
-[Dual proof checkers and synthesis](dual-checkers.md)). Statement comparison,
-axiom and unfinished-item analysis, acceptance policy evaluation, and running
-the proof checkers remain planned.
+[Dual proof checkers and synthesis](dual-checkers.md)), as well as untrusted
+host dual-checker orchestration (`krino-check-runner`). End-to-end CI runs with
+pinned real checker binaries over frozen samples, statement comparison, axiom
+and unfinished-item analysis, and acceptance policy evaluation remain planned.
 
 ## Trust boundary
 
@@ -41,13 +42,13 @@ the proof checkers remain planned.
   queries only `std::process::id()` for unique private directory names); running
   `leanexport` and the proof checkers belongs outside `krino-check`. Any caller
   invoking `leanexport` must explicitly set `LEAN_SYSROOT` to the
-  digest-verified toolchain directory: when `LEAN_SYSROOT` is unset, `leanexport` resolves the
-  sysroot by running `lean --print-prefix` from `PATH`, which may name another
-  installation. Lean refuses compiled files that record another commit, but not
-  those of a different build that records the same commit, and the first line
-  of the export does not show the difference. Because `leanexport` prints line
-  1 before exporting the body, callers must also verify that `leanexport` exits
-  with status 0 before trusting its output.
+  digest-verified toolchain directory: when `LEAN_SYSROOT` is unset,
+  `leanexport` resolves the sysroot by running `lean --print-prefix` from
+  `PATH`, which may name another installation. Lean refuses compiled files that
+  record another commit, but not those of a different build that records the
+  same commit, and the first line of the export does not show the difference.
+  Because `leanexport` prints line 1 before exporting the body, callers must
+  also verify that `leanexport` exits with status 0 before trusting its output.
 - **Bounded input parsing.** The first-line reader reads at most
   `MAX_HEADER_LINE_BYTES` (4096 bytes, including `\n`) into a fixed-capacity
   buffer without reallocating, with container nesting capped at
@@ -617,11 +618,13 @@ KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path c
 
 ## Limits and planned work
 
-- Statement comparison (including verifying that depended-on definitions match
-  between proof and statement exports), axiom and unfinished-item analysis, and
-  acceptance policy evaluation remain planned. Running `leanchecker-paranoid`
-  and `con-ron` for actual proof checking is planned outside `krino-check`,
-  which starts no process. See [Scope](../../scope.md),
+- Host orchestration of `con-ron` and `leanchecker-paranoid` is implemented
+  outside `krino-check` (which starts no process) in `krino-check-runner`; see
+  [Dual proof checkers and synthesis](dual-checkers.md). End-to-end CI runs
+  with pinned real checker binaries over frozen samples, statement comparison
+  (including verifying that depended-on definitions match between proof and
+  statement exports), axiom and unfinished-item analysis, and acceptance policy
+  evaluation remain planned. See [Scope](../../scope.md),
   [Repository layout](../../layout.md), and
   [Third-party code and data](../../third-party.md).
 - Sealed manifests currently accept only uncompressed exports
