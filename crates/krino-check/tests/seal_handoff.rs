@@ -1294,6 +1294,25 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
             .contains(&priv_dir_gone.display().to_string())
     );
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let checked_ro = open_for_check(
+            &bundle.manifest_path,
+            &dir_valid,
+            &priv_parent,
+            bundle.seal_digest,
+            ExportLimits::default(),
+        )
+        .unwrap();
+        let priv_dir_ro = checked_ro.private_dir().to_path_buf();
+        fs::set_permissions(&priv_dir_ro, fs::Permissions::from_mode(0o500)).unwrap();
+        let close_res = checked_ro.close();
+        fs::set_permissions(&priv_dir_ro, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&priv_dir_ro).unwrap();
+        assert_eq!(close_res.unwrap_err().kind(), SealErrorKind::IoError);
+    }
+
     // 4. Control characters in manifest targets rejected via seal_export_bundle & from_canonical_json_bytes.
     for (bad_target, json_escaped) in [
         ("A\0B", "A\\u0000B"),
