@@ -1374,5 +1374,37 @@ fn choice_ambiguity_and_hyphenated_nested_private_decl() {
         nested_rec.elaborated_declarations
     );
 
+    // (c) Reserved nested module name (`Foo/Aux.lean`) triggers Lean's per-segment
+    // module name portability error during `Elab.processHeader`.
+    let reserved_req =
+        RestrictedCheckRequest::new("Foo/Aux.lean", b"def okVal : Nat := 1\n".to_vec(), budget);
+    let reserved_rec = check_restricted_syntax_host(&tc, &reserved_req, &opts, ManualClock::new(0))
+        .expect("check Foo/Aux.lean");
+    assert!(
+        reserved_rec.header_failed,
+        "expected header_failed for reserved nested module Foo/Aux.lean: {:?}",
+        reserved_rec.elaboration_messages
+    );
+    assert!(
+        matches!(
+            reserved_rec.status,
+            RestrictedCheckStatus::ElaborationErrors {
+                error_count,
+                skipped_count: 0,
+            } if error_count >= 1
+        ),
+        "expected ElaborationErrors for Foo/Aux.lean, got {:?}, messages={:?}",
+        reserved_rec.status,
+        reserved_rec.elaboration_messages
+    );
+    assert!(
+        reserved_rec
+            .elaboration_messages
+            .iter()
+            .any(|m| m.severity == CompileSeverity::Error && m.message.contains("not portable")),
+        "expected portability error for Foo/Aux.lean, got {:?}",
+        reserved_rec.elaboration_messages
+    );
+
     work.cleanup().expect("cleanup");
 }
