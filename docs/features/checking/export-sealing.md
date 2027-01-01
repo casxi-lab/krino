@@ -373,8 +373,9 @@ caller-owned `JobLayer<HostBackend, C>`:
   `JobFailed { side, terminal, detail }` preserving the raw
   `krino_job::TerminalState` alongside any `protocol_error` or `teardown_note`
   (routine confirmed fallback teardown notes are attached on `JobFailed` and
-  omitted from `ElaborationFailed`, while unconfirmed teardown notes are always
-  attached).
+  omitted from `ElaborationFailed`, `ExportTruncated`, and
+  `SpanExtractionFailed`, while unconfirmed teardown notes and
+  `ScratchCleanup::CleanupFailed` teardown notes are always attached).
   `krino-export-worker` isolates its own exit codes from raw child exit codes:
   `0` (success with `final ok`), `1` (generic worker I/O or spawn failure,
   signaled `lean` during compilation, or any non-zero `leanexport` exit), `2`

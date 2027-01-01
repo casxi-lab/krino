@@ -1231,6 +1231,18 @@ fn profile_single_line_json_memory_bound() {
 
     let mut short_key_obj = String::from("{");
     let mut emitted = 0usize;
+    for b1 in 33u8..=126u8 {
+        if matches!(b1, b'"' | b'\\') {
+            continue;
+        }
+        if emitted > 0 {
+            short_key_obj.push(',');
+        }
+        short_key_obj.push('"');
+        short_key_obj.push(b1 as char);
+        short_key_obj.push_str("\":0");
+        emitted += 1;
+    }
     'keys: for b1 in 33u8..=126u8 {
         if matches!(b1, b'"' | b'\\') {
             continue;
@@ -1239,9 +1251,7 @@ fn profile_single_line_json_memory_bound() {
             if matches!(b2, b'"' | b'\\') {
                 continue;
             }
-            if emitted > 0 {
-                short_key_obj.push(',');
-            }
+            short_key_obj.push(',');
             short_key_obj.push('"');
             short_key_obj.push(b1 as char);
             short_key_obj.push(b2 as char);
@@ -1252,8 +1262,13 @@ fn profile_single_line_json_memory_bound() {
             }
         }
     }
+    assert_eq!(emitted, 8_556);
     short_key_obj.push('}');
     let v_short = parse_json_line(&short_key_obj, 32).expect("parse 8556-key object line");
+    match &v_short {
+        JsonValue::Object(map) => assert_eq!(map.len(), 8_556),
+        other => panic!("expected JsonValue::Object, got {other:?}"),
+    }
     let est_short = estimate_json_value_bytes(&v_short);
     assert!(
         est_short <= short_key_obj.len() * 32,
