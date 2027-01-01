@@ -145,7 +145,19 @@ fn run_lean_pipeline(
         })
         .collect();
     if !failed_tests.is_empty() {
-        return (Verdict::Killed, failed_tests.join(","));
+        let panic_excerpt: String = stdout
+            .lines()
+            .skip_while(|l| !l.contains("panicked at"))
+            .take(5)
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let detail = if panic_excerpt.is_empty() {
+            failed_tests.join(",")
+        } else {
+            format!("{} :: {}", failed_tests.join(","), panic_excerpt)
+        };
+        return (Verdict::Killed, detail);
     }
     let tail = |s: &str| -> String {
         let mut chars: Vec<char> = s.chars().rev().take(200).collect();
