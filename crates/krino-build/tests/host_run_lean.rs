@@ -560,8 +560,9 @@ fn clean_user_argv_across_native_approach_a_and_lean_run_fallback_plus_missing_e
         .expect("stderr")
         .render_with_marker();
     assert!(
-        ext_err.contains("krino_missing_interp_sym"),
-        "expected missing extern symbol in stderr: {ext_err:?}"
+        ext_err
+            .contains("Could not find native implementation of external declaration 'missingFn'"),
+        "expected missing extern diagnostic in stderr: {ext_err:?}"
     );
 
     work.cleanup().expect("cleanup");
