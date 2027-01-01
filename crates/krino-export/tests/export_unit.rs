@@ -1811,7 +1811,7 @@ mod linux_host_mock_tests {
             let clock = MonotonicClock::new();
             let cfg = HostBackendConfig::new(
                 CgroupPolicy::ForceFallbackNoCgroup,
-                OutputLimits::new(StreamLimit::new(0), 0, 0, 0, 0, 0),
+                OutputLimits::new(StreamLimit::new(16).with_head_bytes(32), 0, 0, 0, 0, 0),
             );
             let backend = HostBackend::new(clock.fork(), cfg, make_export_resolver(&dispatch))
                 .expect("HostBackend::new");
