@@ -113,7 +113,8 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   (`crates/krino-check/tests/leanexport_header.rs`): marked
   `#[ignore = "requires pinned Lean toolchain"]`, compiles a minimal Lean
   theorem with the unpacked pinned `lean`, runs the pinned `leanexport` with a
-  clean environment (`LEAN_PATH` and `LEAN_ABORT_ON_PANIC=1`), verifies the real
+  clean environment (`LEAN_SYSROOT`, `LEAN_PATH`, and `LEAN_ABORT_ON_PANIC=1`),
+  verifies the real
   first line through `read_and_verify_header` (and checks that line 2 starts
   with `{`), and confirms that flipping a character in the real `githash` or
   `version` is rejected. The `lean` step of `cargo xtask check` discovers and

@@ -100,6 +100,7 @@ fn pinned_leanexport_first_line_matches_whitelist_and_detects_tampering() {
         .args(["HeaderSmoke", "--", "header_smoke"])
         .current_dir(tmp.path())
         .env_clear()
+        .env("LEAN_SYSROOT", &toolchain_dir)
         .env("LEAN_PATH", tmp.path())
         .env("LEAN_ABORT_ON_PANIC", "1")
         .stdin(Stdio::null())
