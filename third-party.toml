@@ -75,8 +75,8 @@ purpose = "Writes integers as text, for serde_json."
 name = "libc"
 version = "0.2.192"
 license = "MIT OR Apache-2.0"
-purpose = "Linux system call bindings for the host job backend in krino-job (prctl, pidfd_open, pidfd_send_signal, getpgrp, killpg, waitid, waitpid, fcntl, poll)."
-used-by = ["krino-job"]
+purpose = "Linux system call bindings for the host job backend in krino-job (prctl, pidfd_open, pidfd_send_signal, getpgrp, killpg, waitid, waitpid, fcntl, poll) and Unix safe open flags and error constants for krino-check (O_NOFOLLOW, O_NONBLOCK, ELOOP)."
+used-by = ["krino-check", "krino-job"]
 build-script = "Inspects the rustc version and target environment variables to emit rustc-cfg flags selecting platform ABI layouts."
 
 [[crate]]
