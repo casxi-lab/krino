@@ -170,14 +170,17 @@ pub fn is_echild(err: &io::Error) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WaitExit {
     Exited(i32),
-    Signaled(i32),
+    Signaled { signal: i32, core_dumped: bool },
 }
 
 fn decode_wait_status(status: libc::c_int) -> Option<WaitExit> {
     if libc::WIFEXITED(status) {
         Some(WaitExit::Exited(libc::WEXITSTATUS(status)))
     } else if libc::WIFSIGNALED(status) {
-        Some(WaitExit::Signaled(libc::WTERMSIG(status)))
+        Some(WaitExit::Signaled {
+            signal: libc::WTERMSIG(status),
+            core_dumped: libc::WCOREDUMP(status),
+        })
     } else {
         None
     }
@@ -351,5 +354,49 @@ pub fn current_uid() -> u32 {
     #[allow(unsafe_code)]
     unsafe {
         libc::geteuid()
+    }
+}
+
+/// Computes the desired `RLIMIT_CORE` byte ceiling for spawned workers.
+///
+/// When `/proc/sys/kernel/core_pattern` starts with `|` (piped core handler)
+/// and the parent process hard `RLIMIT_CORE` is at least 1 byte, returns `1`
+/// to trigger Linux's `fs/coredump.c` pipe-abort fast path without invoking
+/// userspace core handlers. Otherwise returns `0`.
+pub fn desired_no_core_rlimit() -> u64 {
+    let piped = fs::read_to_string("/proc/sys/kernel/core_pattern")
+        .map(|s| s.starts_with('|'))
+        .unwrap_or(false);
+    if !piped {
+        return 0;
+    }
+    // SAFETY: `libc::rlimit` is a plain C POD struct valid when zeroed.
+    #[allow(unsafe_code)]
+    let mut lim: libc::rlimit = unsafe { std::mem::zeroed() };
+    // SAFETY: `RLIMIT_CORE` is valid and `&mut lim` points to writable stack storage.
+    #[allow(unsafe_code)]
+    let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) };
+    if rc == 0 && lim.rlim_max >= 1 { 1 } else { 0 }
+}
+
+/// Installs an async-signal-safe `pre_exec` hook setting both soft and hard
+/// `RLIMIT_CORE` to `limit_bytes` via `setrlimit(2)`.
+pub fn configure_no_core_dump(cmd: &mut std::process::Command, limit_bytes: u64) {
+    use std::os::unix::process::CommandExt;
+    let rlim = libc::rlimit {
+        rlim_cur: limit_bytes as libc::rlim_t,
+        rlim_max: limit_bytes as libc::rlim_t,
+    };
+    // SAFETY: `setrlimit` is async-signal-safe and accesses only stack POD data.
+    #[allow(unsafe_code)]
+    unsafe {
+        cmd.pre_exec(move || {
+            let rc = libc::setrlimit(libc::RLIMIT_CORE, &rlim);
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        });
     }
 }

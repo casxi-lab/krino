@@ -12,9 +12,9 @@ use krino_job::host::scratch::{cleanup_job_scratch, create_private_job_scratch};
 use krino_job::{
     BoundedReadError, BudgetError, CompletedOutcome, CompletionKind, DEFAULT_MAX_EXPORT_BYTES,
     ExecutionMode, FailureReason, FinalReportKind, FinishReport, HandoffDir, HostJobRecord,
-    JobBudget, JobId, MemoryEnforcement, ScratchCleanup, SemanticError, SnapshotDigest,
-    StopTimeline, TeardownScope, WorkerBudgetEnv, WorkerRole, format_digest_hex,
-    read_regular_file_bounded,
+    HostMonotonicClock, JobBudget, JobClock, JobId, MAX_INITIAL_STDIN_BYTES, MemoryEnforcement,
+    ScratchCleanup, SemanticError, SnapshotDigest, StopTimeline, TeardownScope, WorkerBudgetEnv,
+    WorkerRole, format_digest_hex, read_regular_file_bounded,
 };
 
 #[test]
@@ -175,7 +175,24 @@ fn memory_enforcement_display_and_host_job_record_are_honest() {
     assert_eq!(record.scratch_cleanup, ScratchCleanup::Pending);
     assert_eq!(ScratchCleanup::default(), ScratchCleanup::Pending);
     assert_eq!(record.handoff_report, None);
+    assert_eq!(record.termination_signal, None);
+    assert_eq!(record.core_dumped, None);
+    assert_eq!(MAX_INITIAL_STDIN_BYTES, 1_048_576);
     assert!(record.stop_timeline.is_monotonic());
+}
+
+#[test]
+fn host_monotonic_clock_is_monotonic_and_fork_shares_origin() {
+    let mut clock = HostMonotonicClock::new();
+    let mut forked = clock.fork();
+    let t0 = clock.now_ns();
+    let f0 = forked.now_ns();
+    let t1 = clock.now_ns();
+    let f1 = forked.now_ns();
+    assert!(t0 <= f0);
+    assert!(f0 <= t1);
+    assert!(t1 <= f1);
+    assert!(clock.elapsed_ns() >= f1);
 }
 
 #[test]

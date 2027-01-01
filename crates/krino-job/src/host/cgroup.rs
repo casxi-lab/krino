@@ -24,8 +24,10 @@ const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 pub const SCOPE_WRAPPER_SCRIPT: &str = "\
 cg=$(sed -n 's/^0:://p' /proc/self/cgroup)\n\
 sf=\"$1\"; shift\n\
-(echo 500 > /proc/self/oom_score_adj 2>/dev/null || true; exec /usr/bin/env -i -- \"$@\") &\n\
+exec 3<&0\n\
+(echo 500 > /proc/self/oom_score_adj 2>/dev/null || true; exec /usr/bin/env -i -- \"$@\") <&3 3<&- &\n\
 wpid=$!\n\
+exec 3<&-\n\
 printf 'pid=%s\\ncgroup=%s\\n' \"$wpid\" \"$cg\" > \"$sf.start.tmp\" && mv \"$sf.start.tmp\" \"$sf.start\"\n\
 wait \"$wpid\"\n\
 rc=$?\n\
@@ -406,6 +408,18 @@ pub struct DoneInfo {
     pub exit_code: i32,
     pub killed_by_signal: bool,
     pub oom_kill: u64,
+}
+
+impl DoneInfo {
+    /// Returns the POSIX signal number when the cgroup shell wrapper observed
+    /// signal termination (`killed_by_signal` with status in `129..=192`).
+    pub const fn signal_number(self) -> Option<i32> {
+        if self.killed_by_signal && self.exit_code >= 129 && self.exit_code <= 192 {
+            Some(self.exit_code - 128)
+        } else {
+            None
+        }
+    }
 }
 
 fn is_cgroup_gone(e: &io::Error) -> bool {

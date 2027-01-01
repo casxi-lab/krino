@@ -1981,3 +1981,77 @@ fn pipeline_summary_combines_streams_diagnostics_goals_progress_and_budget() {
     assert_eq!(summary.dropped_goal_bytes, 11);
     assert_eq!(summary.coalesced_progress, 1);
 }
+
+#[test]
+fn line_prefix_summary_counts_across_chunk_splits_discard_utf8_crlf_and_eof() {
+    fn assert_copy<T: Copy>() {}
+    assert_copy::<StreamLimit>();
+    assert_copy::<OutputLimits>();
+
+    let mut buf = BoundedStreamBuffer::new(StreamKind::Stderr, StreamLimit::new(24)).expect("buf");
+    assert_eq!(
+        buf.set_line_prefixes(vec![Vec::new()]),
+        Err(OutputLimitError::InvalidLinePrefix)
+    );
+    assert_eq!(
+        buf.set_line_prefixes(vec![b"bad\nprefix".to_vec()]),
+        Err(OutputLimitError::InvalidLinePrefix)
+    );
+
+    buf.set_line_prefixes(vec![b"PANIC at ".to_vec(), b"Error: oob".to_vec()])
+        .expect("valid prefixes");
+
+    // Chunk split mid-prefix, invalid UTF-8 elsewhere on line, CRLF, mid-line non-match.
+    buf.push_bytes(b"PAN");
+    buf.push_bytes(b"IC at \xff\xfe foo\r\nnot PANIC at all\n");
+    // Incomplete UTF-8 prefix left in pending_utf8 right before discard mode transition,
+    // followed by a split prefix crossing from push_bytes into discard_raw_bytes.
+    buf.push_bytes(b"Error: ");
+    buf.discard_raw_bytes(b"oob\r\n");
+    // Subsequent push_bytes routes through discard_raw_bytes without double scanning.
+    buf.push_bytes(b"PANIC at after_discard");
+
+    // finish() must NEVER set eof_reached.
+    buf.finish();
+    assert!(!buf.eof_reached());
+    let pre_eof = buf.line_prefix_summary();
+    assert_eq!(pre_eof.counts, vec![2, 1]);
+    assert_eq!(pre_eof.total_lines, 3);
+    assert!(!pre_eof.complete);
+
+    buf.mark_eof();
+    assert!(buf.eof_reached());
+    let snap = buf.snapshot();
+    assert!(snap.eof_reached);
+    assert_eq!(snap.line_prefix_counts, vec![2, 1]);
+    assert_eq!(snap.line_prefix_total, 3);
+    assert!(buf.line_prefix_summary().complete);
+
+    // drain_reader_bounded marks EOF ONLY on DrainStopReason::Eof.
+    let mut pipe = OutputPipeline::new(base_limits(StreamLimit::new(32))).expect("pipe");
+    pipe.set_stream_line_prefixes(StreamKind::Stderr, vec![b"HIT:".to_vec()])
+        .expect("prefixes");
+    let stop = AtomicBool::new(false);
+    let mut cursor = Cursor::new(b"HIT:1\nHIT:2\n".to_vec());
+    let yielded = drain_reader_bounded(
+        &mut cursor,
+        &mut pipe,
+        &stop,
+        DrainOptions::new(StreamKind::Stderr, DrainPolicy::StopOnBudget, 4)
+            .with_max_chunks_per_call(Some(1)),
+    );
+    assert_eq!(yielded.reason, DrainStopReason::Yielded);
+    assert!(!pipe.stderr().eof_reached());
+
+    let eof_rep = drain_reader_bounded(
+        &mut cursor,
+        &mut pipe,
+        &stop,
+        DrainOptions::new(StreamKind::Stderr, DrainPolicy::StopOnBudget, 64),
+    );
+    assert_eq!(eof_rep.reason, DrainStopReason::Eof);
+    assert!(pipe.stderr().eof_reached());
+    assert_eq!(pipe.stderr().line_prefix_summary().counts, vec![2]);
+    assert_eq!(pipe.stderr().line_prefix_summary().total_lines, 2);
+    assert!(pipe.stderr().line_prefix_summary().complete);
+}

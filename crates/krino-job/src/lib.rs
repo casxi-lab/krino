@@ -77,10 +77,10 @@ pub use controllable::{ControllableBackend, ManualClock};
 pub use coordinator::{CheckingCoordinator, CommitReceipt, CoordinatorError, PresentationKind};
 pub use host::{
     BoundedReadError, DEFAULT_MAX_EXPORT_BYTES, FinalReportKind, HandoffDir, HandoffReport,
-    HostElabTransport, HostJobRecord, MAX_ELAB_RESPONSE_BYTES, MAX_ELAB_RESPONSES_PER_POLL,
-    MAX_ELAB_SCAN_ENTRIES, MAX_REPORT_BYTES, MemoryEnforcement, REPORT_FILE_ENV, ScratchCleanup,
-    StopTimeline, TeardownScope, WorkerBudgetEnv, format_digest_hex, parse_digest_hex,
-    read_regular_file_bounded,
+    HostElabTransport, HostJobRecord, HostMonotonicClock, MAX_ELAB_RESPONSE_BYTES,
+    MAX_ELAB_RESPONSES_PER_POLL, MAX_ELAB_SCAN_ENTRIES, MAX_INITIAL_STDIN_BYTES, MAX_REPORT_BYTES,
+    MemoryEnforcement, REPORT_FILE_ENV, ScratchCleanup, StopTimeline, TeardownScope,
+    WorkerBudgetEnv, format_digest_hex, parse_digest_hex, read_regular_file_bounded,
 };
 #[cfg(target_os = "linux")]
 pub use host::{CgroupPolicy, HostBackend, HostBackendConfig, HostCommandSpec, HostError};
@@ -88,9 +88,9 @@ pub use layer::{JobLayer, JobMetadata, LayerSubmitError};
 pub use machine::JobMachine;
 pub use output::{
     BoundedStreamBuffer, CheckerVerdict, Diagnostic, DiagnosticLog, DiagnosticSeverity,
-    GoalSnapshot, GoalSnapshotLog, OutputBudgetCrossing, OutputBudgetStatus, OutputLimitError,
-    OutputLimits, OutputPipeline, OutputSummary, ProgressTracker, ProgressUpdate, SeverityCounts,
-    SourcePosition, StreamKind, StreamLimit, StreamSnapshot, TruncationRecord,
+    GoalSnapshot, GoalSnapshotLog, LinePrefixSummary, OutputBudgetCrossing, OutputBudgetStatus,
+    OutputLimitError, OutputLimits, OutputPipeline, OutputSummary, ProgressTracker, ProgressUpdate,
+    SeverityCounts, SourcePosition, StreamKind, StreamLimit, StreamSnapshot, TruncationRecord,
 };
 pub use port::{
     BackendEvent, BackendJobRequest, BudgetError, JobBackend, JobBudget, JobClock, SessionPort,
