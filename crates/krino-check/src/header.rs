@@ -28,154 +28,79 @@ pub const MAX_HEADER_LINE_BYTES: usize = 4096;
 /// Maximum permitted JSON container nesting depth while parsing the header.
 pub const MAX_HEADER_NESTING_DEPTH: usize = 8;
 
-/// Machine-readable reason an export header was rejected.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum HeaderErrorKind {
-    IoError,
-    EmptyInput,
-    LineTooLong,
-    MissingNewline,
-    CarriageReturn,
-    InvalidUtf8,
-    EmptyLine,
-    MalformedJson,
-    InvalidEscape,
-    LoneSurrogate,
-    NestingTooDeep,
-    TrailingContent,
-    NotAnObject,
-    DuplicateKey,
-    UnknownKey,
-    MissingKey,
-    InvalidFieldType,
-    WhitelistMismatch(HeaderField),
-}
+macro_rules! define_header_error_kinds {
+    (
+        unit: [ $( $variant:ident => ($label:literal, $is_parse:literal), )+ ],
+        fields: [ $( $field:ident, )+ ],
+    ) => {
+        /// Machine-readable reason an export header was rejected.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub enum HeaderErrorKind {
+            $( $variant, )+
+            WhitelistMismatch(HeaderField),
+        }
 
-impl fmt::Display for HeaderErrorKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            HeaderErrorKind::IoError => f.write_str("io error"),
-            HeaderErrorKind::EmptyInput => f.write_str("empty input"),
-            HeaderErrorKind::LineTooLong => f.write_str("header line too long"),
-            HeaderErrorKind::MissingNewline => f.write_str("missing trailing newline"),
-            HeaderErrorKind::CarriageReturn => f.write_str("carriage return in header line"),
-            HeaderErrorKind::InvalidUtf8 => f.write_str("invalid UTF-8"),
-            HeaderErrorKind::EmptyLine => f.write_str("empty header line"),
-            HeaderErrorKind::MalformedJson => f.write_str("malformed JSON"),
-            HeaderErrorKind::InvalidEscape => f.write_str("invalid JSON string escape"),
-            HeaderErrorKind::LoneSurrogate => f.write_str("unpaired UTF-16 surrogate"),
-            HeaderErrorKind::NestingTooDeep => f.write_str("JSON nesting depth exceeded"),
-            HeaderErrorKind::TrailingContent => f.write_str("trailing content after JSON object"),
-            HeaderErrorKind::NotAnObject => f.write_str("expected JSON object"),
-            HeaderErrorKind::DuplicateKey => f.write_str("duplicate JSON object key"),
-            HeaderErrorKind::UnknownKey => f.write_str("unknown JSON object key"),
-            HeaderErrorKind::MissingKey => f.write_str("missing required JSON object key"),
-            HeaderErrorKind::InvalidFieldType => f.write_str("expected JSON string field"),
-            HeaderErrorKind::WhitelistMismatch(field) => {
-                write!(f, "whitelist mismatch for {field}")
+        impl fmt::Display for HeaderErrorKind {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                match self {
+                    $( HeaderErrorKind::$variant => f.write_str($label), )+
+                    HeaderErrorKind::WhitelistMismatch(field) => {
+                        write!(f, "whitelist mismatch for {field}")
+                    }
+                }
             }
         }
-    }
+
+        impl HeaderErrorKind {
+            /// Returns `true` for parse, schema, and whitelist rejections produced
+            /// from in-memory bytes (every rejection kind except
+            /// [`HeaderErrorKind::IoError`]).
+            pub const fn is_parse_rejection(self) -> bool {
+                match self {
+                    $( HeaderErrorKind::$variant => $is_parse, )+
+                    HeaderErrorKind::WhitelistMismatch(
+                        $( HeaderField::$field )|+,
+                    ) => true,
+                }
+            }
+        }
+
+        /// Every header rejection kind, including I/O failures.
+        pub const ALL_REJECTION_KINDS: &[HeaderErrorKind] = &[
+            $( HeaderErrorKind::$variant, )+
+            $( HeaderErrorKind::WhitelistMismatch(HeaderField::$field), )+
+        ];
+    };
 }
 
-impl HeaderErrorKind {
-    /// Returns `true` for parse, schema, and whitelist rejections produced from
-    /// in-memory bytes (every rejection kind except [`HeaderErrorKind::IoError`]).
-    pub const fn is_parse_rejection(self) -> bool {
-        match self {
-            HeaderErrorKind::IoError => false,
-            HeaderErrorKind::EmptyInput
-            | HeaderErrorKind::LineTooLong
-            | HeaderErrorKind::MissingNewline
-            | HeaderErrorKind::CarriageReturn
-            | HeaderErrorKind::InvalidUtf8
-            | HeaderErrorKind::EmptyLine
-            | HeaderErrorKind::MalformedJson
-            | HeaderErrorKind::InvalidEscape
-            | HeaderErrorKind::LoneSurrogate
-            | HeaderErrorKind::NestingTooDeep
-            | HeaderErrorKind::TrailingContent
-            | HeaderErrorKind::NotAnObject
-            | HeaderErrorKind::DuplicateKey
-            | HeaderErrorKind::UnknownKey
-            | HeaderErrorKind::MissingKey
-            | HeaderErrorKind::InvalidFieldType
-            | HeaderErrorKind::WhitelistMismatch(
-                HeaderField::ExporterName
-                | HeaderField::ExporterVersion
-                | HeaderField::FormatVersion
-                | HeaderField::LeanVersion
-                | HeaderField::LeanGithash,
-            ) => true,
-        }
-    }
-
-    /// Canonical dense index of this rejection kind in [`ALL_REJECTION_KINDS`].
-    const fn slot(self) -> usize {
-        match self {
-            HeaderErrorKind::IoError => 0,
-            HeaderErrorKind::EmptyInput => 1,
-            HeaderErrorKind::LineTooLong => 2,
-            HeaderErrorKind::MissingNewline => 3,
-            HeaderErrorKind::CarriageReturn => 4,
-            HeaderErrorKind::InvalidUtf8 => 5,
-            HeaderErrorKind::EmptyLine => 6,
-            HeaderErrorKind::MalformedJson => 7,
-            HeaderErrorKind::InvalidEscape => 8,
-            HeaderErrorKind::LoneSurrogate => 9,
-            HeaderErrorKind::NestingTooDeep => 10,
-            HeaderErrorKind::TrailingContent => 11,
-            HeaderErrorKind::NotAnObject => 12,
-            HeaderErrorKind::DuplicateKey => 13,
-            HeaderErrorKind::UnknownKey => 14,
-            HeaderErrorKind::MissingKey => 15,
-            HeaderErrorKind::InvalidFieldType => 16,
-            HeaderErrorKind::WhitelistMismatch(HeaderField::ExporterName) => 17,
-            HeaderErrorKind::WhitelistMismatch(HeaderField::ExporterVersion) => 18,
-            HeaderErrorKind::WhitelistMismatch(HeaderField::FormatVersion) => 19,
-            HeaderErrorKind::WhitelistMismatch(HeaderField::LeanVersion) => 20,
-            HeaderErrorKind::WhitelistMismatch(HeaderField::LeanGithash) => 21,
-        }
-    }
+define_header_error_kinds! {
+    unit: [
+        IoError => ("io error", false),
+        EmptyInput => ("empty input", true),
+        LineTooLong => ("header line too long", true),
+        MissingNewline => ("missing trailing newline", true),
+        CarriageReturn => ("carriage return in header line", true),
+        InvalidUtf8 => ("invalid UTF-8", true),
+        EmptyLine => ("empty header line", true),
+        MalformedJson => ("malformed JSON", true),
+        InvalidEscape => ("invalid JSON string escape", true),
+        LoneSurrogate => ("unpaired UTF-16 surrogate", true),
+        NestingTooDeep => ("JSON nesting depth exceeded", true),
+        TrailingContent => ("trailing content after JSON object", true),
+        NotAnObject => ("expected JSON object", true),
+        DuplicateKey => ("duplicate JSON object key", true),
+        UnknownKey => ("unknown JSON object key", true),
+        MissingKey => ("missing required JSON object key", true),
+        InvalidFieldType => ("expected JSON string field", true),
+    ],
+    fields: [
+        ExporterName,
+        ExporterVersion,
+        FormatVersion,
+        LeanVersion,
+        LeanGithash,
+    ],
 }
-
-/// Total number of distinct [`HeaderErrorKind`] values.
-const REJECTION_KIND_COUNT: usize = 22;
-
-/// Every header rejection kind, including I/O failures.
-pub const ALL_REJECTION_KINDS: &[HeaderErrorKind] = &[
-    HeaderErrorKind::IoError,
-    HeaderErrorKind::EmptyInput,
-    HeaderErrorKind::LineTooLong,
-    HeaderErrorKind::MissingNewline,
-    HeaderErrorKind::CarriageReturn,
-    HeaderErrorKind::InvalidUtf8,
-    HeaderErrorKind::EmptyLine,
-    HeaderErrorKind::MalformedJson,
-    HeaderErrorKind::InvalidEscape,
-    HeaderErrorKind::LoneSurrogate,
-    HeaderErrorKind::NestingTooDeep,
-    HeaderErrorKind::TrailingContent,
-    HeaderErrorKind::NotAnObject,
-    HeaderErrorKind::DuplicateKey,
-    HeaderErrorKind::UnknownKey,
-    HeaderErrorKind::MissingKey,
-    HeaderErrorKind::InvalidFieldType,
-    HeaderErrorKind::WhitelistMismatch(HeaderField::ExporterName),
-    HeaderErrorKind::WhitelistMismatch(HeaderField::ExporterVersion),
-    HeaderErrorKind::WhitelistMismatch(HeaderField::FormatVersion),
-    HeaderErrorKind::WhitelistMismatch(HeaderField::LeanVersion),
-    HeaderErrorKind::WhitelistMismatch(HeaderField::LeanGithash),
-];
-
-const _: () = {
-    assert!(ALL_REJECTION_KINDS.len() == REJECTION_KIND_COUNT);
-    let mut index = 0;
-    while index < ALL_REJECTION_KINDS.len() {
-        assert!(ALL_REJECTION_KINDS[index].slot() == index);
-        index += 1;
-    }
-};
 
 /// Error returned when reading, parsing, or verifying an export header fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -874,12 +799,15 @@ mod tests {
 
     #[test]
     fn accepts_exact_4096_byte_header_and_rejects_4097_bytes() {
-        let base = canonical_header();
-        assert!(base.len() < MAX_HEADER_LINE_BYTES);
+        assert_eq!(MAX_HEADER_LINE_BYTES, 4096);
+        assert_eq!(MAX_HEADER_NESTING_DEPTH, 8);
 
-        let exact_pad = MAX_HEADER_LINE_BYTES - base.len();
+        let base = canonical_header();
+        assert!(base.len() < 4096);
+
+        let exact_pad = 4096 - base.len();
         let exact = format!("{}{base}", " ".repeat(exact_pad));
-        assert_eq!(exact.len(), MAX_HEADER_LINE_BYTES);
+        assert_eq!(exact.len(), 4096);
         assert_eq!(
             parse_and_verify_header_line(exact.as_bytes()).unwrap(),
             ExportHeader::expected()
@@ -892,7 +820,7 @@ mod tests {
         );
 
         let over = format!(" {exact}");
-        assert_eq!(over.len(), MAX_HEADER_LINE_BYTES + 1);
+        assert_eq!(over.len(), 4097);
         assert_eq!(
             parse_and_verify_header_line(over.as_bytes())
                 .unwrap_err()
@@ -908,7 +836,7 @@ mod tests {
         );
 
         // Exactly 4096 bytes without a newline is MissingNewline, not LineTooLong.
-        let exact_no_nl = " ".repeat(MAX_HEADER_LINE_BYTES);
+        let exact_no_nl = " ".repeat(4096);
         assert_eq!(
             parse_and_verify_header_line(exact_no_nl.as_bytes())
                 .unwrap_err()
@@ -918,12 +846,9 @@ mod tests {
     }
 
     #[test]
-    fn rejection_kind_table_is_exhaustive_and_unique() {
-        assert_eq!(ALL_REJECTION_KINDS.len(), REJECTION_KIND_COUNT);
+    fn rejection_kind_table_has_no_duplicates() {
         let mut seen = BTreeSet::new();
-        for (index, &kind) in ALL_REJECTION_KINDS.iter().enumerate() {
-            assert_eq!(kind.slot(), index);
-            assert_eq!(ALL_REJECTION_KINDS[kind.slot()], kind);
+        for &kind in ALL_REJECTION_KINDS {
             assert!(seen.insert(kind), "duplicate rejection kind {kind:?}");
         }
         assert!(!HeaderErrorKind::IoError.is_parse_rejection());
@@ -932,7 +857,7 @@ mod tests {
                 .iter()
                 .filter(|kind| kind.is_parse_rejection())
                 .count(),
-            REJECTION_KIND_COUNT - 1
+            ALL_REJECTION_KINDS.len() - 1
         );
     }
 
@@ -989,6 +914,8 @@ mod tests {
             format!("\u{FEFF}{valid}").as_bytes(),
             HeaderErrorKind::MalformedJson,
         );
+        check_err(b"01\n", HeaderErrorKind::MalformedJson);
+        check_err(b"-01\n", HeaderErrorKind::MalformedJson);
         check_err(b"{\"meta\":01}\n", HeaderErrorKind::MalformedJson);
         check_err(b"{\"meta\":1.}\n", HeaderErrorKind::MalformedJson);
         check_err(

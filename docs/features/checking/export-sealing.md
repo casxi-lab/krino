@@ -102,9 +102,9 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   verify canonical headers, reordered keys with RFC 8259 whitespace and valid
   `\uXXXX` escapes, multi-line reader positioning at byte 0 of line 2, exact
   4096-byte acceptance and 4097-byte rejection across single-slice and small
-  chunked `BufReader` boundaries, compile-time and unit-test exhaustiveness and
-  uniqueness of `ALL_REJECTION_KINDS`, and deterministic rejection for every
-  entry in `ALL_REJECTION_KINDS` (all 22 rejection kinds, including all five
+  chunked `BufReader` boundaries, macro-generated exhaustiveness and uniqueness
+  of `ALL_REJECTION_KINDS`, and deterministic rejection for every entry in
+  `ALL_REJECTION_KINDS` (all 22 rejection kinds, including all five
   `WhitelistMismatch` fields and Unicode-escaped duplicate keys).
 - **Deterministic fixed-seed fuzz tests**
   (`crates/krino-check/tests/header_fuzz.rs`): executes 16,384 deterministic
