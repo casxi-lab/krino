@@ -111,7 +111,8 @@ A change of the release updates these together:
    of use with the current date and fails when it has passed. It runs once a
    month, so it says so up to a month late, or later when a run is dropped or
    the schedule is disabled. Nothing else compares the date.
-2. The table and the text of this page.
+2. The table and the text of this page, and the pinned whitelist table and
+   example in [Export and sealing](features/checking/export-sealing.md).
 3. The entry of GMP in `third-party.toml`.
 4. The output that `corpus/core/` expects, and `corpus/upstream-failures.toml`,
    when the new release gives another result for a reason that is understood.
