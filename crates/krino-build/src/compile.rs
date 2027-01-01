@@ -144,6 +144,7 @@ pub enum BuildError {
     InvalidRequest(String),
     Toolchain(String),
     Manifest(ManifestError),
+    LaunchRefused(Box<crate::run::RunRecord>),
     CleanupFailed {
         path: PathBuf,
         source: io::Error,
@@ -154,6 +155,11 @@ pub enum BuildError {
         path: PathBuf,
         source: io::Error,
         record: Box<crate::run::RunRecord>,
+    },
+    ElaborateCleanupFailed {
+        path: PathBuf,
+        source: io::Error,
+        artifacts_written: Vec<PathBuf>,
     },
     Io(io::Error),
     #[cfg(target_os = "linux")]
@@ -166,6 +172,12 @@ impl fmt::Display for BuildError {
             Self::InvalidRequest(m) => write!(f, "invalid request: {m}"),
             Self::Toolchain(m) => write!(f, "invalid toolchain: {m}"),
             Self::Manifest(e) => write!(f, "manifest error: {e}"),
+            Self::LaunchRefused(rec) => match &rec.exit {
+                crate::run::ExitReason::LaunchRefused { reason } => {
+                    write!(f, "launch refused: {reason}")
+                }
+                other => write!(f, "launch refused: {other:?}"),
+            },
             Self::CleanupFailed {
                 path,
                 source,
@@ -179,6 +191,16 @@ impl fmt::Display for BuildError {
             Self::RunCleanupFailed { path, source, .. } => {
                 write!(f, "clean run scratch '{}': {source}", path.display())
             }
+            Self::ElaborateCleanupFailed {
+                path,
+                source,
+                artifacts_written,
+            } => write!(
+                f,
+                "clean elaboration scratch '{}': {source} (artifacts_written={})",
+                path.display(),
+                artifacts_written.len()
+            ),
             Self::Io(e) => write!(f, "build I/O: {e}"),
             #[cfg(target_os = "linux")]
             Self::Host(e) => write!(f, "host backend: {e}"),
@@ -539,18 +561,34 @@ fn finish_scratch_cleanup(
     scratch: PathBuf,
     artifact_written: bool,
     res: Result<CompileOutcome, BuildError>,
+    shutdown_err: Option<String>,
 ) -> Result<CompileOutcome, BuildError> {
-    if let Err(source) = fs::remove_dir_all(&scratch)
-        && source.kind() != io::ErrorKind::NotFound
-    {
-        return Err(BuildError::CleanupFailed {
+    let scratch_err = match fs::remove_dir_all(&scratch) {
+        Ok(()) => None,
+        Err(source) if source.kind() == io::ErrorKind::NotFound => None,
+        Err(source) => Some(source),
+    };
+    match (scratch_err, shutdown_err) {
+        (None, None) => res,
+        (Some(source), None) => Err(BuildError::CleanupFailed {
             path: scratch,
             source,
             artifact_written,
             prior: Box::new(res),
-        });
+        }),
+        (None, Some(detail)) => Err(BuildError::CleanupFailed {
+            path: PathBuf::from("<host-backend-runtime-dir>"),
+            source: io::Error::other(detail),
+            artifact_written,
+            prior: Box::new(res),
+        }),
+        (Some(source), Some(detail)) => Err(BuildError::CleanupFailed {
+            path: scratch,
+            source: io::Error::other(format!("{source}; {detail}")),
+            artifact_written,
+            prior: Box::new(res),
+        }),
     }
-    res
 }
 
 /// Compiles a Lean source unit natively on Linux via `lean`, `leanc -c`, and
@@ -596,11 +634,29 @@ pub fn compile_host<C: JobClock + 'static>(
     let mut layer = JobLayer::new(backend, clock);
     let session = layer.open_session().map_err(bad_req)?;
     if let Some(early) = check_prestart_exec_right(&mut layer, session, req)? {
-        let _ = layer.shutdown();
+        if let Some(detail) = crate::run::shutdown_and_check_backend(&mut layer) {
+            return Err(BuildError::CleanupFailed {
+                path: PathBuf::from("<host-backend-runtime-dir>"),
+                source: io::Error::other(detail),
+                artifact_written: false,
+                prior: Box::new(Ok(early)),
+            });
+        }
         return Ok(early);
     }
 
-    create_private_scratch_dir(&scratch)?;
+    if let Err(err) = create_private_scratch_dir(&scratch) {
+        let prior = BuildError::Io(err);
+        if let Some(detail) = crate::run::shutdown_and_check_backend(&mut layer) {
+            return Err(BuildError::CleanupFailed {
+                path: PathBuf::from("<host-backend-runtime-dir>"),
+                source: io::Error::other(detail),
+                artifact_written: false,
+                prior: Box::new(Err(prior)),
+            });
+        }
+        return Err(prior);
+    }
     let mut artifact_written = false;
     let res = run_in_scratch(
         tc,
@@ -610,8 +666,8 @@ pub fn compile_host<C: JobClock + 'static>(
         &slot,
         (session, &scratch, mode, &stem, &mut artifact_written),
     );
-    let _ = layer.shutdown();
-    finish_scratch_cleanup(scratch, artifact_written, res)
+    let shutdown_err = crate::run::shutdown_and_check_backend(&mut layer);
+    finish_scratch_cleanup(scratch, artifact_written, res, shutdown_err)
 }
 
 #[cfg(target_os = "linux")]

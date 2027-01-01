@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 
 use krino_job::{
     BudgetKind, CancelReason, CompletedOutcome, ExecutionMode, FailureReason, JobBudget, JobId,
-    MAX_INITIAL_STDIN_BYTES, SemanticError, StreamSnapshot, TeardownScope, TerminalState,
+    MAX_INITIAL_STDIN_BYTES, MemoryEnforcement, SemanticError, StreamSnapshot, TeardownScope,
+    TerminalState,
 };
 
 use crate::compile::{BuildError, PinnedToolchain, validate_compile_source_path};
@@ -116,13 +117,20 @@ pub enum RunMode {
     /// `manifest_sha256` is optional caller-declared metadata and is **not**
     /// re-verified against a build manifest file on disk; by contrast,
     /// [`RunRecord::binary_sha256`] is computed directly from the regular
-    /// binary file's contents before launch.
+    /// binary file's contents before launch. Because hashing happens before
+    /// process execution, `binary_sha256` does not prove the kernel `exec`s
+    /// the exact same bytes if the file is modified or replaced in the
+    /// pre-launch TOCTOU window on the A0 host bench.
     NativeCompiled {
         binary_path: PathBuf,
         manifest_sha256: Option<String>,
     },
     /// Executes a pre-elaborated module (`.olean*` and, for `module` files,
     /// `.ir` / `.ir.sig`) via `Lean.runMain` without user `.lean` source files.
+    ///
+    /// `prepare_run_command` binds this mode's `SnapshotDigest` only to the
+    /// requested `module_name` and does **not** hash module artifact or
+    /// transitive dependency file contents.
     InterpretedRunMain {
         module_name: String,
         olean_dir: PathBuf,
@@ -308,14 +316,19 @@ pub fn classify_exit_reason(
 /// - `teardown_scope` is `None` on pre-launch refusal
 ///   ([`ExitReason::LaunchRefused`], when no process was spawned) and
 ///   `Some(scope)` whenever a job was submitted to `HostBackend`.
+/// - `memory_enforcement`, `teardown_note`, and `core_dump_caveat` forward
+///   host-backend honesty diagnostics (`None` on pre-launch refusal).
 /// - `binary_sha256` is computed directly from the regular native binary file's
 ///   contents before launch (`Some(hex)` for [`RunMode::NativeCompiled`],
-///   `None` for interpreted or refused runs).
+///   `None` for interpreted or refused runs). Because it is computed before
+///   process launch, it does not prove the kernel `exec`s the exact same bytes
+///   if the file is modified or replaced between hashing and execution
+///   (pre-launch TOCTOU window on the A0 host bench).
 /// - `manifest_sha256` is caller-declared metadata forwarded from
 ///   [`RunMode::NativeCompiled`] and is not re-verified against a build
 ///   manifest file on disk.
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use krino_build::{CompileOutcome, RunRecord};
 ///
 /// fn run_to_compile(r: RunRecord) -> CompileOutcome {
@@ -323,7 +336,7 @@ pub fn classify_exit_reason(
 /// }
 /// ```
 ///
-/// ```compile_fail
+/// ```compile_fail,E0277
 /// use krino_build::{CompileOutcome, RunRecord};
 ///
 /// fn compile_to_run(c: CompileOutcome) -> RunRecord {
@@ -340,13 +353,19 @@ pub struct RunRecord {
     pub execution_mode: ExecutionMode,
     /// `None` on pre-launch refusal; `Some(scope)` once submitted to a host backend.
     pub teardown_scope: Option<TeardownScope>,
+    /// Memory-budget enforcement status reported by `HostBackend` (`None` on pre-launch refusal).
+    pub memory_enforcement: Option<MemoryEnforcement>,
+    /// Optional teardown or spawn diagnostic note from `HostBackend`.
+    pub teardown_note: Option<String>,
     pub panic_policy: PanicPolicy,
     pub panic_count: PanicCount,
     pub termination_signal: Option<i32>,
     pub core_dumped: Option<bool>,
+    /// Non-`None` when piped `core_pattern` and parent hard `RLIMIT_CORE == 0` prevent pipe bypass.
+    pub core_dump_caveat: Option<String>,
     pub stdout: Option<StreamSnapshot>,
     pub stderr: Option<StreamSnapshot>,
-    /// Content SHA-256 of the regular native binary measured before launch (`None` for interpreted/refused).
+    /// Content SHA-256 of the regular native binary measured before launch (`None` for interpreted/refused; subject to pre-launch TOCTOU).
     pub binary_sha256: Option<String>,
     /// Caller-declared build manifest SHA-256 (not re-verified against a manifest file on disk).
     pub manifest_sha256: Option<String>,
@@ -375,10 +394,13 @@ impl RunRecord {
             job_id: None,
             execution_mode: ExecutionMode::HostSimulated,
             teardown_scope: None,
+            memory_enforcement: None,
+            teardown_note: None,
             panic_policy: req.panic_policy,
             panic_count: PanicCount::default(),
             termination_signal: None,
             core_dumped: None,
+            core_dump_caveat: None,
             stdout: None,
             stderr: None,
             binary_sha256: None,
@@ -501,12 +523,21 @@ pub fn build_run_env(
     Ok(env)
 }
 
-/// Validates a [`RunRequest`] (budget, stdin bound, mode-specific paths).
+/// Validates a [`RunRequest`] (budget, stdin bound, NUL-free args, and
+/// absolute mode-specific paths).
 pub fn validate_run_request(
     tc: Option<&PinnedToolchain>,
     req: &RunRequest,
 ) -> Result<(), BuildError> {
     req.budget.validate().map_err(bad_run_req)?;
+    if let Some(tc) = tc
+        && !tc.dir().is_absolute()
+    {
+        return Err(bad_run_req("toolchain directory path must be absolute"));
+    }
+    if req.args.iter().any(|arg| arg.contains('\0')) {
+        return Err(bad_run_req("run argument must not contain NUL"));
+    }
     if let Some(stdin) = &req.initial_stdin
         && stdin.len() > MAX_INITIAL_STDIN_BYTES
     {
@@ -517,21 +548,34 @@ pub fn validate_run_request(
     }
     match &req.mode {
         RunMode::NativeCompiled { binary_path, .. } => {
-            if binary_path.as_os_str().is_empty() {
-                return Err(bad_run_req("native binary_path must not be empty"));
+            if binary_path.as_os_str().is_empty() || !binary_path.is_absolute() {
+                return Err(bad_run_req("native binary_path must be absolute"));
             }
         }
-        RunMode::InterpretedRunMain { module_name, .. } => {
+        RunMode::InterpretedRunMain {
+            module_name,
+            olean_dir,
+            extra_lean_paths,
+        } => {
             validate_module_name(module_name)?;
+            if !olean_dir.is_absolute() {
+                return Err(bad_run_req("interpreted olean_dir must be absolute"));
+            }
+            if extra_lean_paths.iter().any(|p| !p.is_absolute()) {
+                return Err(bad_run_req("extra_lean_paths entries must be absolute"));
+            }
         }
         RunMode::InterpretedSource {
             source_path,
             source_bytes,
-            ..
+            extra_lean_paths,
         } => {
             let _ = validate_compile_source_path(source_path)?;
             if std::str::from_utf8(source_bytes).is_err() {
                 return Err(bad_run_req("source_bytes must be valid UTF-8"));
+            }
+            if extra_lean_paths.iter().any(|p| !p.is_absolute()) {
+                return Err(bad_run_req("extra_lean_paths entries must be absolute"));
             }
         }
     }
@@ -554,8 +598,8 @@ use krino_job::{
 use std::{
     cell::RefCell,
     fs::{self, OpenOptions},
-    io::{self, Write},
-    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -563,6 +607,15 @@ use std::{
 
 /// Default upper byte ceiling when hashing a native binary before launch (512 MiB).
 pub const DEFAULT_MAX_RUN_BINARY_BYTES: u64 = 512 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+const MODULE_ARTIFACT_EXTS: &[&str] = &[
+    ".olean",
+    ".olean.server",
+    ".olean.private",
+    ".ir",
+    ".ir.sig",
+];
 
 #[cfg(target_os = "linux")]
 static RUN_SCRATCH_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -577,6 +630,8 @@ pub struct HostRunOptions {
     pub output_limits: OutputLimits,
     /// Upper byte ceiling enforced when hashing a regular native binary before launch.
     pub max_binary_bytes: u64,
+    /// Upper byte ceiling per module artifact when elaborating for interpreted runs.
+    pub max_interpret_artifact_bytes: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -589,8 +644,24 @@ impl Default for HostRunOptions {
             working_dir: None,
             output_limits: OutputLimits::new(s, 256, 4096, 64, 4096, 100),
             max_binary_bytes: DEFAULT_MAX_RUN_BINARY_BYTES,
+            max_interpret_artifact_bytes: crate::compile::DEFAULT_MAX_ARTIFACT_BYTES,
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn validate_host_run_options(opts: &HostRunOptions) -> Result<(), BuildError> {
+    if let Some(parent) = &opts.scratch_parent
+        && !parent.is_absolute()
+    {
+        return Err(bad_run_req("scratch_parent must be absolute"));
+    }
+    if let Some(wd) = &opts.working_dir
+        && !wd.is_absolute()
+    {
+        return Err(bad_run_req("working_dir must be absolute"));
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -685,10 +756,19 @@ pub struct PreparedHostRun {
     mode_tag: &'static str,
     merged_stages: Vec<RunStage>,
     panic_policy: PanicPolicy,
+    budget: JobBudget,
     binary_sha256: Option<String>,
     manifest_sha256: Option<String>,
     digest: SnapshotDigest,
     scratch_dir: Option<PathBuf>,
+}
+
+#[cfg(target_os = "linux")]
+impl PreparedHostRun {
+    /// Returns the [`SnapshotDigest`] prepared for this run.
+    pub const fn snapshot_digest(&self) -> SnapshotDigest {
+        self.digest
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -711,6 +791,15 @@ pub struct PendingHostRun {
     binary_sha256: Option<String>,
     manifest_sha256: Option<String>,
     scratch_dir: Option<PathBuf>,
+    finalized: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl PendingHostRun {
+    /// Returns the active private scratch directory path, if not yet removed.
+    pub fn scratch_dir(&self) -> Option<&Path> {
+        self.scratch_dir.as_deref()
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -722,18 +811,33 @@ impl Drop for PendingHostRun {
     }
 }
 
-/// Validates `req`, prepares any private driver/source scratch files, and
-/// returns a [`PreparedHostRun`] ready for [`submit_prepared_run`].
+/// Enforces `req.admission`, validates `req` and `opts`, prepares any private
+/// driver/source scratch files, computes pre-launch digests, and returns a
+/// [`PreparedHostRun`] ready for [`submit_prepared_run`].
 ///
-/// Any error after creating the scratch directory removes the directory before
-/// returning and reports removal failure honestly.
+/// Admission refusal returns [`BuildError::LaunchRefused`] before touching the
+/// filesystem or creating any scratch directory. For [`RunMode::NativeCompiled`]
+/// and [`RunMode::InterpretedSource`], the `SnapshotDigest` binds binary/source
+/// bytes before launch (for native binaries, `binary_sha256` and the execute-bit
+/// check are subject to a pre-launch TOCTOU window on the A0 host bench if the
+/// file is modified or replaced before `exec`). For
+/// [`RunMode::InterpretedRunMain`], the `SnapshotDigest` identifies only the
+/// requested `module_name` and does not bind module artifact or transitive
+/// dependency file contents. Any error after creating the scratch directory
+/// removes the directory before returning and reports removal failure honestly.
 #[cfg(target_os = "linux")]
 pub fn prepare_run_command(
     tc: Option<&PinnedToolchain>,
     req: &RunRequest,
     opts: &HostRunOptions,
 ) -> Result<PreparedHostRun, BuildError> {
+    if let Err(reason) = req.admission.check_mode(&req.mode) {
+        return Err(BuildError::LaunchRefused(Box::new(
+            RunRecord::launch_refused(req, reason),
+        )));
+    }
     validate_run_request(tc, req)?;
+    validate_host_run_options(opts)?;
     let env = build_run_env(tc, req)?;
     let budget_args = WorkerBudgetEnv::from_budget(&req.budget)
         .map_err(bad_run_req)?
@@ -753,6 +857,13 @@ pub fn prepare_run_command(
                         FileHashError::Io { source, .. } => BuildError::Io(source),
                         other => bad_run_req(other),
                     })?;
+                let meta = fs::symlink_metadata(binary_path)?;
+                if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
+                    return Err(bad_run_req(format!(
+                        "native binary '{}' is not executable",
+                        binary_path.display()
+                    )));
+                }
                 let dig = parse_digest_hex(&hex).map_err(|e| {
                     bad_run_req(format!("computed binary SHA-256 digest malformed: {e}"))
                 })?;
@@ -836,6 +947,7 @@ pub fn prepare_run_command(
             mode_tag: req.mode.mode_tag(),
             merged_stages: req.mode.merged_stages(),
             panic_policy: req.panic_policy,
+            budget: req.budget,
             binary_sha256,
             manifest_sha256,
             digest,
@@ -848,24 +960,40 @@ pub fn prepare_run_command(
     }
 }
 
-/// Submits a [`PreparedHostRun`] onto `layer` under `WorkerRoleConfig::Run`.
+/// Submits a [`PreparedHostRun`] onto `layer` under `WorkerRoleConfig::Run`,
+/// using the budget validated and bound when `prepared` was created.
 #[cfg(target_os = "linux")]
 pub fn submit_prepared_run<C: JobClock>(
     layer: &mut JobLayer<HostBackend, C>,
     slot: &RunCommandSlot,
     session: SessionId,
-    req: &RunRequest,
     mut prepared: PreparedHostRun,
 ) -> Result<PendingHostRun, BuildError> {
     *slot.0.borrow_mut() = Some(prepared.spec.clone());
-    let job_id = layer
-        .submit_single(
-            JobSpec::single(session, Versions::new(1, 0, 0)),
-            WorkerRoleConfig::Run(RunRoleConfig::new()),
-            req.budget,
-            prepared.digest,
-        )
-        .map_err(bad_run_req)?;
+    let job_id = match layer.submit_single(
+        JobSpec::single(session, Versions::new(1, 0, 0)),
+        WorkerRoleConfig::Run(RunRoleConfig::new()),
+        prepared.budget,
+        prepared.digest,
+    ) {
+        Ok(id) => id,
+        Err(submit_err) => {
+            let _ = slot.0.borrow_mut().take();
+            if let Some(dir) = prepared.scratch_dir.take()
+                && let Err(clean_err) = fs::remove_dir_all(&dir)
+                && clean_err.kind() != io::ErrorKind::NotFound
+            {
+                return Err(BuildError::Io(io::Error::new(
+                    clean_err.kind(),
+                    format!(
+                        "submit run failed ({submit_err}) and clean '{}' failed: {clean_err}",
+                        dir.display()
+                    ),
+                )));
+            }
+            return Err(bad_run_req(submit_err));
+        }
+    };
     Ok(PendingHostRun {
         job_id,
         mode_tag: prepared.mode_tag,
@@ -874,6 +1002,7 @@ pub fn submit_prepared_run<C: JobClock>(
         binary_sha256: prepared.binary_sha256.take(),
         manifest_sha256: prepared.manifest_sha256.take(),
         scratch_dir: prepared.scratch_dir.take(),
+        finalized: false,
     })
 }
 
@@ -890,27 +1019,36 @@ pub fn submit_run_job<C: JobClock>(
     req: &RunRequest,
     opts: &HostRunOptions,
 ) -> Result<Result<PendingHostRun, RunRecord>, BuildError> {
-    if let Err(reason) = req.admission.check_mode(&req.mode) {
-        return Ok(Err(RunRecord::launch_refused(req, reason)));
-    }
-    let prepared = prepare_run_command(tc, req, opts)?;
-    let pending = submit_prepared_run(layer, slot, session, req, prepared)?;
+    let prepared = match prepare_run_command(tc, req, opts) {
+        Ok(p) => p,
+        Err(BuildError::LaunchRefused(rec)) => return Ok(Err(*rec)),
+        Err(err) => return Err(err),
+    };
+    let pending = submit_prepared_run(layer, slot, session, prepared)?;
     Ok(Ok(pending))
 }
 
 /// Finalizes a terminal [`PendingHostRun`] into a [`RunRecord`] and removes
 /// any private run scratch directory.
 ///
-/// If scratch removal fails, returns [`BuildError::RunCleanupFailed`] carrying
-/// the completed [`RunRecord`] so callers do not lose execution results.
+/// Calling this before the job reaches a terminal state returns
+/// [`BuildError::InvalidRequest`] without mutating `pending` or removing its
+/// active scratch directory. Calling it again after finalization also returns
+/// [`BuildError::InvalidRequest`]. If scratch removal fails after completion,
+/// returns [`BuildError::RunCleanupFailed`] carrying the completed
+/// [`RunRecord`] so callers do not lose execution results.
 #[cfg(target_os = "linux")]
 pub fn finalize_run_record<C: JobClock>(
     layer: &mut JobLayer<HostBackend, C>,
-    mut pending: PendingHostRun,
+    pending: &mut PendingHostRun,
 ) -> Result<RunRecord, BuildError> {
-    let terminal = layer
-        .terminal(pending.job_id)
-        .ok_or_else(|| bad_run_req("run job is not terminal yet"))?;
+    if pending.finalized {
+        return Err(bad_run_req("run job was already finalized"));
+    }
+    let Some(terminal) = layer.terminal(pending.job_id) else {
+        return Err(bad_run_req("run job is not terminal yet"));
+    };
+    pending.finalized = true;
     let host_rec = layer.backend_mut().take_record(pending.job_id);
     let execution_mode = layer.backend().execution_mode();
     let teardown_scope = Some(
@@ -918,8 +1056,11 @@ pub fn finalize_run_record<C: JobClock>(
             .as_ref()
             .map_or(TeardownScope::Unconfirmed, |r| r.teardown_scope),
     );
+    let memory_enforcement = host_rec.as_ref().map(|r| r.memory_enforcement.clone());
+    let teardown_note = host_rec.as_ref().and_then(|r| r.teardown_note.clone());
     let termination_signal = host_rec.as_ref().and_then(|r| r.termination_signal);
     let core_dumped = host_rec.as_ref().and_then(|r| r.core_dumped);
+    let core_dump_caveat = host_rec.as_ref().and_then(|r| r.core_dump_caveat.clone());
     let stdout = host_rec.as_ref().and_then(|r| r.stdout_snapshot.clone());
     let stderr = host_rec.as_ref().and_then(|r| r.stderr_snapshot.clone());
     let panic_count = stderr
@@ -938,10 +1079,13 @@ pub fn finalize_run_record<C: JobClock>(
         job_id: Some(pending.job_id),
         execution_mode,
         teardown_scope,
+        memory_enforcement,
+        teardown_note,
         panic_policy: pending.panic_policy,
         panic_count,
         termination_signal,
         core_dumped,
+        core_dump_caveat,
         stdout,
         stderr,
         binary_sha256: pending.binary_sha256.take(),
@@ -964,11 +1108,38 @@ pub fn finalize_run_record<C: JobClock>(
     Ok(record)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn shutdown_and_check_backend<C: JobClock>(
+    layer: &mut JobLayer<HostBackend, C>,
+) -> Option<String> {
+    let unterminated = layer.shutdown();
+    let rt_err = layer
+        .backend()
+        .runtime_dir_cleanup_error()
+        .map(str::to_owned);
+    let mut parts = Vec::new();
+    if !unterminated.is_empty() {
+        parts.push(format!(
+            "unterminated jobs after shutdown: {unterminated:?}"
+        ));
+    }
+    if let Some(err) = rt_err {
+        parts.push(format!("runtime_dir cleanup failed: {err}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("; "))
+    }
+}
+
 /// Runs a managed Lean program (native binary, `Lean.runMain`, or `lean --run`
 /// fallback) to completion on Linux using the supplied `clock` (for example
 /// [`krino_job::HostMonotonicClock::new`]).
 ///
-/// Always shuts down its [`JobLayer`] before returning on every exit path.
+/// Always shuts down its [`JobLayer`] before returning on every exit path and
+/// reports any backend shutdown or `runtime_dir` cleanup failure honestly
+/// without losing a completed [`RunRecord`].
 #[cfg(target_os = "linux")]
 pub fn run_host<C: JobClock + 'static>(
     tc: Option<&PinnedToolchain>,
@@ -983,7 +1154,7 @@ pub fn run_host<C: JobClock + 'static>(
     let mut layer = JobLayer::new(backend, clock);
     let res = (|| -> Result<RunRecord, BuildError> {
         let session = layer.open_session().map_err(bad_run_req)?;
-        let pending = match submit_run_job(&mut layer, &slot, session, tc, req, opts)? {
+        let mut pending = match submit_run_job(&mut layer, &slot, session, tc, req, opts)? {
             Ok(p) => p,
             Err(refused) => return Ok(refused),
         };
@@ -994,15 +1165,101 @@ pub fn run_host<C: JobClock + 'static>(
                 let _ = layer.wait_one_event();
             }
         }
-        finalize_run_record(&mut layer, pending)
+        finalize_run_record(&mut layer, &mut pending)
     })();
-    let _ = layer.shutdown();
+    if let Some(detail) = shutdown_and_check_backend(&mut layer) {
+        return match res {
+            Ok(record) => Err(BuildError::RunCleanupFailed {
+                path: PathBuf::from("<host-backend-runtime-dir>"),
+                source: io::Error::other(detail),
+                record: Box::new(record),
+            }),
+            Err(BuildError::RunCleanupFailed {
+                path,
+                source,
+                record,
+            }) => Err(BuildError::RunCleanupFailed {
+                path,
+                source: io::Error::other(format!("{source}; {detail}")),
+                record,
+            }),
+            Err(prior) => Err(BuildError::Io(io::Error::other(format!(
+                "{detail} (after prior error: {prior})"
+            )))),
+        };
+    }
     res
+}
+
+#[cfg(target_os = "linux")]
+fn copy_regular_file_bounded_create_new(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> Result<(), BuildError> {
+    let lm = fs::symlink_metadata(src)?;
+    if lm.file_type().is_symlink() || !lm.is_file() {
+        return Err(bad_run_req(format!(
+            "elaboration artifact '{}' is not a regular file",
+            src.display()
+        )));
+    }
+    if lm.len() > max_bytes {
+        return Err(bad_run_req(format!(
+            "elaboration artifact '{}' exceeds size limit ({} > {max_bytes} bytes)",
+            src.display(),
+            lm.len()
+        )));
+    }
+    let mut reader = fs::File::open(src)?;
+    let fm = reader.metadata()?;
+    if !fm.is_file() || (fm.dev(), fm.ino()) != (lm.dev(), lm.ino()) {
+        return Err(bad_run_req(format!(
+            "elaboration artifact '{}' changed during open",
+            src.display()
+        )));
+    }
+    let mut writer = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .open(dst)?;
+    let mut buf = [0u8; 16 * 1024];
+    let mut copied = 0u64;
+    let copy_res = (|| -> Result<(), BuildError> {
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            copied = copied.saturating_add(n as u64);
+            if copied > max_bytes {
+                return Err(bad_run_req(format!(
+                    "elaboration artifact '{}' exceeds size limit (> {max_bytes} bytes)",
+                    src.display()
+                )));
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        Ok(())
+    })();
+    if let Err(err) = copy_res {
+        drop(writer);
+        let _ = fs::remove_file(dst);
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// Elaborates a single Lean source unit into `.olean*` (and `.ir`/`.ir.sig`
 /// for `module` files) inside `output_dir` without leaving any `.lean` source
 /// files in `output_dir`, for use with [`RunMode::InterpretedRunMain`].
+///
+/// Rejects relative paths, pre-existing output artifacts (regular files,
+/// directories, or symlinks for any module artifact extension), symlinks in
+/// scratch, and artifacts exceeding `opts.max_interpret_artifact_bytes`,
+/// rolling back partial copies on error and preserving written artifact paths
+/// via [`BuildError::ElaborateCleanupFailed`] if cleanup fails after output.
 #[cfg(target_os = "linux")]
 pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
     tc: &PinnedToolchain,
@@ -1014,6 +1271,13 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
     clock: C,
 ) -> Result<Vec<PathBuf>, BuildError> {
     validate_module_name(module_name)?;
+    if !tc.dir().is_absolute() {
+        return Err(bad_run_req("toolchain directory path must be absolute"));
+    }
+    if !output_dir.is_absolute() {
+        return Err(bad_run_req("elaboration output_dir must be absolute"));
+    }
+    validate_host_run_options(opts)?;
     if std::str::from_utf8(source_bytes).is_err() {
         return Err(bad_run_req("source_bytes must be valid UTF-8"));
     }
@@ -1023,14 +1287,29 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
         .to_str()
         .ok_or_else(|| bad_run_req("toolchain dir must be valid UTF-8"))?
         .to_owned();
+
+    let rel = module_name.replace('.', "/");
+    for ext in MODULE_ARTIFACT_EXTS {
+        let existing = output_dir.join(format!("{rel}{ext}"));
+        match fs::symlink_metadata(&existing) {
+            Ok(_) => {
+                return Err(bad_run_req(format!(
+                    "output artifact '{}' already exists",
+                    existing.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(BuildError::Io(e)),
+        }
+    }
+
     let guard = ScratchGuard::new(make_run_scratch(
         opts.scratch_parent.as_deref(),
         "elab-interp",
     )?);
     let scratch = guard.path().to_path_buf();
 
-    let res = (|| -> Result<Vec<PathBuf>, BuildError> {
-        let rel = module_name.replace('.', "/");
+    let res = (|| -> Result<(Vec<PathBuf>, Option<String>), BuildError> {
         let src_file = scratch.join(format!("{rel}.lean"));
         let olean_file = scratch.join(format!("{rel}.olean"));
         if let Some(p) = src_file.parent()
@@ -1089,8 +1368,18 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
                 let rec = layer.backend_mut().take_record(job);
                 Ok((term, rec))
             })();
-        let _ = layer.shutdown();
-        let (term, rec) = run_res?;
+        let shutdown_err = shutdown_and_check_backend(&mut layer);
+        let (term, rec) = match run_res {
+            Ok(pair) => pair,
+            Err(prior) => {
+                if let Some(detail) = shutdown_err {
+                    return Err(BuildError::Io(io::Error::other(format!(
+                        "{detail} (after prior error: {prior})"
+                    ))));
+                }
+                return Err(prior);
+            }
+        };
 
         if !term.is_succeeded() {
             let err_txt = rec
@@ -1103,31 +1392,56 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
                 .and_then(|r| r.stdout_snapshot.as_ref())
                 .map(StreamSnapshot::render_with_marker)
                 .unwrap_or_default();
-            return Err(bad_run_req(format!(
-                "elaborate_unit_for_interpret failed ({term:?}): {err_txt} {out_txt}"
-            )));
+            let msg = match shutdown_err {
+                Some(detail) => format!(
+                    "elaborate_unit_for_interpret failed ({term:?}): {err_txt} {out_txt} (shutdown: {detail})"
+                ),
+                None => {
+                    format!("elaborate_unit_for_interpret failed ({term:?}): {err_txt} {out_txt}")
+                }
+            };
+            return Err(bad_run_req(msg));
         }
 
         let mut copied = Vec::new();
-        for ext in [
-            ".olean",
-            ".olean.server",
-            ".olean.private",
-            ".ir",
-            ".ir.sig",
-        ] {
+        for ext in MODULE_ARTIFACT_EXTS {
             let src = scratch.join(format!("{rel}{ext}"));
-            let Ok(meta) = fs::symlink_metadata(&src) else {
-                continue;
+            let meta = match fs::symlink_metadata(&src) {
+                Ok(m) => m,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    for prev in &copied {
+                        let _ = fs::remove_file(prev);
+                    }
+                    return Err(BuildError::Io(e));
+                }
             };
-            if !meta.is_file() {
-                continue;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                for prev in &copied {
+                    let _ = fs::remove_file(prev);
+                }
+                return Err(bad_run_req(format!(
+                    "elaboration artifact '{}' is not a regular file",
+                    src.display()
+                )));
             }
             let dst = output_dir.join(format!("{rel}{ext}"));
-            if let Some(p) = dst.parent() {
-                fs::create_dir_all(p)?;
+            if let Some(p) = dst.parent()
+                && let Err(e) = fs::create_dir_all(p)
+            {
+                for prev in &copied {
+                    let _ = fs::remove_file(prev);
+                }
+                return Err(BuildError::Io(e));
             }
-            fs::copy(&src, &dst)?;
+            if let Err(err) =
+                copy_regular_file_bounded_create_new(&src, &dst, opts.max_interpret_artifact_bytes)
+            {
+                for prev in &copied {
+                    let _ = fs::remove_file(prev);
+                }
+                return Err(err);
+            }
             copied.push(dst);
         }
         if copied.is_empty() {
@@ -1135,13 +1449,35 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
                 "elaboration of '{module_name}' produced no module artifacts"
             )));
         }
-        Ok(copied)
+        Ok((copied, shutdown_err))
     })();
 
     match res {
-        Ok(copied) => {
-            guard.cleanup_now(None)?;
-            Ok(copied)
+        Ok((copied, shutdown_err)) => {
+            let scratch_dir = guard.path().to_path_buf();
+            let scratch_err = match fs::remove_dir_all(guard.disarm()) {
+                Ok(()) => None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => Some(e),
+            };
+            match (scratch_err, shutdown_err) {
+                (None, None) => Ok(copied),
+                (Some(source), None) => Err(BuildError::ElaborateCleanupFailed {
+                    path: scratch_dir,
+                    source,
+                    artifacts_written: copied,
+                }),
+                (None, Some(detail)) => Err(BuildError::ElaborateCleanupFailed {
+                    path: PathBuf::from("<host-backend-runtime-dir>"),
+                    source: io::Error::other(detail),
+                    artifacts_written: copied,
+                }),
+                (Some(source), Some(detail)) => Err(BuildError::ElaborateCleanupFailed {
+                    path: scratch_dir,
+                    source: io::Error::other(format!("{source}; {detail}")),
+                    artifacts_written: copied,
+                }),
+            }
         }
         Err(err) => {
             guard.cleanup_now(Some(&err))?;

@@ -24,9 +24,10 @@ unsupported:
 ### Linkage model of `elf_executable`
 
 - `compile_host` emits a position-independent (`-pie`) ELF executable that
-  statically links Lean's runtime and core archives (`libInit.a`,
-  `libleanrt.a`, `libStd.a`) together with GMP, `libuv`, `libunwind`, `libssl`,
-  `libcrypto`, and `libc++` / `libc++abi`.
+  statically links Lean's runtime, core archives, and bundled third-party
+  libraries (including `libInit.a`, `libleanrt.a`, `libStd.a`, `mimalloc`,
+  GMP, `libuv`, `libunwind`, `libssl`, `libcrypto`, and `libc++` /
+  `libc++abi`, as tracked in [Third-party code and data](../../third-party.md)).
 - At runtime the executable dynamically links the host's `glibc` and dynamic
   loader (`/lib/ld-linux-aarch64.so.1`). The `lib/glibc` files shipped inside
   the Lean release package are link-time stubs only; `toolchain.package_sha256`
@@ -52,7 +53,9 @@ unsupported:
    the C toolchain's IEEE 754 floating-point rules (`-ffp-contract=off`),
    default to continue-on-panic mode (printing a panic diagnostic to stderr and
    returning the type's `Inhabited` default value unless
-   `PanicPolicy::Terminate` sets `LEAN_ABORT_ON_PANIC=1`), map `IO Unit` to
+   `PanicPolicy::Terminate` sets `LEAN_ABORT_ON_PANIC=1`, except that
+   `Promise.result!` blocks indefinitely after printing its panic line under
+   continue-on-panic until stopped by a budget or cancellation), map `IO Unit` to
    exit `0`, `IO UInt32` to its numeric status, and uncaught `IO.Error` to
    stderr `uncaught exception: ...` with exit `1`, and size their Lean
    task-manager thread pool from `LEAN_NUM_THREADS` with unspecified scheduling

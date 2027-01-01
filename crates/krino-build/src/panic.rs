@@ -12,7 +12,9 @@ use krino_job::StreamSnapshot;
 pub enum PanicPolicy {
     /// Default Lean behavior: print the panic message to stderr and continue
     /// returning the type's `Inhabited` default value (`LEAN_ABORT_ON_PANIC`
-    /// is not set).
+    /// is not set). Note that `Promise.result!` (`src/runtime/io.cpp:1858-1868`)
+    /// blocks indefinitely after printing its panic line under `Continue` until
+    /// a budget or cancellation stops the process.
     #[default]
     Continue,
     /// Set `LEAN_ABORT_ON_PANIC=1` so the first panic aborts the process with
@@ -42,6 +44,12 @@ impl fmt::Display for PanicPolicy {
 /// (`StreamSnapshot::eof_reached`), independent of whether the process exited
 /// normally or terminated by signal (such as `SIGABRT` under
 /// [`PanicPolicy::Terminate`]).
+///
+/// Counting limitations: direct `panic "text"` calls without a fixed prefix are
+/// not counted; user stderr lines starting with a matching prefix are
+/// over-counted; a panic emitted without a preceding newline is missed; and if
+/// a user program redirects stderr via `IO.setStderr`, non-fatal `io_eprintln`
+/// panics bypass process fd 2 and are not counted even when `complete == true`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct PanicCount {
     /// Total raw stderr lines starting with any prefix in [`LEAN_PANIC_PREFIXES`].

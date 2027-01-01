@@ -123,9 +123,13 @@ fn has_module_artifact_ext(path: &str) -> bool {
 }
 
 fn quoted_module_artifact(after_open_quote: &str) -> bool {
-    after_open_quote
-        .match_indices('\'')
-        .any(|(idx, _)| has_module_artifact_ext(&after_open_quote[..idx]))
+    let Some((idx, _)) = after_open_quote.match_indices('\'').find(|&(idx, _)| {
+        let rest = &after_open_quote[idx + 1..];
+        rest.is_empty() || rest.starts_with(": ") || rest.starts_with(", ") || rest.starts_with(' ')
+    }) else {
+        return false;
+    };
+    has_module_artifact_ext(&after_open_quote[..idx])
 }
 
 fn is_lean_dependency_msg(low: &str) -> bool {

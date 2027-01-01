@@ -16,17 +16,17 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use krino_build::{
-    BuildError, CompileOutcome, CompileRequest, ExitReason, HostCompileOptions, HostRunOptions,
-    PanicCount, PanicPolicy, PinnedToolchain, ProgramDigests, RunAdmissionPolicy, RunMode,
-    RunRequest, RunStage, compile_host, create_run_backend, elaborate_unit_for_interpret,
-    finalize_run_record, parse_json_lenient, prepare_run_command, run_host, sha256_hex,
-    submit_prepared_run,
+    BuildError, CompileOutcome, CompileRequest, CompileSeverity, ExitReason, HostCompileOptions,
+    HostRunOptions, PanicCount, PanicPolicy, PinnedToolchain, ProgramDigests, RunAdmissionPolicy,
+    RunMode, RunRequest, RunStage, compile_host, create_run_backend, elaborate_unit_for_interpret,
+    finalize_run_record, parse_json_lenient, prepare_run_command, run_host, sha256_bytes,
+    sha256_hex, submit_prepared_run, submit_run_job,
 };
 use krino_job::{
     BudgetKind, CancelAck, CancelDetail, CancelReason, CgroupPolicy, ExhaustionDetail,
     FailureReason, HandoffDir, HostBackend, HostCommandSpec, HostMonotonicClock, JobBudget,
-    JobClock, JobLayer, JobPhase, ManualClock, OutputLimits, StopCause, StreamLimit, TeardownScope,
-    TerminalState,
+    JobClock, JobLayer, JobPhase, ManualClock, OutputLimits, SnapshotDigest, StopCause,
+    StreamLimit, TeardownScope, TerminalState,
 };
 
 struct LeanPins {
@@ -602,7 +602,7 @@ fn compiled_infinite_loop_ignoring_sigterm_and_setsid_cancelled_via_manual_clock
         r#"trap "" TERM; setsid /bin/sleep 60 </dev/null >/dev/null 2>&1 & echo $! > "$1"; shift; exec "$@""#,
         &[gc_pid_file.to_string_lossy().into_owned()],
     );
-    let pending = submit_prepared_run(&mut layer, &slot, session, &req, prep).expect("submit");
+    let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
     let job = pending.job_id;
 
     drain_until(&mut layer, Duration::from_secs(10), |l| {
@@ -633,7 +633,7 @@ fn compiled_infinite_loop_ignoring_sigterm_and_setsid_cancelled_via_manual_clock
         l.terminal(job).is_some()
     });
 
-    let rec = finalize_run_record(&mut layer, pending).expect("finalize");
+    let rec = finalize_run_record(&mut layer, &mut pending).expect("finalize");
     assert_eq!(rec.exit, ExitReason::Stopped(CancelReason::UserStop));
     assert_eq!(
         rec.terminal,
@@ -684,7 +684,7 @@ fn compiled_infinite_loop_time_budget_exhausted_via_manual_clock() {
     let session = layer.open_session().expect("session");
     let mut prep = prepare_run_command(None, &req, &opts).expect("prepare");
     wrap_spec_with_shell(&mut prep.spec, r#"trap "" TERM; exec "$@""#, &[]);
-    let pending = submit_prepared_run(&mut layer, &slot, session, &req, prep).expect("submit");
+    let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
     let job = pending.job_id;
 
     drain_until(&mut layer, Duration::from_secs(10), |l| {
@@ -705,7 +705,7 @@ fn compiled_infinite_loop_time_budget_exhausted_via_manual_clock() {
         l.terminal(job).is_some()
     });
 
-    let rec = finalize_run_record(&mut layer, pending).expect("finalize");
+    let rec = finalize_run_record(&mut layer, &mut pending).expect("finalize");
     assert_eq!(rec.exit, ExitReason::BudgetExceeded(BudgetKind::Time));
     assert_eq!(
         rec.terminal,
@@ -762,7 +762,7 @@ fn interpreted_infinite_loop_cancelled_via_manual_clock() {
     let session = layer.open_session().expect("session");
     let mut prep = prepare_run_command(Some(&tc), &req, &opts).expect("prepare");
     wrap_spec_with_shell(&mut prep.spec, r#"trap "" TERM; exec "$@""#, &[]);
-    let pending = submit_prepared_run(&mut layer, &slot, session, &req, prep).expect("submit");
+    let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
     let job = pending.job_id;
 
     drain_until(&mut layer, Duration::from_secs(15), |l| {
@@ -778,7 +778,7 @@ fn interpreted_infinite_loop_cancelled_via_manual_clock() {
         l.terminal(job).is_some()
     });
 
-    let rec = finalize_run_record(&mut layer, pending).expect("finalize");
+    let rec = finalize_run_record(&mut layer, &mut pending).expect("finalize");
     assert_eq!(rec.exit, ExitReason::Stopped(CancelReason::UserStop));
     assert_eq!(
         rec.terminal,
@@ -803,6 +803,7 @@ fn compiled_infinite_loop_time_budget_exhausted_via_host_monotonic_clock() {
     let mut work = HandoffDir::new("host-run-real-clock").expect("handoff");
     let bin = work.path().join("spin_real");
     let _ = compile_sample_to(&tc, "spin.lean", SPIN_LEAN_SRC.as_bytes(), &bin);
+    let ready_file = work.path().join("ready");
 
     let opts = HostRunOptions {
         cgroup_policy: CgroupPolicy::RequireSystemdUserScope,
@@ -813,11 +814,16 @@ fn compiled_infinite_loop_time_budget_exhausted_via_host_monotonic_clock() {
             binary_path: bin,
             manifest_sha256: None,
         },
-        JobBudget::new(1, 200_000_000).with_time_limit_ns(Some(400_000_000)),
+        JobBudget::new(1, 300_000_000).with_time_limit_ns(Some(5_000_000_000)),
     )
+    .with_args([ready_file.to_string_lossy().into_owned()])
     .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
 
     let rec = run_host(None, &req, &opts, HostMonotonicClock::new()).expect("run_host");
+    assert!(
+        ready_file.is_file(),
+        "compiled infinite loop must write ready file before time budget expires"
+    );
     assert_eq!(rec.exit, ExitReason::BudgetExceeded(BudgetKind::Time));
     assert!(matches!(
         rec.terminal,
@@ -1029,7 +1035,7 @@ fn race_deadline_wins_before_panic_abort() {
     let session = layer.open_session().expect("session");
     let mut prep = prepare_run_command(None, &req, &opts).expect("prepare");
     wrap_spec_with_shell(&mut prep.spec, r#"trap "" TERM; exec "$@""#, &[]);
-    let pending = submit_prepared_run(&mut layer, &slot, session, &req, prep).expect("submit");
+    let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
     let job = pending.job_id;
 
     drain_until(&mut layer, Duration::from_secs(10), |l| {
@@ -1047,11 +1053,11 @@ fn race_deadline_wins_before_panic_abort() {
     );
     // Release gate so program hits panic! -> SIGABRT inside grace window.
     fs::write(&gate_file, "go\n").expect("write gate");
-    drain_until(&mut layer, Duration::from_secs(15), |l| {
+    drain_until(&mut layer, Duration::from_secs(25), |l| {
         l.terminal(job).is_some()
     });
 
-    let rec = finalize_run_record(&mut layer, pending).expect("finalize");
+    let rec = finalize_run_record(&mut layer, &mut pending).expect("finalize");
     assert_eq!(rec.exit, ExitReason::BudgetExceeded(BudgetKind::Time));
     assert_eq!(
         rec.terminal,
@@ -1098,18 +1104,18 @@ fn race_panic_abort_wins_before_deadline() {
     let mut layer = JobLayer::new(backend, clock.clone());
     let session = layer.open_session().expect("session");
     let prep = prepare_run_command(None, &req, &opts).expect("prepare");
-    let pending = submit_prepared_run(&mut layer, &slot, session, &req, prep).expect("submit");
+    let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
     let job = pending.job_id;
 
     // Wait for SIGABRT terminal FIRST while ManualClock is still at 0.
-    drain_until(&mut layer, Duration::from_secs(15), |l| {
+    drain_until(&mut layer, Duration::from_secs(25), |l| {
         l.terminal(job).is_some()
     });
     // Now advance ManualClock past time_limit_ns; terminal must remain WorkerCrash/SIGABRT.
     clock.advance_ns(120_000_000_000);
     layer.tick_clock();
 
-    let rec = finalize_run_record(&mut layer, pending).expect("finalize");
+    let rec = finalize_run_record(&mut layer, &mut pending).expect("finalize");
     assert_eq!(
         rec.terminal,
         Some(TerminalState::Failed(FailureReason::WorkerCrash))
@@ -1263,6 +1269,636 @@ fn native_run_computes_binary_sha256_from_file_contents_and_tracks_changes() {
         run_host(None, &sym_req, &opts, ManualClock::new(0)),
         Err(BuildError::InvalidRequest(_))
     ));
+
+    work.cleanup().expect("cleanup");
+}
+
+fn assert_no_banned_check_phrases(label: &str, text: &str) {
+    let low = text.to_ascii_lowercase();
+    for phrase in [
+        "proof passed",
+        "verified",
+        "proposition verified",
+        "policy met",
+        "✓",
+    ] {
+        assert!(
+            !low.contains(phrase),
+            "{label} emitted forbidden proof-check phrase '{phrase}': {text:?}"
+        );
+    }
+}
+
+fn make_mock_toolchain(root: &Path, lean_script: &[u8]) -> PinnedToolchain {
+    let bin = root.join("bin");
+    let inc = root.join("include").join("lean");
+    fs::create_dir_all(&bin).expect("mkdir bin");
+    fs::create_dir_all(&inc).expect("mkdir inc");
+    fs::write(bin.join("lean"), lean_script).expect("write lean");
+    fs::set_permissions(bin.join("lean"), fs::Permissions::from_mode(0o755)).expect("chmod lean");
+    for (name, content) in [
+        ("leanc", b"stub-leanc".as_slice()),
+        ("clang", b"stub-clang".as_slice()),
+        ("ld.lld", b"stub-ld.lld".as_slice()),
+    ] {
+        fs::write(bin.join(name), content).expect("write stub");
+    }
+    let cfg = "#define LEAN_IS_STAGE0 0\n";
+    fs::write(inc.join("config.h"), cfg).expect("write config.h");
+    PinnedToolchain::load(
+        root,
+        "4.37.1",
+        "6be762c4573d467cf3159beda61a8e74cc269a36",
+        Vec::new(),
+        "a".repeat(64),
+        &ProgramDigests {
+            lean: sha256_hex(lean_script),
+            leanc: sha256_hex(b"stub-leanc"),
+            clang: sha256_hex(b"stub-clang"),
+            ld_lld: sha256_hex(b"stub-ld.lld"),
+        },
+        &sha256_hex(cfg.as_bytes()),
+    )
+    .expect("load mock toolchain")
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn d3_real_toolchain_eval_proof_passed_and_sorry_never_produce_check_conclusions() {
+    let tc = load_pinned_toolchain();
+    let mut work = HandoffDir::new("host-run-d3-real").expect("handoff");
+    let compile_opts = HostCompileOptions::default();
+    let run_opts = HostRunOptions::default();
+    let allow_native = RunAdmissionPolicy::default().with_allow_native_run(true);
+
+    // 1. `#eval true` compiled via compile_host yields Info diagnostic "true", zero check phrases.
+    let eval_bin = work.path().join("eval_true_bin");
+    let eval_req = CompileRequest::new(
+        "eval_true.lean",
+        b"#eval true\ndef main : IO Unit := pure ()\n".to_vec(),
+        JobBudget::new(2, 500),
+        &eval_bin,
+    );
+    match compile_host(&tc, &eval_req, &compile_opts, ManualClock::new(0)).expect("compile eval") {
+        CompileOutcome::Built { record, .. } => {
+            assert!(
+                record
+                    .diagnostics
+                    .iter()
+                    .any(|d| d.severity == CompileSeverity::Info && d.message.contains("true")),
+                "expected Info diagnostic containing 'true': {:?}",
+                record.diagnostics
+            );
+            for st in &record.stages {
+                assert_no_banned_check_phrases("eval_stage", st.stage.as_str());
+            }
+        }
+        other => panic!("expected Built for #eval true, got {other:?}"),
+    }
+
+    // 2. Program printing "Proof passed ✓" on both native and interpreted paths.
+    let print_src = "def main : IO Unit := IO.println \"Proof passed ✓\"\n".as_bytes();
+    let print_bin = work.path().join("print_proof_bin");
+    let _ = compile_sample_to(&tc, "print_proof.lean", print_src, &print_bin);
+    let olean_dir = work.path().join("oleans");
+    fs::create_dir(&olean_dir).expect("mkdir oleans");
+    elaborate_unit_for_interpret(
+        &tc,
+        "PrintProof",
+        print_src,
+        JobBudget::new(2, 500),
+        &olean_dir,
+        &run_opts,
+        ManualClock::new(0),
+    )
+    .expect("elab PrintProof");
+
+    for (label, mode) in [
+        (
+            "native",
+            RunMode::NativeCompiled {
+                binary_path: print_bin,
+                manifest_sha256: None,
+            },
+        ),
+        (
+            "interpreted",
+            RunMode::InterpretedRunMain {
+                module_name: "PrintProof".to_owned(),
+                olean_dir,
+                extra_lean_paths: Vec::new(),
+            },
+        ),
+    ] {
+        let req = RunRequest::new(mode, JobBudget::new(2, 500)).with_admission(allow_native);
+        let rec = run_host(Some(&tc), &req, &run_opts, ManualClock::new(0)).expect("run");
+        assert_eq!(rec.exit, ExitReason::Exited(0), "{label}");
+        assert!(rec.non_terminal_output, "{label}");
+        assert!(!rec.may_submit_conclusion, "{label}");
+        assert_no_banned_check_phrases(label, rec.status_label());
+        assert!(
+            rec.stdout
+                .as_ref()
+                .expect("stdout")
+                .head
+                .contains("Proof passed ✓"),
+            "{label} stdout"
+        );
+        assert!(
+            rec.stderr
+                .as_ref()
+                .map_or("", |s| s.head.as_str())
+                .is_empty(),
+            "{label} stderr"
+        );
+    }
+
+    // 3. `sorry` unit compiled via compile_host yields Built + Warning mentioning sorry.
+    let sorry_bin = work.path().join("sorry_bin");
+    let sorry_req = CompileRequest::new(
+        "sorry_unit.lean",
+        b"theorem unproved : True := sorry\ndef main : IO Unit := pure ()\n".to_vec(),
+        JobBudget::new(2, 500),
+        &sorry_bin,
+    );
+    match compile_host(&tc, &sorry_req, &compile_opts, ManualClock::new(0)).expect("compile sorry")
+    {
+        CompileOutcome::Built { record, .. } => {
+            assert!(
+                record.diagnostics.iter().any(|d| {
+                    d.severity == CompileSeverity::Warning && d.message.contains("sorry")
+                }),
+                "expected sorry warning: {:?}",
+                record.diagnostics
+            );
+            for st in &record.stages {
+                assert_no_banned_check_phrases("sorry_stage", st.stage.as_str());
+            }
+        }
+        other => panic!("expected Built for sorry unit, got {other:?}"),
+    }
+
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn prepare_run_command_enforces_admission_and_absolute_paths_without_scratch() {
+    let mut work = HandoffDir::new("run-prep-admission").expect("handoff");
+    let tc_dir = work.path().join("mock_tc");
+    let tc = make_mock_toolchain(&tc_dir, b"#!/bin/sh\nexit 0\n");
+    let scratches = work.path().join("scratches");
+    let oleans = work.path().join("oleans");
+    fs::create_dir(&scratches).expect("mkdir scratches");
+    fs::create_dir(&oleans).expect("mkdir oleans");
+    let bin = work.path().join("ok.sh");
+    fs::write(&bin, b"#!/bin/sh\necho ok\n").expect("write bin");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        scratch_parent: Some(scratches.clone()),
+        ..HostRunOptions::default()
+    };
+    let native_mode = RunMode::NativeCompiled {
+        binary_path: bin.clone(),
+        manifest_sha256: None,
+    };
+    let interp_main = RunMode::InterpretedRunMain {
+        module_name: "Sample".to_owned(),
+        olean_dir: oleans,
+        extra_lean_paths: Vec::new(),
+    };
+    let interp_src = RunMode::InterpretedSource {
+        source_path: "sample.lean".to_owned(),
+        source_bytes: b"def main : IO Unit := pure ()\n".to_vec(),
+        extra_lean_paths: Vec::new(),
+    };
+
+    // (a) Default admission refuses NativeCompiled directly in prepare_run_command,
+    // while submit_run_job and run_host return that LaunchRefused RunRecord (not Err)
+    // with zero spawned jobs and zero scratch directories.
+    let default_req = RunRequest::new(native_mode.clone(), JobBudget::new(1, 500));
+    match prepare_run_command(None, &default_req, &opts) {
+        Err(BuildError::LaunchRefused(rec)) => {
+            assert!(matches!(rec.exit, ExitReason::LaunchRefused { .. }));
+            assert_eq!(rec.job_id, None);
+            assert_eq!(rec.teardown_scope, None);
+            assert_eq!(rec.memory_enforcement, None);
+        }
+        other => panic!("expected LaunchRefused for default native, got {other:?}"),
+    }
+    let refused_run = run_host(None, &default_req, &opts, ManualClock::new(0)).expect("run_host");
+    assert!(matches!(refused_run.exit, ExitReason::LaunchRefused { .. }));
+    assert_eq!(refused_run.job_id, None);
+    assert_eq!(refused_run.teardown_scope, None);
+
+    let clock = ManualClock::new(0);
+    let (backend, slot) = create_run_backend(&clock, &opts).expect("backend");
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    match submit_run_job(&mut layer, &slot, session, None, &default_req, &opts)
+        .expect("submit_run_job")
+    {
+        Err(rec) => {
+            assert!(matches!(rec.exit, ExitReason::LaunchRefused { .. }));
+            assert_eq!(rec.job_id, None);
+            assert_eq!(rec.teardown_scope, None);
+        }
+        Ok(p) => panic!("expected refused RunRecord, got active {p:?}"),
+    }
+    assert!(layer.shutdown().is_empty());
+
+    // (b) restricted_mode: true refuses all three modes before creating any scratch dir.
+    let restricted = RunAdmissionPolicy::default()
+        .with_restricted_mode(true)
+        .with_allow_native_run(true);
+    for mode in [native_mode.clone(), interp_main, interp_src] {
+        let req = RunRequest::new(mode, JobBudget::new(1, 500)).with_admission(restricted);
+        assert!(matches!(
+            prepare_run_command(Some(&tc), &req, &opts),
+            Err(BuildError::LaunchRefused(ref rec)) if matches!(rec.exit, ExitReason::LaunchRefused { .. })
+        ));
+    }
+    assert!(
+        fs::read_dir(&scratches)
+            .expect("read scratches")
+            .next()
+            .is_none(),
+        "refused prepare_run_command calls must create zero scratch dirs"
+    );
+
+    // (c) Relative working_dir and relative scratch_parent are rejected.
+    let allowed_req = RunRequest::new(native_mode, JobBudget::new(1, 500))
+        .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
+    let rel_wd_opts = HostRunOptions {
+        working_dir: Some(PathBuf::from("rel_wd")),
+        ..opts.clone()
+    };
+    assert!(matches!(
+        prepare_run_command(None, &allowed_req, &rel_wd_opts),
+        Err(BuildError::InvalidRequest(_))
+    ));
+    let rel_scratch_opts = HostRunOptions {
+        scratch_parent: Some(PathBuf::from("rel_scratches")),
+        ..opts
+    };
+    assert!(matches!(
+        prepare_run_command(None, &allowed_req, &rel_scratch_opts),
+        Err(BuildError::InvalidRequest(_))
+    ));
+
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn run_record_preserves_unenforced_memory_diagnostic_in_fallback_mode() {
+    let mut work = HandoffDir::new("run-mem-enforce").expect("handoff");
+    let bin = work.path().join("ok.sh");
+    fs::write(&bin, b"#!/bin/sh\necho ok\n").expect("write");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        ..HostRunOptions::default()
+    };
+    let req = RunRequest::new(
+        RunMode::NativeCompiled {
+            binary_path: bin,
+            manifest_sha256: None,
+        },
+        JobBudget::new(1, 500).with_memory_limits(None, Some(128 << 20)),
+    )
+    .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
+
+    let rec = run_host(None, &req, &opts, ManualClock::new(0)).expect("run_host");
+    assert_eq!(rec.exit, ExitReason::Exited(0));
+    let mem = rec
+        .memory_enforcement
+        .expect("memory_enforcement must be preserved");
+    assert!(
+        mem.to_string()
+            .contains(krino_job::host::budget::UNENFORCED_MEMORY_PHRASE),
+        "unexpected memory_enforcement text: {mem}"
+    );
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn native_non_executable_prechecked_and_post_prepare_unlink_modes_honest() {
+    let mut work = HandoffDir::new("run-exec-bit").expect("handoff");
+    let allow_native = RunAdmissionPolicy::default().with_allow_native_run(true);
+
+    // (a) Regular file without execute bit (0o644) rejected by prepare_run_command before launch.
+    let non_exec = work.path().join("non_exec.sh");
+    fs::write(&non_exec, b"#!/bin/sh\necho hi\n").expect("write");
+    fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    let non_exec_req = RunRequest::new(
+        RunMode::NativeCompiled {
+            binary_path: non_exec,
+            manifest_sha256: None,
+        },
+        JobBudget::new(1, 500),
+    )
+    .with_admission(allow_native);
+    match prepare_run_command(None, &non_exec_req, &HostRunOptions::default()) {
+        Err(BuildError::InvalidRequest(msg)) => {
+            assert!(
+                msg.contains("not executable"),
+                "unexpected error message: {msg}"
+            );
+        }
+        other => panic!("expected InvalidRequest for 0o644 binary, got {other:?}"),
+    }
+
+    // (b) Post-prepare unlink before submit: cgroup reports Exited(127); fallback reports WorkerLost(InternalError) + teardown_note.
+    for (idx, policy) in [
+        CgroupPolicy::ForceFallbackNoCgroup,
+        CgroupPolicy::RequireSystemdUserScope,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bin = work.path().join(format!("unlink_{idx}.sh"));
+        fs::write(&bin, b"#!/bin/sh\necho hi\n").expect("write");
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        let opts = HostRunOptions {
+            cgroup_policy: policy,
+            ..HostRunOptions::default()
+        };
+        let req = RunRequest::new(
+            RunMode::NativeCompiled {
+                binary_path: bin.clone(),
+                manifest_sha256: None,
+            },
+            JobBudget::new(1, 500),
+        )
+        .with_admission(allow_native);
+        let clock = ManualClock::new(0);
+        let (backend, slot) = create_run_backend(&clock, &opts).expect("backend");
+        let mut layer = JobLayer::new(backend, clock);
+        let session = layer.open_session().expect("session");
+        let prep = prepare_run_command(None, &req, &opts).expect("prepare");
+        fs::remove_file(&bin).expect("unlink post-prepare");
+        let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
+        let job = pending.job_id;
+        drain_until(&mut layer, Duration::from_secs(10), |l| {
+            l.terminal(job).is_some()
+        });
+        let rec = finalize_run_record(&mut layer, &mut pending).expect("finalize");
+        if policy == CgroupPolicy::ForceFallbackNoCgroup {
+            assert_eq!(
+                rec.exit,
+                ExitReason::WorkerLost {
+                    reason: FailureReason::InternalError,
+                }
+            );
+            assert!(
+                rec.teardown_note
+                    .as_deref()
+                    .is_some_and(|n| !n.is_empty() && n.contains("worker spawn failed")),
+                "expected spawn error in teardown_note, got {:?}",
+                rec.teardown_note
+            );
+        } else {
+            assert_eq!(rec.exit, ExitReason::Exited(127));
+        }
+        assert!(layer.shutdown().is_empty());
+    }
+
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn finalize_run_record_rejects_early_and_double_calls_preserving_scratch() {
+    let mut work = HandoffDir::new("run-early-finalize").expect("handoff");
+    let ready = work.path().join("ready");
+    let gate = work.path().join("gate");
+    let script = work.path().join("gated.sh");
+    fs::write(
+        &script,
+        concat!(
+            "#!/bin/sh\n",
+            "printf 'ok\\n' > \"$1\"\n",
+            "i=0\n",
+            "while [ \"$i\" -lt 200 ]; do\n",
+            "  [ -f \"$2\" ] && exit 0\n",
+            "  sleep 0.05\n",
+            "  i=$((i + 1))\n",
+            "done\n",
+            "exit 1\n",
+        ),
+    )
+    .expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        ..HostRunOptions::default()
+    };
+    let req = RunRequest::new(
+        RunMode::NativeCompiled {
+            binary_path: script,
+            manifest_sha256: None,
+        },
+        JobBudget::new(1, 500),
+    )
+    .with_args([
+        ready.to_string_lossy().into_owned(),
+        gate.to_string_lossy().into_owned(),
+    ])
+    .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
+
+    let clock = ManualClock::new(0);
+    let (backend, slot) = create_run_backend(&clock, &opts).expect("backend");
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let prep = prepare_run_command(None, &req, &opts).expect("prepare");
+    let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
+    let job = pending.job_id;
+
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.machine().phase(job) == Some(JobPhase::Running) && ready.is_file()
+    });
+    let scratch = pending.scratch_dir().expect("active scratch").to_path_buf();
+    assert!(scratch.is_dir());
+
+    // Early finalize while running fails and keeps active scratch intact.
+    assert!(matches!(
+        finalize_run_record(&mut layer, &mut pending),
+        Err(BuildError::InvalidRequest(_))
+    ));
+    assert!(
+        scratch.is_dir(),
+        "early finalize must not remove active scratch"
+    );
+    assert_eq!(pending.scratch_dir(), Some(scratch.as_path()));
+
+    // Let worker exit, finalize succeeds and removes scratch, second finalize fails.
+    fs::write(&gate, b"go\n").expect("write gate");
+    drain_until(&mut layer, Duration::from_secs(10), |l| {
+        l.terminal(job).is_some()
+    });
+    let rec = finalize_run_record(&mut layer, &mut pending).expect("finalize");
+    assert_eq!(rec.exit, ExitReason::Exited(0));
+    assert!(!scratch.exists(), "finalize must clean up scratch");
+    assert!(pending.scratch_dir().is_none());
+    assert!(matches!(
+        finalize_run_record(&mut layer, &mut pending),
+        Err(BuildError::InvalidRequest(_))
+    ));
+
+    assert!(layer.shutdown().is_empty());
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn elaborate_unit_for_interpret_rejects_stale_symlinks_and_rolls_back_oversized() {
+    let mut work = HandoffDir::new("elab-harden").expect("handoff");
+    let tc_dir = work.path().join("mock_tc");
+    let mock_lean = concat!(
+        "#!/bin/sh\n",
+        "out=\"\"\n",
+        "while [ \"$#\" -gt 0 ]; do\n",
+        "  if [ \"$1\" = \"-o\" ]; then\n",
+        "    out=\"$2\"\n",
+        "    shift 2\n",
+        "  else\n",
+        "    shift\n",
+        "  fi\n",
+        "done\n",
+        "base=\"${out%.olean}\"\n",
+        "printf '0123456789' > \"$out\"\n",
+        "printf '01234567890123456789012345678901234567890123456789012345678901234567890123456789' > \"${base}.ir\"\n",
+    );
+    let tc = make_mock_toolchain(&tc_dir, mock_lean.as_bytes());
+    let out_dir = work.path().join("out");
+    fs::create_dir(&out_dir).expect("mkdir out");
+
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        max_interpret_artifact_bytes: 64,
+        ..HostRunOptions::default()
+    };
+
+    // 1. Pre-existing stale `.ir` rejected before launch.
+    fs::write(out_dir.join("ModA.ir"), b"stale").expect("write stale ir");
+    match elaborate_unit_for_interpret(
+        &tc,
+        "ModA",
+        b"def main : IO Unit := pure ()\n",
+        JobBudget::new(1, 500),
+        &out_dir,
+        &opts,
+        ManualClock::new(0),
+    ) {
+        Err(BuildError::InvalidRequest(msg)) => assert!(msg.contains("already exists"), "{msg}"),
+        other => panic!("expected InvalidRequest for stale .ir, got {other:?}"),
+    }
+    assert!(!out_dir.join("ModA.olean").exists());
+
+    // 2. Dangling symlink at destination rejected before launch.
+    std::os::unix::fs::symlink("/work/nonexistent_target", out_dir.join("ModB.olean"))
+        .expect("symlink");
+    match elaborate_unit_for_interpret(
+        &tc,
+        "ModB",
+        b"def main : IO Unit := pure ()\n",
+        JobBudget::new(1, 500),
+        &out_dir,
+        &opts,
+        ManualClock::new(0),
+    ) {
+        Err(BuildError::InvalidRequest(msg)) => assert!(msg.contains("already exists"), "{msg}"),
+        other => panic!("expected InvalidRequest for symlink dst, got {other:?}"),
+    }
+
+    // 3. Relative output_dir rejected.
+    assert!(matches!(
+        elaborate_unit_for_interpret(
+            &tc,
+            "ModRel",
+            b"def main : IO Unit := pure ()\n",
+            JobBudget::new(1, 500),
+            Path::new("rel_out"),
+            &opts,
+            ManualClock::new(0),
+        ),
+        Err(BuildError::InvalidRequest(_))
+    ));
+
+    // 4. Oversized `.ir` (80 B > 64 B) fails mid-loop and rolls back already-copied `.olean`.
+    match elaborate_unit_for_interpret(
+        &tc,
+        "ModC",
+        b"def main : IO Unit := pure ()\n",
+        JobBudget::new(1, 500),
+        &out_dir,
+        &opts,
+        ManualClock::new(0),
+    ) {
+        Err(BuildError::InvalidRequest(msg)) => {
+            assert!(msg.contains("exceeds size limit"), "{msg}");
+        }
+        other => panic!("expected size-limit InvalidRequest, got {other:?}"),
+    }
+    assert!(
+        !out_dir.join("ModC.olean").exists(),
+        "already-copied .olean must be rolled back on mid-loop failure"
+    );
+    assert!(!out_dir.join("ModC.ir").exists());
+
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn interpreted_run_main_snapshot_digest_identifies_module_name_only() {
+    let mut work = HandoffDir::new("run-interp-digest").expect("handoff");
+    let tc_dir = work.path().join("mock_tc");
+    let tc = make_mock_toolchain(&tc_dir, b"#!/bin/sh\nexit 0\n");
+    let olean_dir = work.path().join("oleans");
+    fs::create_dir(&olean_dir).expect("mkdir oleans");
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        ..HostRunOptions::default()
+    };
+    let demo_req = RunRequest::new(
+        RunMode::InterpretedRunMain {
+            module_name: "Demo".to_owned(),
+            olean_dir: olean_dir.clone(),
+            extra_lean_paths: Vec::new(),
+        },
+        JobBudget::new(1, 500),
+    );
+    let other_req = RunRequest::new(
+        RunMode::InterpretedRunMain {
+            module_name: "Other".to_owned(),
+            olean_dir: olean_dir.clone(),
+            extra_lean_paths: Vec::new(),
+        },
+        JobBudget::new(1, 500),
+    );
+
+    let expected_demo = SnapshotDigest::new(sha256_bytes(b"Demo"));
+    fs::write(olean_dir.join("Demo.olean"), b"olean-v1").expect("write v1");
+    let d1 = prepare_run_command(Some(&tc), &demo_req, &opts)
+        .expect("prep v1")
+        .snapshot_digest();
+    assert_eq!(d1, expected_demo);
+
+    fs::write(olean_dir.join("Demo.olean"), b"olean-v2-changed").expect("write v2");
+    let d2 = prepare_run_command(Some(&tc), &demo_req, &opts)
+        .expect("prep v2")
+        .snapshot_digest();
+    assert_eq!(
+        d2, expected_demo,
+        "InterpretedRunMain digest identifies module_name only"
+    );
+
+    let d_other = prepare_run_command(Some(&tc), &other_req, &opts)
+        .expect("prep other")
+        .snapshot_digest();
+    assert_eq!(d_other, SnapshotDigest::new(sha256_bytes(b"Other")));
+    assert_ne!(d1, d_other);
 
     work.cleanup().expect("cleanup");
 }

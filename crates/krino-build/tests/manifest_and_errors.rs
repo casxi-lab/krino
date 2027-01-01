@@ -388,6 +388,16 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
             CompileErrorClass::Source,
         ),
         (
+            r#"{"data":"failed to read file 'a.txt' while loading 'b.olean'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Source,
+        ),
+        (
+            r#"{"data":"failed to open file '/work/bob's/Foo.olean': No such file","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
             r#"{"data":"failed to allocate 1048576 bytes for file '/opt/lean/data.txt'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::Elaborate,
             CompileErrorClass::Source,

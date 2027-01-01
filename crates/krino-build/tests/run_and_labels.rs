@@ -62,6 +62,8 @@ fn make_run_record(exit: ExitReason, stdout_bytes: &[u8]) -> RunRecord {
         job_id: Some(JobId::new(1).expect("id")),
         execution_mode: ExecutionMode::HostSimulated,
         teardown_scope: Some(TeardownScope::ProcessTreeConfirmed),
+        memory_enforcement: None,
+        teardown_note: None,
         panic_policy: PanicPolicy::Continue,
         panic_count: PanicCount {
             count: 0,
@@ -69,6 +71,7 @@ fn make_run_record(exit: ExitReason, stdout_bytes: &[u8]) -> RunRecord {
         },
         termination_signal: None,
         core_dumped: None,
+        core_dump_caveat: None,
         stdout: Some(buf.snapshot()),
         stderr: None,
         binary_sha256: Some(hex64('b')),
@@ -78,7 +81,7 @@ fn make_run_record(exit: ExitReason, stdout_bytes: &[u8]) -> RunRecord {
     }
 }
 
-fn sample_built_outcome(with_sorry_warning: bool) -> CompileOutcome {
+fn sample_built_outcome(with_sorry_warning: bool, eval_info: Option<&str>) -> CompileOutcome {
     let identity = ArtifactIdentity {
         schema: BUILD_MANIFEST_SCHEMA.to_owned(),
         sources: vec![SourceEntry {
@@ -110,8 +113,9 @@ fn sample_built_outcome(with_sorry_warning: bool) -> CompileOutcome {
     };
     let manifest_jcs = identity.canonical_jcs_bytes().expect("jcs");
     let manifest_sha256 = sha256_hex(&manifest_jcs);
-    let diagnostics = if with_sorry_warning {
-        vec![CompileDiagnostic {
+    let mut diagnostics = Vec::new();
+    if with_sorry_warning {
+        diagnostics.push(CompileDiagnostic {
             stage: CompileStage::Elaborate,
             class: CompileErrorClass::Source,
             severity: CompileSeverity::Warning,
@@ -122,10 +126,22 @@ fn sample_built_outcome(with_sorry_warning: bool) -> CompileOutcome {
             kind: Some("lean.sorry".to_owned()),
             symbol: None,
             message: "declaration uses 'sorry'".to_owned(),
-        }]
-    } else {
-        Vec::new()
-    };
+        });
+    }
+    if let Some(info_msg) = eval_info {
+        diagnostics.push(CompileDiagnostic {
+            stage: CompileStage::Elaborate,
+            class: CompileErrorClass::Source,
+            severity: CompileSeverity::Info,
+            file: Some("sample.lean".to_owned()),
+            byte_range: None,
+            line: Some(1),
+            column: Some(0),
+            kind: None,
+            symbol: None,
+            message: info_msg.to_owned(),
+        });
+    }
     CompileOutcome::Built {
         identity: Box::new(identity),
         manifest_jcs,
@@ -155,7 +171,10 @@ fn sample_built_outcome(with_sorry_warning: bool) -> CompileOutcome {
 fn five_row_program_and_compile_table_never_produces_check_conclusions() {
     enum CaseKind {
         Run(&'static [u8]),
-        Compile { sorry: bool },
+        Compile {
+            sorry: bool,
+            eval_info: Option<&'static str>,
+        },
     }
 
     let rows = [
@@ -164,9 +183,27 @@ fn five_row_program_and_compile_table_never_produces_check_conclusions() {
             "program_prints_proof_passed_and_check",
             CaseKind::Run("Proof passed ✓\n".as_bytes()),
         ),
-        ("compile_succeeds", CaseKind::Compile { sorry: false }),
-        ("eval_yields_true", CaseKind::Run(b"true\n")),
-        ("sorry_file_compiles_ok", CaseKind::Compile { sorry: true }),
+        (
+            "compile_succeeds",
+            CaseKind::Compile {
+                sorry: false,
+                eval_info: None,
+            },
+        ),
+        (
+            "eval_yields_true",
+            CaseKind::Compile {
+                sorry: false,
+                eval_info: Some("true"),
+            },
+        ),
+        (
+            "sorry_file_compiles_ok",
+            CaseKind::Compile {
+                sorry: true,
+                eval_info: None,
+            },
+        ),
     ];
 
     let clock = ManualClock::new(0);
@@ -198,15 +235,17 @@ fn five_row_program_and_compile_table_never_produces_check_conclusions() {
                     report: FinishReport::CompletedOk,
                 });
                 layer.poll_backend();
+                let terminal = layer.terminal(job).expect("terminal");
                 assert_eq!(
-                    layer.terminal(job),
-                    Some(TerminalState::Completed(CompletedOutcome::Succeeded(
-                        CompletionKind::Standard
-                    ))),
+                    terminal,
+                    TerminalState::Completed(CompletedOutcome::Succeeded(CompletionKind::Standard)),
                     "row '{row_name}' must complete as Standard, never CheckCommitted"
                 );
 
-                let rec = make_run_record(ExitReason::Exited(0), output_bytes);
+                // Exercise production exit classification and refusal constructors.
+                let classified = classify_exit_reason(terminal, None, "");
+                assert_eq!(classified, ExitReason::Exited(0));
+                let rec = make_run_record(classified, output_bytes);
                 assert!(
                     rec.non_terminal_output,
                     "row '{row_name}' output non-terminal"
@@ -218,14 +257,21 @@ fn five_row_program_and_compile_table_never_produces_check_conclusions() {
                 );
                 assert_no_banned_check_phrases(row_name, rec.status_label());
             }
-            CaseKind::Compile { sorry } => {
-                let outcome = sample_built_outcome(sorry);
+            CaseKind::Compile { sorry, eval_info } => {
+                let outcome = sample_built_outcome(sorry, eval_info);
                 match outcome {
                     CompileOutcome::Built { record, .. } => {
                         assert_eq!(record.execution_mode, ExecutionMode::HostSimulated);
                         if sorry {
-                            assert_eq!(record.diagnostics.len(), 1);
-                            assert_eq!(record.diagnostics[0].kind.as_deref(), Some("lean.sorry"));
+                            assert!(record.diagnostics.iter().any(|d| {
+                                d.severity == CompileSeverity::Warning
+                                    && d.kind.as_deref() == Some("lean.sorry")
+                            }));
+                        }
+                        if let Some(info_msg) = eval_info {
+                            assert!(record.diagnostics.iter().any(|d| {
+                                d.severity == CompileSeverity::Info && d.message == info_msg
+                            }));
                         }
                         for st in &record.stages {
                             assert_no_banned_check_phrases(row_name, st.stage.as_str());
@@ -240,6 +286,21 @@ fn five_row_program_and_compile_table_never_produces_check_conclusions() {
             "row '{row_name}' must never commit a check conclusion"
         );
     }
+
+    // Exercise production RunRecord::launch_refused path as well.
+    let refused = RunRecord::launch_refused(
+        &RunRequest::new(
+            RunMode::NativeCompiled {
+                binary_path: PathBuf::from("/work/bin/program"),
+                manifest_sha256: None,
+            },
+            JobBudget::new(1, 500),
+        ),
+        "denied by default",
+    );
+    assert!(refused.non_terminal_output);
+    assert!(!refused.may_submit_conclusion);
+    assert_no_banned_check_phrases("launch_refused", refused.status_label());
 
     // Verify all 10 status_label() paths avoid banned check vocabulary.
     let all_exits = [
@@ -382,13 +443,13 @@ fn exit_reason_variants_precedence_and_exit_zero_counterexamples() {
 #[test]
 fn admission_policy_matrix_env_whitelist_and_panic_prefixes() {
     let native = RunMode::NativeCompiled {
-        binary_path: PathBuf::from("bin/sample"),
+        binary_path: PathBuf::from("/work/bin/sample"),
         manifest_sha256: None,
     };
     let interp_main = RunMode::InterpretedRunMain {
         module_name: "Sample".to_owned(),
-        olean_dir: PathBuf::from("oleans"),
-        extra_lean_paths: vec![PathBuf::from("extra")],
+        olean_dir: PathBuf::from("/work/oleans"),
+        extra_lean_paths: vec![PathBuf::from("/work/extra")],
     };
     let interp_src = RunMode::InterpretedSource {
         source_path: "sample.lean".to_owned(),
@@ -433,6 +494,9 @@ fn admission_policy_matrix_env_whitelist_and_panic_prefixes() {
     assert!(!refused.may_submit_conclusion);
     assert_eq!(refused.terminal, None);
     assert_eq!(refused.teardown_scope, None);
+    assert_eq!(refused.memory_enforcement, None);
+    assert_eq!(refused.teardown_note, None);
+    assert_eq!(refused.core_dump_caveat, None);
     assert_eq!(refused.binary_sha256, None);
 
     // Mock PinnedToolchain for portable build_run_env verification.
@@ -490,11 +554,93 @@ fn admission_policy_matrix_env_whitelist_and_panic_prefixes() {
     assert!(
         env_im
             .iter()
-            .any(|(k, v)| k == "LEAN_PATH" && v == "oleans:extra")
+            .any(|(k, v)| k == "LEAN_PATH" && v == "/work/oleans:/work/extra")
     );
     assert!(env_im.iter().all(|(k, _)| k != "LEAN_ABORT_ON_PANIC"));
 
-    // Validation rejects oversized stdin, zero stack_size_kb, and bad module names.
+    // Validation rejects oversized stdin, zero stack_size_kb, NUL args, relative paths, and bad module names.
+    assert!(validate_run_request(Some(&tc), &im_req).is_ok());
+    assert!(
+        validate_run_request(
+            None,
+            &RunRequest::new(
+                RunMode::NativeCompiled {
+                    binary_path: PathBuf::from("/work/bin/sample"),
+                    manifest_sha256: None,
+                },
+                JobBudget::new(1, 500),
+            )
+        )
+        .is_ok()
+    );
+    for bad_bin in ["", "ls", "true", "./prog", "bin/sample"] {
+        assert!(
+            matches!(
+                validate_run_request(
+                    None,
+                    &RunRequest::new(
+                        RunMode::NativeCompiled {
+                            binary_path: PathBuf::from(bad_bin),
+                            manifest_sha256: None,
+                        },
+                        JobBudget::new(1, 500),
+                    ),
+                ),
+                Err(BuildError::InvalidRequest(_))
+            ),
+            "must reject non-absolute binary_path '{bad_bin}'"
+        );
+    }
+    assert!(matches!(
+        validate_run_request(
+            Some(&tc),
+            &RunRequest::new(
+                RunMode::InterpretedRunMain {
+                    module_name: "Sample".to_owned(),
+                    olean_dir: PathBuf::from("rel_oleans"),
+                    extra_lean_paths: Vec::new(),
+                },
+                JobBudget::new(1, 500),
+            ),
+        ),
+        Err(BuildError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        validate_run_request(
+            Some(&tc),
+            &RunRequest::new(
+                RunMode::InterpretedRunMain {
+                    module_name: "Sample".to_owned(),
+                    olean_dir: PathBuf::from("/work/oleans"),
+                    extra_lean_paths: vec![PathBuf::from("rel_extra")],
+                },
+                JobBudget::new(1, 500),
+            ),
+        ),
+        Err(BuildError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        validate_run_request(
+            Some(&tc),
+            &RunRequest::new(
+                RunMode::InterpretedSource {
+                    source_path: "sample.lean".to_owned(),
+                    source_bytes: b"def main : IO Unit := pure ()\n".to_vec(),
+                    extra_lean_paths: vec![PathBuf::from("rel_extra")],
+                },
+                JobBudget::new(1, 500),
+            ),
+        ),
+        Err(BuildError::InvalidRequest(_))
+    ));
+    assert!(matches!(
+        validate_run_request(
+            Some(&tc),
+            &RunRequest::new(interp_src.clone(), JobBudget::new(1, 500))
+                .with_args(["ok", "bad\0arg"]),
+        ),
+        Err(BuildError::InvalidRequest(_))
+    ));
     assert!(matches!(
         validate_run_request(
             Some(&tc),

@@ -503,14 +503,16 @@ supports single- and multi-stage structured workers alongside three-stage
     default `initial_stdin: None` (`Stdio::null()`) still yields immediate EOF
     in both cgroup and fallback modes. For every spawned worker in both modes,
     `HostBackend` installs a `pre_exec` `setrlimit(RLIMIT_CORE, ...)` hook
-    (never shell `ulimit -c`) computed once in `HostBackend::new`: when
-    `/proc/sys/kernel/core_pattern` starts with `|` (piped core handler) and
-    the parent hard `RLIMIT_CORE` is at least 1 byte, the limit is set to `1`
-    byte to trigger Linux's `fs/coredump.c` pipe-abort fast path without
-    invoking userspace core handlers; otherwise it is set to `0`. Under a piped
-    `core_pattern`, Linux still invokes the userspace core handler when
-    `RLIMIT_CORE == 0` (only `1` short-circuits it), so if the parent hard
-    limit is already `0`, the child cannot raise `RLIMIT_CORE` to `1`,
+    (never shell `ulimit -c`) computed once in `HostBackend::new`: per Linux
+    `core(5)`, `RLIMIT_CORE = 0` is ignored when `/proc/sys/kernel/core_pattern`
+    pipes core dumps to a program starting with `|`, whereas Linux kernel
+    `fs/coredump.c` (`umh_coredump_setup()` and the piped coredump `limit == 1`
+    sentinel check) aborts core dumping when `RLIMIT_CORE == 1` to prevent
+    recursive handler dumps. Accordingly, when `/proc/sys/kernel/core_pattern`
+    starts with `|` and the parent hard `RLIMIT_CORE` is at least 1 byte, the
+    limit is set to `1` byte; otherwise it is set to `0`. Under a piped
+    `core_pattern`, if the parent hard limit is already `0`, the child cannot
+    raise `RLIMIT_CORE` to `1`, Linux still invokes the piped core handler,
     no-core-file is **not** guaranteed, core dumps may still be written by the
     handler, `SIGABRT` teardown may be slower, and
     `HostBackend::core_dump_suppression_caveat()` /

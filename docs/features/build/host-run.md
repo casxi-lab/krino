@@ -3,7 +3,7 @@
 `krino-build` provides managed host execution of compiled native Lean binaries
 and interpreted Lean modules on 64-bit Arm Linux (`ubuntu-24.04-arm`) through
 `krino-job`, with strict environment whitelisting, caller-controlled run
-admission, full-stream panic counting and abort policies, no-core-file process
+admission, full-stream panic counting and abort policies, core-dump suppression
 limits, mutually exclusive exit classification, and strict type and label
 isolation from proof checking.
 
@@ -20,8 +20,10 @@ development and CI verification:
   `ExecutionMode::HostSimulated` in `RunRecord::execution_mode`.
 - Host runs make no operating-system or hardware isolation claims.
 - `RunRecord` is strictly distinct from `CompileOutcome` and from `krino-check`
-  proof-check conclusions, with no conversion functions between them
-  (enforced by `compile_fail` doctests on `RunRecord`).
+  proof-check conclusions: isolation from `krino-check` is enforced by
+  crate-graph separation (`Cargo.toml` has zero dependency in either
+  direction), while non-convertibility between `CompileOutcome` and `RunRecord`
+  is enforced by `compile_fail,E0277` doctests on `RunRecord`.
 - Every `RunRecord` marks program output non-terminal
   (`non_terminal_output == true`), never authorizes proof-check conclusion
   submission (`may_submit_conclusion == false`), and emits program-only
@@ -40,23 +42,40 @@ execution paths, all setting `HostCommandSpec::with_forward_budget_args(false)`:
 | `InterpretedRunMain` | `bin/lean <budget_args> --run KrinoRunMain.lean <module> -- <user_args...>` | `[Interpret]` | No (pre-elaborated `.olean*` and `.ir`/`.ir.sig` only) |
 | `InterpretedSource` | `bin/lean <budget_args> --run <source> <user_args...>` | `[Elaborate, Interpret]` | Yes (fallback merging elaboration and interpretation) |
 
-- **`NativeCompiled` content digest vs caller-declared manifest digest.**
-  Before launching a native executable, `prepare_run_command` hashes the
-  regular binary file's contents via `sha256_regular_file_bounded` (refusing
-  symlinks, non-regular files, and files above `HostRunOptions::max_binary_bytes`,
-  default 512 MiB), records the result in `RunRecord::binary_sha256`, and binds
-  the `JobLayer` `SnapshotDigest` to that content digest. By contrast,
-  `RunRecord::manifest_sha256` is optional caller-declared metadata forwarded
-  from `RunMode::NativeCompiled::manifest_sha256` and is **not** re-verified
-  against a build manifest file on disk.
-- **`teardown_scope` and scratch cleanup preservation.**
-  `RunRecord::teardown_scope` is `None` when a launch is refused before
-  spawning (`ExitReason::LaunchRefused`) and `Some(TeardownScope)` whenever a
-  job was submitted to `HostBackend`. If removing a run's private scratch
-  directory fails after execution completes, `finalize_run_record` returns
+- **`SnapshotDigest`, `binary_sha256`, and pre-launch TOCTOU boundary.**
+  Before launching a native executable, `prepare_run_command` requires an
+  absolute `binary_path`, hashes the regular binary file's contents via
+  `sha256_regular_file_bounded` (refusing symlinks, non-regular files, and
+  files above `HostRunOptions::max_binary_bytes`, default 512 MiB), checks that
+  at least one execute bit (`mode & 0o111 != 0`) is set, records the digest in
+  `RunRecord::binary_sha256`, and binds the `JobLayer` `SnapshotDigest` to that
+  content digest (the binary is executed in place rather than copied to
+  scratch). By contrast, `RunRecord::manifest_sha256` is optional
+  caller-declared metadata forwarded from
+  `RunMode::NativeCompiled::manifest_sha256` and is **not** re-verified against
+  a build manifest file on disk. Similarly, `InterpretedSource` binds
+  `SnapshotDigest` to `source_bytes` before launch. Because `binary_sha256` and
+  the execute-bit check run before process launch, they do **not** prove the
+  kernel `exec`s the exact same bytes if the file is modified or replaced
+  between hashing and execution (pre-launch TOCTOU window on the A0 host
+  bench). By contrast, `InterpretedRunMain`'s `SnapshotDigest` hashes only the
+  requested `module_name` and does **not** bind module artifact or transitive
+  dependency file contents.
+- **Backend honesty diagnostics and scratch cleanup preservation.**
+  `RunRecord::teardown_scope`, `RunRecord::memory_enforcement`,
+  `RunRecord::teardown_note`, and `RunRecord::core_dump_caveat` are `None` when
+  a launch is refused before spawning (`ExitReason::LaunchRefused`) and forward
+  `HostJobRecord`'s honesty fields whenever a job was submitted to
+  `HostBackend`. If removing a run's private scratch directory or shutting down
+  the backend (`unterminated` jobs or `runtime_dir_cleanup_error()`) fails
+  after execution completes, `finalize_run_record` / `run_host` return
   `BuildError::RunCleanupFailed { path, source, record }` preserving the full
   completed `RunRecord`, and `run_host` unconditionally calls
-  `JobLayer::shutdown()` on every exit path.
+  `JobLayer::shutdown()` on every exit path. Similarly,
+  `elaborate_unit_for_interpret` rejects pre-existing output artifacts or
+  symlinks, copies bounded regular files with `create_new`, rolls back partial
+  copies on error, and returns `BuildError::ElaborateCleanupFailed` preserving
+  `artifacts_written` if cleanup fails after output.
 
 ### Interpreted `Lean.runMain`: Approach A vs Approach B
 
@@ -142,7 +161,10 @@ to locate a sysroot under `NativeCompiled` by design.
 
 - **`PanicPolicy::Continue` (default).** Does not set `LEAN_ABORT_ON_PANIC`
   (sets `LEAN_BACKTRACE=0`). Lean prints panic diagnostics to stderr and
-  continues returning the type's `Inhabited` default value.
+  continues returning the type's `Inhabited` default value. Exception:
+  `Promise.result!` (`PANIC: Promise.result!: `, `src/runtime/io.cpp:1858-1868`)
+  blocks indefinitely after printing its panic line under `Continue` until a
+  budget or cancellation stops the process.
 - **`PanicPolicy::Terminate`.** Sets `LEAN_ABORT_ON_PANIC=1`, causing Lean to
   call `abort()` (`SIGABRT`) on the first panic.
 
@@ -163,7 +185,7 @@ chunk boundaries:
 (EOF only — it does **not** require a normal exit status, so `SIGABRT` runs
 whose stderr pipe drained to EOF report `complete == true`).
 
-Three counting limitations apply by construction:
+Four counting limitations apply by construction:
 
 1. Direct calls to `panic "arbitrary text"` that bypass the `panic!` macro
    have no fixed line prefix and are not counted.
@@ -171,6 +193,9 @@ Three counting limitations apply by construction:
    line are over-counted.
 3. A panic emitted after an earlier stderr write lacking a trailing newline
    does not start at line position 0 and is missed.
+4. If a user program redirects stderr via `IO.setStderr`, non-fatal panics
+   routed through `io_eprintln` bypass process fd 2 and are not counted even
+   though `complete == true`.
 
 ## Mutually exclusive exit reasons and signal/core handling
 
@@ -194,21 +219,34 @@ Three counting limitations apply by construction:
   clipping or post-budget discard, classification misses it and falls back to
   `Exited(1)` or `Signaled` (whereas `PanicCount` uses full-stream raw-byte
   prefix scanning and is unaffected by retention clipping).
-- **Cgroup `128+N` signal folding.** As documented in
-  [Job model](../jobs/job-model.md), the cgroup v2 shell wrapper decodes POSIX
-  `sh` exit statuses in `129..=192` as signal `N = status - 128`
+- **Cgroup `128+N` signal folding and residual `126`/`127` exec errors.** As
+  documented in [Job model](../jobs/job-model.md), the cgroup v2 shell wrapper
+  decodes POSIX `sh` exit statuses in `129..=192` as signal `N = status - 128`
   (`termination_signal: Some(N)`, `core_dumped: None`), whereas direct fallback
   `waitpid` distinguishes normal `exit 128+N` (`Exited(128+N)`) from actual
   signal death (`Signaled { signal: Some(N) }`, `core_dumped: Some(bool)`).
-- **No user-program core files (`RLIMIT_CORE`).** `HostBackend` installs an
-  async-signal-safe `pre_exec` `setrlimit(RLIMIT_CORE, ...)` hook on every
-  spawned worker in both cgroup and fallback modes: when
-  `/proc/sys/kernel/core_pattern` starts with `|` (piped core handler) and the
-  parent hard `RLIMIT_CORE` is at least 1 byte, the limit is set to `1` byte
-  to bypass userspace core handlers on Linux; otherwise it is set to `0`. If
-  the parent process already has hard `RLIMIT_CORE == 0` under a piped
-  `core_pattern`, the child cannot raise the hard limit to `1` and remains at
-  `0`.
+  Although `prepare_run_command` pre-checks that `NativeCompiled` targets are
+  executable regular files before launch, if a binary becomes missing,
+  non-executable, or lacks a required dynamic loader after pre-check, the
+  cgroup wrapper (`exec /usr/bin/env -i -- "$@"`) reports `Exited(126)` or
+  `Exited(127)`, whereas fallback direct `Command::spawn` reports
+  `WorkerLost { reason: FailureReason::InternalError }` with the OS `io::Error`
+  recorded in `RunRecord::teardown_note`.
+- **Core-dump suppression (`RLIMIT_CORE`) and piped `core_pattern` caveat.**
+  `HostBackend` installs an async-signal-safe `pre_exec`
+  `setrlimit(RLIMIT_CORE, ...)` hook on every spawned worker in both cgroup and
+  fallback modes: per Linux `core(5)`, `RLIMIT_CORE = 0` is ignored when
+  `/proc/sys/kernel/core_pattern` pipes core dumps to a program starting with
+  `|`, whereas Linux kernel `fs/coredump.c` (`umh_coredump_setup()` and the
+  piped coredump `limit == 1` sentinel check) aborts core dumping when
+  `RLIMIT_CORE == 1` to prevent recursive handler dumps. Accordingly, when
+  `/proc/sys/kernel/core_pattern` starts with `|` and the parent hard
+  `RLIMIT_CORE` is at least 1 byte, the limit is set to `1` byte; otherwise it
+  is set to `0`. Under a piped `core_pattern` when the parent process already
+  has hard `RLIMIT_CORE == 0`, the child cannot raise the limit to `1`, Linux
+  still invokes the piped core handler, no-core-file is **not** guaranteed,
+  core dumps may still be written by the handler, `SIGABRT` teardown may be
+  slower, and `RunRecord::core_dump_caveat` surfaces that condition explicitly.
 
 ## Non-terminating programs and clocks
 
