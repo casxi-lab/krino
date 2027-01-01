@@ -147,6 +147,30 @@ fn dir_contains_olean_bounded(
     Ok(false)
 }
 
+/// Validates that a host command specification has a non-empty program path
+/// without `=` or `\0` bytes and that all `extra_env` keys and values are
+/// valid for `/usr/bin/env -i` and `Command::env`.
+pub(crate) fn validate_host_command_spec(spec: &HostCommandSpec) -> Result<(), String> {
+    let prog_bytes = spec.program.as_os_str().as_encoded_bytes();
+    if prog_bytes.is_empty() || prog_bytes.contains(&b'=') || prog_bytes.contains(&0) {
+        return Err(format!(
+            "invalid host command program '{}'",
+            spec.program.display()
+        ));
+    }
+    for (k, v) in &spec.extra_env {
+        if k.is_empty()
+            || k.starts_with('-')
+            || k.contains('=')
+            || k.contains('\0')
+            || v.contains('\0')
+        {
+            return Err(format!("invalid host command env entry '{k}'"));
+        }
+    }
+    Ok(())
+}
+
 /// Validates that a check-worker launch specification carries no dynamic
 /// plugin flags, `.olean` paths, poisoned loader/Lean environment variables,
 /// or `.olean` files inside its working directory.
@@ -1578,55 +1602,48 @@ impl HostBackend {
             } else if req.budget.memory_soft_bytes.is_some() {
                 c.args(["-p", "MemoryAccounting=yes"]);
             }
-            if is_check {
-                c.env_clear();
-                c.env("PATH", "/usr/bin:/bin");
-                for bus_var in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "HOME"] {
-                    if let Some(val) = std::env::var_os(bus_var) {
-                        c.env(bus_var, val);
-                    }
+            c.env_clear();
+            c.env("PATH", "/usr/bin:/bin");
+            for bus_var in ["XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "HOME"] {
+                if let Some(val) = std::env::var_os(bus_var) {
+                    c.env(bus_var, val);
                 }
-                let sh = [
-                    "--",
-                    "/bin/sh",
-                    "-c",
-                    cgroup::CLEAN_CHECK_WRAPPER_SCRIPT,
-                    "krino-scope",
-                ];
-                c.args(sh).arg(&prefix);
-                c.arg("PATH=/usr/bin:/bin");
-                for (k, v) in &spec.extra_env {
-                    c.arg(format!("{k}={v}"));
-                }
-                let mut tmpdir_arg = OsString::from("TMPDIR=");
-                tmpdir_arg.push(scratch_dir.as_os_str());
-                c.arg(tmpdir_arg);
-                let mut report_arg = OsString::from(report::REPORT_FILE_ENV);
-                report_arg.push("=");
-                report_arg.push(report_path.as_os_str());
-                c.arg(report_arg);
-                for (k, v) in env.env_pairs() {
-                    c.arg(format!("{k}={v}"));
-                }
-                c.arg(&spec.program).args(&spec.args);
-            } else {
-                let sh = [
-                    "--",
-                    "/bin/sh",
-                    "-c",
-                    cgroup::SCOPE_WRAPPER_SCRIPT,
-                    "krino-scope",
-                ];
-                c.args(sh).arg(&prefix).arg(&spec.program).args(&spec.args);
             }
+            let sh = [
+                "--",
+                "/bin/sh",
+                "-c",
+                cgroup::SCOPE_WRAPPER_SCRIPT,
+                "krino-scope",
+            ];
+            c.args(sh).arg(&prefix);
+            for (k, v) in &spec.extra_env {
+                c.arg(format!("{k}={v}"));
+            }
+            c.arg("PATH=/usr/bin:/bin");
+            let mut tmpdir_arg = OsString::from("TMPDIR=");
+            tmpdir_arg.push(scratch_dir.as_os_str());
+            c.arg(tmpdir_arg);
+            let mut report_arg = OsString::from(report::REPORT_FILE_ENV);
+            report_arg.push("=");
+            report_arg.push(report_path.as_os_str());
+            c.arg(report_arg);
+            for (k, v) in env.env_pairs() {
+                c.arg(format!("{k}={v}"));
+            }
+            c.arg(&spec.program).args(&spec.args);
             (c, Some(unit), Some(prefix))
         } else {
             let mut c = Command::new(&spec.program);
             c.args(&spec.args).process_group(0);
-            if is_check {
-                c.env_clear();
-                c.env("PATH", "/usr/bin:/bin");
+            c.env_clear();
+            for (k, v) in &spec.extra_env {
+                c.env(k, v);
             }
+            c.env("PATH", "/usr/bin:/bin");
+            c.env("TMPDIR", scratch_dir);
+            c.env(report::REPORT_FILE_ENV, report_path);
+            c.envs(env.env_pairs());
             (c, None, None)
         };
         if spec.forward_budget_args {
@@ -1636,12 +1653,6 @@ impl HostBackend {
             cmd.current_dir(dir);
         } else if is_check {
             cmd.current_dir(scratch_dir);
-        }
-        if !is_check || !self.uses_cgroup_v2 {
-            cmd.envs(spec.extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-            cmd.env("TMPDIR", scratch_dir);
-            cmd.env(report::REPORT_FILE_ENV, report_path);
-            cmd.envs(env.env_pairs());
         }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -1710,6 +1721,12 @@ impl JobBackend for HostBackend {
                 report: FinishReport::Failed(FailureReason::InvalidRoleDeclaration),
             });
             return;
+        }
+        if let Err(reason) = validate_host_command_spec(&spec) {
+            if let Some(rec) = self.records.get_mut(&request.id) {
+                rec.teardown_note = Some(format!("host command spec rejected: {reason}"));
+            }
+            return self.emit_internal_error(request.id);
         }
 
         let seq = SCOPE_UNIT_SEQ.fetch_add(1, Ordering::Relaxed);

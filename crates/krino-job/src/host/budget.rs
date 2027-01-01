@@ -171,7 +171,7 @@ impl WorkerBudgetEnv {
     }
 
     pub fn cli_args(&self) -> Vec<String> {
-        let mut args = Vec::new();
+        let mut args = vec!["-j".to_owned(), self.lean_num_threads.to_string()];
         if let Some(mib) = self.memory_mib {
             args.extend(["--memory".to_owned(), mib.to_string()]);
         }

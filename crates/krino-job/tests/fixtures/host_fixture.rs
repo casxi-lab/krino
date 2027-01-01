@@ -408,9 +408,10 @@ fn run_kill_parent_then_spin(pid_file: Option<&Path>) -> ExitCode {
         let _ = writeln!(io::stderr(), "failed to write pid file: {err}");
         return ExitCode::from(2);
     }
-    // Wait until the scope wrapper publishes `.start` (via KRINO_START_FILE).
-    if let Some(sf) = env::var_os("KRINO_START_FILE") {
-        let start_path = PathBuf::from(sf);
+    // Wait until the scope wrapper publishes `.start`.
+    let start_path =
+        env::var_os("KRINO_REPORT_FILE").map(|rf| PathBuf::from(rf).with_extension("start"));
+    if let Some(start_path) = start_path {
         let dl = Instant::now() + Duration::from_secs(5);
         while !start_path.exists() && Instant::now() < dl {
             thread::sleep(Duration::from_millis(5));

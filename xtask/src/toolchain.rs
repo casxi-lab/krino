@@ -131,6 +131,9 @@ pub fn install(root: &Path, lock: &Lock, download: Download) -> Result<Package, 
     for (name, digest) in lock.programs.list() {
         compare(&package.program(name), digest.get_ref())?;
     }
+    for (rel, digest) in lock.files.list() {
+        compare(&package.dir.join(rel), digest.get_ref())?;
+    }
     Ok(package)
 }
 
@@ -169,6 +172,11 @@ mod tests {
             let path = format!("lean-9.9.9-linux_aarch64/bin/{name}");
             let program = scratch.write(&path, format!("#!/bin/sh\necho {name}\n"));
             text = text.replace(old.get_ref(), &digest(&program));
+        }
+        for (rel, old) in locked.files.list() {
+            let path = format!("lean-9.9.9-linux_aarch64/{rel}");
+            let file = scratch.write(&path, format!("#define LEAN_IS_STAGE0 0\n/* {rel} */\n"));
+            text = text.replace(old.get_ref(), &digest(&file));
         }
         let archive = scratch.path().join("made-up.tar.zst");
         let args = [
@@ -266,12 +274,37 @@ mod tests {
         for (changed, found) in &programs {
             let entry = |(name, digest): &(&str, String)| {
                 let digest = if name == changed { &other } else { digest };
-                format!("{name} = {digest:?}\n")
+                format!("{name:?} = {digest:?}\n")
             };
             let text: String = programs.iter().map(entry).collect();
             lock.programs = toml::from_str(&text).unwrap();
             let error = install(scratch.path(), &lock, &download).unwrap_err();
             let expected = format!("bin/{changed} has the SHA-256 digest {found}, ");
+            assert!(error.contains(&expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_file_with_another_digest_is_refused() {
+        let scratch = Scratch::new();
+        let (archive, mut lock) = made_up_package(&scratch);
+        let files = lock.files.list();
+        let files = files.map(|(rel, digest)| (rel, digest.get_ref().clone()));
+        let download = |_: &str, to: &Path| {
+            fs::copy(&archive, to)
+                .map(drop)
+                .map_err(|error| error.to_string())
+        };
+        let other = "0".repeat(64);
+        for (changed, found) in &files {
+            let entry = |(rel, digest): &(&str, String)| {
+                let digest = if rel == changed { &other } else { digest };
+                format!("{rel:?} = {digest:?}\n")
+            };
+            let text: String = files.iter().map(entry).collect();
+            lock.files = toml::from_str(&text).unwrap();
+            let error = install(scratch.path(), &lock, &download).unwrap_err();
+            let expected = format!("{changed} has the SHA-256 digest {found}, ");
             assert!(error.contains(&expected), "{error}");
         }
     }
