@@ -1028,6 +1028,28 @@ if largest_path is not None:
             ep = [f"TMPDIR={scratch}", f"LEAN_NUM_THREADS={jobs}"]
             run_in_scope(f"largest:con-ron:j={jobs}:{mem_mib}M", mem_mib * 1024 * 1024, ep, [con_ron, f"--jobs={jobs}", "--", lpath], scratch)
 
+print("\n--- SECTION 7: INDUCTION LOW-MEMORY OOM REPEATABILITY (NO WORKER, 3 TRIALS EACH) ---", flush=True)
+for mem_mib in [4, 8, 12]:
+    for trial in [1, 2, 3]:
+        run_in_scope(
+            f"ind-oom:paranoid:{mem_mib}M:t{trial}",
+            mem_mib * 1024 * 1024,
+            probe_env_pairs,
+            [paranoid, "--from-export", ind_path],
+            scratch,
+            timeout=60,
+        )
+for mem_mib in [4, 8, 12, 16]:
+    for trial in [1, 2, 3]:
+        run_in_scope(
+            f"ind-oom:con-ron:{mem_mib}M:t{trial}",
+            mem_mib * 1024 * 1024,
+            probe_env_pairs,
+            [con_ron, "--jobs=1", "--", ind_path],
+            scratch,
+            timeout=60,
+        )
+
 print("================ CHECKER BEHAVIOR PROBE END ================", flush=True)
 "####;
 
