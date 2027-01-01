@@ -152,8 +152,10 @@ fn classify_lean_msg(kind: Option<&str>, msg: &str, fb: Class) -> (Stage, Class)
     if is_lean_import_toolchain_msg(&low) {
         return (Stage::Elaborate, Class::Toolchain);
     }
-    // Lean 4.37.1: src/Lean/Compiler/IR/Checker.lean:29 and src/Lean/CoreM.lean:941.
+    // Lean 4.37.1: src/Lean/Compiler/IR/Checker.lean:29, src/Lean/Compiler/LCNF/Main.lean:122,
+    // and src/Lean/CoreM.lean:941.
     let is_ir = low.starts_with("failed to compile definition")
+        || low.starts_with("failed to compile `")
         || low.starts_with("code generator does not support ");
     if is_ir {
         return (Stage::LowerIr, Class::Source);

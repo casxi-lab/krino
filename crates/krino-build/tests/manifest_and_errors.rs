@@ -348,6 +348,11 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
             CompileErrorClass::Source,
         ),
         (
+            r#"{"data":"Failed to compile `Foo`\n  internal error","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::LowerIr,
+            CompileErrorClass::Source,
+        ),
+        (
             r#"{"data":"code generator does not support recursor `Nat.rec` yet, consider using `match ... with` and/or structural recursion","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::LowerIr,
             CompileErrorClass::Source,
