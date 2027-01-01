@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use krino_check::export::{
-    ALL_EXPORT_ERROR_KINDS, ExportErrorKind, ExportLimits, validate_export_stream,
+    ALL_EXPORT_ERROR_KINDS, ExportErrorKind, ExportLimits, parse_export_stream,
+    validate_export_stream,
 };
 use krino_check::header::HeaderErrorKind;
 use krino_check::jcs::JcsErrorKind;
@@ -699,22 +700,35 @@ fn fuzz_export_body_stream_deterministic_and_hits_all_rejection_kinds() {
     let mut targeted_idx = 0usize;
 
     // Verify every baseline template (including the full 22-record template) is accepted verbatim
-    // before mutating it in the fuzz loop.
+    // by both validate_export_stream and parse_export_stream before mutating it in the fuzz loop.
     for variant in 0..4 {
         let (tpl, targets) = valid_export_template(variant);
         let mut reader = BufReader::new(Cursor::new(tpl.as_slice()));
         let validated = validate_export_stream(&mut reader, &targets, ExportLimits::default())
             .unwrap_or_else(|e| panic!("baseline export template {variant} rejected: {e}"));
+        let mut p_reader = BufReader::new(Cursor::new(tpl.as_slice()));
+        let parsed = parse_export_stream(&mut p_reader, &targets, ExportLimits::default())
+            .unwrap_or_else(|e| {
+                panic!("baseline parse_export_stream template {variant} rejected: {e}")
+            });
+        assert_eq!(parsed.summary(), &validated);
         assert_independent_export_framing(&tpl, validated.lines, validated.bytes);
         assert_eq!(validated.sha256, sha256(&tpl));
     }
 
-    // Exercise IoError on both line 1 (header) and line 2 (body).
+    // Exercise IoError on both line 1 (header) and line 2 (body) across both modes.
     let mut fail_hdr = FailingReader {
         prefix: Vec::new(),
         pos: 0,
     };
     let e_hdr = validate_export_stream(&mut fail_hdr, &["T"], ExportLimits::default()).unwrap_err();
+    let mut fail_hdr_p = FailingReader {
+        prefix: Vec::new(),
+        pos: 0,
+    };
+    let e_hdr_p =
+        parse_export_stream(&mut fail_hdr_p, &["T"], ExportLimits::default()).unwrap_err();
+    assert_eq!(e_hdr, e_hdr_p);
     assert_eq!(
         e_hdr.kind(),
         ExportErrorKind::InvalidHeader(HeaderErrorKind::IoError)
@@ -727,6 +741,13 @@ fn fuzz_export_body_stream_deterministic_and_hits_all_rejection_kinds() {
     };
     let e_body =
         validate_export_stream(&mut fail_body, &["T"], ExportLimits::default()).unwrap_err();
+    let mut fail_body_p = FailingReader {
+        prefix: pinned_header_line().into_bytes(),
+        pos: 0,
+    };
+    let e_body_p =
+        parse_export_stream(&mut fail_body_p, &["T"], ExportLimits::default()).unwrap_err();
+    assert_eq!(e_body, e_body_p);
     assert_eq!(e_body.kind(), ExportErrorKind::IoError);
     *counts.entry(e_body.kind()).or_insert(0) += 1;
 
@@ -743,17 +764,26 @@ fn fuzz_export_body_stream_deterministic_and_hits_all_rejection_kinds() {
             }
         }
         let mut reader = BufReader::new(Cursor::new(sample.as_slice()));
-        match validate_export_stream(&mut reader, &targets, limits) {
-            Ok(v) => {
+        let validated = validate_export_stream(&mut reader, &targets, limits);
+        let mut p_reader = BufReader::new(Cursor::new(sample.as_slice()));
+        let parsed = parse_export_stream(&mut p_reader, &targets, limits);
+        match (validated, parsed) {
+            (Ok(v), Ok(p)) => {
+                assert_eq!(p.summary(), &v);
                 accepted += 1;
                 assert_independent_export_framing(&sample, v.lines, v.bytes);
                 assert_eq!(v.sha256, sha256(&sample));
                 assert!(v.declaration_count >= 1);
             }
-            Err(err) => {
+            (Err(err), Err(p_err)) => {
+                assert_eq!(err, p_err, "validate vs parse error divergence");
                 assert!(!err.to_string().is_empty());
                 *counts.entry(err.kind()).or_insert(0) += 1;
             }
+            (v, p) => panic!(
+                "validate vs parse mode divergence: {v:?} / {:?}",
+                p.map(|x| x.summary().clone())
+            ),
         }
     }
 

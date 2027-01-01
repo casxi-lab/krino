@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use krino_check::export::{
     BinderInfo, DeclKind, ExportErrorKind, ExportLimits, ExprId, ExprNode, LevelId, LevelNode,
     NameComponent, NameId, ParsedExport, QuotKind, ReducibilityHints, load_proof_from_handoff,
-    validate_export_stream,
+    parse_export_stream, validate_export_stream,
 };
 use krino_check::json::{JsonValue, parse_json_line};
 use krino_check::seal::{SealBundleRequest, open_for_check, seal_export_bundle};
@@ -737,11 +737,13 @@ fn verify_parsed_against_raw_json(export_bytes: &[u8], parsed: &ParsedExport) {
         levels: raw_levels,
         exprs: raw_exprs,
     };
+    assert_eq!(parsed.unique_name_count(), raw.names.len());
     assert_eq!(parsed.level_count(), raw.levels.len());
     assert_eq!(parsed.expr_count(), raw.exprs.len());
 
     let mut visited_exprs = vec![false; raw.exprs.len()];
     let mut visited_levels = vec![false; raw.levels.len()];
+    let mut expected_decl_order: Vec<NameId> = Vec::new();
     let mut checked_decls = 0usize;
 
     for (kind_tag, payload) in &decl_objs {
@@ -768,6 +770,7 @@ fn verify_parsed_against_raw_json(export_bytes: &[u8], parsed: &ParsedExport) {
                 let raw_name = j_usize(&m["name"]);
                 let nid = lookup_raw_in_parsed(&raw.names, raw_name, parsed);
                 assert_eq!(block.types()[i], nid);
+                expected_decl_order.push(nid);
                 let decl = parsed.decl(nid).expect("inductive type decl");
                 assert_eq!(decl.name(), nid);
                 assert_name_list_eq(
@@ -813,6 +816,7 @@ fn verify_parsed_against_raw_json(export_bytes: &[u8], parsed: &ParsedExport) {
                 let raw_name = j_usize(&m["name"]);
                 let nid = lookup_raw_in_parsed(&raw.names, raw_name, parsed);
                 assert_eq!(block.ctors()[i], nid);
+                expected_decl_order.push(nid);
                 let decl = parsed.decl(nid).expect("inductive ctor decl");
                 assert_eq!(decl.name(), nid);
                 assert_name_list_eq(
@@ -852,6 +856,7 @@ fn verify_parsed_against_raw_json(export_bytes: &[u8], parsed: &ParsedExport) {
                 let raw_name = j_usize(&m["name"]);
                 let nid = lookup_raw_in_parsed(&raw.names, raw_name, parsed);
                 assert_eq!(block.recs()[i], nid);
+                expected_decl_order.push(nid);
                 let decl = parsed.decl(nid).expect("inductive rec decl");
                 assert_eq!(decl.name(), nid);
                 assert_name_list_eq(
@@ -912,6 +917,7 @@ fn verify_parsed_against_raw_json(export_bytes: &[u8], parsed: &ParsedExport) {
         let m = j_obj(payload);
         let raw_name = j_usize(&m["name"]);
         let nid = lookup_raw_in_parsed(&raw.names, raw_name, parsed);
+        expected_decl_order.push(nid);
         let decl = parsed.decl(nid).expect("simple decl");
         assert_eq!(decl.name(), nid);
         assert_name_list_eq(
@@ -986,9 +992,15 @@ fn verify_parsed_against_raw_json(export_bytes: &[u8], parsed: &ParsedExport) {
     }
 
     assert_eq!(checked_decls, parsed.decls().len());
+    let actual_decl_order: Vec<NameId> = parsed.decls().iter().map(|d| d.name()).collect();
+    assert_eq!(
+        actual_decl_order, expected_decl_order,
+        "parsed.decls() stream declaration order mismatch"
+    );
     assert!(
-        visited_exprs.iter().any(|&v| v),
-        "expected at least one visited expression"
+        visited_exprs.iter().all(|&v| v),
+        "expected every exported ie record to be reached from declarations ({} unvisited)",
+        visited_exprs.iter().filter(|&&v| !v).count()
     );
 }
 
@@ -1150,8 +1162,27 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
     let str_src = "def s : String := \"hi\"\ntheorem t : s = \"hi\" := rfl\n";
     let str_export = tc.compile_and_export(&str_work, "StrLitCase", str_src, &["t"]);
     let mut r_str = BufReader::new(Cursor::new(str_export.as_slice()));
-    validate_export_stream(&mut r_str, &["t"], ExportLimits::default())
+    let str_val = validate_export_stream(&mut r_str, &["t"], ExportLimits::default())
         .expect("real string-literal export validates");
+    let mut r_str_parse = BufReader::new(Cursor::new(str_export.as_slice()));
+    let str_parsed = parse_export_stream(&mut r_str_parse, &["t"], ExportLimits::default())
+        .expect("real string-literal export parses");
+    assert_eq!(str_parsed.summary(), &str_val);
+    verify_parsed_against_raw_json(&str_export, &str_parsed);
+    let char_of_nat = str_parsed
+        .implicit_char_of_nat()
+        .expect("implicit Char.ofNat present in string-literal export");
+    let string_of_list = str_parsed
+        .implicit_string_of_list()
+        .expect("implicit String.ofList present in string-literal export");
+    assert!(
+        str_parsed.decl(char_of_nat).is_some(),
+        "implicit Char.ofNat must be declared"
+    );
+    assert!(
+        str_parsed.decl(string_of_list).is_some(),
+        "implicit String.ofList must be declared"
+    );
     let str_export_file = str_work.join("strlit.ndjson");
     fs::write(&str_export_file, &str_export).unwrap();
     tc.verify_closure_oracle(&str_export_file);

@@ -100,6 +100,9 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
         r#"{"in":26,"str":{"pre":0,"str":"LamInst"}}"#,
         r#"{"in":27,"str":{"pre":0,"str":"LetNondep"}}"#,
         r#"{"in":28,"str":{"pre":0,"str":"v"}}"#,
+        // Child names built on duplicate parent `in: 24` ("Nat") must canonicalize their parent.
+        r#"{"in":29,"str":{"pre":24,"str":"zero"}}"#,
+        r#"{"in":30,"str":{"pre":24,"str":"fresh"}}"#,
         r#"{"il":1,"succ":0}"#,
         r#"{"il":2,"param":1}"#,
         r#"{"il":3,"max":[1,2]}"#,
@@ -150,11 +153,28 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
     // Summary is bit-for-bit identical.
     assert_eq!(parsed.summary(), &validated);
     assert_eq!(parsed.summary().header, ExportHeader::expected());
-    assert_eq!(parsed.summary().name_count, 28);
-    // 27 unique non-anonymous names + NameId::ANONYMOUS = 28 unique entries.
-    assert_eq!(parsed.unique_name_count(), 28);
+    assert_eq!(parsed.summary().name_count, 30);
+    // 28 unique non-anonymous names (`in: 24` duplicates `Nat`, `in: 29` duplicates `Nat.zero`)
+    // plus NameId::ANONYMOUS = 29 unique entries.
+    assert_eq!(parsed.unique_name_count(), 29);
     assert_eq!(parsed.name(NameId::ANONYMOUS), &NameNode::Anonymous);
     assert_eq!(parsed.targets().len(), 3);
+
+    // Child under duplicate parent `in: 24` ("Nat") must carry canonical parent `nat_id`.
+    let nat_fresh_id = parsed
+        .lookup_name(&[NameComponent::Str("Nat"), NameComponent::Str("fresh")])
+        .unwrap();
+    assert_eq!(
+        parsed.name_components(nat_fresh_id),
+        vec![NameComponent::Str("Nat"), NameComponent::Str("fresh")]
+    );
+    assert_eq!(
+        parsed.name(nat_fresh_id),
+        &NameNode::Str {
+            parent: parsed.lookup_name(&[NameComponent::Str("Nat")]).unwrap(),
+            seg: "fresh".to_owned(),
+        }
+    );
 
     // Duplicate `in: 24` ("Nat") resolves to the exact same canonical NameId as `in: 2`.
     let u_id = parsed.lookup_name(&[NameComponent::Str("u")]).unwrap();
@@ -575,7 +595,102 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
     // 17 declaration records in stream -> 20 individual constant decls (2 blocks expand to 3 + 2 = 5).
     assert_eq!(parsed.summary().declaration_count, 17);
     assert_eq!(parsed.decls().len(), 20);
-    assert!(parsed.estimated_heap_bytes() > 0);
+    let min_heap = parsed.expr_count() * std::mem::size_of::<ExprNode>()
+        + parsed.level_count() * std::mem::size_of::<LevelNode>()
+        + parsed.unique_name_count() * std::mem::size_of::<NameNode>()
+        + "147573952589676412927".len()
+        + "hello".len();
+    assert!(
+        parsed.estimated_heap_bytes() >= min_heap,
+        "estimated_heap_bytes {} < lower bound {min_heap}",
+        parsed.estimated_heap_bytes()
+    );
+}
+
+#[test]
+fn parse_export_stream_retains_mutual_inductive_block() {
+    let data = export_with(&[
+        r#"{"in":1,"str":{"pre":0,"str":"Even"}}"#,
+        r#"{"in":2,"str":{"pre":0,"str":"Odd"}}"#,
+        r#"{"in":3,"str":{"pre":1,"str":"zero"}}"#,
+        r#"{"in":4,"str":{"pre":1,"str":"succ"}}"#,
+        r#"{"in":5,"str":{"pre":2,"str":"succ"}}"#,
+        r#"{"in":6,"str":{"pre":1,"str":"rec"}}"#,
+        r#"{"in":7,"str":{"pre":2,"str":"rec"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+        r#"{"ie":2,"const":{"name":2,"us":[]}}"#,
+        r#"{"ie":3,"app":{"fn":1,"arg":2}}"#,
+        r#"{"ie":4,"app":{"fn":2,"arg":1}}"#,
+        r#"{"inductive":{"types":[{"name":1,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[1,2],"ctors":[3,4],"numNested":0,"isRec":true,"isReflexive":false,"isUnsafe":false},{"name":2,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[1,2],"ctors":[5],"numNested":0,"isRec":true,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":3,"levelParams":[],"type":1,"induct":1,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false},{"name":4,"levelParams":[],"type":3,"induct":1,"cidx":1,"numParams":0,"numFields":1,"isUnsafe":false},{"name":5,"levelParams":[],"type":4,"induct":2,"cidx":0,"numParams":0,"numFields":1,"isUnsafe":false}],"recs":[{"name":6,"levelParams":[],"type":3,"all":[1,2],"numParams":0,"numIndices":0,"numMotives":2,"numMinors":3,"rules":[{"ctor":3,"nfields":0,"rhs":1},{"ctor":4,"nfields":1,"rhs":2}],"k":false,"isUnsafe":false},{"name":7,"levelParams":[],"type":4,"all":[1,2],"numParams":0,"numIndices":0,"numMotives":2,"numMinors":3,"rules":[{"ctor":5,"nfields":1,"rhs":3}],"k":false,"isUnsafe":false}]}}"#,
+    ]);
+    let mut r = BufReader::new(Cursor::new(data.as_bytes()));
+    let parsed = parse_export_stream(&mut r, &["Even", "Odd"], ExportLimits::default()).unwrap();
+
+    let even = parsed.lookup_name(&[NameComponent::Str("Even")]).unwrap();
+    let odd = parsed.lookup_name(&[NameComponent::Str("Odd")]).unwrap();
+    let even_zero = parsed
+        .lookup_name(&[NameComponent::Str("Even"), NameComponent::Str("zero")])
+        .unwrap();
+    let even_succ = parsed
+        .lookup_name(&[NameComponent::Str("Even"), NameComponent::Str("succ")])
+        .unwrap();
+    let odd_succ = parsed
+        .lookup_name(&[NameComponent::Str("Odd"), NameComponent::Str("succ")])
+        .unwrap();
+    let even_rec = parsed
+        .lookup_name(&[NameComponent::Str("Even"), NameComponent::Str("rec")])
+        .unwrap();
+    let odd_rec = parsed
+        .lookup_name(&[NameComponent::Str("Odd"), NameComponent::Str("rec")])
+        .unwrap();
+
+    let block_id = parsed.decl(even).unwrap().inductive_block().unwrap();
+    for nid in [even, odd, even_zero, even_succ, odd_succ, even_rec, odd_rec] {
+        assert_eq!(parsed.decl(nid).unwrap().inductive_block(), Some(block_id));
+    }
+    let block = parsed.inductive_block(block_id);
+    assert_eq!(block.types(), &[even, odd]);
+    assert_eq!(block.ctors(), &[even_zero, even_succ, odd_succ]);
+    assert_eq!(block.recs(), &[even_rec, odd_rec]);
+
+    match parsed.decl(even_succ).unwrap().kind() {
+        DeclKind::InductiveCtor {
+            induct,
+            cidx,
+            num_fields,
+            ..
+        } => {
+            assert_eq!(*induct, even);
+            assert_eq!((*cidx, *num_fields), (1, 1));
+        }
+        other => panic!("expected InductiveCtor, got {other:?}"),
+    }
+    match parsed.decl(odd_succ).unwrap().kind() {
+        DeclKind::InductiveCtor {
+            induct,
+            cidx,
+            num_fields,
+            ..
+        } => {
+            assert_eq!(*induct, odd);
+            assert_eq!((*cidx, *num_fields), (0, 1));
+        }
+        other => panic!("expected InductiveCtor, got {other:?}"),
+    }
+    match parsed.decl(even_rec).unwrap().kind() {
+        DeclKind::InductiveRec { all, rules, .. } => {
+            assert_eq!(all, &[even, odd]);
+            assert_eq!(rules.len(), 2);
+            assert_eq!(rules[0].ctor(), even_zero);
+            assert_eq!(rules[0].rhs().raw(), 1);
+            assert_eq!(rules[1].ctor(), even_succ);
+            assert_eq!(rules[1].nfields(), 1);
+            assert_eq!(rules[1].rhs().raw(), 2);
+        }
+        other => panic!("expected InductiveRec, got {other:?}"),
+    }
+    assert_eq!(parsed.decls().len(), 7);
 }
 
 #[test]
@@ -595,6 +710,7 @@ fn canonical_names_distinguish_dotted_string_segments_and_numeric_vs_string_segm
     let mut r = BufReader::new(Cursor::new(data.as_bytes()));
     let parsed = parse_export_stream(&mut r, &["a.b", "1"], ExportLimits::default()).unwrap();
 
+    let a_only = parsed.lookup_name(&[NameComponent::Str("a")]).unwrap();
     let ab_two = parsed
         .lookup_name(&[NameComponent::Str("a"), NameComponent::Str("b")])
         .unwrap();
@@ -606,9 +722,33 @@ fn canonical_names_distinguish_dotted_string_segments_and_numeric_vs_string_segm
     assert_ne!(num_one, str_one);
     assert_eq!(parsed.resolve_target("a.b"), Some(ab_two));
     assert_eq!(parsed.resolve_target("1"), Some(num_one));
-    assert_ne!(parsed.cmp_names(ab_two, ab_one), Ordering::Equal);
-    assert_ne!(parsed.cmp_names(num_one, str_one), Ordering::Equal);
+
+    // Explicit direction assertions matching component-wise lexicographic order
+    // (NameComponent::Str < NameComponent::Num, shorter prefix < longer name).
+    assert_eq!(parsed.cmp_names(a_only, ab_two), Ordering::Less);
+    assert_eq!(parsed.cmp_names(str_one, num_one), Ordering::Less);
+    assert_eq!(parsed.cmp_names(ab_two, ab_one), Ordering::Less);
     assert_eq!(parsed.cmp_names(ab_two, ab_two), Ordering::Equal);
+
+    // Total order axioms (reflexivity, antisymmetry, transitivity) across all names.
+    let all_ids = [NameId::ANONYMOUS, a_only, ab_two, ab_one, num_one, str_one];
+    for &x in &all_ids {
+        assert_eq!(parsed.cmp_names(x, x), Ordering::Equal);
+        for &y in &all_ids {
+            let xy = parsed.cmp_names(x, y);
+            let yx = parsed.cmp_names(y, x);
+            assert_eq!(xy, yx.reverse(), "antisymmetry failed for {x:?}, {y:?}");
+            for &z in &all_ids {
+                if xy != Ordering::Greater && parsed.cmp_names(y, z) != Ordering::Greater {
+                    assert_ne!(
+                        parsed.cmp_names(x, z),
+                        Ordering::Greater,
+                        "transitivity failed for {x:?}, {y:?}, {z:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -832,7 +972,7 @@ fn load_from_checked_handoff_single_pass_and_post_load_swap_behavior() {
     // Unix symlink, FIFO, directory, and missing-file negatives on handoff load.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{PermissionsExt, symlink};
         use std::process::Command;
 
         fs::remove_file(stmt_path).unwrap();
@@ -875,6 +1015,51 @@ fn load_from_checked_handoff_single_pass_and_post_load_swap_behavior() {
             ExportLoadErrorKind::NotRegularFile
         );
         fs::remove_file(stmt_path).unwrap();
+
+        // Restore valid files so longer-valid-export cap and private_dir symlink checks are clean.
+        fs::set_permissions(handoff.proof_path(), fs::Permissions::from_mode(0o600)).unwrap();
+        let longer_proof = export_with(&[
+            r#"{"in":1,"str":{"pre":0,"str":"ExtraPaddingNameForLongerValidExport"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"Demo"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"sort":0}"#,
+            r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":2,"levelParams":[],"type":0,"value":1,"all":[2]}}"#,
+        ]);
+        assert!(longer_proof.len() > proof_src.len());
+        fs::write(handoff.proof_path(), longer_proof.as_bytes()).unwrap();
+        fs::set_permissions(handoff.proof_path(), fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            load_proof_from_handoff(&handoff, ExportLimits::default())
+                .unwrap_err()
+                .kind(),
+            ExportLoadErrorKind::DigestMismatch
+        );
+
+        // Restore valid proof & statement, then swap private_dir itself for a symlink to a copy.
+        fs::set_permissions(handoff.proof_path(), fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(handoff.proof_path(), proof_src.as_bytes()).unwrap();
+        fs::set_permissions(handoff.proof_path(), fs::Permissions::from_mode(0o400)).unwrap();
+        fs::write(stmt_path, stmt_src.as_bytes()).unwrap();
+        fs::set_permissions(stmt_path, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let relocated_dir = tmp.path().join("relocated-priv-dir");
+        fs::rename(handoff.private_dir(), &relocated_dir).unwrap();
+        symlink(&relocated_dir, handoff.private_dir()).unwrap();
+        assert_eq!(
+            load_proof_from_handoff(&handoff, ExportLimits::default())
+                .unwrap_err()
+                .kind(),
+            ExportLoadErrorKind::SymlinkRejected
+        );
+        assert_eq!(
+            load_statement_from_handoff(&handoff, ExportLimits::default())
+                .unwrap_err()
+                .kind(),
+            ExportLoadErrorKind::SymlinkRejected
+        );
+        fs::remove_file(handoff.private_dir()).unwrap();
+        fs::rename(&relocated_dir, handoff.private_dir()).unwrap();
     }
 
     handoff.close().unwrap();

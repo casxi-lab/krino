@@ -37,8 +37,8 @@ the proof checkers remain planned.
   `cargo xtask check`.
 - **No process spawning in library code.** Nothing under
   `crates/krino-check/src/` spawns subprocesses (`std::process::Command` is not
-  used; `fs_util.rs`, shared by `seal.rs` and `checker.rs`, queries only
-  `std::process::id()` for unique private directory names); running
+  used; `fs_util.rs`, shared by `export.rs`, `seal.rs`, and `checker.rs`,
+  queries only `std::process::id()` for unique private directory names); running
   `leanexport` and the proof checkers belongs outside `krino-check`. Any caller
   invoking `leanexport` must explicitly set `LEAN_SYSROOT` to the
   digest-verified toolchain directory: when `LEAN_SYSROOT` is unset, `leanexport` resolves the
@@ -100,10 +100,12 @@ SHA-256 digest on the fly (`validate_export_stream`). Downstream analysis and
 statement comparison share this exact same single-pass reader through
 `parse_export_stream` (which optionally retains compact `u32`-indexed name,
 universe level, expression, declaration, and inductive-block tables in a
-`ParsedExport` without changing `validate_export_stream`'s behavior or memory
-footprint) and the `CheckedHandoff` loaders (`load_proof_from_handoff`,
-`load_statement_from_handoff`, `load_handoff_exports`), which open each private
-copy with `O_NOFOLLOW | O_NONBLOCK`, reject `.olean` paths and magic bytes,
+`ParsedExport` without changing `validate_export_stream`'s accept/reject
+decisions under default limits or its memory footprint) and the `CheckedHandoff`
+loaders (`load_proof_from_handoff`, `load_statement_from_handoff`,
+`load_handoff_exports`), which check `private_dir` with `ensure_dir`, open each
+private copy with `O_NOFOLLOW | O_NONBLOCK`, reject `.olean` paths and magic
+bytes, cap streaming at `min(limits.max_total_bytes, manifest_entry.bytes)`,
 hash and parse in the same single streaming pass over the open file handle, and
 verify `(header, bytes, lines, sha256)` against the sealed manifest before
 returning:
@@ -235,8 +237,10 @@ checking boundary. Two distinct layers enforce this rule:
    program path, command argument, environment variable, or working-directory
    entry referencing `.olean` artifacts, as well as `--plugin` /
    `--load-dynlib` flags and untrusted loader/Lean environment keys.
-2. **Check-input boundary (`krino-check`).** Both `seal_export_bundle` and
-   `open_for_check` (and `reverify_after_check`) reject any path component
+2. **Check-input boundary (`krino-check`).** `seal_export_bundle`,
+   `open_for_check`, `reverify_after_check`, and the single-pass handoff
+   loaders (`load_proof_from_handoff`, `load_statement_from_handoff`,
+   `load_handoff_exports`) reject any path component
    matching `.olean`, `*.olean`, or `*.olean.*` (case-insensitive) and reject
    any file whose first five bytes match the Lean `b"olean"` header magic, even
    when renamed to an unrelated extension.
@@ -510,16 +514,16 @@ Every single-pass handoff load failure (`load_proof_from_handoff`,
 
 | `ExportLoadErrorKind` | Trigger condition | Security rationale |
 | --- | --- | --- |
-| `NotFound` | The private export path referenced by `CheckedHandoff` does not exist when opened | Fail closed rather than proceeding with a missing private handoff copy |
-| `SymlinkRejected` | Opening the private export path with `O_NOFOLLOW` reports a symbolic link (`ELOOP`) | Prevent symlink redirection to an unintended host file outside the private handoff |
+| `NotFound` | `private_dir` or the private export path referenced by `CheckedHandoff` does not exist when checked or opened | Fail closed rather than proceeding with a missing private handoff copy |
+| `SymlinkRejected` | `private_dir` check (`ensure_dir`, check-then-use) or opening the final export path component with `O_NOFOLLOW` (`ELOOP`) encounters a symbolic link | Reduce accidental symlink redirection; Unix `O_NOFOLLOW` constrains only the final component and `ensure_dir` is check-then-use, while content authenticity is enforced by the manifest SHA-256 check |
 | `DirectoryRejected` | The private export path resolves to a directory instead of a regular file | Reject directory targets before attempting stream reads |
-| `NotRegularFile` | The opened file descriptor is neither a regular file nor a directory (for example a FIFO, socket, or device node, opened with `O_NONBLOCK` so writerless FIFOs cannot hang) | Prevent blocking or non-reproducible streaming from non-regular filesystem entries |
-| `OleanPathRejected` | The target path matches the forbidden `.olean`, `*.olean`, or `*.olean.*` pattern before opening | Enforce the cache-only `.olean` boundary at the path layer |
+| `NotRegularFile` | The opened file descriptor is neither a regular file nor a directory (for example a FIFO or device node, opened with `O_NONBLOCK` so writerless FIFOs cannot hang) | Prevent blocking or non-reproducible streaming from non-regular filesystem entries |
+| `OleanPathRejected` | The target path matches the forbidden `.olean`, `*.olean`, or `*.olean.*` pattern before opening (defensive on the `CheckedHandoff` path because `open_for_check` rejects `.olean` names first) | Enforce the cache-only `.olean` boundary at the path layer |
 | `OleanMagicRejected` | The first five streamed bytes match Lean's `b"olean"` file magic (including across split read chunks) | Reject renamed `.olean` artifacts before any downstream export parsing proceeds |
-| `IoError` | An underlying OS open or metadata I/O error occurs while opening the private file | Fail closed on unexpected filesystem errors |
-| `ExportValidation(ExportErrorKind)` | Streaming validation or table construction fails during the single pass over the opened file handle | Propagate exact format 3.1.0 framing, JSON, schema, safety, index, or closure rejections |
-| `DigestMismatch` | The single-pass `(header, bytes, lines, sha256)` computed over the exact bytes consumed by `parse_export_stream` disagrees with the sealed manifest entry | Detect post-handoff replacement or truncation between `open_for_check` and single-pass table loading |
-| `ManifestInconsistent` | `CheckedHandoff::statement_path()` presence disagrees with `manifest.statement` presence | Fail closed if internal handoff metadata and manifest state ever diverge |
+| `IoError` | An underlying OS open, metadata, or `private_dir` `NotDirectory` error occurs before streaming starts (including opening a Unix domain socket, which fails in `open(2)`) | Fail closed on unexpected filesystem errors |
+| `ExportValidation(ExportErrorKind)` | Streaming validation or table construction fails during the single pass over the opened file handle, including mid-stream read I/O errors (`IoError` / `InvalidHeader(IoError)`), caller line/byte limits (`LineTooLong` / `TotalSizeExceeded` when tighter than the manifest length), framing/JSON/schema/safety/index/closure rejections, and missing targets | Propagate exact format 3.1.0 validation and mid-stream read rejections; truncated or corrupted private copies usually fail here before reaching `DigestMismatch` |
+| `DigestMismatch` | The stream exceeds the manifest byte length (when `manifest_entry.bytes <= limits.max_total_bytes`) or the single-pass `(header, bytes, lines, sha256)` computed over the consumed bytes disagrees with the sealed manifest entry | Reject valid or oversized replacement files whose metadata or digest disagrees with the sealed manifest; downstream callers must treat every `ExportLoadError` variant as a rejection rather than relying on `DigestMismatch` alone to detect tampering |
+| `ManifestInconsistent` | `CheckedHandoff::statement_path()` presence disagrees with `manifest.statement` presence (defensive; unreachable through the public `CheckedHandoff` constructor) | Fail closed if internal handoff metadata and manifest state ever diverge |
 
 ## Verification
 
@@ -545,11 +549,15 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   rejection), `all` sibling handling, linear-time exponential DAG walking,
   framing, schema, index, `mdata`, safety, duplicate, and target negatives,
   compact `u32`-indexed table retention (`parse_export_stream`), checked `u32`
-  overflow rejection, canonical name component disambiguation, independent
-  raw-JSON field-by-field cross-checking of all five pinned-toolchain corpus
-  exports (`crates/krino-check/tests/leanexport_closure_seal.rs`), and single-pass
+  overflow rejection, canonical name component disambiguation, field-by-field
+  raw-JSON table cross-checking of all five pinned-toolchain corpus exports and
+  the string-literal fixture (sharing `parse_json_line` lexing, in
+  `crates/krino-check/tests/leanexport_closure_seal.rs`), dual-mode
+  validate-vs-parse parity across `export_closure.rs` and all 4,096
+  `body_seal_fuzz.rs` samples, and single-pass
   digest-verified `CheckedHandoff` loading (including post-load file swap,
-  `.olean` magic across split chunks, symlink, FIFO, and directory rejections).
+  oversized replacement cap, `private_dir` symlink rejection, `.olean` magic
+  across split chunks, symlink, FIFO, and directory rejections).
 - **Sealing, handoff, and `.olean` tests**
   (`crates/krino-check/tests/seal_handoff.rs`): verify proof-only and
   proof-plus-statement round-trips, `0o700`/`0o400` permissions on Unix,

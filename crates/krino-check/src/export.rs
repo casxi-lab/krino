@@ -2,6 +2,7 @@
 //! export format 3.1.0 body records and declaration dependency closure.
 
 use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -198,10 +199,8 @@ impl From<FsError> for ExportLoadError {
             FsErrorKind::NotFound => ExportLoadErrorKind::NotFound,
             FsErrorKind::SymlinkRejected => ExportLoadErrorKind::SymlinkRejected,
             FsErrorKind::DirectoryRejected => ExportLoadErrorKind::DirectoryRejected,
-            FsErrorKind::NotRegularFile | FsErrorKind::NotDirectory => {
-                ExportLoadErrorKind::NotRegularFile
-            }
-            FsErrorKind::IoError => ExportLoadErrorKind::IoError,
+            FsErrorKind::NotRegularFile => ExportLoadErrorKind::NotRegularFile,
+            FsErrorKind::NotDirectory | FsErrorKind::IoError => ExportLoadErrorKind::IoError,
         };
         Self::new(kind, err.message())
     }
@@ -498,7 +497,11 @@ impl DeclRecord {
 /// Validated format 3.1.0 export together with its retained compact tables.
 ///
 /// Constructed exclusively by [`parse_export_stream`] or the single-pass
-/// [`CheckedHandoff`] loaders so unvalidated structures cannot be forged.
+/// [`CheckedHandoff`] loaders so unvalidated format structures cannot be forged.
+/// Note that [`parse_export_stream`] validates format 3.1.0 syntax and closure
+/// only and does not bind a seal manifest; only [`load_proof_from_handoff`],
+/// [`load_statement_from_handoff`], and [`load_handoff_exports`] verify the
+/// parsed stream against a sealed [`CheckedHandoff`].
 ///
 /// Compact table identifiers ([`NameId`], [`LevelId`], [`ExprId`], [`BlockId`],
 /// [`LevelSlice`], and [`LitId`]) are meaningful only inside the [`ParsedExport`]
@@ -567,6 +570,10 @@ impl ParsedExport {
     }
 
     /// Deterministically orders two canonical names component-by-component from root to leaf.
+    ///
+    /// Allocates two component vectors proportional to name depth on each call;
+    /// callers sorting large sets of names should precompute integer ranks in a
+    /// single non-recursive pass instead of calling this repeatedly inside a sort.
     pub fn cmp_names(&self, a: NameId, b: NameId) -> Ordering {
         if a == b {
             return Ordering::Equal;
@@ -678,8 +685,9 @@ impl ParsedExport {
             + self.str_vals.capacity() * size_of::<String>()
             + self.decls.capacity() * size_of::<DeclRecord>()
             + self.inductive_blocks.capacity() * size_of::<InductiveBlock>()
-            + self.intern.capacity() * (size_of::<(u32, NameSeg)>() + size_of::<u32>() + 1)
-            + self.decl_index.capacity() * (size_of::<NameId>() + size_of::<u32>() + 1);
+            + hashmap_bucket_count(self.intern.capacity())
+                * (size_of::<((u32, NameSeg), u32)>() + 1)
+            + hashmap_bucket_count(self.decl_index.capacity()) * (size_of::<(NameId, u32)>() + 1);
         for n in &self.names {
             if let NameNode::Str { seg, .. } = n {
                 total += seg.capacity();
@@ -719,6 +727,14 @@ impl ParsedExport {
                 (b.types.capacity() + b.ctors.capacity() + b.recs.capacity()) * size_of::<NameId>();
         }
         total
+    }
+}
+
+fn hashmap_bucket_count(cap: usize) -> usize {
+    if cap == 0 {
+        0
+    } else {
+        cap.saturating_mul(8).div_ceil(7).max(4).next_power_of_two()
     }
 }
 
@@ -789,6 +805,7 @@ pub fn load_proof_from_handoff(
     handoff: &CheckedHandoff,
     limits: ExportLimits,
 ) -> Result<ParsedExport, ExportLoadError> {
+    fs_util::ensure_dir(handoff.private_dir(), false)?;
     let manifest = handoff.manifest();
     let targets: Vec<&str> = manifest.targets.iter().map(String::as_str).collect();
     load_export_file_single_pass(
@@ -807,6 +824,7 @@ pub fn load_statement_from_handoff(
     handoff: &CheckedHandoff,
     limits: ExportLimits,
 ) -> Result<Option<ParsedExport>, ExportLoadError> {
+    fs_util::ensure_dir(handoff.private_dir(), false)?;
     let manifest = handoff.manifest();
     match (handoff.statement_path(), manifest.statement.as_ref()) {
         (None, None) => Ok(None),
@@ -846,13 +864,28 @@ fn load_export_file_single_pass(
         ));
     }
     let file = fs_util::open_no_follow(path)?;
+    let manifest_capped = expected_entry.bytes <= limits.max_total_bytes;
+    let effective_limits = ExportLimits {
+        max_line_bytes: limits.max_line_bytes,
+        max_total_bytes: limits.max_total_bytes.min(expected_entry.bytes),
+    };
     let mut guarded = MagicGuardReader::new(BufReader::new(file));
-    let parsed = match parse_export_stream(&mut guarded, targets, limits) {
+    let parsed = match parse_export_stream(&mut guarded, targets, effective_limits) {
         Ok(p) => p,
         Err(_) if guarded.olean_magic => {
             return Err(ExportLoadError::new(
                 ExportLoadErrorKind::OleanMagicRejected,
                 path.display().to_string(),
+            ));
+        }
+        Err(err) if manifest_capped && err.kind() == ExportErrorKind::TotalSizeExceeded => {
+            return Err(ExportLoadError::new(
+                ExportLoadErrorKind::DigestMismatch,
+                format!(
+                    "{}: stream exceeded manifest byte length {}",
+                    path.display(),
+                    expected_entry.bytes
+                ),
             ));
         }
         Err(err) => {
@@ -1333,26 +1366,27 @@ impl State {
         };
         let cpre = self.name(pre, true)?;
         checked_u32_index(idx, self.line)?;
-        let cid = if let Some(&existing) = self.intern.get(&(cpre, seg.clone())) {
-            existing
-        } else {
-            let fresh = checked_u32_index(self.next_canon_name, self.line)?;
-            self.next_canon_name += 1;
-            self.intern.insert((cpre, seg.clone()), fresh);
-            if let Some(rb) = self.retain.as_mut() {
-                let node = match &seg {
-                    NameSeg::Str(s) => NameNode::Str {
-                        parent: NameId(cpre),
-                        seg: s.clone(),
-                    },
-                    NameSeg::Num(n) => NameNode::Num {
-                        parent: NameId(cpre),
-                        idx: *n,
-                    },
-                };
-                rb.names.push(node);
+        let cid = match self.intern.entry((cpre, seg.clone())) {
+            Entry::Occupied(e) => *e.get(),
+            Entry::Vacant(e) => {
+                let fresh = checked_u32_index(self.next_canon_name, self.line)?;
+                self.next_canon_name += 1;
+                e.insert(fresh);
+                if let Some(rb) = self.retain.as_mut() {
+                    let node = match &seg {
+                        NameSeg::Str(s) => NameNode::Str {
+                            parent: NameId(cpre),
+                            seg: s.clone(),
+                        },
+                        NameSeg::Num(n) => NameNode::Num {
+                            parent: NameId(cpre),
+                            idx: *n,
+                        },
+                    };
+                    rb.names.push(node);
+                }
+                fresh
             }
-            fresh
         };
         self.canon.push(cid);
         if let NameSeg::Str(ref s) = seg {
@@ -1921,6 +1955,101 @@ mod tests {
     }
 
     #[test]
+    fn hashmap_bucket_count_matches_hashbrown_growth() {
+        for (cap, expected) in [
+            (0usize, 0usize),
+            (1, 4),
+            (3, 4),
+            (4, 8),
+            (7, 8),
+            (8, 16),
+            (14, 16),
+            (28, 32),
+            (29, 64),
+        ] {
+            assert_eq!(hashmap_bucket_count(cap), expected, "cap={cap}");
+        }
+    }
+
+    #[test]
+    fn magic_guard_reader_edge_cases_and_io_errors() {
+        // Byte-by-byte chunking of exact 5-byte "olean" triggers olean_magic on byte 5.
+        let mut r_byte = MagicGuardReader::new(ChunkedReader {
+            chunks: &[b"o", b"l", b"e", b"a", b"n"],
+            idx: 0,
+            pos: 0,
+        });
+        let mut b = [0u8; 1];
+        for expected in *b"olea" {
+            assert_eq!(r_byte.read(&mut b).unwrap(), 1);
+            assert_eq!(b[0], expected);
+            assert!(!r_byte.olean_magic);
+        }
+        assert!(r_byte.fill_buf().is_err());
+        assert!(r_byte.olean_magic);
+
+        // 4-byte "olea" followed by EOF passes without setting olean_magic.
+        let mut r_short = MagicGuardReader::new(ChunkedReader {
+            chunks: &[b"ol", b"ea"],
+            idx: 0,
+            pos: 0,
+        });
+        let mut out = Vec::new();
+        r_short.read_to_end(&mut out).unwrap();
+        assert!(!r_short.olean_magic);
+        assert_eq!(out, b"olea");
+
+        // "oleaX" with repeated fill_buf and consume(0) passes intact.
+        let mut r_near = MagicGuardReader::new(ChunkedReader {
+            chunks: &[b"ole", b"aX"],
+            idx: 0,
+            pos: 0,
+        });
+        assert_eq!(r_near.fill_buf().unwrap(), b"ole");
+        assert_eq!(r_near.fill_buf().unwrap(), b"ole");
+        r_near.consume(0);
+        assert!(!r_near.olean_magic);
+        let mut out_near = Vec::new();
+        r_near.read_to_end(&mut out_near).unwrap();
+        assert!(!r_near.olean_magic);
+        assert_eq!(out_near, b"oleaX");
+
+        // Underlying I/O error propagates without setting olean_magic.
+        struct AlwaysErrBufRead;
+        impl Read for AlwaysErrBufRead {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("disk failure"))
+            }
+        }
+        impl BufRead for AlwaysErrBufRead {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                Err(io::Error::other("disk failure"))
+            }
+            fn consume(&mut self, _: usize) {}
+        }
+        let mut r_err = MagicGuardReader::new(AlwaysErrBufRead);
+        assert!(r_err.fill_buf().is_err());
+        assert!(!r_err.olean_magic);
+    }
+
+    #[test]
+    fn from_fs_error_maps_io_and_not_directory_to_io_error() {
+        let mk = |kind| FsError {
+            kind,
+            path: std::path::PathBuf::from("sample"),
+            detail: Some("unit".to_owned()),
+        };
+        assert_eq!(
+            ExportLoadError::from(mk(FsErrorKind::IoError)).kind(),
+            ExportLoadErrorKind::IoError
+        );
+        assert_eq!(
+            ExportLoadError::from(mk(FsErrorKind::NotDirectory)).kind(),
+            ExportLoadErrorKind::IoError
+        );
+    }
+
+    #[test]
     fn load_export_file_single_pass_rejects_olean_path_and_each_manifest_mismatch() {
         use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1951,11 +2080,11 @@ mod tests {
             sha256: crate::sha256::sha256(sample.as_bytes()),
         };
 
-        // 1. Forbidden .olean path rejected before opening.
-        let olean_path = dir.join("cache.olean");
-        std::fs::write(&olean_path, sample.as_bytes()).unwrap();
+        // 1. Forbidden .olean path rejected BEFORE opening (non-existent path must return
+        //    OleanPathRejected rather than NotFound).
+        let missing_olean = dir.join("missing.olean");
         let err = load_export_file_single_pass(
-            &olean_path,
+            &missing_olean,
             &good_entry,
             &expected_hdr,
             &["T"],
@@ -2006,6 +2135,38 @@ mod tests {
             ExportLoadErrorKind::DigestMismatch
         );
 
+        // Manifest byte cap shorter than a valid file rejects early with DigestMismatch
+        // when caller limit >= manifest bytes, and with TotalSizeExceeded when caller limit < manifest bytes.
+        let mut shorter_manifest = good_entry.clone();
+        shorter_manifest.bytes = sample.len() as u64 - 1;
+        assert_eq!(
+            load_export_file_single_pass(
+                &valid_path,
+                &shorter_manifest,
+                &expected_hdr,
+                &["T"],
+                ExportLimits::default(),
+            )
+            .unwrap_err()
+            .kind(),
+            ExportLoadErrorKind::DigestMismatch
+        );
+        assert_eq!(
+            load_export_file_single_pass(
+                &valid_path,
+                &good_entry,
+                &expected_hdr,
+                &["T"],
+                ExportLimits {
+                    max_line_bytes: 4096,
+                    max_total_bytes: good_entry.bytes - 1,
+                },
+            )
+            .unwrap_err()
+            .kind(),
+            ExportLoadErrorKind::ExportValidation(ExportErrorKind::TotalSizeExceeded)
+        );
+
         let mut bad_lines = good_entry.clone();
         bad_lines.lines += 1;
         assert_eq!(
@@ -2035,6 +2196,30 @@ mod tests {
             .kind(),
             ExportLoadErrorKind::DigestMismatch
         );
+
+        // 4. Unreadable file triggers IoError when running non-root.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let no_perm = dir.join("unreadable.ndjson");
+            std::fs::write(&no_perm, sample.as_bytes()).unwrap();
+            std::fs::set_permissions(&no_perm, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&no_perm).is_err() {
+                assert_eq!(
+                    load_export_file_single_pass(
+                        &no_perm,
+                        &good_entry,
+                        &expected_hdr,
+                        &["T"],
+                        ExportLimits::default(),
+                    )
+                    .unwrap_err()
+                    .kind(),
+                    ExportLoadErrorKind::IoError
+                );
+            }
+            let _ = std::fs::set_permissions(&no_perm, std::fs::Permissions::from_mode(0o600));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
