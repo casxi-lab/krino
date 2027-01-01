@@ -59,10 +59,17 @@ fn validate_single_filename(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Headroom reserved inside `MAX_ELAB_DIAGNOSTICS_BYTES` for worker prefixes
+/// and coordinator protocol, teardown, and cleanup notes so trailing stderr
+/// lines survive dual-stream floods.
+const WORKER_DIAG_HEADROOM: usize = 2048;
+const WORKER_PER_STREAM_DIAG_CAP: usize =
+    (MAX_ELAB_DIAGNOSTICS_BYTES - WORKER_DIAG_HEADROOM - 1) / 2;
+
 /// Drains `reader` completely until EOF (preventing child SIGPIPE), retaining
-/// both head and tail slices within `cap` bytes so trailing diagnostics survive floods.
+/// both head and tail slices within `cap` UTF-8 bytes so trailing diagnostics survive floods.
 fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
-    let marker = b"\n...[omitted]\n";
+    let marker = "\n...[omitted]\n";
     let head_cap = cap / 2;
     let tail_cap = cap.saturating_sub(head_cap).saturating_sub(marker.len());
     let mut head = Vec::new();
@@ -82,7 +89,9 @@ fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
                 if !slice.is_empty() {
                     if tail_cap == 0 {
                         truncated = true;
-                    } else if slice.len() >= tail_cap {
+                    } else if slice.len() > tail_cap
+                        || (slice.len() == tail_cap && !tail.is_empty())
+                    {
                         truncated = true;
                         tail.clear();
                         tail.extend_from_slice(&slice[slice.len() - tail_cap..]);
@@ -103,11 +112,33 @@ fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
             Err(_) => break,
         }
     }
-    if truncated {
-        head.extend_from_slice(marker);
+    if !truncated {
+        head.extend_from_slice(&tail);
+        let text = String::from_utf8_lossy(&head);
+        if text.len() <= cap {
+            return text.into_owned().into_bytes();
+        }
+        let mut start = text.len().saturating_sub(cap);
+        while start < text.len() && !text.is_char_boundary(start) {
+            start += 1;
+        }
+        return text[start..].as_bytes().to_vec();
     }
-    head.extend_from_slice(&tail);
-    head
+    let head_s = String::from_utf8_lossy(&head);
+    let mut head_end = head_cap.min(head_s.len());
+    while head_end > 0 && !head_s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let tail_s = String::from_utf8_lossy(&tail);
+    let mut tail_start = tail_s.len().saturating_sub(tail_cap);
+    while tail_start < tail_s.len() && !tail_s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let mut out = String::with_capacity(head_end + marker.len() + (tail_s.len() - tail_start));
+    out.push_str(&head_s[..head_end]);
+    out.push_str(marker);
+    out.push_str(&tail_s[tail_start..]);
+    out.into_bytes()
 }
 
 /// Runs `cmd` while draining both stdout and stderr completely to EOF with a
@@ -319,7 +350,7 @@ fn run_compile_and_export(args: &[String]) -> ExitCode {
     let compile_args = build_lean_compile_args(&olean_file, &lean_file, &cfg.budget);
     let mut compile_cmd = clean_command(&cfg.lean_bin, &compile_args, &scratch, &cfg.tc_root);
     let (compile_status, compile_diag) =
-        match run_command_bounded(&mut compile_cmd, (MAX_ELAB_DIAGNOSTICS_BYTES - 1) / 2) {
+        match run_command_bounded(&mut compile_cmd, WORKER_PER_STREAM_DIAG_CAP) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("failed to spawn lean: {e}");
@@ -370,8 +401,12 @@ fn run_compile_and_export(args: &[String]) -> ExitCode {
 
     let mut stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
-    let stderr_handle =
-        std::thread::spawn(move || drain_bounded(stderr, MAX_ELAB_DIAGNOSTICS_BYTES));
+    let stderr_handle = std::thread::spawn(move || {
+        drain_bounded(
+            stderr,
+            MAX_ELAB_DIAGNOSTICS_BYTES.saturating_sub(WORKER_DIAG_HEADROOM),
+        )
+    });
 
     let (mut total, mut last_byte, mut oversized, mut io_failed) = (0u64, None, false, None);
     let mut buf = [0u8; 8192];
@@ -487,7 +522,7 @@ fn run_extract_spans(args: &[String]) -> ExitCode {
         &cfg.budget,
     );
     let mut cmd = clean_command(&cfg.lean_bin, &extract_args, &scratch, &cfg.tc_root);
-    let (status, diag) = match run_command_bounded(&mut cmd, (MAX_ELAB_DIAGNOSTICS_BYTES - 1) / 2) {
+    let (status, diag) = match run_command_bounded(&mut cmd, WORKER_PER_STREAM_DIAG_CAP) {
         Ok(v) => v,
         Err(e) => {
             let _ = fs::remove_file(&tmp_path);

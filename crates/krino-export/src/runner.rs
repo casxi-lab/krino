@@ -18,8 +18,8 @@ use krino_check::sha256::sha256;
 use krino_job::{
     BackendJobRequest, CancelDetail, CancelReason, CompileRoleConfig, CompletedOutcome,
     CompletionKind, FinalReportKind, HandoffDir, HostBackend, HostCommandSpec, HostJobRecord,
-    JobClock, JobId, JobLayer, JobSpec, SemanticError, SessionId, SnapshotDigest, TerminalState,
-    Versions, WorkerRoleConfig,
+    JobClock, JobId, JobLayer, JobSpec, SemanticError, SessionId, SnapshotDigest, TeardownScope,
+    TerminalState, Versions, WorkerRoleConfig,
 };
 
 use crate::{
@@ -90,7 +90,10 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), ExportRunError> {
         .map_err(|e| ExportRunError::IoError(format!("write '{}': {e}", path.display())))
 }
 
-fn extract_bounded_diagnostics(rec: Option<&HostJobRecord>) -> String {
+fn extract_bounded_diagnostics(
+    rec: Option<&HostJobRecord>,
+    include_routine_teardown: bool,
+) -> String {
     let Some(rec) = rec else {
         return String::new();
     };
@@ -110,7 +113,9 @@ fn extract_bounded_diagnostics(rec: Option<&HostJobRecord>) -> String {
     {
         push_line(&mut combined, format!("protocol_error: {pe}").as_bytes());
     }
-    if let Some(note) = rec.teardown_note.as_deref() {
+    if (include_routine_teardown || rec.teardown_scope == TeardownScope::Unconfirmed)
+        && let Some(note) = rec.teardown_note.as_deref()
+    {
         push_line(&mut combined, format!("teardown: {note}").as_bytes());
     }
     for snap in [&rec.stderr_snapshot, &rec.stdout_snapshot]
@@ -138,6 +143,11 @@ fn check_cancelled(cancel: &AtomicBool, side: ExportSide) -> Result<(), ExportRu
     Ok(())
 }
 
+/// Polls until `HostBackend` finalizes `job_id`'s teardown record.
+///
+/// The 500-iteration cap avoids hanging indefinitely while scaling with the
+/// backend's configured `poll_slice_ms` (default 10 ms -> ~5 s, matching the
+/// backend kill grace window).
 fn drain_job_record<C: JobClock>(
     layer: &mut JobLayer<HostBackend, C>,
     job_id: JobId,
@@ -236,8 +246,11 @@ fn run_worker_job<C: JobClock>(
         .map_err(|e| ExportRunError::IoError(format!("create handoff dir: {e}")))?;
     let source_path = handoff_dir.path().join(".input-source.lean");
     if let Err(err) = write_private_file(&source_path, source_bytes) {
-        let _ = handoff_dir.cleanup();
-        return Err(err);
+        let note = cleanup_err(&mut handoff_dir);
+        return Err(match err {
+            ExportRunError::IoError(msg) => ExportRunError::IoError(append_note(msg, note)),
+            other => other,
+        });
     }
 
     // Structured reporting is enforced on success (`final_kind == Ok` with validated export)
@@ -273,35 +286,34 @@ fn run_worker_job<C: JobClock>(
             )));
         }
     };
-    if unconsumed {
-        // Drain any synchronously queued pre-launch failure before classifying an
-        // unconsumed slot as an unwired `ExportDispatch`. Under the current
-        // `HostBackend` this guard is defensive only (both `HostBackend::new` and
-        // `options.budget.validate()` validate output limits and budgets up front),
-        // so it cannot be triggered through the public `HostBackend` API.
+    if unconsumed && layer.backend().record(job_id).is_some() {
+        // `HostBackend::submit` inserts `HostJobRecord` immediately before calling
+        // its resolver; earlier pre-launch failures never insert a record.
+        // Checking `record(job_id).is_some()` therefore separates an unwired
+        // `ExportDispatch` from a pre-launch failure independent of exit timing.
         layer.poll_backend();
         if layer.terminal(job_id).is_none() {
             layer.cancel(job_id, CancelReason::UserStop);
-            loop {
-                layer.tick_clock();
-                layer.poll_backend();
-                if layer.terminal(job_id).is_some() {
-                    break;
-                }
-                let _ = layer.wait_one_event();
-            }
-            let _ = layer.take_terminal(job_id);
-            let rec = drain_job_record(layer, job_id);
-            let mut msg = "ExportDispatch was not consumed by HostBackend resolver".to_owned();
-            if rec.is_none() {
-                msg.push_str(&format!(
-                    "; worker process was not confirmed stopped before cleanup of '{}'",
-                    handoff_dir.path().display()
-                ));
-            }
-            let note = cleanup_err(&mut handoff_dir);
-            return Err(ExportRunError::InvalidRequest(append_note(msg, note)));
         }
+        loop {
+            layer.tick_clock();
+            layer.poll_backend();
+            if layer.terminal(job_id).is_some() {
+                break;
+            }
+            let _ = layer.wait_one_event();
+        }
+        let _ = layer.take_terminal(job_id);
+        let rec = drain_job_record(layer, job_id);
+        let mut msg = "ExportDispatch was not consumed by HostBackend resolver".to_owned();
+        if rec.is_none() {
+            msg.push_str(&format!(
+                "; worker process was not confirmed stopped before cleanup of '{}'",
+                handoff_dir.path().display()
+            ));
+        }
+        let note = cleanup_err(&mut handoff_dir);
+        return Err(ExportRunError::InvalidRequest(append_note(msg, note)));
     }
 
     let mut cancel_sent = false;
@@ -343,10 +355,28 @@ fn run_worker_job<C: JobClock>(
         } else {
             None
         };
+        let is_job_failed = leaked_final
+            || !matches!(
+                terminal,
+                TerminalState::Completed(CompletedOutcome::SemanticError(
+                    SemanticError::ElaborationError
+                        | SemanticError::NonZeroExit(
+                            WORKER_EXIT_EXPORT_OVERSIZED
+                                | WORKER_EXIT_EXPORT_TRUNCATED
+                                | WORKER_EXIT_SPAN_EXTRACTOR_ERROR
+                        )
+                ))
+            );
         let clean_note = cleanup_err(&mut handoff_dir);
-        let diag = append_note(
-            append_note(extract_bounded_diagnostics(host_record.as_ref()), stop_note),
-            clean_note,
+        let diag = bound_diagnostics(
+            append_note(
+                append_note(
+                    extract_bounded_diagnostics(host_record.as_ref(), is_job_failed),
+                    stop_note,
+                ),
+                clean_note,
+            )
+            .as_bytes(),
         );
         if leaked_final {
             return Err(ExportRunError::JobFailed {
@@ -432,7 +462,13 @@ fn run_worker_job<C: JobClock>(
 
     let bytes_res = read_handoff_file_checked(&final_path, Some(reported_size), max_artifact_bytes);
     let clean_note = cleanup_err(&mut handoff_dir);
-    let bytes = bytes_res?;
+    let bytes = match bytes_res {
+        Ok(b) => b,
+        Err(ExportRunError::IoError(msg)) => {
+            return Err(ExportRunError::IoError(append_note(msg, clean_note)));
+        }
+        Err(other) => return Err(other),
+    };
     if let Some(note) = clean_note {
         return Err(ExportRunError::IoError(note));
     }

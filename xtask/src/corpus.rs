@@ -301,7 +301,7 @@ fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, Stri
             let code_attr_ignore =
                 ((code.contains("#[") || code.contains("#![") || code.contains("cfg_attr("))
                     && has_ignore_ident(code))
-                    || code.contains("ignore = \"")
+                    || code.contains("ignore =")
                     || code.trim_end_matches(',') == "ignore";
             if !raw_attr_ignore && !code_attr_ignore {
                 continue;
@@ -760,6 +760,10 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             ),
             (
                 "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore = \"other\",\n)]\nfn standalone_ignore_reason() {}\n",
+                4,
+            ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore = r\"other\",\n)]\nfn standalone_raw_ignore_reason() {}\n",
                 4,
             ),
             (

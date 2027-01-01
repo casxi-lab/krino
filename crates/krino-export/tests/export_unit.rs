@@ -516,6 +516,38 @@ fn worker_binary_rejects_unknown_or_malformed_cli_flags() {
         replace_flag("--output-file", "a/b"),
         replace_flag("--max-export-bytes", "0"),
         replace_flag("--parallelism", "0"),
+        {
+            let mut v = base_valid(&[]);
+            v.pop();
+            v.push("-bad".to_owned());
+            v
+        },
+        {
+            let mut v = base_valid(&[]);
+            v.pop();
+            v
+        },
+        vec![
+            "extract-spans".to_owned(),
+            "--toolchain-root".to_owned(),
+            "tc".to_owned(),
+            "--lean".to_owned(),
+            "tc-lean".to_owned(),
+            "--module".to_owned(),
+            "DemoMod".to_owned(),
+            "--source".to_owned(),
+            "s.lean".to_owned(),
+            "--handoff-dir".to_owned(),
+            "handoff".to_owned(),
+            "--output-file".to_owned(),
+            "spans.json".to_owned(),
+            "--max-report-bytes".to_owned(),
+            "0".to_owned(),
+            "--parallelism".to_owned(),
+            "1".to_owned(),
+            "--".to_owned(),
+            "Demo".to_owned(),
+        ],
         vec![
             "extract-spans".to_owned(),
             "--unknown-flag".to_owned(),
@@ -1692,28 +1724,36 @@ mod linux_host_mock_tests {
             ));
             assert!(handoffs.lock().unwrap().is_empty());
 
-            // Statement-side cancel: sleep on statement compile (source contains `sorry`) while cancel triggers.
+            // Statement-side cancel: touch a marker file on statement compile (source contains `sorry`)
+            // right before sleeping so cancellation triggers deterministically without fixed sleeps.
+            let stmt_marker = tmp.path().join("stmt-cancel-started");
             let slow_stmt_lean = tc_root.join("lean-slow-stmt");
             write_exec_script(
                 &slow_stmt_lean,
-                "#!/bin/sh\n\
-                 is_run=0\n\
-                 prev=\"\"\n\
-                 for a in \"$@\"; do\n\
-                   if [ \"$a\" = \"--run\" ]; then is_run=1; fi\n\
-                   if [ \"$prev\" = \"-o\" ]; then olean=\"$a\"; fi\n\
-                   prev=\"$a\"\n\
-                 done\n\
-                 if [ \"$is_run\" = \"1\" ]; then\n\
-                   while [ \"$#\" -gt 0 ]; do\n\
-                     if [ \"$1\" = \"--run\" ]; then shift 4; out_json=\"$1\"; break; fi\n\
-                     shift\n\
-                   done\n\
-                   printf '{\"theorems\":[{\"name\":\"Demo\",\"start\":20,\"end\":30}]}\\n' > \"$out_json\"\n\
-                   exit 0\n\
-                 fi\n\
-                 if grep -q 'sorry' DemoMod.lean; then sleep 30; fi\n\
-                 printf 'o' > \"$olean\"\n",
+                &format!(
+                    "#!/bin/sh\n\
+                     is_run=0\n\
+                     prev=\"\"\n\
+                     for a in \"$@\"; do\n\
+                       if [ \"$a\" = \"--run\" ]; then is_run=1; fi\n\
+                       if [ \"$prev\" = \"-o\" ]; then olean=\"$a\"; fi\n\
+                       prev=\"$a\"\n\
+                     done\n\
+                     if [ \"$is_run\" = \"1\" ]; then\n\
+                       while [ \"$#\" -gt 0 ]; do\n\
+                         if [ \"$1\" = \"--run\" ]; then shift 4; out_json=\"$1\"; break; fi\n\
+                         shift\n\
+                       done\n\
+                       printf '{{\"theorems\":[{{\"name\":\"Demo\",\"start\":20,\"end\":30}}]}}\\n' > \"$out_json\"\n\
+                       exit 0\n\
+                     fi\n\
+                     if grep -q 'sorry' DemoMod.lean; then\n\
+                       : > \"{}\"\n\
+                       sleep 30\n\
+                     fi\n\
+                     printf 'o' > \"$olean\"\n",
+                    stmt_marker.display()
+                ),
             );
             let tc_stmt = ToolchainPaths {
                 root: tc_root.clone(),
@@ -1724,8 +1764,16 @@ mod linux_host_mock_tests {
             };
             let stmt_cancel = Arc::new(AtomicBool::new(false));
             let trig = stmt_cancel.clone();
+            let marker_wait = stmt_marker.clone();
             let h = std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(250));
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !marker_wait.exists() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "timed out waiting for statement-side compile marker"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
                 trig.store(true, Ordering::Release);
             });
             let stmt_err = export_and_seal(
@@ -1802,6 +1850,330 @@ mod linux_host_mock_tests {
                 "expected InvalidRequest for unwired ExportDispatch, got {err:?}"
             );
             assert!(unwired_dispatch.is_empty());
+        }
+
+        // 14. Dual-stream multibyte UTF-8 floods preserve the trailing stderr line on both
+        //     compilation and span-extraction failures, and routine fallback teardown notes do
+        //     not pollute ElaborationFailed diagnostics.
+        {
+            let dual_flood_lean = tc_root.join("lean-dual-flood");
+            write_exec_script(
+                &dual_flood_lean,
+                "#!/bin/sh\n\
+                 is_run=0\n\
+                 prev=\"\"\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$a\" = \"--run\" ]; then is_run=1; fi\n\
+                   if [ \"$prev\" = \"-o\" ]; then olean=\"$a\"; fi\n\
+                   prev=\"$a\"\n\
+                 done\n\
+                 if [ \"$is_run\" = \"1\" ]; then\n\
+                   i=0\n\
+                   while [ \"$i\" -lt 260 ]; do\n\
+                     printf 'αβγδεζηθικλμνξοπρστυφχψω-stdout-flood-%04d-0123456789abcdef\\n' \"$i\"\n\
+                     printf 'αβγδεζηθικλμνξοπρστυφχψω-stderr-flood-%04d-0123456789abcdef\\n' \"$i\" >&2\n\
+                     i=$((i + 1))\n\
+                   done\n\
+                   printf 'DUAL_FLOOD_EXTRACT_STDERR_FINAL_LINE\\n' >&2\n\
+                   exit 2\n\
+                 fi\n\
+                 printf 'o' > \"$olean\"\n",
+            );
+            let dual_compile_lean = tc_root.join("lean-dual-compile-flood");
+            write_exec_script(
+                &dual_compile_lean,
+                "#!/bin/sh\n\
+                 i=0\n\
+                 while [ \"$i\" -lt 260 ]; do\n\
+                   printf 'αβγδεζηθικλμνξοπρστυφχψω-stdout-flood-%04d-0123456789abcdef\\n' \"$i\"\n\
+                   printf 'αβγδεζηθικλμνξοπρστυφχψω-stderr-flood-%04d-0123456789abcdef\\n' \"$i\" >&2\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 printf 'DUAL_FLOOD_COMPILE_STDERR_FINAL_LINE\\n' >&2\n\
+                 exit 1\n",
+            );
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
+            let session = layer.open_session().unwrap();
+            let tc_compile = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: dual_compile_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&dual_compile_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let err_c = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc_compile,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &tmp.path().join("out-dual-compile"),
+                    statement_mode: StatementSideMode::ProofOnly,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            match err_c {
+                ExportRunError::ElaborationFailed { side, diagnostics } => {
+                    assert_eq!(side, ExportSide::Proof);
+                    assert!(diagnostics.len() <= MAX_ELAB_DIAGNOSTICS_BYTES);
+                    assert!(
+                        diagnostics.contains("DUAL_FLOOD_COMPILE_STDERR_FINAL_LINE"),
+                        "trailing stderr line lost in compile dual-stream flood: {diagnostics:?}"
+                    );
+                    assert!(
+                        !diagnostics.contains("teardown:"),
+                        "routine fallback teardown banner should not pollute ElaborationFailed: {diagnostics:?}"
+                    );
+                }
+                other => panic!("expected ElaborationFailed, got {other:?}"),
+            }
+
+            let tc_extract = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: dual_flood_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&dual_flood_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let err_e = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 2),
+                &tc_extract,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &tmp.path().join("out-dual-extract"),
+                    statement_mode: StatementSideMode::RewriteToSorry,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            match err_e {
+                ExportRunError::ElaborationFailed { side, diagnostics } => {
+                    assert_eq!(side, ExportSide::Statement);
+                    assert!(diagnostics.len() <= MAX_ELAB_DIAGNOSTICS_BYTES);
+                    assert!(
+                        diagnostics.contains("DUAL_FLOOD_EXTRACT_STDERR_FINAL_LINE"),
+                        "trailing stderr line lost in extract-spans dual-stream flood: {diagnostics:?}"
+                    );
+                }
+                other => panic!("expected ElaborationFailed, got {other:?}"),
+            }
+            assert_all_handoffs_removed(&handoffs);
+        }
+
+        // 15. Malformed worker sideband report surfaces `protocol_error:` in JobFailed detail.
+        {
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
+            let session = layer.open_session().unwrap();
+            let bad_report_worker = tc_root.join("worker-bad-report");
+            write_exec_script(
+                &bad_report_worker,
+                "#!/bin/sh\n\
+                 printf 'final bogus_protocol_line\\n' > \"$KRINO_REPORT_FILE\"\n\
+                 exit 0\n",
+            );
+            let tc = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: ok_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&ok_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let err = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: bad_report_worker,
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &tmp.path().join("out-bad-report"),
+                    statement_mode: StatementSideMode::ProofOnly,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ExportRunError::JobFailed { ref detail, .. } if detail.contains("protocol_error:")),
+                "expected JobFailed containing protocol_error:, got {err:?}"
+            );
+            assert_all_handoffs_removed(&handoffs);
+        }
+
+        // 16. Deterministic pre-seal cancellation: worker exits 0 cleanly and becomes a zombie
+        //     before `layer.poll_backend()` reaps it; the test clock flips `cancel` right before
+        //     that poll so `run_worker_job` succeeds and `export_and_seal` aborts before sealing.
+        {
+            #[derive(Clone)]
+            struct CancelBeforeSealClock {
+                inner: MonotonicClock,
+                pid_file: PathBuf,
+                cancel: Arc<AtomicBool>,
+                arm_on_poll_tick: Arc<std::sync::atomic::AtomicUsize>,
+            }
+            impl JobClock for CancelBeforeSealClock {
+                fn now_ns(&mut self) -> u64 {
+                    let n = self
+                        .arm_on_poll_tick
+                        .fetch_add(1, Ordering::AcqRel)
+                        .saturating_add(1);
+                    // Call 1 is `submit_single` (before worker spawns); call 2 is the first
+                    // `layer.tick_clock()` inside `run_worker_job`'s loop, right before `poll_backend()`.
+                    if n == 2 {
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        let pid: u32 = loop {
+                            if let Ok(text) = fs::read_to_string(&self.pid_file)
+                                && let Ok(p) = text.trim().parse::<u32>()
+                            {
+                                break p;
+                            }
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for fake worker pid file '{}'",
+                                self.pid_file.display()
+                            );
+                            std::thread::sleep(Duration::from_millis(1));
+                        };
+                        let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
+                        loop {
+                            if let Ok(stat) = fs::read_to_string(&stat_path)
+                                && let Some(after) = stat.rsplit_once(')').map(|(_, r)| r)
+                                && after.trim_start().starts_with('Z')
+                            {
+                                break;
+                            }
+                            assert!(
+                                Instant::now() < deadline,
+                                "timed out waiting for fake worker pid {pid} to become zombie"
+                            );
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        self.cancel.store(true, Ordering::Release);
+                    }
+                    self.inner.now_ns()
+                }
+                fn fork(&self) -> Box<dyn JobClock> {
+                    Box::new(self.inner.clone())
+                }
+            }
+
+            let pid_file = tmp.path().join("pre-seal-worker.pid");
+            let pre_seal_cancel = Arc::new(AtomicBool::new(false));
+            let clock = CancelBeforeSealClock {
+                inner: MonotonicClock::new(),
+                pid_file: pid_file.clone(),
+                cancel: pre_seal_cancel.clone(),
+                arm_on_poll_tick: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            };
+            let dispatch = ExportDispatch::new();
+            let base_resolver = make_export_resolver(&dispatch);
+            let cfg = HostBackendConfig {
+                cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+                ..HostBackendConfig::default()
+            };
+            let backend = HostBackend::new(clock.fork(), cfg, base_resolver).unwrap();
+            let mut layer = JobLayer::new(backend, clock);
+            let session = layer.open_session().unwrap();
+
+            let pre_seal_worker = tc_root.join("worker-pre-seal");
+            let payload_sh = minimal_valid_export_sh("Demo");
+            write_exec_script(
+                &pre_seal_worker,
+                &format!(
+                    "#!/bin/sh\n\
+                     set -eu\n\
+                     hdir=\"\"\n\
+                     ofile=\"\"\n\
+                     while [ \"$#\" -gt 0 ]; do\n\
+                       case \"$1\" in\n\
+                         --handoff-dir) hdir=\"$2\"; shift 2 ;;\n\
+                         --output-file) ofile=\"$2\"; shift 2 ;;\n\
+                         *) shift ;;\n\
+                       esac\n\
+                     done\n\
+                     (\n\
+                       {payload_sh}\n\
+                     ) > \"$hdir/$ofile\"\n\
+                     sz=$(wc -c < \"$hdir/$ofile\" | tr -d ' ')\n\
+                     printf 'final ok export=%s size=%s\\n' \"$ofile\" \"$sz\" > \"$KRINO_REPORT_FILE\"\n\
+                     printf '%s\\n' \"$$\" > \"{}.tmp\"\n\
+                     mv \"{}.tmp\" \"{}\"\n\
+                     exit 0\n",
+                    pid_file.display(),
+                    pid_file.display(),
+                    pid_file.display()
+                ),
+            );
+            let tc = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: ok_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&ok_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let out_dir = tmp.path().join("out-pre-seal-cancel");
+            let err = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: pre_seal_worker,
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &out_dir,
+                    statement_mode: StatementSideMode::ProofOnly,
+                },
+                &pre_seal_cancel,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ExportRunError::JobFailed {
+                        side: ExportSide::Proof,
+                        terminal: TerminalState::Cancelled(_),
+                        ..
+                    }
+                ),
+                "expected pre-seal Cancelled, got {err:?}"
+            );
+            assert!(
+                !out_dir.exists(),
+                "pre-seal cancellation must not create output_dir"
+            );
         }
     }
 }

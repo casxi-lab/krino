@@ -28,7 +28,7 @@ use krino_check::whitelist::{
 
 const BODY_FUZZ_SEED: u64 = 0x4B52_494E_4F5F_4244;
 const BODY_FUZZ_ITERATIONS: usize = 4_096;
-const MIN_RANDOM_BODY_SAMPLES: usize = 2_500;
+const MIN_RANDOM_BODY_SAMPLES: usize = 2_868;
 const SEAL_FUZZ_SEED: u64 = 0x4B52_494E_4F5F_534C;
 const SEAL_FUZZ_RANDOM_ITERATIONS: usize = 256;
 
@@ -698,6 +698,17 @@ fn fuzz_export_body_stream_deterministic_and_hits_all_rejection_kinds() {
     let mut random_body_samples = 0usize;
     let mut targeted_idx = 0usize;
 
+    // Verify every baseline template (including the full 22-record template) is accepted verbatim
+    // before mutating it in the fuzz loop.
+    for variant in 0..4 {
+        let (tpl, targets) = valid_export_template(variant);
+        let mut reader = BufReader::new(Cursor::new(tpl.as_slice()));
+        let validated = validate_export_stream(&mut reader, &targets, ExportLimits::default())
+            .unwrap_or_else(|e| panic!("baseline export template {variant} rejected: {e}"));
+        assert_independent_export_framing(&tpl, validated.lines, validated.bytes);
+        assert_eq!(validated.sha256, sha256(&tpl));
+    }
+
     // Exercise IoError on both line 1 (header) and line 2 (body).
     let mut fail_hdr = FailingReader {
         prefix: Vec::new(),
@@ -1096,10 +1107,12 @@ fn fuzz_seal_bundle_single_byte_tampering_and_hits_all_rejection_kinds() {
 ///
 /// Accounts for Rust std `BTreeMap` leaf nodes (capacity `2*B - 1 = 11`
 /// `(String, JsonValue)` entries plus header per non-empty node, ~632 B on
-/// 64-bit targets) without double-counting child `JsonValue` slots already
-/// owned inside `Vec` or `BTreeMap` node buffers.
+/// 64-bit targets, and conservative `B = 6` minimum fill on multi-leaf maps
+/// built by sequential insertion) without double-counting child `JsonValue`
+/// slots already owned inside `Vec` or `BTreeMap` node buffers.
 fn estimate_json_value_bytes(val: &JsonValue) -> usize {
     const BTREE_LEAF_CAP: usize = 11;
+    const BTREE_MIN_LEAF_FILL: usize = 6;
     const BTREE_LEAF_BYTES: usize =
         BTREE_LEAF_CAP * (size_of::<String>() + size_of::<JsonValue>()) + 16;
 
@@ -1119,12 +1132,17 @@ fn estimate_json_value_bytes(val: &JsonValue) -> usize {
             }
             JsonValue::Object(map) => {
                 if !map.is_empty() {
-                    let leaf_nodes = map.len().div_ceil(BTREE_LEAF_CAP);
-                    let internal_nodes = if leaf_nodes > 1 {
-                        leaf_nodes.div_ceil(BTREE_LEAF_CAP)
+                    let leaf_nodes = if map.len() <= BTREE_LEAF_CAP {
+                        1
                     } else {
-                        0
+                        map.len().div_ceil(BTREE_MIN_LEAF_FILL)
                     };
+                    let mut internal_nodes = 0usize;
+                    let mut level = leaf_nodes;
+                    while level > 1 {
+                        level = level.div_ceil(BTREE_MIN_LEAF_FILL);
+                        internal_nodes += level;
+                    }
                     total += (leaf_nodes + internal_nodes) * BTREE_LEAF_BYTES;
                     for (k, child) in map {
                         total += k.capacity();
@@ -1150,17 +1168,17 @@ fn profile_single_line_json_memory_bound() {
         long_str_line.len()
     );
 
-    // 2. Dense flat integer array line (~128 KiB of `,0` elements; each `0` has heap cap 1).
+    // 2. Dense flat integer array line (65,537 `,0` elements, triggering Vec capacity doubling).
     let mut dense_arr = String::from("{\"a\":[0");
-    for _ in 0..65_535 {
+    for _ in 0..65_536 {
         dense_arr.push_str(",0");
     }
     dense_arr.push_str("]}");
     let v_arr = parse_json_line(&dense_arr, 32).expect("parse dense array line");
     let est_arr = estimate_json_value_bytes(&v_arr);
     assert!(
-        est_arr <= dense_arr.len() * 32,
-        "dense flat array AST estimate {est_arr} exceeded 32x input {}",
+        est_arr <= dense_arr.len() * 33,
+        "dense flat array AST estimate {est_arr} exceeded 33x input {}",
         dense_arr.len()
     );
 
@@ -1193,7 +1211,8 @@ fn profile_single_line_json_memory_bound() {
         deep_arr.len()
     );
 
-    // 4. Dense single flat object (~64 KiB of short unique keys).
+    // 4. Dense single flat objects (>= 12 keys, modeling 6-entry sequential-insert leaf splits):
+    //    4,096 5-char keys, 8,556 1-2 char keys, and a 12-key 1-char-key split boundary.
     let mut dense_obj = String::from("{");
     for i in 0..4_096 {
         if i > 0 {
@@ -1205,9 +1224,50 @@ fn profile_single_line_json_memory_bound() {
     let v_obj = parse_json_line(&dense_obj, 32).expect("parse dense object line");
     let est_obj = estimate_json_value_bytes(&v_obj);
     assert!(
-        est_obj <= dense_obj.len() * 16,
-        "dense single object AST estimate {est_obj} exceeded 16x input {}",
+        est_obj <= dense_obj.len() * 32,
+        "dense single object AST estimate {est_obj} exceeded 32x input {}",
         dense_obj.len()
+    );
+
+    let mut short_key_obj = String::from("{");
+    let mut emitted = 0usize;
+    'keys: for b1 in 33u8..=126u8 {
+        if matches!(b1, b'"' | b'\\') {
+            continue;
+        }
+        for b2 in 33u8..=126u8 {
+            if matches!(b2, b'"' | b'\\') {
+                continue;
+            }
+            if emitted > 0 {
+                short_key_obj.push(',');
+            }
+            short_key_obj.push('"');
+            short_key_obj.push(b1 as char);
+            short_key_obj.push(b2 as char);
+            short_key_obj.push_str("\":0");
+            emitted += 1;
+            if emitted == 8_556 {
+                break 'keys;
+            }
+        }
+    }
+    short_key_obj.push('}');
+    let v_short = parse_json_line(&short_key_obj, 32).expect("parse 8556-key object line");
+    let est_short = estimate_json_value_bytes(&v_short);
+    assert!(
+        est_short <= short_key_obj.len() * 32,
+        "8556-key single object AST estimate {est_short} exceeded 32x input {}",
+        short_key_obj.len()
+    );
+
+    let split_obj = "{\"a\":0,\"b\":0,\"c\":0,\"d\":0,\"e\":0,\"f\":0,\"g\":0,\"h\":0,\"i\":0,\"j\":0,\"k\":0,\"l\":0}";
+    let v_split = parse_json_line(split_obj, 32).expect("parse 12-key split object");
+    let est_split = estimate_json_value_bytes(&v_split);
+    assert!(
+        est_split <= split_obj.len() * 32,
+        "12-key split object AST estimate {est_split} exceeded 32x input {}",
+        split_obj.len()
     );
 
     // 5. Worst-case tiny non-empty objects `,{"":0}` (~64 KiB) and 30-deep nested objects (~64 KiB):

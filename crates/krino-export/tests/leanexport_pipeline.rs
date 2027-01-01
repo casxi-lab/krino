@@ -1,15 +1,20 @@
 #![forbid(unsafe_code)]
 
 //! Pinned-toolchain integration tests for `krino-export`:
-//! - Export determinism across repeated runs on the same `.olean` and across
-//!   fresh rebuilds in clean directories with different path lengths.
-//! - End-to-end proof + span-extraction + trusted rewrite + independent
-//!   statement-side export + dual `krino.seal/0` sealing across all 5 corpus
-//!   files (7 theorems) and syntax coverage fixtures (including `private`,
-//!   `where`, `termination_by`/`decreasing_by`, `whereStructInst`, `declValEqns`,
-//!   and multibyte UTF-8 boundaries).
-//! - Empirical behavior of `leanexport` on numeric name segments and invalid /
-//!   missing constant names.
+//! - Export determinism across repeated runs on the same `.olean`, across
+//!   fresh rebuilds in clean directories with different path lengths, and
+//!   across multi-threaded (`-j 2`, `LEAN_NUM_THREADS=2`) clean rebuilds on
+//!   all 5 `corpus/core/` files (7 theorems).
+//! - End-to-end proof + span-extraction + trusted rewrite + byte-for-byte
+//!   rewritten `statement_source` checks + independent statement-side export +
+//!   dual `krino.seal/0` sealing across all 5 corpus files (7 theorems) and
+//!   syntax coverage fixtures (including `private`, `where`,
+//!   `termination_by`/`decreasing_by`, `whereStructInst`, `declValEqns`,
+//!   `mutual`, `... in` modifiers, and multibyte UTF-8 boundaries).
+//! - Direct span-extractor negative tests (earlier command elaboration and
+//!   parse errors, plus non-default `maxHeartbeats` enforcement) and empirical
+//!   behavior of `leanexport` on numeric name segments and invalid / missing
+//!   constant names.
 
 #[cfg(target_os = "linux")]
 use std::fs;
@@ -272,17 +277,16 @@ fn pinned_corpus_export_determinism_same_olean_and_clean_rebuilds() {
                 "{stem}: leanexport differed between clean rebuilds in different-length paths"
             );
 
-            // Also verify multi-threaded (`-j 2`, `LEAN_NUM_THREADS=2`) rebuild matches byte-for-byte.
-            if matches!(stem, "induction" | "numbers") {
-                let dir_mt = tmp.path().join(format!("mt2-{stem}"));
-                fs::create_dir(&dir_mt).unwrap();
-                compile_in(&dir_mt, "2");
-                let mt_export = export_in(&dir_mt, "2");
-                assert_eq!(
-                    same_1, mt_export,
-                    "{stem}: multi-threaded (-j 2, LEAN_NUM_THREADS=2) export differed from single-threaded"
-                );
-            }
+            // Also verify multi-threaded (`-j 2`, `LEAN_NUM_THREADS=2`) rebuild matches byte-for-byte
+            // across all 5 corpus files.
+            let dir_mt = tmp.path().join(format!("mt2-{stem}"));
+            fs::create_dir(&dir_mt).unwrap();
+            compile_in(&dir_mt, "2");
+            let mt_export = export_in(&dir_mt, "2");
+            assert_eq!(
+                same_1, mt_export,
+                "{stem}: multi-threaded (-j 2, LEAN_NUM_THREADS=2) export differed from single-threaded"
+            );
         }
     }
 }
@@ -646,7 +650,9 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
         // 2c. Direct span-extractor negative tests proving earlier command errors are accumulated
         //     across commands (never cleared by a later valid theorem) and exit with status 2:
         //     (i) command 1 has an elaboration error while command 2 is a valid target theorem;
-        //     (ii) `hb_src` run with default maxHeartbeats (200000 != 345678) exits with status 2.
+        //     (ii) command 1 has a syntax/parse error (suppressing elab errors so only parseMessages
+        //          catches it) while command 2 is a valid target theorem;
+        //     (iii) `hb_src` run with default maxHeartbeats (200000 != 345678) exits with status 2.
         let direct_dir = tmp.path().join("direct-span-neg");
         fs::create_dir(&direct_dir).unwrap();
         let script_path = direct_dir.join("krino-extract-proof-spans.lean");
@@ -687,6 +693,43 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
         assert!(
             !earlier_out.exists(),
             "span output file must not be created on elaboration error"
+        );
+
+        let parse_err_src = "def broken_syntax :=\ntheorem ok_after_parse : True := trivial\n";
+        let parse_err_path = direct_dir.join("ParseErr.lean");
+        let parse_out = direct_dir.join("parse-spans.json");
+        fs::write(&parse_err_path, parse_err_src).unwrap();
+        let out_parse = Command::new(&tc.lean)
+            .args([
+                "-j",
+                "1",
+                "--run",
+                "krino-extract-proof-spans.lean",
+                "ParseErr",
+                "ParseErr.lean",
+                "parse-spans.json",
+                "default",
+                "--",
+                "ok_after_parse",
+            ])
+            .current_dir(&direct_dir)
+            .env_clear()
+            .env("LEAN_SYSROOT", &tc.root)
+            .env("LEAN_PATH", &direct_dir)
+            .env("LEAN_ABORT_ON_PANIC", "1")
+            .env("TMPDIR", &direct_dir)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run span extractor on earlier-command parse error");
+        assert_eq!(
+            out_parse.status.code(),
+            Some(krino_export::WORKER_EXIT_ELAB_ERROR),
+            "earlier command parse error must survive later valid theorem and exit 2; stderr={:?}",
+            String::from_utf8_lossy(&out_parse.stderr)
+        );
+        assert!(
+            !parse_out.exists(),
+            "span output file must not be created on parse error"
         );
 
         let hb_neg_path = direct_dir.join("HbNeg.lean");
