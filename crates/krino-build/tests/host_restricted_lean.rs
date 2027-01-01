@@ -8,6 +8,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+// Serialize non-ignored tests that spawn subprocesses in this test binary:
+// concurrent fork()/exec() across threads can briefly inherit another child's
+// stdout/stderr pipe write end (causing fallback-mode teardown to see open
+// pipes) or an open writable fd to a freshly written mock script (causing
+// ETXTBSY).
+static SUBPROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_subprocess_tests() -> MutexGuard<'static, ()> {
+    SUBPROCESS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 use krino_build::{
     BuildError, CompileOutcome, CompileRequest, CompileSeverity, DISALLOWED_EVAL_KINDS, ExitReason,
@@ -478,6 +492,7 @@ fn prepare_run_command_refuses_when_only_host_options_restricted_mode_is_true() 
 
 #[test]
 fn check_restricted_syntax_host_errors_and_cleans_scratch_when_helper_exits_zero_without_report() {
+    let _subprocess_guard = lock_subprocess_tests();
     let mut work = HandoffDir::new("restricted-missing-report-host").expect("handoff");
     let scratches = work.path().join("scratches");
     fs::create_dir(&scratches).expect("mkdir scratches");
@@ -507,6 +522,7 @@ fn check_restricted_syntax_host_errors_and_cleans_scratch_when_helper_exits_zero
 
 #[test]
 fn check_restricted_syntax_host_cleanup_failed_preserves_completed_record() {
+    let _subprocess_guard = lock_subprocess_tests();
     struct RestoreMode(PathBuf);
     impl Drop for RestoreMode {
         fn drop(&mut self) {
