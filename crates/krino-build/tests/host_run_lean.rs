@@ -2109,3 +2109,92 @@ fn compile_host_ignores_user_eval_writes_to_report_file() {
     }
     work.cleanup().expect("cleanup");
 }
+
+#[test]
+fn finalize_run_record_rejects_terminal_unsettled_job_until_backend_reaps() {
+    let mut work = HandoffDir::new("run-terminal-unsettled").expect("handoff");
+    let script = work.path().join("stage_then_sleep.sh");
+    fs::write(
+        &script,
+        "#!/bin/sh\necho out\nprintf 'stage 2 ok\\n' > \"$KRINO_REPORT_FILE\"\nexec sleep 30\n",
+    )
+    .expect("write script");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod script");
+
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        ..HostRunOptions::default()
+    };
+    let req = RunRequest::new(
+        RunMode::NativeCompiled {
+            binary_path: script,
+            manifest_sha256: None,
+        },
+        JobBudget::new(1, 500),
+    )
+    .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
+
+    let clock = ManualClock::new(0);
+    let (backend, slot) = create_run_backend(&clock, &opts).expect("backend");
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let mut prep = prepare_run_command(None, &req, &opts).expect("prepare");
+    prep.spec_mut_unchecked().parse_sideband_report = true;
+    let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
+    let job = pending.job_id;
+
+    let term_dl = Instant::now() + Duration::from_secs(10);
+    while layer.terminal(job).is_none() {
+        assert!(
+            Instant::now() < term_dl,
+            "job did not reach terminal state within 10s"
+        );
+        let _ = layer.wait_one_event();
+    }
+    assert!(layer.terminal(job).is_some());
+    assert!(
+        !layer.backend().is_job_settled(job),
+        "backend must still hold job active right after protocol-error StageDone"
+    );
+    let scratch = pending.scratch_dir().expect("active scratch").to_path_buf();
+    assert!(scratch.is_dir());
+    assert!(matches!(
+        finalize_run_record(&mut layer, &mut pending),
+        Err(BuildError::InvalidRequest(_))
+    ));
+    assert!(
+        scratch.is_dir(),
+        "unsettled finalize_run_record must preserve active scratch"
+    );
+    assert_eq!(pending.scratch_dir(), Some(scratch.as_path()));
+
+    let settle_dl = Instant::now() + Duration::from_secs(10);
+    while !layer.backend().is_job_settled(job) {
+        assert!(
+            Instant::now() < settle_dl,
+            "backend did not settle job within 10s"
+        );
+        let _ = layer.poll_backend();
+        if !layer.backend().is_job_settled(job) {
+            let _ = layer.wait_one_event();
+        }
+    }
+
+    let rec = finalize_run_record(&mut layer, &mut pending).expect("finalize after settle");
+    assert_eq!(
+        rec.exit,
+        ExitReason::WorkerLost {
+            reason: FailureReason::ProtocolError,
+        }
+    );
+    assert!(
+        rec.stdout.as_ref().is_some_and(|s| s.head.contains("out")),
+        "expected 'out' in stdout, got {:?}",
+        rec.stdout
+    );
+    assert!(rec.memory_enforcement.is_some());
+    assert!(!scratch.exists(), "finalize must remove scratch");
+    assert!(pending.scratch_dir().is_none());
+    assert!(layer.shutdown().is_empty());
+    work.cleanup().expect("cleanup");
+}
