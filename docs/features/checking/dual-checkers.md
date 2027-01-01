@@ -267,9 +267,10 @@ through `krino-job`'s `WorkerRole::Check` jobs using the dedicated
   If `commit_gate(P)` fails to apply, synthesis degrades fail-closed to
   `Error` (recording the gate-failure reason in `con_ron.diagnostic_notes`,
   even when `con_ron.exit_code` is `Some(0)`). Whenever the runner converges an
-  uncommitted composite parent `P` (pre-submission failure of child 1, bad
-  child 1 or child 2 result file, post-check reverification failure,
-  post-child-2 cancellation, or commit-gate failure), it cancels `P` with
+  uncommitted composite parent `P` (for example, pre-submission failure of
+  child 1 or child 2, bad child 1 or child 2 result file, between-checker or
+  post-child-2 cancellation, dispatch/submission error, post-check
+  reverification failure, or commit-gate failure), it cancels `P` with
   `CancelReason::SessionClosed` as a fixed placeholder reason: that placeholder
   does **not** mean the caller's session was closed, and callers must read the
   actual cause from the `CheckRunOutcome` variant, `SynthesisResult`, and
@@ -277,8 +278,11 @@ through `krino-job`'s `WorkerRole::Check` jobs using the dedicated
   run is the caller's responsibility (`run_dual_check` submits directly under
   `request.session`). In each `CheckerRunRecord`, `pinned_revision` records the
   compiled pinned upstream revision requested by the binary spec; whether the
-  binary actually passed two-stage SHA-256 verification is reported solely by
-  `verified_binary_sha256`.
+  binary passed two-stage SHA-256 verification is reported solely by
+  `verified_binary_sha256` (`Some` means both staging and pre-exec digest
+  checks were confirmed; `None` means no confirmed verification result,
+  including verification failure, `ResourceExhausted`, or missing/contradictory
+  worker results).
 - **Non-cgroup fallback mode caveats.** Under non-cgroup process-group
   fallback mode, two host boundaries apply: (1) memory budgets are **not
   enforced** — `krino-job` records `MemoryEnforcement::UnenforcedNoCgroup`

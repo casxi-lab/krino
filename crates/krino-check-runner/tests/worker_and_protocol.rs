@@ -23,8 +23,8 @@ use krino_check_runner::{
     PARANOID_DEFAULT_MEMORY_SOFT_BYTES, PARANOID_DEFAULT_THREADS, ResultFileReadError,
     VerifiedSpawnError, WORKER_EXIT_NON_ACCEPTED, WORKER_EXIT_USAGE, WORKER_RESULT_SCHEMA,
     WorkerResultFile, drain_stream_bounded_to_eof, is_etxtbsy, read_and_validate_worker_result,
-    reclassify_con_ron_outcome, reclassify_paranoid_outcome, retry_on_etxtbsy,
-    retry_verified_spawn, temp_result_path, write_result_file_atomic,
+    reclassify_con_ron_outcome, reclassify_paranoid_outcome, retry_verified_spawn,
+    temp_result_path, write_result_file_atomic,
 };
 use krino_job::{
     BudgetKind, CancelDetail, CancelReason, CompletedOutcome, CompletionKind, ExhaustionDetail,
@@ -224,8 +224,9 @@ fn worker_result_json_roundtrip_and_strict_rejections() {
     assert!(WorkerResultFile::from_json_str(&zero_escaped.to_json_string()).is_ok());
 
     // Oversized pre_exec_error / spawn_error notes are capped at MAX_ERROR_NOTE_BYTES
-    // on UTF-8 boundaries with explicit "...[truncated]" marker.
-    let long_err = "é".repeat(MAX_ERROR_NOTE_BYTES);
+    // on UTF-8 boundaries with explicit "...[truncated]" marker (3-byte '€' hits
+    // a non-char-boundary cut at 4082 % 3 == 2).
+    let long_err = "€".repeat(MAX_ERROR_NOTE_BYTES);
     let mut pre_err_rf = WorkerResultFile::launch_error(
         CheckerKind::ConRon,
         digest,
@@ -282,15 +283,20 @@ fn worker_result_json_roundtrip_and_strict_rejections() {
     let dup_key = format!("{{\"schema\":\"a\",{}", &raw[1..]);
     let trailing = format!("{raw} trailing");
     let deep_nest = r#"{"a":[[[[[[1]]]]]]}"#;
-    for (label, bad_json) in [
-        ("duplicate_key", dup_key.as_str()),
-        ("trailing_data", trailing.as_str()),
-        ("excessive_depth", deep_nest),
+    for (label, bad_json, expected_substr) in [
+        ("duplicate_key", dup_key.as_str(), ""),
+        ("trailing_data", trailing.as_str(), ""),
+        ("excessive_depth", deep_nest, "nesting depth"),
     ] {
-        assert!(
-            WorkerResultFile::from_json_str(bad_json).is_err(),
-            "{label} must be rejected"
-        );
+        let Err(err) = WorkerResultFile::from_json_str(bad_json) else {
+            panic!("{label} must be rejected");
+        };
+        if !expected_substr.is_empty() {
+            assert!(
+                err.contains(expected_substr),
+                "{label} error {err:?} must mention {expected_substr:?}"
+            );
+        }
     }
 }
 
@@ -407,15 +413,21 @@ fn read_and_validate_worker_result_rejects_oversize_symlink_and_mismatches() {
 }
 
 #[test]
-fn retry_on_etxtbsy_bounds_retries_and_short_circuits_other_errors() {
-    let mut attempts = 0u32;
+fn retry_verified_spawn_bounds_retries_and_short_circuits_other_errors() {
+    // 1. Bounded ETXTBSY retries succeed on 4th attempt, calling verify before every spawn.
+    let mut spawn_attempts = 0u32;
     let mut slept = Vec::new();
-    let ok = retry_on_etxtbsy(
+    let mut verify_attempts = Vec::new();
+    let ok = retry_verified_spawn(
         MAX_ETXTBSY_RETRIES,
         |n| slept.push(n),
+        |a| {
+            verify_attempts.push(a);
+            Ok::<(), &str>(())
+        },
         || {
-            attempts += 1;
-            if attempts <= 3 {
+            spawn_attempts += 1;
+            if spawn_attempts <= 3 {
                 Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
             } else {
                 Ok("spawned")
@@ -425,26 +437,47 @@ fn retry_on_etxtbsy_bounds_retries_and_short_circuits_other_errors() {
     .expect("succeeds on 4th attempt");
     assert_eq!(ok, "spawned");
     assert_eq!(slept, [1, 2, 3]);
+    assert_eq!(verify_attempts, [0, 1, 2, 3]);
 
-    // Exhausted ETXTBSY retries (simulated via raw errno 26 as well).
-    let (err, retries) = retry_on_etxtbsy(
-        MAX_ETXTBSY_RETRIES,
+    // 2. Exhausted ETXTBSY retries (simulated via raw errno 26), verifying before each spawn.
+    let mut exhaust_verifies = Vec::new();
+    let res = retry_verified_spawn(
+        2,
         |_| {},
+        |a| {
+            exhaust_verifies.push(a);
+            Ok::<(), &str>(())
+        },
         || -> io::Result<()> { Err(io::Error::from_raw_os_error(26)) },
-    )
-    .expect_err("must exhaust");
-    assert!(is_etxtbsy(&err));
-    assert_eq!(retries, MAX_ETXTBSY_RETRIES);
+    );
+    match res {
+        Err(VerifiedSpawnError::SpawnFailed { error, retries }) => {
+            assert!(is_etxtbsy(&error));
+            assert_eq!(retries, 2);
+        }
+        other => panic!("expected SpawnFailed, got {other:?}"),
+    }
+    assert_eq!(exhaust_verifies, [0, 1, 2]);
 
-    // Non-ETXTBSY error fails immediately with zero retries.
-    let (err, retries) = retry_on_etxtbsy(
+    // 3. Non-ETXTBSY error fails immediately with zero retries and a single verify.
+    let mut short_verifies = Vec::new();
+    let res = retry_verified_spawn(
         MAX_ETXTBSY_RETRIES,
         |_| panic!("must not retry NotFound"),
+        |a| {
+            short_verifies.push(a);
+            Ok::<(), &str>(())
+        },
         || -> io::Result<()> { Err(io::Error::from(io::ErrorKind::NotFound)) },
-    )
-    .expect_err("immediate failure");
-    assert_eq!(err.kind(), io::ErrorKind::NotFound);
-    assert_eq!(retries, 0);
+    );
+    match res {
+        Err(VerifiedSpawnError::SpawnFailed { error, retries }) => {
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert_eq!(retries, 0);
+        }
+        other => panic!("expected SpawnFailed, got {other:?}"),
+    }
+    assert_eq!(short_verifies, [0]);
 }
 
 #[test]

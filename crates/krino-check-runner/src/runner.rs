@@ -585,7 +585,9 @@ fn run_one_checker_job<C: JobClock>(
         }
         Err(err) => {
             rec.diagnostic_notes.push(err.to_string());
-            rec.signal = host_record.as_ref().and_then(|r| r.termination_signal);
+            if !is_exhausted {
+                rec.signal = host_record.as_ref().and_then(|r| r.termination_signal);
+            }
         }
     }
     rec.host_record = host_record;
@@ -659,7 +661,10 @@ pub fn run_dual_check<C: JobClock>(
 /// Variant of [`run_dual_check`] accepting a per-poll hook for injected-clock tests.
 ///
 /// `on_poll` is intended for advancing an injected clock and observing job
-/// state; cooperative cancellation should be triggered via `cancel`.
+/// state; cooperative cancellation should be triggered via `cancel`. Calling
+/// `cancel_session` directly from `on_poll` after a child job has already
+/// reached a terminal state is not guaranteed to produce `Cancelled` (use the
+/// `cancel` flag instead).
 pub fn run_dual_check_with_hook<C: JobClock>(
     layer: &mut JobLayer<HostBackend, C>,
     dispatch: &CheckDispatch,
@@ -812,7 +817,10 @@ pub fn run_single_checker<C: JobClock>(
 /// Variant of [`run_single_checker`] accepting a per-poll hook for injected-clock tests.
 ///
 /// `on_poll` is intended for advancing an injected clock and observing job
-/// state; cooperative cancellation should be triggered via `cancel`.
+/// state; cooperative cancellation should be triggered via `cancel`. Calling
+/// `cancel_session` directly from `on_poll` after a child job has already
+/// reached a terminal state is not guaranteed to produce `Cancelled` (use the
+/// `cancel` flag instead).
 pub fn run_single_checker_with_hook<C: JobClock>(
     layer: &mut JobLayer<HostBackend, C>,
     dispatch: &CheckDispatch,
@@ -874,7 +882,10 @@ pub fn run_single_checker_with_hook<C: JobClock>(
 mod tests {
     use super::*;
     use krino_check::checker::CombinedVerdict;
-    use krino_job::{ControllableBackend, ManualClock, MemoryEnforcement, WorkerBudgetEnv};
+    use krino_job::{
+        ControllableBackend, ManualClock, MemoryEnforcement, OutputLimits, OutputPipeline,
+        StreamLimit, WorkerBudgetEnv,
+    };
 
     fn sample_host_record(
         teardown_scope: TeardownScope,
@@ -926,6 +937,25 @@ mod tests {
         let errs = collect_job_cleanup_errors(Some(&started_unconfirmed));
         assert_eq!(errs, ["unconfirmed job teardown: cgroup.kill failed"]);
 
+        // 3b. Started job via output_summary (killed == false) + Unconfirmed +
+        //     RetainedUnconfirmedTeardown -> reports both errors.
+        let mut started_via_summary = sample_host_record(
+            TeardownScope::Unconfirmed,
+            None,
+            ScratchCleanup::RetainedUnconfirmedTeardown {
+                path: "scratch-c".to_owned(),
+            },
+        );
+        started_via_summary.stop_timeline.killed = false;
+        let mut pipeline =
+            OutputPipeline::new(OutputLimits::new(StreamLimit::new(64), 4, 64, 4, 64, 1))
+                .expect("valid output limits");
+        started_via_summary.output_summary = Some(pipeline.finish_summary());
+        let errs = collect_job_cleanup_errors(Some(&started_via_summary));
+        assert_eq!(errs.len(), 2);
+        assert!(errs[0].contains("unconfirmed job teardown"));
+        assert!(errs[1].contains("retained after unconfirmed teardown"));
+
         // 4. Never-started default record (no snapshots/summary, killed == false,
         //    Unconfirmed, Pending) -> empty (no false-positive leak warning).
         let unstarted_default =
@@ -962,6 +992,29 @@ mod tests {
         assert_eq!(missing.len(), 1);
         assert!(missing[0].contains("absent"));
         assert!(missing[0].contains("unknown"));
+    }
+
+    #[test]
+    fn append_cleanup_to_err_preserves_messages_and_empty_noop() {
+        let orig_cfg = CheckRunnerError::InvalidConfig("bad cfg".to_owned());
+        assert_eq!(append_cleanup_to_err(orig_cfg.clone(), &[]), orig_cfg);
+
+        let errs = ["err-a".to_owned(), "err-b".to_owned()];
+        assert_eq!(
+            append_cleanup_to_err(CheckRunnerError::InvalidConfig("cfg".to_owned()), &errs),
+            CheckRunnerError::InvalidConfig("cfg; err-a; err-b".to_owned())
+        );
+        assert_eq!(
+            append_cleanup_to_err(
+                CheckRunnerError::UnwiredDispatch("unwired".to_owned()),
+                &errs
+            ),
+            CheckRunnerError::UnwiredDispatch("unwired; err-a; err-b".to_owned())
+        );
+        assert_eq!(
+            append_cleanup_to_err(CheckRunnerError::JobLayerError("submit".to_owned()), &errs),
+            CheckRunnerError::JobLayerError("submit; err-a; err-b".to_owned())
+        );
     }
 
     #[test]

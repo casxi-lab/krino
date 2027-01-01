@@ -910,6 +910,7 @@ fn serial_non_overlap_across_accept_reject_decline_error_oom_and_bad_result() {
                  if [ \"$checker\" = 'con-ron' ]; then\n\
                    /bin/mkdir '{}' || exit 99\n\
                    echo 'START:con-ron' >> '{}'\n\
+                   /bin/sleep 0.05\n\
                    echo 'END:con-ron' >> '{}'\n\
                    /bin/rmdir '{}'\n\
                    printf 'final check_accepted digest=%s\\n' \"$proof_sha\" > \"$KRINO_REPORT_FILE\"\n\
@@ -1287,6 +1288,9 @@ fn resource_exhausted_without_and_with_result_file_maps_to_resource_exhausted() 
             report.synthesis.verdict(),
             CombinedVerdict::ResourceExhausted
         );
+        assert!(report.con_ron.exit_code.is_none());
+        assert!(report.con_ron.signal.is_none());
+        assert!(report.con_ron.verified_binary_sha256.is_none());
         assert!(layer.shutdown().is_empty());
     }
 
@@ -2420,8 +2424,16 @@ fn cgroup_v2_dual_accept_records_peak_memory_and_commits() {
     let _guard = lock_subprocess_tests();
     let mut dir = test_handoff_dir("cgroup-v2-accept");
     let handoff = make_sealed_handoff(dir.path());
-    let cr_ok = write_fake_checker(&dir.path().join("cr-ok"), "#!/bin/sh\nexit 0\n");
-    let par_ok = write_fake_checker(&dir.path().join("par-ok"), "#!/bin/sh\nexit 0\n");
+    // Brief sleep ensures HostBackend observes each active cgroup v2 scope
+    // before exit rather than racing a near-instantaneous process exit.
+    let cr_ok = write_fake_checker(
+        &dir.path().join("cr-ok"),
+        "#!/bin/sh\n/bin/sleep 0.2\nexit 0\n",
+    );
+    let par_ok = write_fake_checker(
+        &dir.path().join("par-ok"),
+        "#!/bin/sh\n/bin/sleep 0.2\nexit 0\n",
+    );
 
     let (mut layer, dispatch, session) = make_cgroup_layer(ManualClock::new(0));
     let options = make_options(dir.path(), real_worker_bin());
@@ -2471,13 +2483,19 @@ fn cgroup_v2_hard_memory_limit_oom_maps_to_resource_exhausted_and_runs_second_ch
     let _guard = lock_subprocess_tests();
     let mut dir = test_handoff_dir("cgroup-v2-oom");
     let handoff = make_sealed_handoff(dir.path());
+    let started_marker = dir.path().join("cr-oom.started");
     let hard_limit = 32 * 1024 * 1024;
-    // Allocate and touch 128 MiB in 4 MiB chunks (looping until OOM-killed) so
-    // the worker + interpreter start cleanly under 32 MiB and the checker
-    // reliably trips cgroup v2 MemoryMax.
+    // Record a startup marker before bounded 256 MiB (64 x 4 MiB) allocation so
+    // the test proves the checker launched (not pre-launch worker OOM) and caps
+    // memory growth if limits were ever unenforced.
     let cr_oom = write_fake_checker(
         &dir.path().join("cr-oom"),
-        "#!/bin/sh\nexec /usr/bin/python3 -c 'chunks = []\nwhile True:\n    for _ in range(32):\n        b = bytearray(4 * 1024 * 1024)\n        b[::4096] = b\"x\" * (len(b) // 4096)\n        chunks.append(b)\n'\n",
+        &format!(
+            "#!/bin/sh\n\
+             echo started > '{}'\n\
+             exec /usr/bin/python3 -c 'import sys\nchunks = []\nfor _ in range(64):\n    b = bytearray(4 * 1024 * 1024)\n    b[::4096] = b\"x\" * (len(b) // 4096)\n    chunks.append(b)\nsys.exit(42)\n'\n",
+            started_marker.display()
+        ),
     );
     let par_ok = write_fake_checker(&dir.path().join("par-ok"), "#!/bin/sh\nexit 0\n");
 
@@ -2507,12 +2525,17 @@ fn cgroup_v2_hard_memory_limit_oom_maps_to_resource_exhausted_and_runs_second_ch
     let CheckRunOutcome::Synthesized(report) = out else {
         panic!("expected Synthesized, got {out:?}");
     };
+    assert!(
+        started_marker.is_file(),
+        "OOM checker must have started before tripping memory limit"
+    );
     assert_eq!(report.synthesis.con_ron(), ConRonOutcome::ResourceExhausted);
     assert!(matches!(
         report.con_ron.host_record.as_ref().map(|r| &r.memory_enforcement),
         Some(MemoryEnforcement::CgroupV2 { soft_bytes: None, hard_bytes }) if *hard_bytes == hard_limit
     ));
     assert!(report.con_ron.exit_code.is_none());
+    assert!(report.con_ron.signal.is_none());
     assert!(report.con_ron.verified_binary_sha256.is_none());
     assert_eq!(
         report.synthesis.leanchecker_paranoid(),
@@ -2526,6 +2549,213 @@ fn cgroup_v2_hard_memory_limit_oom_maps_to_resource_exhausted_and_runs_second_ch
     assert!(!report.conclusion_committed);
     assert!(layer.committed_conclusions().is_empty());
     assert!(layer.shutdown().is_empty());
+
+    handoff.close().expect("close handoff");
+    dir.cleanup().expect("cleanup");
+}
+
+struct RestorePermsGuard {
+    root: PathBuf,
+    subdir: PathBuf,
+}
+
+impl Drop for RestorePermsGuard {
+    fn drop(&mut self) {
+        if self.subdir.exists() {
+            let _ = fs::set_permissions(&self.subdir, fs::Permissions::from_mode(0o700));
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn job_scratch_cleanup_failure_propagates_across_synthesized_and_cancelled() {
+    let _guard = lock_subprocess_tests();
+    let mut dir = test_handoff_dir("scratch-cleanup-prop");
+    let handoff = make_sealed_handoff(dir.path());
+    let par_ok = write_fake_checker(&dir.path().join("par-ok"), "#!/bin/sh\nexit 0\n");
+
+    let make_guard = |record_path: &Path| {
+        let scratch = fs::read_to_string(record_path)
+            .expect("read recorded scratch path")
+            .trim()
+            .to_owned();
+        RestorePermsGuard {
+            subdir: Path::new(&scratch).join("locked-subdir"),
+            root: PathBuf::from(scratch),
+        }
+    };
+
+    // 1. Synthesized (Accepted): con-ron locks a subdir inside $TMPDIR (0o500) and exits 0.
+    {
+        let scratch_rec = dir.path().join("scratch-1.txt");
+        let cr_lock = write_fake_checker(
+            &dir.path().join("cr-lock-1"),
+            &format!(
+                "#!/bin/sh\n\
+                 /bin/mkdir -p \"$TMPDIR/locked-subdir\"\n\
+                 echo x > \"$TMPDIR/locked-subdir/file\"\n\
+                 echo \"$TMPDIR\" > '{}'\n\
+                 /bin/chmod 500 \"$TMPDIR/locked-subdir\"\n\
+                 exit 0\n",
+                scratch_rec.display()
+            ),
+        );
+        let (mut layer, dispatch, session) = make_layer(ManualClock::new(0));
+        let options = make_options(dir.path(), real_worker_bin());
+        let binaries = CheckerBinaries {
+            con_ron: cr_lock,
+            leanchecker_paranoid: par_ok.clone(),
+        };
+        let req = CheckRunRequest {
+            session,
+            versions: Versions::new(1, 0, 0),
+            handoff: &handoff,
+            binaries: &binaries,
+            options: &options,
+        };
+        let out =
+            run_dual_check(&mut layer, &dispatch, &req, &AtomicBool::new(false)).expect("run 1");
+        let guard = make_guard(&scratch_rec);
+        let CheckRunOutcome::Synthesized(report) = out else {
+            panic!("expected Synthesized, got {out:?}");
+        };
+        assert_eq!(report.synthesis.verdict(), CombinedVerdict::Accepted);
+        assert!(report.conclusion_committed);
+        assert!(
+            report
+                .con_ron
+                .cleanup_errors
+                .iter()
+                .any(|e| e.contains("job scratch cleanup failed")),
+            "expected job scratch cleanup error, got {:?}",
+            report.con_ron.cleanup_errors
+        );
+        drop(guard);
+        assert!(layer.shutdown().is_empty());
+    }
+
+    // 2. Cancelled at child 1 terminal (propagated via cr_rec.cleanup_errors).
+    {
+        let scratch_rec = dir.path().join("scratch-2.txt");
+        let cr_lock = write_fake_checker(
+            &dir.path().join("cr-lock-2"),
+            &format!(
+                "#!/bin/sh\n\
+                 /bin/mkdir -p \"$TMPDIR/locked-subdir\"\n\
+                 echo x > \"$TMPDIR/locked-subdir/file\"\n\
+                 echo \"$TMPDIR\" > '{}'\n\
+                 /bin/chmod 500 \"$TMPDIR/locked-subdir\"\n\
+                 exit 0\n",
+                scratch_rec.display()
+            ),
+        );
+        let (mut layer, dispatch, session) = make_layer(ManualClock::new(0));
+        let options = make_options(dir.path(), real_worker_bin());
+        let binaries = CheckerBinaries {
+            con_ron: cr_lock,
+            leanchecker_paranoid: par_ok.clone(),
+        };
+        let req = CheckRunRequest {
+            session,
+            versions: Versions::new(1, 0, 0),
+            handoff: &handoff,
+            binaries: &binaries,
+            options: &options,
+        };
+        let cancel = AtomicBool::new(false);
+        let out =
+            run_dual_check_with_hook(&mut layer, &dispatch, &req, &cancel, |l, checker, jid| {
+                if checker == CheckerKind::ConRon && l.terminal(jid).is_some() {
+                    cancel.store(true, Ordering::Release);
+                }
+            })
+            .expect("run 2");
+        let guard = make_guard(&scratch_rec);
+        assert!(
+            matches!(
+                &out,
+                CheckRunOutcome::Cancelled { cleanup_errors, .. }
+                    if cleanup_errors.iter().any(|e| e.contains("job scratch cleanup failed"))
+            ),
+            "expected Cancelled with job scratch cleanup error, got {out:?}"
+        );
+        drop(guard);
+        assert!(layer.shutdown().is_empty());
+    }
+
+    // 3. Cancelled mid-run on child 1 (propagated via OneCheckerOutcome::Cancelled).
+    {
+        let scratch_rec = dir.path().join("scratch-3.txt");
+        let ready = dir.path().join("scratch-3.ready");
+        let cr_lock_hang = write_fake_checker(
+            &dir.path().join("cr-lock-3"),
+            &format!(
+                "#!/bin/sh\n\
+                 /bin/mkdir -p \"$TMPDIR/locked-subdir\"\n\
+                 echo x > \"$TMPDIR/locked-subdir/file\"\n\
+                 echo \"$TMPDIR\" > '{}'\n\
+                 /bin/chmod 500 \"$TMPDIR/locked-subdir\"\n\
+                 echo ready > '{}.tmp' && /bin/mv '{}.tmp' '{}'\n\
+                 /bin/sleep 60\n",
+                scratch_rec.display(),
+                ready.display(),
+                ready.display(),
+                ready.display()
+            ),
+        );
+        let clock = ManualClock::new(0);
+        let (mut layer, dispatch, session) = make_layer(clock.clone());
+        let mut options = make_options(dir.path(), real_worker_bin());
+        options.budgets.con_ron = options.budgets.con_ron.with_grace_period_ns(500);
+        let binaries = CheckerBinaries {
+            con_ron: cr_lock_hang,
+            leanchecker_paranoid: par_ok,
+        };
+        let req = CheckRunRequest {
+            session,
+            versions: Versions::new(1, 0, 0),
+            handoff: &handoff,
+            binaries: &binaries,
+            options: &options,
+        };
+        let cancel = AtomicBool::new(false);
+        let poll_started = Instant::now();
+        let mut triggered = false;
+        let mut grace_advanced = false;
+        let out =
+            run_dual_check_with_hook(&mut layer, &dispatch, &req, &cancel, |l, checker, jid| {
+                assert!(
+                    poll_started.elapsed() < Duration::from_secs(30),
+                    "scratch cleanup mid-run cancel poll exceeded 30s"
+                );
+                if checker != CheckerKind::ConRon {
+                    return;
+                }
+                if !triggered && ready.is_file() {
+                    cancel.store(true, Ordering::Release);
+                    triggered = true;
+                } else if triggered
+                    && !grace_advanced
+                    && matches!(l.machine().phase(jid), Some(JobPhase::Stopping { .. }))
+                {
+                    clock.advance_ns(500);
+                    grace_advanced = true;
+                }
+            })
+            .expect("run 3");
+        let guard = make_guard(&scratch_rec);
+        assert!(
+            matches!(
+                &out,
+                CheckRunOutcome::Cancelled { cleanup_errors, .. }
+                    if cleanup_errors.iter().any(|e| e.contains("job scratch cleanup failed"))
+            ),
+            "expected Cancelled with job scratch cleanup error, got {out:?}"
+        );
+        drop(guard);
+        assert!(layer.shutdown().is_empty());
+    }
 
     handoff.close().expect("close handoff");
     dir.cleanup().expect("cleanup");

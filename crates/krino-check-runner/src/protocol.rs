@@ -84,27 +84,6 @@ pub fn drain_stream_bounded_to_eof<R: Read>(
 pub fn is_etxtbsy(err: &io::Error) -> bool {
     err.kind() == io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
 }
-/// Retries `op` up to `max_retries` times on `ETXTBSY`; other errors fail immediately.
-pub fn retry_on_etxtbsy<T, F>(
-    max_retries: u32,
-    mut on_retry: impl FnMut(u32),
-    mut op: F,
-) -> Result<T, (io::Error, u32)>
-where
-    F: FnMut() -> io::Result<T>,
-{
-    let mut retries = 0u32;
-    loop {
-        match op() {
-            Ok(val) => return Ok(val),
-            Err(err) if is_etxtbsy(&err) && retries < max_retries => {
-                retries += 1;
-                on_retry(retries);
-            }
-            Err(err) => return Err((err, retries)),
-        }
-    }
-}
 /// Failure returned by [`retry_verified_spawn`].
 #[derive(Debug)]
 pub enum VerifiedSpawnError<E> {

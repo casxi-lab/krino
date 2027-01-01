@@ -158,13 +158,23 @@ pub struct CheckerRunRecord {
     /// binaries. Whether the binary actually passed two-stage SHA-256
     /// verification is reported solely by `verified_binary_sha256`.
     pub pinned_revision: Option<&'static str>,
-    /// Verified SHA-256 digest of the checker binary. `Some` only when both
-    /// outside-cgroup staging and worker pre-exec verification succeeded.
+    /// Verified SHA-256 digest of the checker binary.
+    ///
+    /// `Some` means both outside-cgroup staging and worker pre-exec digest
+    /// verification were confirmed. `None` means no confirmed verification
+    /// result is available (including verification failure,
+    /// `TerminalState::ResourceExhausted`, or a missing/contradictory worker
+    /// result file).
     pub verified_binary_sha256: Option<Digest>,
     pub argv: Vec<String>,
     pub job_id: Option<JobId>,
     pub terminal_state: Option<TerminalState>,
+    /// Checker exit code when reported; left `None` under
+    /// `TerminalState::ResourceExhausted`.
     pub exit_code: Option<i32>,
+    /// Checker termination signal when reported; left `None` under
+    /// `TerminalState::ResourceExhausted` (inspect
+    /// `host_record.termination_signal` for any host-observed worker signal).
     pub signal: Option<i32>,
     pub stdout: String,
     pub stdout_truncated: bool,
