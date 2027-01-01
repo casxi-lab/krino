@@ -10,8 +10,11 @@ dependency-closure validation, FIPS 180-4 SHA-256 and RFC 8785 (JCS) canonical
 JSON encoding/verification, `krino.seal/0` handoff sealing, `.olean` path and
 magic rejection, safe private handoff opening (`open_for_check`), post-check
 reverification (`reverify_after_check`), pure-byte statement-side source
-rewriting and verification (`rewrite`), and bounded proof-side plus independent
-statement-side export orchestration (`krino-export`). Statement comparison,
+rewriting and verification (`rewrite`), bounded proof-side plus independent
+statement-side export orchestration (`krino-export`), and compiled proof-checker
+pins, exit-code classification, exhaustive 5x4 six-state synthesis, and
+no-follow binary verification and private staging (`checker`; see
+[Dual proof checkers and synthesis](dual-checkers.md)). Statement comparison,
 axiom and unfinished-item analysis, acceptance policy evaluation, and running
 the proof checkers remain planned.
 
@@ -37,9 +40,8 @@ the proof checkers remain planned.
   used; `fs_util.rs`, shared by `seal.rs` and `checker.rs`, queries only
   `std::process::id()` for unique private directory names); running
   `leanexport` and the proof checkers belongs outside `krino-check`. Any caller
-  invoking
-  `leanexport` must explicitly set `LEAN_SYSROOT` to the digest-verified
-  toolchain directory: when `LEAN_SYSROOT` is unset, `leanexport` resolves the
+  invoking `leanexport` must explicitly set `LEAN_SYSROOT` to the
+  digest-verified toolchain directory: when `LEAN_SYSROOT` is unset, `leanexport` resolves the
   sysroot by running `lean --print-prefix` from `PATH`, which may name another
   installation. Lean refuses compiled files that record another commit, but not
   those of a different build that records the same commit, and the first line

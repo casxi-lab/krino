@@ -232,6 +232,52 @@ fn enum_display_labels_and_verdict_priority_order() {
         CheckerKind::LeanCheckerParanoid.to_string(),
         "leanchecker-paranoid"
     );
+    assert_eq!(
+        [
+            CheckerArgErrorKind::ZeroJobs,
+            CheckerArgErrorKind::EmptyPath,
+            CheckerArgErrorKind::NullByteInPath,
+            CheckerArgErrorKind::NotAbsolutePath,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>(),
+        [
+            "zero_jobs",
+            "empty_path",
+            "null_byte_in_path",
+            "not_absolute_path"
+        ]
+    );
+    assert_eq!(
+        [
+            BinaryVerifyErrorKind::NotFound,
+            BinaryVerifyErrorKind::SymlinkRejected,
+            BinaryVerifyErrorKind::DirectoryRejected,
+            BinaryVerifyErrorKind::NotRegularFile,
+            BinaryVerifyErrorKind::EmptyBinary,
+            BinaryVerifyErrorKind::BinaryTooLarge,
+            BinaryVerifyErrorKind::DigestMismatch,
+            BinaryVerifyErrorKind::InvalidProgramName,
+            BinaryVerifyErrorKind::LibDirPresent,
+            BinaryVerifyErrorKind::IoError,
+        ]
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>(),
+        [
+            "not_found",
+            "symlink_rejected",
+            "directory_rejected",
+            "not_regular_file",
+            "empty_binary",
+            "binary_too_large",
+            "digest_mismatch",
+            "invalid_program_name",
+            "lib_dir_present",
+            "io_error",
+        ]
+    );
 }
 
 #[test]
@@ -762,6 +808,21 @@ fn binary_staging_writes_private_bin_copy_and_cleans_up_on_mismatch() {
         );
         assert!(victim.exists(), "close must not follow symlink");
         fs::remove_file(&d).unwrap();
+
+        // Assumes a non-root user (such as the CI runner) so mode 0o500 blocks unlinking.
+        use std::os::unix::fs::PermissionsExt;
+        let staged_ro =
+            stage_verified_binary_with_digest("con-ron", &src_bin, &stage_root, digest, 4096)
+                .expect("stage for read-only close");
+        let ro_dir = staged_ro.private_dir().to_path_buf();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let close_res = staged_ro.close();
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_dir_all(&ro_dir).unwrap();
+        assert_eq!(
+            close_res.unwrap_err().kind(),
+            BinaryVerifyErrorKind::IoError
+        );
     }
     assert_eq!(fs::read_dir(&stage_root).unwrap().count(), 0);
 }

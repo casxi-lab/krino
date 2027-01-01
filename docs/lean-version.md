@@ -43,15 +43,23 @@ move to it.
   answer rests on the Lean compiler, the Lean runtime and GMP. On `linux_aarch64`,
   `readelf -d` lists `libc.so.6`, `ld-linux-aarch64.so.1`, `libpthread.so.0`,
   `libdl.so.2`, `librt.so.1`, and `libm.so.6` (not `libleanshared.so`), along
-  with `DT_RUNPATH: [$ORIGIN/../lib:$ORIGIN/../lib/lean]`.
+  with `DT_RUNPATH: [$ORIGIN/../lib:$ORIGIN/../lib/lean]`, and `ldd`
+  additionally shows `linux-vdso.so.1`.
 - `con-ron` is a second kernel, written in Rust. It shares neither the compiler
   nor the runtime nor GMP with Lean. Its authors prove in Lean, on a
   translation of its Rust source, that a file it accepts in its default mode
   proves no theorem of type `False`. On `linux_aarch64`, `readelf -d` lists
   `libgcc_s.so.1`, `libpthread.so.0`, `libm.so.6`, `libdl.so.2`, and
-  `libc.so.6` (`BIND_NOW`, `PIE`, no `RUNPATH`/`RPATH`, `mimalloc`).
+  `libc.so.6` (`BIND_NOW`, `PIE`, no `RUNPATH`/`RPATH`), `ldd` additionally
+  shows `linux-vdso.so.1` and `/lib/ld-linux-aarch64.so.1`, and `con-ron --help`
+  reports `mimalloc` as its global allocator.
 
-See [Dual proof checkers and synthesis](features/checking/dual-checkers.md)
+On a mutable host filesystem, pre-launch SHA-256 verification and private
+staging (`D/bin/<program>` with `D/lib` absent) narrow risk against
+`leanchecker-paranoid`'s `$ORIGIN/../lib` `RUNPATH` and concurrent tampering
+but cannot eliminate TOCTOU or replace OS-level isolation; immutable, signed
+read-only binary delivery belongs to the device build. See
+[Dual proof checkers and synthesis](features/checking/dual-checkers.md)
 for the compiled checker pins, exit-code classification, exhaustive 5x4
 six-state synthesis table, binary verification and private staging, and
 measured host budgets.
@@ -71,8 +79,8 @@ sealing, safe private handoff opening and reverification, `.olean` rejection,
 and pure-byte statement-side source rewriting and verification, plus compiled
 proof-checker pins, exit-code classification, exhaustive 5x4 six-state
 synthesis, and no-follow binary verification/staging
-(`crates/krino-check/src/checker.rs`, checked by `xtask/src/pins.rs`), while
-`krino-export` orchestrates bounded proof-side and independent statement-side
+(`crates/krino-check/src/checker.rs`, whose three pinned constants are checked
+against `toolchain/lean.toml` by `xtask/src/pins.rs`), while `krino-export` orchestrates bounded proof-side and independent statement-side
 exports through `krino-job`; proof-checker process runners, statement
 comparison, analysis, and acceptance policy remain planned; see
 [Export and sealing](features/checking/export-sealing.md) and

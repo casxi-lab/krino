@@ -167,19 +167,7 @@ pub(crate) fn create_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf,
         match b.create(&dir) {
             Ok(()) => {
                 if let Err(e) = set_path_mode(&dir, 0o700) {
-                    let err = match fs::remove_dir(&dir) {
-                        Ok(()) => e,
-                        Err(cleanup_err) => FsError::with_detail(
-                            e.kind,
-                            &e.path,
-                            format!(
-                                "{}; cleanup of private directory '{}' also failed: {cleanup_err}",
-                                e.detail.as_deref().unwrap_or("set permissions failed"),
-                                dir.display()
-                            ),
-                        ),
-                    };
-                    return Err(err);
+                    return Err(cleanup_dir_after_mode_error(e, &dir));
                 }
                 return Ok(dir);
             }
@@ -188,6 +176,21 @@ pub(crate) fn create_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf,
         }
     }
     Err(FsError::at(FsErrorKind::IoError, parent))
+}
+
+fn cleanup_dir_after_mode_error(err: FsError, dir: &Path) -> FsError {
+    match fs::remove_dir(dir) {
+        Ok(()) => err,
+        Err(cleanup_err) => FsError::with_detail(
+            err.kind,
+            &err.path,
+            format!(
+                "{}; cleanup of private directory '{}' also failed: {cleanup_err}",
+                err.detail.as_deref().unwrap_or("set permissions failed"),
+                dir.display()
+            ),
+        ),
+    }
 }
 
 /// Creates a new exclusive file (`create_new(true)`) with mode `0o600`.
@@ -246,6 +249,12 @@ pub(crate) fn set_path_mode(path: &Path, mode: u32) -> Result<(), FsError> {
 #[cfg(any(not(unix), test))]
 #[allow(clippy::permissions_set_readonly_false)]
 fn clear_readonly_tree(dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -327,6 +336,8 @@ mod tests {
         symlink(&outside_direct, &file_link).unwrap();
 
         clear_readonly_tree(&priv_dir);
+        // Calling clear_readonly_tree directly on a symlink root must also be a no-op.
+        clear_readonly_tree(&dir_link);
 
         // Real nested file inside priv_dir had its read-only bit cleared.
         assert!(
@@ -370,5 +381,24 @@ mod tests {
         fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o600)).unwrap();
         fs::set_permissions(&outside_direct, fs::Permissions::from_mode(0o600)).unwrap();
         remove_private_dir(&root).expect("remove test root");
+    }
+
+    #[test]
+    fn cleanup_dir_after_mode_error_reports_failed_removal() {
+        let missing = std::env::temp_dir().join(format!(
+            "krino-fs-util-cleanup-absent-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&missing);
+        let original = FsError::with_detail(FsErrorKind::IoError, &missing, "chmod failed");
+        let reported = cleanup_dir_after_mode_error(original, &missing);
+        assert_eq!(reported.kind, FsErrorKind::IoError);
+        let msg = reported.message();
+        assert!(msg.contains("chmod failed"), "got {msg:?}");
+        assert!(
+            msg.contains("cleanup of private directory"),
+            "expected cleanup failure detail in {msg:?}"
+        );
+        assert!(msg.contains(&missing.display().to_string()));
     }
 }

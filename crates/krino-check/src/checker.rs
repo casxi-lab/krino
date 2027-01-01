@@ -169,7 +169,7 @@ pub enum CheckerProcessStatus {
 }
 
 define_unit_enum!(
-    "Trusted classification of one pinned `con-ron` run.",
+    "Trusted classification of one pinned `con-ron` run. Derived `Ord` follows synthesis-table row order (`ALL`), not priority.",
     ConRonOutcome {
         Accepted => "accepted",
         Rejected => "rejected",
@@ -191,7 +191,7 @@ impl ConRonOutcome {
 }
 
 define_unit_enum!(
-    "Trusted classification of one pinned `leanchecker-paranoid --from-export` run.",
+    "Trusted classification of one pinned `leanchecker-paranoid --from-export` run. Derived `Ord` follows synthesis-table column order (`ALL`), not priority.",
     ParanoidOutcome {
         Accepted => "accepted",
         NotAccepted => "not_accepted",
@@ -211,7 +211,7 @@ impl ParanoidOutcome {
 }
 
 define_unit_enum!(
-    "Six-state combined verdict of the 5x4 dual-checker synthesis table, ordered by priority.",
+    "Six-state combined verdict of the 5x4 dual-checker synthesis table. Derived `Ord` ranks higher priority first (`Rejected < NotAccepted < Error < ResourceExhausted < Declined < Accepted`): combine verdicts with `min`, never `max`.",
     CombinedVerdict {
         Rejected => "rejected",
         NotAccepted => "not_accepted",
@@ -324,9 +324,10 @@ pub fn con_ron_reports_zero_declarations(bounded_stdout: &str) -> bool {
 /// Classifies one `con-ron` run strictly from process/job termination status,
 /// using `bounded_stdout` solely to reject an exit-0 zero-declaration run.
 ///
-/// Callers that need to record a distinct zero-declaration error cause (for
-/// example, a structured `ZeroDeclarations` diagnostic) should also call
-/// [`con_ron_reports_zero_declarations`] directly alongside this classifier.
+/// When `status` is [`CheckerProcessStatus::Exited(0)`] and this function
+/// returns [`ConRonOutcome::Error`], callers that need to record a structured
+/// `ZeroDeclarations` diagnostic should also call
+/// [`con_ron_reports_zero_declarations`] to confirm that cause.
 ///
 /// Exit codes on pinned `con-ron` (`45af676e`):
 /// - `0`: accepted (rejected as `Error` if stdout reports 0 declarations)
@@ -769,10 +770,13 @@ mod tests {
         );
 
         // Non-NotFound error (parent is a regular file -> ENOTDIR on Unix) is rejected as IoError.
-        let regular = dir.join("not-a-dir");
-        fs::write(&regular, b"x").unwrap();
-        let err = ensure_lib_dir_absent(&regular.join("lib")).unwrap_err();
-        assert_eq!(err.kind(), B::IoError);
+        #[cfg(unix)]
+        {
+            let regular = dir.join("not-a-dir");
+            fs::write(&regular, b"x").unwrap();
+            let err = ensure_lib_dir_absent(&regular.join("lib")).unwrap_err();
+            assert_eq!(err.kind(), B::IoError);
+        }
 
         fs_util::remove_private_dir(&dir).expect("remove private dir");
     }

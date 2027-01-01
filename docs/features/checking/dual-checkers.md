@@ -48,8 +48,8 @@ Dynamic library dependencies recorded on the hosted `ubuntu-24.04-arm` runner
 - **`con-ron`**: `DT_NEEDED` lists `libgcc_s.so.1`, `libpthread.so.0`,
   `libm.so.6`, `libdl.so.2`, and `libc.so.6`; `ldd` additionally shows
   `linux-vdso.so.1` and `/lib/ld-linux-aarch64.so.1`. The ELF binary has
-  `BIND_NOW`, `PIE`, no `RUNPATH`/`RPATH`, and uses `mimalloc` as its global
-  allocator.
+  `BIND_NOW`, `PIE`, and no `RUNPATH`/`RPATH`; `con-ron --help` reports
+  `mimalloc` as its global allocator.
 - **`leanchecker-paranoid`**: `DT_NEEDED` lists `libc.so.6`,
   `ld-linux-aarch64.so.1`, `libpthread.so.0`, `libdl.so.2`, `librt.so.1`, and
   `libm.so.6`; `ldd` additionally shows `linux-vdso.so.1`. It does not link
@@ -153,7 +153,8 @@ pair via an exhaustive 20-arm match (no wildcard branches) to one unique
 `CombinedVerdict` plus `checker_disagreement` and
 `retryable_with_larger_budget`.
 
-Priority order:
+Priority order (also reflected in `CombinedVerdict`'s derived `Ord`, where
+higher-priority verdicts sort first — combine with `min`, never `max`):
 `Rejected > NotAccepted > Error > ResourceExhausted > Declined > Accepted`.
 
 | `con-ron` \ `leanchecker-paranoid` | `Accepted` (`0`) | `NotAccepted` (`1`) | `ResourceExhausted` | `Error` |
@@ -198,8 +199,8 @@ the upcoming host check runner (`crates/krino-check-runner`), based on
 empirical measurements against the pinned toolchain.
 
 In the planned runner, checkers will run serially by default (`con-ron` first,
-then `leanchecker-paranoid`), and both checkers will always run to completion
-unless the entire check is cancelled.
+then `leanchecker-paranoid`), and regardless of the first checker's outcome,
+the second checker will still run (unless the entire check is cancelled).
 
 Empirical measurements on the hosted `ubuntu-24.04-arm` runner (4 vCPU,
 16 GiB RAM, Lean v4.37.1, core corpus 7 theorems and 2 multi-theorem files):
@@ -213,8 +214,9 @@ Empirical measurements on the hosted `ubuntu-24.04-arm` runner (4 vCPU,
   `con-ron --jobs=1` failed immediately with exit `3` (`os error 11`, thread
   creation failure) even at `2048 MiB`, whereas cgroup v2 `MemoryMax`
   (`MemorySwapMax=0`) succeeded cleanly without `LEAN_STACK_SIZE_KB` at `128`,
-  `256`, and `512 MiB` on `file-quotient` (while smaller inputs were OOM-killed
-  at `32 MiB` and below).
+  `256`, and `512 MiB` on `file-quotient` (while the smaller merged export
+  `file-numbers` was OOM-killed at `32 MiB` and passed at `64 MiB`, and
+  `induction`/`total_append` was OOM-killed 3/3 at `16 MiB` and below).
 - **`leanchecker-paranoid`**: maximum wall time `0.42 s` (`424.72 ms` in a
   cgroup v2 scope), maximum cgroup `memory.peak` `21.1 MiB` (`22,110,208 B`),
   maximum `/usr/bin/time -v` RSS `31.9 MiB` (`32,668 KiB`).

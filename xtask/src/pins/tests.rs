@@ -616,12 +616,12 @@ fn a_missing_duplicate_or_malformed_checker_pin_constant_is_refused() {
             "crates/krino-check/src/checker.rs:4: CON_RON_COMMIT: must appear only as a single `pub const CON_RON_COMMIT: &str = \"...\";`",
         ]);
     }
-    // Unrelated `pub const` constants with escapes or repeated names in impl blocks are allowed.
+    // Unrelated `pub const` constants (including prefix-sharing names, escapes, or repeated names in impl blocks) are allowed.
     Fixture::new()
         .file(
             CHECKER_PINS,
             &format!(
-                "{CHECKER_PINS_RS}pub const UNRELATED_ESCAPED: &str = \"a\\\"b\";\npub const UNRELATED_DUP: &str = \"x\";\npub const UNRELATED_DUP: &str = \"y\";\n"
+                "{CHECKER_PINS_RS}pub const CON_RON_COMMIT_SHORT: &str = \"89abcdef\";\npub const UNRELATED_ESCAPED: &str = \"a\\\"b\";\npub const UNRELATED_DUP: &str = \"x\";\npub const UNRELATED_DUP: &str = \"y\";\n"
             ),
         )
         .passes();
