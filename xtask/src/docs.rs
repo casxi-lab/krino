@@ -38,13 +38,13 @@ fn line_of(source: &str, offset: usize) -> usize {
 
 /// One line of a Markdown file and whether it belongs to a fenced code
 /// block (fence lines included).
-struct Line<'a> {
+pub(crate) struct Line<'a> {
     start: usize,
-    text: &'a str,
-    code: bool,
+    pub(crate) text: &'a str,
+    pub(crate) code: bool,
 }
 
-fn lines(source: &str) -> Vec<Line<'_>> {
+pub(crate) fn lines(source: &str) -> Vec<Line<'_>> {
     let mut lines = Vec::new();
     let mut fence: Option<(char, usize)> = None;
     let mut start = 0;
@@ -312,8 +312,8 @@ pub fn anchors(markdown: &str) -> BTreeSet<String> {
     anchors
 }
 
-/// The text of an ATX heading line.
-fn heading(line: &str) -> Option<&str> {
+/// The level (`1..=6`) and title text of an ATX heading line.
+pub(crate) fn heading_with_level(line: &str) -> Option<(usize, &str)> {
     let indent = line.len() - line.trim_start_matches(' ').len();
     if indent > 3 {
         return None;
@@ -334,7 +334,12 @@ fn heading(line: &str) -> Option<&str> {
     } else {
         rest
     };
-    Some(title)
+    Some((level, title))
+}
+
+/// The text of an ATX heading line.
+fn heading(line: &str) -> Option<&str> {
+    heading_with_level(line).map(|(_, title)| title)
 }
 
 /// Heading text as rendered: code, emphasis and link markup removed.

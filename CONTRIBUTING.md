@@ -26,14 +26,21 @@ on first use. The repository tasks are a Cargo workspace of their own in
 `xtask/`, with its own `Cargo.lock`, run as `cargo xtask`. `cargo xtask check`
 runs these steps in order and stops at the first one that fails:
 
-1. `deps`: every dependency comes from crates.io at an exact version, and the
+1. `deps`: local package names are unique within and across workspaces; every
+   external dependency comes from crates.io at an exact version, and the
    packages, their licenses and the third-party data files are those of
-   `third-party.toml`. [Third-party code and data](docs/third-party.md)
-   describes the rules and how to add a package;
-2. `pins`: `toolchain/lean.toml` and `engine/upstream.toml` name the same Lean
-   release, and the patches in `engine/patches/` are those of
-   `engine/patches.toml`. [Lean version](docs/lean-version.md) and
-   [The port of Lean](docs/engine.md) describe the rules;
+   `third-party.toml`; intra-workspace `path` dependencies are allowed only
+   inside `crates/` along the acyclic directions in
+   [Repository layout](docs/layout.md#allowed-intra-workspace-dependencies) at
+   the exact uniform workspace version.
+   [Third-party code and data](docs/third-party.md) describes the rules and how
+   to add a package;
+2. `pins`: `engine/upstream.toml` names the Lean release of
+   `toolchain/lean.toml`, the constants in
+   `crates/krino-check/src/whitelist.rs` are those of `toolchain/lean.toml`,
+   and the patches in `engine/patches/` are those of `engine/patches.toml`.
+   [Lean version](docs/lean-version.md) and [The port of Lean](docs/engine.md)
+   describe the rules;
 3. `fmt`, `clippy` with warnings as errors, and `test`, in the `xtask` and
    `crates` workspaces;
 4. `docs`: relative links and anchors in the Markdown files;
@@ -52,11 +59,19 @@ runs these steps in order and stops at the first one that fails:
    `secrets` in an expression, an `if` condition or a key, even inside a
    string literal;
 7. `lean`: the Lean release of `toolchain/lean.toml` gives the expected exit
-   status and output for every file of `corpus/core/`. The step downloads the
-   release package, about 660 MB, to `target/lean/`, compares its digest,
-   unpacks it, which takes about 4 GB, and compares the digests of the programs
-   that `toolchain/lean.toml` lists. The package runs on 64-bit Arm Linux only,
-   so on another computer this last step fails after the others have passed.
+   status and output for every file of `corpus/core/`, and every package in
+   `crates/` declaring `#[ignore = "requires pinned Lean toolchain"]` passes
+   its ignored Lean integration tests when run per package with
+   `KRINO_LEAN_TOOLCHAIN_DIR` pointing at the unpacked verified package
+   (requiring at least one discovered package and each package's passing
+   ignored test count to be at least its declared count, recording both
+   per-package `crates_lean_tests_<pkg>` facts and total `crates_lean_tests` in
+   the receipt; see [Pinned Lean toolchain tests](#pinned-lean-toolchain-tests)
+   below). The step downloads the release package, about 660 MB, to
+   `target/lean/`, compares its digest, unpacks it, which takes about 4 GB, and
+   compares the digests of the programs that `toolchain/lean.toml` lists. The
+   package runs on 64-bit Arm Linux only, so on another computer this last step
+   fails after the others have passed.
 
 The tests need `sha256sum` and a `tar` that can write and read zstd archives.
 
@@ -179,6 +194,24 @@ run Lean and Lake on krepi belong to krepi.
 Tests produce observations; they do not admit a release. The release decision
 is recorded separately in the coordination records. Creating a tag or
 publishing is a separate authorized action.
+
+### Pinned Lean toolchain tests
+
+Tests in `crates/` that invoke the pinned Lean release follow these rules so
+the `lean` step of `cargo xtask check` discovers and runs them reliably:
+
+- Mark each such test with `#[ignore = "requires pinned Lean toolchain"]`,
+  written verbatim on its own line, and read the unpacked package directory
+  from `KRINO_LEAN_TOOLCHAIN_DIR`.
+- The test must fail (never return early) when `KRINO_LEAN_TOOLCHAIN_DIR` is
+  unset, empty, or does not contain the expected programs.
+- No tracked `.rs` file in `crates/` may carry any other `#[ignore]` attribute
+  or a misspelled reason: the `lean` step runs all ignored tests in each
+  discovered package and rejects any unrecognized `#[ignore]` attribute.
+- Each package declaring such a test must have a library target, because the
+  `lean` step runs
+  `cargo test --manifest-path crates/Cargo.toml -p <pkg> --locked --lib --bins --tests -- --ignored`;
+  doctests, examples, and benches are not run by this step.
 
 ## License
 

@@ -92,6 +92,15 @@ name = "app"
 version = "0.0.0"
 "#;
 
+const LAYOUT_MD: &str = r#"# Repository layout
+
+## Allowed intra-workspace dependencies
+
+| Package | Allowed path dependencies |
+| --- | --- |
+| `app` | none |
+"#;
+
 /// The tracked files, and what `cargo metadata` says of each workspace.
 struct Fixture {
     files: BTreeMap<String, String>,
@@ -121,6 +130,7 @@ impl Fixture {
             ("crates/app/Cargo.toml", CRATES_MEMBER),
             ("data/symbols/LICENSE", "Apache License\n"),
             ("data/symbols/table.json", "{}\n"),
+            ("docs/layout.md", LAYOUT_MD),
             ("third-party.toml", LIST),
             ("xtask/Cargo.lock", LOCK),
             ("xtask/Cargo.toml", MANIFEST),
@@ -1005,4 +1015,606 @@ fn cargo_is_asked_only_when_the_files_agree() {
                 .to_string()
         )
     );
+}
+
+#[test]
+fn duplicate_local_package_names_are_refused() {
+    // Within the same workspace (`crates/`).
+    Fixture::new()
+        .file(
+            "crates/other/Cargo.toml",
+            "[package]\nname = \"app\"\nversion = \"0.0.0\"\n",
+        )
+        .fails(&[
+            "crates/other/Cargo.toml:2: app: duplicate local package name; already declared in crates/app/Cargo.toml",
+        ]);
+
+    // Across workspaces (`crates/` and `xtask/`).
+    Fixture::new()
+        .file(
+            "crates/dup/Cargo.toml",
+            "[package]\nname = \"xtask\"\nversion = \"0.0.0\"\n",
+        )
+        .fails(&[
+            "xtask/Cargo.toml:2: xtask: duplicate local package name; already declared in crates/dup/Cargo.toml",
+        ]);
+}
+
+#[test]
+fn allowed_intra_workspace_dependencies_table_is_validated() {
+    Fixture::new()
+        .without(LAYOUT)
+        .fails(&["docs/layout.md: is missing or is not a UTF-8 file"]);
+
+    Fixture::new()
+        .file(LAYOUT, "# Repository layout\n\nNo table here.\n")
+        .fails(&[
+            "docs/layout.md: is missing the `## Allowed intra-workspace dependencies` section",
+        ]);
+
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "# Repository layout\n\n## Allowed intra-workspace dependencies\n\nProse only.\n",
+        )
+        .fails(&[
+            "docs/layout.md:3: the allowed intra-workspace dependencies table is missing or empty",
+        ]);
+
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Crate | Deps |\n| --- | --- |\n| `app` | none |\n",
+        )
+        .fails(&[
+            "docs/layout.md:3: table header must be `| Package | Allowed path dependencies |`",
+        ]);
+
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none |\n| `app` | none |\n",
+        )
+        .fails(&[
+            "docs/layout.md:6: app: appears more than once in the allowed dependencies table",
+        ]);
+
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | `app` |\n",
+        )
+        .fails(&["docs/layout.md:5: app: may not list itself as an allowed path dependency"]);
+
+    // Cycle even among planned packages that have no manifests yet.
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n\
+             | Package | Allowed path dependencies |\n\
+             | --- | --- |\n\
+             | `app` | none |\n\
+             | `planned-a` | `planned-b` |\n\
+             | `planned-b` | `planned-c` |\n\
+             | `planned-c` | `planned-a` |\n",
+        )
+        .fails(&[
+            "docs/layout.md:8: allowed intra-workspace dependencies contain a cycle: planned-a -> planned-b -> planned-c -> planned-a",
+        ]);
+}
+
+/// Fixture with `krino-check`, `krino-job`, and `krino-export` in `crates/`
+/// matching the real allowed dependency table.
+fn crates_graph_fixture() -> Fixture {
+    let layout = "\
+# Repository layout
+
+## Allowed intra-workspace dependencies
+
+| Package | Allowed path dependencies |
+| --- | --- |
+| `krino-check` | none |
+| `krino-job` | none |
+| `krino-export` | `krino-check`, `krino-job` |
+| `krino-build` | `krino-job` |
+";
+    let crates_toml = "[workspace]\nmembers = [\"krino-check\", \"krino-job\", \"krino-export\"]\n";
+    let check_toml = "[package]\nname = \"krino-check\"\nversion = \"0.1.0-dev.1\"\n";
+    let job_toml = "[package]\nname = \"krino-job\"\nversion = \"0.1.0-dev.1\"\n";
+    let export_toml = "[package]\nname = \"krino-export\"\nversion = \"0.1.0-dev.1\"\n";
+    let crates_lock = "\
+version = 4
+
+[[package]]
+name = \"krino-check\"
+version = \"0.1.0-dev.1\"
+
+[[package]]
+name = \"krino-export\"
+version = \"0.1.0-dev.1\"
+
+[[package]]
+name = \"krino-job\"
+version = \"0.1.0-dev.1\"
+";
+    let mut fixture = Fixture::new()
+        .without("crates/app/Cargo.toml")
+        .file(LAYOUT, layout)
+        .file("crates/Cargo.toml", crates_toml)
+        .file("crates/Cargo.lock", crates_lock)
+        .file("crates/krino-check/Cargo.toml", check_toml)
+        .file("crates/krino-job/Cargo.toml", job_toml)
+        .file("crates/krino-export/Cargo.toml", export_toml);
+    let member_pkg = |name: &str| {
+        let mut p = package(name, "0.1.0-dev.1", &["lib"]);
+        p["source"] = json!(null);
+        p["license"] = json!("MIT");
+        p["manifest_path"] = json!(format!("/repository/crates/{name}/Cargo.toml"));
+        p
+    };
+    *fixture.metadata_mut("crates") = json!({
+        "packages": [
+            member_pkg("krino-check"),
+            member_pkg("krino-job"),
+            member_pkg("krino-export"),
+        ],
+        "workspace_members": [
+            "krino-check@0.1.0-dev.1",
+            "krino-job@0.1.0-dev.1",
+            "krino-export@0.1.0-dev.1",
+        ],
+        "workspace_root": "/repository/crates",
+    });
+    fixture
+}
+
+#[test]
+fn valid_intra_workspace_path_dependencies_in_crates_pass() {
+    // Direct path dependency.
+    let direct = crates_graph_fixture().append(
+        "crates/krino-export/Cargo.toml",
+        "\n[dependencies]\nkrino-check = { path = \"../krino-check\", version = \"=0.1.0-dev.1\" }\nkrino-job = { path = \"../krino-job\", version = \"=0.1.0-dev.1\", default-features = false, optional = true }\n",
+    );
+    assert_eq!(direct.check().0, Ok(()));
+
+    // Inherited via `[workspace.dependencies]`.
+    let inherited = crates_graph_fixture()
+        .append(
+            "crates/Cargo.toml",
+            "\n[workspace.dependencies]\nkrino-check = { path = \"krino-check\", version = \"=0.1.0-dev.1\" }\nkrino-job = { path = \"krino-job\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-check = { workspace = true }\nkrino-job.workspace = true\n",
+        );
+    assert_eq!(inherited.check().0, Ok(()));
+}
+
+#[test]
+fn invalid_path_targets_in_crates_are_refused() {
+    // Outside repository (`../../../outside`).
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = \"../../../outside\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-job: path \"../../../outside\" leaves the repository or is absolute",
+        ]);
+
+    // Inside repository but outside `crates/` (`../../outside`).
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = \"../../outside\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-job: path \"../../outside\" resolves to \"outside\", outside crates/",
+        ]);
+
+    // Cross-workspace path into `xtask/`.
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nxtask = { path = \"../../xtask\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: xtask: path \"../../xtask\" resolves to \"xtask\", outside crates/",
+        ]);
+
+    // Absolute path.
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = \"/etc/krino-job\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-job: path \"/etc/krino-job\" leaves the repository or is absolute",
+        ]);
+
+    // Non-existent target manifest inside `crates/`.
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-missing = { path = \"../krino-missing\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-missing: path \"../krino-missing\" has no tracked manifest at crates/krino-missing/Cargo.toml",
+        ]);
+
+    // Target package name mismatch.
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-check = { path = \"../krino-job\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-check: path \"../krino-job\" points to package \"krino-job\", not \"krino-check\"",
+        ]);
+
+    // Self-dependency (direct and inherited).
+    crates_graph_fixture()
+        .append(
+            "crates/krino-job/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = \"../krino-job\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-job/Cargo.toml:6: krino-job: package krino-job may not depend on itself",
+        ]);
+    crates_graph_fixture()
+        .append(
+            "crates/Cargo.toml",
+            "\n[workspace.dependencies]\nkrino-job = { path = \"krino-job\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .append(
+            "crates/krino-job/Cargo.toml",
+            "\n[dependencies]\nkrino-job.workspace = true\n",
+        )
+        .fails(&[
+            "crates/krino-job/Cargo.toml:6: krino-job: package krino-job may not depend on itself",
+        ]);
+}
+
+#[test]
+fn disallowed_intra_workspace_directions_are_refused_in_every_dependency_table() {
+    for table in [
+        "[dependencies]",
+        "[dev-dependencies]",
+        "[build-dependencies]",
+        "[target.'cfg(unix)'.dependencies]",
+    ] {
+        // `krino-check` must never depend on `krino-job`.
+        crates_graph_fixture()
+            .append(
+                "crates/krino-check/Cargo.toml",
+                &format!(
+                    "\n{table}\nkrino-job = {{ path = \"../krino-job\", version = \"=0.1.0-dev.1\" }}\n"
+                ),
+            )
+            .fails(&[
+                "crates/krino-check/Cargo.toml:6: krino-job: krino-check is not allowed to depend on krino-job by docs/layout.md",
+            ]);
+
+        // `krino-job` must never depend on `krino-check`.
+        crates_graph_fixture()
+            .append(
+                "crates/krino-job/Cargo.toml",
+                &format!(
+                    "\n{table}\nkrino-check = {{ path = \"../krino-check\", version = \"=0.1.0-dev.1\" }}\n"
+                ),
+            )
+            .fails(&[
+                "crates/krino-job/Cargo.toml:6: krino-check: krino-job is not allowed to depend on krino-check by docs/layout.md",
+            ]);
+    }
+
+    // Inherited workspace path dependency in a disallowed direction is also refused.
+    crates_graph_fixture()
+        .append(
+            "crates/Cargo.toml",
+            "\n[workspace.dependencies]\nkrino-job = { path = \"krino-job\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .append(
+            "crates/krino-check/Cargo.toml",
+            "\n[dev-dependencies]\nkrino-job = { workspace = true }\n",
+        )
+        .fails(&[
+            "crates/krino-check/Cargo.toml:6: krino-job: krino-check is not allowed to depend on krino-job by docs/layout.md",
+        ]);
+
+    // Unlisted package declaring a path dependency is refused.
+    crates_graph_fixture()
+        .file(
+            "crates/krino-unlisted/Cargo.toml",
+            "[package]\nname = \"krino-unlisted\"\nversion = \"0.1.0-dev.1\"\n\n[dependencies]\nkrino-job = { path = \"../krino-job\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-unlisted/Cargo.toml:6: krino-job: package krino-unlisted is not listed in docs/layout.md allowed intra-workspace dependencies",
+        ]);
+}
+
+#[test]
+fn path_dependency_versions_and_uniform_crates_versions_are_enforced() {
+    // Missing version on path dependency.
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = \"../krino-job\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-job: the version must be exact, \"=x.y.z\", not missing",
+        ]);
+
+    // Non-exact version on path dependency.
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = \"../krino-job\", version = \"0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-job: the version must be exact, \"=x.y.z\", not \"0.1.0-dev.1\"",
+        ]);
+
+    // Exact version mismatch with target package version.
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = \"../krino-job\", version = \"=0.2.0\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-job: path dependency version \"0.2.0\" does not match krino-job version \"0.1.0-dev.1\"",
+        ]);
+
+    // Non-uniform `[package].version` across `crates/` members.
+    crates_graph_fixture()
+        .change(
+            "crates/krino-job/Cargo.toml",
+            "version = \"0.1.0-dev.1\"",
+            "version = \"0.2.0\"",
+        )
+        .fails(&[
+            "crates/krino-job/Cargo.toml:3: krino-job: package version \"0.2.0\" must match krino-check version \"0.1.0-dev.1\"; all packages in crates/ must share one version",
+        ]);
+
+    // Missing `[package].version` in `crates/`.
+    crates_graph_fixture()
+        .change(
+            "crates/krino-job/Cargo.toml",
+            "version = \"0.1.0-dev.1\"\n",
+            "",
+        )
+        .fails(&[
+            "crates/krino-job/Cargo.toml:1: krino-job: must declare an explicit string [package].version (x.y.z or x.y.z-...; `version.workspace = true` is not supported)",
+        ]);
+
+    // `version.workspace = true` is not supported for `[package].version` in `crates/`.
+    crates_graph_fixture()
+        .change(
+            "crates/krino-job/Cargo.toml",
+            "version = \"0.1.0-dev.1\"",
+            "version.workspace = true",
+        )
+        .fails(&[
+            "crates/krino-job/Cargo.toml:3: krino-job: must declare an explicit string [package].version (x.y.z or x.y.z-...; `version.workspace = true` is not supported)",
+        ]);
+
+    // Non-`x.y.z` `[package].version` string in `crates/`.
+    crates_graph_fixture()
+        .change(
+            "crates/krino-job/Cargo.toml",
+            "version = \"0.1.0-dev.1\"",
+            "version = \"dev\"",
+        )
+        .fails(&["crates/krino-job/Cargo.toml:3: krino-job: [package].version must be x.y.z, not \"dev\""]);
+
+    // Forbidden keys and malformed `path` values on a `crates/` path dependency.
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = \"../krino-job\", version = \"=0.1.0-dev.1\", package = \"other\" }\n",
+        )
+        .fails(&["crates/krino-export/Cargo.toml:6: krino-job: may not have `package`"]);
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = \"../krino-job\", workspace = true }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-job: may not combine `path` and `workspace`",
+        ]);
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = \"../krino-job\", version = \"=0.1.0-dev.1\", git = \"https://example.org/krino\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-job: is a Git dependency; a dependency comes from crates.io only",
+        ]);
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = 123, version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&["crates/krino-export/Cargo.toml:6: krino-job: `path` must be a string"]);
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-job = { path = \"\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-job: path \"\" must be a relative path inside crates/",
+        ]);
+    crates_graph_fixture()
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nkrino-check = { path = \"..\\\\krino-check\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: krino-check: path \"..\\\\krino-check\" must be a relative path inside crates/",
+        ]);
+    crates_graph_fixture()
+        .file(
+            "crates/nameless/Cargo.toml",
+            "[package]\nversion = \"0.1.0-dev.1\"\n",
+        )
+        .append(
+            "crates/krino-export/Cargo.toml",
+            "\n[dependencies]\nnameless = { path = \"../nameless\", version = \"=0.1.0-dev.1\" }\n",
+        )
+        .fails(&[
+            "crates/krino-export/Cargo.toml:6: nameless: target manifest crates/nameless/Cargo.toml has no [package].name",
+        ]);
+}
+
+#[test]
+fn real_layout_forbids_krino_check_intra_workspace_dependencies() {
+    let tree = Tree::load(&crate::repo::root()).unwrap();
+    let mut problems = Problems::default();
+    let allowed =
+        parse_allowed_intra_deps(&tree, &mut problems).expect("real docs/layout.md parses cleanly");
+    assert_eq!(problems.result(), Ok(()));
+    assert_eq!(
+        allowed.get("krino-check"),
+        Some(&BTreeSet::new()),
+        "krino-check must allow no intra-workspace path dependencies"
+    );
+}
+
+#[test]
+fn allowed_table_hardening_and_edge_cases_are_enforced() {
+    // HTML comment wrapping the target heading.
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "<!--\n## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none |\n-->\n",
+        )
+        .fails(&[
+            "docs/layout.md: is missing the `## Allowed intra-workspace dependencies` section",
+            "docs/layout.md:2: HTML comment may not hide `## Allowed intra-workspace dependencies`",
+        ]);
+
+    // HTML comment inside the allowed dependencies section.
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n<!-- note -->\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none |\n",
+        )
+        .fails(&[
+            "docs/layout.md:3: HTML comments are not permitted in the allowed intra-workspace dependencies section",
+        ]);
+
+    // 4-space indented, tab-indented, mixed space+tab, and NBSP-indented table rows.
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n    | `app` | none |\n",
+        )
+        .fails(&[
+            "docs/layout.md:1: the allowed intra-workspace dependencies table is missing or empty",
+            "docs/layout.md:5: indented table row in allowed intra-workspace dependencies section",
+        ]);
+    for bad_row in [
+        "\t| `extra` | none |",
+        " \t| `krino-check` | none |",
+        "\u{00A0}| `krino-check` | none |",
+    ] {
+        Fixture::new()
+            .file(
+                LAYOUT,
+                &format!(
+                    "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none |\n{bad_row}\n"
+                ),
+            )
+            .fails(&[
+                "docs/layout.md:6: indented table row in allowed intra-workspace dependencies section",
+            ]);
+    }
+
+    // Table row after a fenced code block following the table.
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none |\n```\nexample\n```\n| `extra` | none |\n",
+        )
+        .fails(&[
+            "docs/layout.md:9: unexpected extra table in allowed intra-workspace dependencies section",
+        ]);
+
+    // Table inside a fenced code block only (no real table).
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n```md\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none |\n```\n",
+        )
+        .fails(&[
+            "docs/layout.md:1: the allowed intra-workspace dependencies table is missing or empty",
+        ]);
+
+    // Duplicate section heading.
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none |\n\n## Allowed intra-workspace dependencies\n",
+        )
+        .fails(&["docs/layout.md:7: duplicate `## Allowed intra-workspace dependencies` section"]);
+
+    // Extra table after blank line.
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none |\n\n| `extra` | none |\n",
+        )
+        .fails(&[
+            "docs/layout.md:7: unexpected extra table in allowed intra-workspace dependencies section",
+        ]);
+
+    // Malformed separator row, malformed data row, column count != 2, unquoted package,
+    // malformed dependency cell, and duplicate dependency on the same row.
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| === | === |\n| `app` | none |\n",
+        )
+        .fails(&["docs/layout.md:4: table separator row is malformed"]);
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none\n",
+        )
+        .fails(&["docs/layout.md:5: table row is malformed"]);
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | none | extra |\n",
+        )
+        .fails(&["docs/layout.md:5: table row must have two columns"]);
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| app | none |\n",
+        )
+        .fails(&["docs/layout.md:5: package cell \"app\" must be a backtick-quoted package name"]);
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | dep |\n",
+        )
+        .fails(&[
+            "docs/layout.md:5: app: allowed dependency \"dep\" must be `none` or backtick-quoted package names",
+        ]);
+    Fixture::new()
+        .file(
+            LAYOUT,
+            "## Allowed intra-workspace dependencies\n\n| Package | Allowed path dependencies |\n| --- | --- |\n| `app` | `other`, `other` |\n",
+        )
+        .fails(&["docs/layout.md:5: app: lists other more than once"]);
+
+    // Trailing slash and leading `./` on valid intra-workspace `path` dependencies pass.
+    for path in ["../krino-check/", "./../krino-check"] {
+        let valid = crates_graph_fixture().append(
+            "crates/krino-export/Cargo.toml",
+            &format!("\n[dependencies]\nkrino-check = {{ path = {path:?}, version = \"=0.1.0-dev.1\" }}\n"),
+        );
+        assert_eq!(valid.check().0, Ok(()), "path {path:?} should pass");
+    }
 }

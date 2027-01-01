@@ -1,20 +1,25 @@
 //! The deps step: what this repository takes from others, against the register
-//! `third-party.toml`.
+//! `third-party.toml`, and intra-workspace path dependencies inside `crates/`,
+//! against `docs/layout.md`.
 //!
 //! The step first reads tracked files only. Every Cargo manifest and lock file
-//! belongs to a workspace of the check; every dependency that a manifest
-//! declares has an exact version and comes from crates.io, never from Git or a
-//! path; and the packages of the lock files are the `[[crate]]` entries of the
-//! register, in both directions. The directories of `data/` are the `[[data]]`
-//! entries. When all of that holds, the step asks `cargo metadata` for the
-//! packages themselves. Every manifest is that of a member, and every package
-//! of the lock file is there, comes from crates.io, and has the license, the
-//! build script and the procedural macro that its entry says.
+//! belongs to a workspace of the check, and local package names are unique
+//! across and within workspaces. External dependencies come from crates.io at
+//! an exact version; intra-workspace `path` dependencies are allowed only
+//! inside `crates/`, at the exact uniform workspace version, along the acyclic
+//! dependency directions listed in `docs/layout.md`. The packages of the lock
+//! files from outside this repository are the `[[crate]]` entries of the
+//! register, in both directions, and the directories of `data/` are the
+//! `[[data]]` entries. When all of that holds, the step asks `cargo metadata`
+//! for the packages themselves. Every manifest is that of a member, and every
+//! external package of the lock file is there, comes from crates.io, and has
+//! the license, the build script and the procedural macro that its entry says.
 //!
 //! It reports every problem as `<path>[:<line>]: <message>`.
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry as MapEntry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::Command;
 
@@ -25,10 +30,18 @@ use toml::de::{DeTable, DeValue};
 
 use crate::check::{self, Facts, WORKSPACES};
 use crate::problems::{Problems, line_of};
-use crate::repo::{Entry, Tree, parent};
+use crate::repo::{self, Entry, Tree, parent};
 
 /// The register of third-party code and data.
 const REGISTER: &str = "third-party.toml";
+/// The repository layout document holding the allowed intra-workspace
+/// dependency table.
+const LAYOUT: &str = "docs/layout.md";
+/// The heading in `docs/layout.md` whose table lists allowed intra-workspace
+/// `path` dependencies inside `crates/`.
+const ALLOWED_DEPS_HEADING: &str = "Allowed intra-workspace dependencies";
+/// The only workspace where intra-workspace `path` dependencies are permitted.
+const CRATES_WORKSPACE: &str = "crates";
 /// The directory whose directories hold third-party data.
 const DATA: &str = "data";
 /// The source that a lock file names for a package from crates.io.
@@ -361,10 +374,12 @@ impl Listed<'_> {
 struct Declared {
     name: String,
     line: usize,
-    /// The version, when it is exact.
+    /// The version, when it is exact (without the leading `=`).
     version: Option<String>,
     has_path: bool,
-    /// Whether the root of the workspace gives the version.
+    /// The declared `path` value, when present and a string.
+    path: Option<String>,
+    /// Whether the root of the workspace gives the declaration.
     inherited: bool,
 }
 
@@ -372,8 +387,15 @@ struct Declared {
 struct Manifest<'t> {
     path: &'t str,
     text: &'t str,
-    /// The name of its package, if it has one.
-    package: Option<String>,
+    in_crates: bool,
+    has_package: bool,
+    package_table_line: usize,
+    /// The name of its package and its line, if it has one.
+    package: Option<(String, usize)>,
+    /// The `[package].version` string and its line, if it has one.
+    package_version: Option<(String, usize)>,
+    has_package_version_key: bool,
+    package_version_key_line: usize,
     /// What the package itself uses.
     declared: Vec<Declared>,
     /// What it offers to the members of its workspace.
@@ -381,6 +403,10 @@ struct Manifest<'t> {
 }
 
 impl<'t> Manifest<'t> {
+    fn package_name(&self) -> Option<&str> {
+        self.package.as_ref().map(|(name, _)| name.as_str())
+    }
+
     fn read(path: &'t str, text: &'t str, problems: &mut Problems) -> Option<Manifest<'t>> {
         let table = match DeTable::parse(text) {
             Ok(table) => table.into_inner(),
@@ -390,14 +416,38 @@ impl<'t> Manifest<'t> {
                 return None;
             }
         };
-        let package = table_in(&table, "package")
-            .and_then(|package| package.get("name"))
-            .and_then(|name| name.get_ref().as_str())
-            .map(str::to_string);
+        let in_crates = workspace_of(path) == Some(CRATES_WORKSPACE);
+        let package_entry = table.get_key_value("package");
+        let package_table = package_entry.and_then(|(_, val)| val.get_ref().as_table());
+        let has_package = package_table.is_some();
+        let package_table_line =
+            package_entry.map_or(0, |(key, _)| line_of(text, key.span().start));
+        let package = package_table
+            .and_then(|pkg| pkg.get("name"))
+            .and_then(|name| {
+                name.get_ref()
+                    .as_str()
+                    .map(|s| (s.to_string(), line_of(text, name.span().start)))
+            });
+        let version_entry = package_table.and_then(|pkg| pkg.get_key_value("version"));
+        let has_package_version_key = version_entry.is_some();
+        let package_version_key_line =
+            version_entry.map_or(0, |(key, _)| line_of(text, key.span().start));
+        let package_version = version_entry.and_then(|(_, val)| {
+            val.get_ref()
+                .as_str()
+                .map(|s| (s.to_string(), line_of(text, val.span().start)))
+        });
         let mut manifest = Manifest {
             path,
             text,
+            in_crates,
+            has_package,
+            package_table_line,
             package,
+            package_version,
+            has_package_version_key,
+            package_version_key_line,
             declared: Vec::new(),
             offered: Vec::new(),
         };
@@ -440,11 +490,16 @@ impl<'t> Manifest<'t> {
                 self.declaration(key, value, problems);
                 let exact = version_of(value).filter(|version| is_exact(version));
                 let entry = value.as_table();
+                let path = entry
+                    .and_then(|entry| entry.get("path"))
+                    .and_then(|path| path.get_ref().as_str())
+                    .map(str::to_string);
                 let declared = Declared {
                     name: key.get_ref().to_string(),
                     line: self.line(key),
                     version: exact.map(|version| version[1..].to_string()),
                     has_path: entry.is_some_and(|entry| entry.contains_key("path")),
+                    path,
                     inherited: inherits(value),
                 };
                 if own {
@@ -456,16 +511,26 @@ impl<'t> Manifest<'t> {
         }
     }
 
-    /// One declaration: an exact version from crates.io, or the declaration of
-    /// the root of the workspace. A path is refused here and nowhere else, also
-    /// one to another package of this repository, so a rule for those packages
-    /// changes only this function.
+    /// One declaration: an exact version from crates.io, an intra-workspace
+    /// `path` dependency inside `crates/` with an exact version, or a
+    /// declaration inherited from the root of the workspace.
     fn declaration(&self, key: &Spanned<Cow<str>>, value: &DeValue, problems: &mut Problems) {
         let name = key.get_ref();
         let field = |field: &str| value.as_table().and_then(|entry| entry.get(field));
-        for (entry, _) in value.as_table().into_iter().flatten() {
+        let has_path = field("path").is_some();
+        for (entry, entry_val) in value.as_table().into_iter().flatten() {
             let message = match entry.get_ref().as_ref() {
+                "workspace" if self.in_crates && has_path => {
+                    format!("{name}: may not combine `path` and `workspace`")
+                }
                 known if DECLARATION.contains(&known) => continue,
+                "path" if self.in_crates => {
+                    if entry_val.get_ref().as_str().is_none() {
+                        format!("{name}: `path` must be a string")
+                    } else {
+                        continue;
+                    }
+                }
                 "path" => {
                     format!("{name}: is a path dependency; a dependency comes from crates.io only")
                 }
@@ -476,7 +541,7 @@ impl<'t> Manifest<'t> {
             };
             self.report(entry, message, problems);
         }
-        if inherits(value) || field("path").is_some() {
+        if inherits(value) || (!self.in_crates && has_path) {
             return;
         }
         let version = version_of(value);
@@ -585,6 +650,514 @@ struct Workspace {
     held: BTreeSet<(String, String)>,
 }
 
+fn split_table_row(line: &str) -> Option<Vec<&str>> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix('|')?.strip_suffix('|')?;
+    Some(inner.split('|').map(str::trim).collect())
+}
+
+fn is_separator_cell(cell: &str) -> bool {
+    let core = cell.strip_prefix(':').unwrap_or(cell);
+    let core = core.strip_suffix(':').unwrap_or(core);
+    !core.is_empty() && core.bytes().all(|byte| byte == b'-')
+}
+
+fn parse_backtick_package(cell: &str) -> Option<&str> {
+    let name = cell.strip_prefix('`')?.strip_suffix('`')?;
+    let valid = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_');
+    valid.then_some(name)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VisitMark {
+    Visiting,
+    Visited,
+}
+
+fn detect_cycles<'a>(
+    node: &'a str,
+    rows: &'a BTreeMap<String, (usize, BTreeSet<String>)>,
+    marks: &mut BTreeMap<&'a str, VisitMark>,
+    stack: &mut Vec<&'a str>,
+    problems: &mut Problems,
+) {
+    marks.insert(node, VisitMark::Visiting);
+    stack.push(node);
+    if let Some((line_no, deps)) = rows.get(node) {
+        for next in deps {
+            let next = next.as_str();
+            match marks.get(next).copied() {
+                Some(VisitMark::Visiting) => {
+                    if let Some(start) = stack.iter().position(|&item| item == next) {
+                        let mut cycle: Vec<&str> = stack[start..].to_vec();
+                        cycle.push(next);
+                        problems.add(
+                            LAYOUT,
+                            *line_no,
+                            format!(
+                                "allowed intra-workspace dependencies contain a cycle: {}",
+                                cycle.join(" -> ")
+                            ),
+                        );
+                    }
+                }
+                Some(VisitMark::Visited) => {}
+                None => detect_cycles(next, rows, marks, stack, problems),
+            }
+        }
+    }
+    stack.pop();
+    marks.insert(node, VisitMark::Visited);
+}
+
+/// Advances HTML comment state across a non-code Markdown line.
+/// Returns `(had_comment, outside_comment)`.
+fn strip_html_comments(line: &str, in_comment: &mut bool) -> (bool, String) {
+    let (mut had, mut out, mut rest) = (*in_comment, String::new(), line);
+    while !rest.is_empty() {
+        if *in_comment {
+            had = true;
+            if let Some(end) = rest.find("-->") {
+                *in_comment = false;
+                rest = &rest[end + 3..];
+            } else {
+                break;
+            }
+        } else if let Some(start) = rest.find("<!--") {
+            had = true;
+            out.push_str(&rest[..start]);
+            *in_comment = true;
+            rest = &rest[start + 4..];
+        } else {
+            out.push_str(rest);
+            break;
+        }
+    }
+    (had, out)
+}
+
+/// Parses and validates the `## Allowed intra-workspace dependencies` table
+/// from `docs/layout.md`.
+fn parse_allowed_intra_deps(
+    tree: &Tree,
+    problems: &mut Problems,
+) -> Option<BTreeMap<String, BTreeSet<String>>> {
+    let Some(text) = tree.text(LAYOUT) else {
+        problems.add(LAYOUT, 0, "is missing or is not a UTF-8 file");
+        return None;
+    };
+
+    let mut add = |line, msg: String| problems.add(LAYOUT, line, msg);
+    let mut in_html_comment = false;
+    let mut section_line: Option<usize> = None;
+    let mut in_section = false;
+    let mut table_started = false;
+    let mut table_finished = false;
+    let mut table_lines: Vec<(usize, String)> = Vec::new();
+    let comment_err =
+        "HTML comments are not permitted in the allowed intra-workspace dependencies section";
+
+    for (index, md_line) in crate::docs::lines(text).into_iter().enumerate() {
+        let line_no = index + 1;
+        if md_line.code {
+            if in_section && table_started {
+                table_finished = true;
+            }
+            continue;
+        }
+        let line = md_line.text;
+        let was_in_comment = in_html_comment;
+        let (had_comment, outside) = strip_html_comments(line, &mut in_html_comment);
+        if had_comment
+            && !in_section
+            && line.contains(ALLOWED_DEPS_HEADING)
+            && !outside.contains(ALLOWED_DEPS_HEADING)
+        {
+            add(
+                line_no,
+                format!("HTML comment may not hide `## {ALLOWED_DEPS_HEADING}`"),
+            );
+            continue;
+        }
+        if let Some((level, title)) = crate::docs::heading_with_level(&outside) {
+            if level == 2 && title == ALLOWED_DEPS_HEADING {
+                if section_line.is_some() {
+                    add(
+                        line_no,
+                        format!("duplicate `## {ALLOWED_DEPS_HEADING}` section"),
+                    );
+                    in_section = false;
+                } else {
+                    section_line = Some(line_no);
+                    in_section = true;
+                    if had_comment {
+                        add(line_no, comment_err.to_string());
+                    }
+                }
+                continue;
+            }
+            if in_section && level <= 2 {
+                in_section = false;
+            }
+        }
+        if !in_section {
+            continue;
+        }
+        if had_comment {
+            if !was_in_comment || line.contains("<!--") {
+                add(line_no, comment_err.to_string());
+            }
+            if table_started {
+                table_finished = true;
+            }
+            continue;
+        }
+        let lead_len = outside.len() - outside.trim_start().len();
+        let lead = &outside[..lead_len];
+        let trimmed = outside.trim();
+        if trimmed.starts_with('|') {
+            if lead.len() > 3 || lead.bytes().any(|b| b != b' ') {
+                add(
+                    line_no,
+                    "indented table row in allowed intra-workspace dependencies section"
+                        .to_string(),
+                );
+                if table_started {
+                    table_finished = true;
+                }
+            } else if table_finished {
+                add(
+                    line_no,
+                    "unexpected extra table in allowed intra-workspace dependencies section"
+                        .to_string(),
+                );
+            } else {
+                table_started = true;
+                table_lines.push((line_no, trimmed.to_string()));
+            }
+        } else if table_started {
+            table_finished = true;
+        }
+    }
+
+    let Some(section_line) = section_line else {
+        add(
+            0,
+            format!("is missing the `## {ALLOWED_DEPS_HEADING}` section"),
+        );
+        return None;
+    };
+    if table_lines.len() < 3 {
+        add(
+            section_line,
+            "the allowed intra-workspace dependencies table is missing or empty".to_string(),
+        );
+        return None;
+    }
+    let (header_line, ref header_text) = table_lines[0];
+    if split_table_row(header_text).as_deref()
+        != Some(&["Package", "Allowed path dependencies"][..])
+    {
+        add(
+            header_line,
+            "table header must be `| Package | Allowed path dependencies |`".to_string(),
+        );
+        return None;
+    }
+    let (sep_line, ref sep_text) = table_lines[1];
+    if !split_table_row(sep_text)
+        .is_some_and(|cells| cells.len() == 2 && cells.iter().all(|cell| is_separator_cell(cell)))
+    {
+        add(sep_line, "table separator row is malformed".to_string());
+        return None;
+    }
+
+    let mut rows: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+    for (line_no, row) in &table_lines[2..] {
+        let line_no = *line_no;
+        let Some(cells) = split_table_row(row) else {
+            add(line_no, "table row is malformed".to_string());
+            continue;
+        };
+        if cells.len() != 2 {
+            add(line_no, "table row must have two columns".to_string());
+            continue;
+        }
+        let Some(pkg) = parse_backtick_package(cells[0]) else {
+            add(
+                line_no,
+                format!(
+                    "package cell {:?} must be a backtick-quoted package name",
+                    cells[0]
+                ),
+            );
+            continue;
+        };
+        let mut allowed_deps = BTreeSet::new();
+        if cells[1] != "none" {
+            for part in cells[1].split(',').map(str::trim) {
+                let Some(dep) = parse_backtick_package(part) else {
+                    add(
+                        line_no,
+                        format!(
+                            "{pkg}: allowed dependency {part:?} must be `none` or backtick-quoted package names"
+                        ),
+                    );
+                    continue;
+                };
+                if dep == pkg {
+                    add(
+                        line_no,
+                        format!("{pkg}: may not list itself as an allowed path dependency"),
+                    );
+                } else if !allowed_deps.insert(dep.to_string()) {
+                    add(line_no, format!("{pkg}: lists {dep} more than once"));
+                }
+            }
+        }
+        match rows.entry(pkg.to_string()) {
+            MapEntry::Occupied(_) => add(
+                line_no,
+                format!("{pkg}: appears more than once in the allowed dependencies table"),
+            ),
+            MapEntry::Vacant(vacant) => {
+                vacant.insert((line_no, allowed_deps));
+            }
+        }
+    }
+
+    let mut marks = BTreeMap::new();
+    let mut stack = Vec::new();
+    for node in rows.keys() {
+        if !marks.contains_key(node.as_str()) {
+            detect_cycles(node.as_str(), &rows, &mut marks, &mut stack, problems);
+        }
+    }
+
+    Some(
+        rows.into_iter()
+            .map(|(pkg, (_, deps))| (pkg, deps))
+            .collect(),
+    )
+}
+
+/// Refuses duplicate `[package].name` values within or across workspaces.
+fn check_duplicate_packages(manifests: &[Manifest], problems: &mut Problems) {
+    let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+    for manifest in manifests {
+        if let Some((name, line)) = &manifest.package {
+            match seen.entry(name.as_str()) {
+                MapEntry::Occupied(occupied) => {
+                    let first = *occupied.get();
+                    problems.add(
+                        manifest.path,
+                        *line,
+                        format!(
+                            "{name}: duplicate local package name; already declared in {first}"
+                        ),
+                    );
+                }
+                MapEntry::Vacant(vacant) => {
+                    vacant.insert(manifest.path);
+                }
+            }
+        }
+    }
+}
+
+/// Resolves and validates a `path` dependency declared in a `crates/` manifest.
+/// Returns `true` when the path targets a tracked `crates/` package whose
+/// `[package].name` matches `decl.name`.
+fn validate_path_target(
+    tree: &Tree,
+    manifest: &Manifest,
+    decl: &Declared,
+    rel: &str,
+    manifests_by_path: &BTreeMap<&str, &Manifest>,
+    problems: &mut Problems,
+) -> bool {
+    let mut err = |msg: String| {
+        problems.add(manifest.path, decl.line, format!("{}: {msg}", decl.name));
+        false
+    };
+    if rel.is_empty() || rel.contains('\\') {
+        return err(format!(
+            "path {rel:?} must be a relative path inside {CRATES_WORKSPACE}/"
+        ));
+    }
+    let Some(resolved_dir) = repo::join(parent(manifest.path), rel) else {
+        return err(format!("path {rel:?} leaves the repository or is absolute"));
+    };
+    if !resolved_dir.starts_with(&format!("{CRATES_WORKSPACE}/")) {
+        return err(format!(
+            "path {rel:?} resolves to {resolved_dir:?}, outside {CRATES_WORKSPACE}/"
+        ));
+    }
+    let target_manifest_path = format!("{resolved_dir}/Cargo.toml");
+    if !tree.exists(&target_manifest_path) {
+        return err(format!(
+            "path {rel:?} has no tracked manifest at {target_manifest_path}"
+        ));
+    }
+    let Some(target) = manifests_by_path.get(target_manifest_path.as_str()) else {
+        return false;
+    };
+    let Some(target_name) = target.package_name() else {
+        return err(format!(
+            "target manifest {target_manifest_path} has no [package].name"
+        ));
+    };
+    if target_name != decl.name {
+        return err(format!(
+            "path {rel:?} points to package {target_name:?}, not {:?}",
+            decl.name
+        ));
+    }
+    if let (Some(req_ver), Some((target_ver, _))) =
+        (decl.version.as_deref(), target.package_version.as_ref())
+        && req_ver != target_ver
+    {
+        let _ = err(format!(
+            "path dependency version {req_ver:?} does not match {target_name} version {target_ver:?}"
+        ));
+    }
+    true
+}
+
+/// Checks the uniform `[package].version` rule in `crates/` and enforces
+/// intra-workspace `path` dependency target, version, acyclicity, and direction
+/// rules across direct and workspace-inherited declarations.
+fn check_crates_workspace(
+    tree: &Tree,
+    manifests: &[Manifest],
+    allowed: Option<&BTreeMap<String, BTreeSet<String>>>,
+    problems: &mut Problems,
+) {
+    let manifests_by_path: BTreeMap<&str, &Manifest> = manifests
+        .iter()
+        .map(|manifest| (manifest.path, manifest))
+        .collect();
+
+    let mut expected_version: Option<(&str, &str)> = None;
+    for manifest in manifests.iter().filter(|m| m.in_crates && m.has_package) {
+        let pkg_label = manifest.package_name().unwrap_or(manifest.path);
+        match &manifest.package_version {
+            Some((version, line)) if is_exact(&format!("={version}")) => {
+                if let Some((first_pkg, first_ver)) = expected_version {
+                    if version != first_ver {
+                        problems.add(
+                            manifest.path,
+                            *line,
+                            format!(
+                                "{pkg_label}: package version {version:?} must match {first_pkg} version {first_ver:?}; all packages in {CRATES_WORKSPACE}/ must share one version"
+                            ),
+                        );
+                    }
+                } else {
+                    expected_version = Some((pkg_label, version.as_str()));
+                }
+            }
+            Some((version, line)) => {
+                problems.add(
+                    manifest.path,
+                    *line,
+                    format!("{pkg_label}: [package].version must be x.y.z, not {version:?}"),
+                );
+            }
+            None => {
+                let line = if manifest.has_package_version_key {
+                    manifest.package_version_key_line
+                } else {
+                    manifest.package_table_line
+                };
+                problems.add(
+                    manifest.path,
+                    line,
+                    format!(
+                        "{pkg_label}: must declare an explicit string [package].version (x.y.z or x.y.z-...; `version.workspace = true` is not supported)"
+                    ),
+                );
+            }
+        }
+    }
+
+    let mut valid_offered_paths: BTreeSet<&str> = BTreeSet::new();
+    for manifest in manifests.iter().filter(|m| m.in_crates) {
+        for decl in &manifest.offered {
+            if let Some(rel) = decl.path.as_deref()
+                && validate_path_target(tree, manifest, decl, rel, &manifests_by_path, problems)
+            {
+                valid_offered_paths.insert(decl.name.as_str());
+            }
+        }
+    }
+
+    let crates_root = format!("{CRATES_WORKSPACE}/Cargo.toml");
+    let root_offered: Vec<&Declared> = manifests
+        .iter()
+        .filter(|m| m.path == crates_root)
+        .flat_map(|m| &m.offered)
+        .collect();
+
+    for manifest in manifests.iter().filter(|m| m.in_crates) {
+        let from_pkg = manifest.package_name().unwrap_or_default();
+        for decl in &manifest.declared {
+            let target_ok = if decl.inherited {
+                let Some(offered) = root_offered.iter().find(|o| o.name == decl.name) else {
+                    continue;
+                };
+                if !offered.has_path {
+                    continue;
+                }
+                valid_offered_paths.contains(offered.name.as_str())
+            } else if let Some(rel) = decl.path.as_deref() {
+                validate_path_target(tree, manifest, decl, rel, &manifests_by_path, problems)
+            } else {
+                continue;
+            };
+            if !target_ok {
+                continue;
+            }
+            if from_pkg == decl.name {
+                problems.add(
+                    manifest.path,
+                    decl.line,
+                    format!("{}: package {from_pkg} may not depend on itself", decl.name),
+                );
+                continue;
+            }
+            if let Some(allowed_map) = allowed {
+                match allowed_map.get(from_pkg) {
+                    None => {
+                        problems.add(
+                            manifest.path,
+                            decl.line,
+                            format!(
+                                "{}: package {from_pkg} is not listed in {LAYOUT} allowed intra-workspace dependencies",
+                                decl.name
+                            ),
+                        );
+                    }
+                    Some(targets) if !targets.contains(decl.name.as_str()) => {
+                        problems.add(
+                            manifest.path,
+                            decl.line,
+                            format!(
+                                "{}: {from_pkg} is not allowed to depend on {} by {LAYOUT}",
+                                decl.name, decl.name
+                            ),
+                        );
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+}
+
 /// Checks what the tracked files say.
 fn check_files(
     tree: &Tree,
@@ -594,6 +1167,7 @@ fn check_files(
 ) -> Vec<Workspace> {
     listed.check(problems);
     listed.check_data(tree, problems);
+    let allowed = parse_allowed_intra_deps(tree, problems);
     let mut manifests = Vec::new();
     for (path, entry) in tree.entries() {
         match entry {
@@ -631,6 +1205,8 @@ fn check_files(
             }
         }
     }
+    check_duplicate_packages(&manifests, problems);
+    check_crates_workspace(tree, &manifests, allowed.as_ref(), problems);
     let mut workspaces = Vec::new();
     for dir in WORKSPACES {
         let own = || {
@@ -638,9 +1214,7 @@ fn check_files(
                 .iter()
                 .filter(move |manifest| workspace_of(manifest.path) == Some(dir))
         };
-        let names = own()
-            .filter_map(|manifest| manifest.package.as_deref())
-            .collect();
+        let names = own().filter_map(Manifest::package_name).collect();
         let held = check_lock(tree, dir, &names, listed, problems);
         println!("deps: {dir}: {} packages from crates.io", held.len());
         facts.push((format!("{dir}_packages"), held.len().to_string()));
@@ -675,7 +1249,9 @@ struct Use<'a> {
     name: &'a str,
     /// Without one, the version is a problem already.
     version: Option<&'a str>,
-    /// A dependency with a path is a problem already too.
+    /// Permitted intra-workspace `path` dependencies in `crates/` are validated
+    /// by `check_crates_workspace` and exempt from `used-by`; all other `path`
+    /// dependencies are already reported as errors.
     has_path: bool,
 }
 
@@ -710,10 +1286,10 @@ fn uses<'a>(manifests: &'a [Manifest]) -> Vec<Use<'a>> {
             uses.push(Use {
                 manifest: manifest.path,
                 line: used.line,
-                package: manifest.package.as_deref().unwrap_or_default(),
+                package: manifest.package_name().unwrap_or_default(),
                 name: &used.name,
                 version: source.and_then(|source| source.version.as_deref()),
-                has_path: source.is_some_and(|source| source.has_path),
+                has_path: used.has_path || source.is_some_and(|source| source.has_path),
             });
         }
     }
