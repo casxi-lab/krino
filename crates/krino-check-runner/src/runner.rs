@@ -199,7 +199,7 @@ enum OneCheckerOutcome {
     Completed {
         verdict: SingleCheckerVerdict,
         terminal: Option<TerminalState>,
-        record: CheckerRunRecord,
+        record: Box<CheckerRunRecord>,
     },
 }
 fn matched_pinned_revision(
@@ -391,7 +391,7 @@ fn run_one_checker_job<C: JobClock>(
             return Ok(OneCheckerOutcome::Completed {
                 verdict: error_verdict(input.checker),
                 terminal: None,
-                record: rec,
+                record: Box::new(rec),
             });
         }
     };
@@ -535,7 +535,7 @@ fn run_one_checker_job<C: JobClock>(
     Ok(OneCheckerOutcome::Completed {
         verdict,
         terminal: Some(terminal),
-        record: rec,
+        record: Box::new(rec),
     })
 }
 
@@ -558,7 +558,7 @@ fn single_cancelled(detail: CancelDetail, cleanup_errors: Vec<String>) -> Single
 type DualSideOk = (
     SingleCheckerVerdict,
     Option<TerminalState>,
-    CheckerRunRecord,
+    Box<CheckerRunRecord>,
 );
 type DualSideCancel = (CancelDetail, Vec<String>);
 fn run_dual_side<C: JobClock>(
@@ -717,8 +717,8 @@ pub fn run_dual_check_with_hook<C: JobClock>(
         parent_terminal,
         conclusion_committed: committed,
         synthesis,
-        con_ron: cr_rec,
-        leanchecker_paranoid: par_rec,
+        con_ron: *cr_rec,
+        leanchecker_paranoid: *par_rec,
     })))
 }
 
@@ -788,7 +788,7 @@ pub fn run_single_checker_with_hook<C: JobClock>(
         proof_sha256: request.handoff.manifest().proof.sha256,
         seal_digest: request.handoff.seal_digest(),
         verdict,
-        record,
+        record: *record,
     })))
 }
 

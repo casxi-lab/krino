@@ -265,7 +265,7 @@ fn write_result_file_atomic_uses_create_new_and_rejects_preexisting_tmp() {
         std::os::unix::fs::symlink(&victim, &tmp).expect("symlink tmp");
         let err = write_result_file_atomic(&target, &rf).expect_err("must reject tmp symlink");
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read(&victim).expect("read victim"), b"untouched");
+        assert_eq!(fs::read(victim).expect("read victim"), b"untouched");
         fs::remove_file(&tmp).expect("remove symlink");
     }
 
@@ -353,7 +353,7 @@ fn retry_on_etxtbsy_bounds_retries_and_short_circuits_other_errors() {
     )
     .expect("succeeds on 4th attempt");
     assert_eq!(ok, "spawned");
-    assert_eq!(slept, vec![1, 2, 3]);
+    assert_eq!(slept, [1, 2, 3]);
 
     // Exhausted ETXTBSY retries (simulated via raw errno 26 as well).
     let (err, retries) = retry_on_etxtbsy(
@@ -386,7 +386,7 @@ fn reclassification_cross_check_matrix() {
     ));
     let hr_ok = sideband(FinalReportKind::CheckAccepted, digest);
     let hr_rej = sideband(FinalReportKind::CheckRejected, digest);
-    let exp_argv = vec!["--verified".to_owned(), "/abs/proof.ndjson".to_owned()];
+    let exp_argv = ["--verified".to_owned(), "/abs/proof.ndjson".to_owned()];
 
     // Consistent con-ron accept.
     let cr_ok = sample_result(CheckerKind::ConRon, digest, 0);
@@ -576,7 +576,7 @@ fn worker_cli_rejects_bad_arguments_with_usage_exit() {
             "--jobs",
             "1",
         ])
-        .env(REPORT_FILE_ENV, &report)
+        .env(REPORT_FILE_ENV, report)
         .output()
         .expect("run worker");
     assert_eq!(out.status.code(), Some(WORKER_EXIT_USAGE));
@@ -647,7 +647,7 @@ fn worker_pre_exec_digest_mismatch_aborts_with_zero_launches() {
 
     assert_eq!(out.status.code(), Some(WORKER_EXIT_NON_ACCEPTED));
     assert!(!marker.exists(), "swapped binary must never be launched");
-    let report_text = fs::read_to_string(&report_path).expect("read report");
+    let report_text = fs::read_to_string(report_path).expect("read report");
     assert_eq!(
         report_text,
         format!("final check_rejected digest={proof_digest}\n")
@@ -699,7 +699,7 @@ fn worker_enforces_zero_decl_paranoid_exit1_overflow_drain_and_clean_env() {
         .expect("run worker 1");
     assert_eq!(out1.status.code(), Some(WORKER_EXIT_NON_ACCEPTED));
     assert_eq!(
-        fs::read_to_string(&rep1).expect("rep1"),
+        fs::read_to_string(rep1).expect("rep1"),
         format!("final check_rejected digest={proof_digest}\n")
     );
     let rf1 =
@@ -745,7 +745,7 @@ fn worker_enforces_zero_decl_paranoid_exit1_overflow_drain_and_clean_env() {
             "--result-file",
             &res2.to_string_lossy(),
         ])
-        .env(REPORT_FILE_ENV, &rep2)
+        .env(REPORT_FILE_ENV, rep2)
         .output()
         .expect("run worker 2");
     assert_eq!(out2.status.code(), Some(WORKER_EXIT_NON_ACCEPTED));
@@ -804,7 +804,7 @@ fn worker_enforces_zero_decl_paranoid_exit1_overflow_drain_and_clean_env() {
         .expect("run worker 3");
     assert!(out3.status.success());
     assert_eq!(
-        fs::read_to_string(&rep3).expect("rep3"),
+        fs::read_to_string(rep3).expect("rep3"),
         format!("final check_accepted digest={proof_digest}\n")
     );
     let rf3 =
@@ -815,7 +815,7 @@ fn worker_enforces_zero_decl_paranoid_exit1_overflow_drain_and_clean_env() {
     assert_eq!(rf3.stdout.len(), DEFAULT_STREAM_CAP_BYTES);
     assert_eq!(rf3.stderr.len(), DEFAULT_STREAM_CAP_BYTES);
 
-    let env_text = fs::read_to_string(&env_dump).expect("read env dump");
+    let env_text = fs::read_to_string(env_dump).expect("read env dump");
     assert!(env_text.lines().any(|l| l == "LEAN_NUM_THREADS=1"));
     assert!(!env_text.contains("KRINO_HOST_MARKER"));
     assert!(!env_text.contains(REPORT_FILE_ENV));
@@ -846,10 +846,10 @@ fn worker_enforces_zero_decl_paranoid_exit1_overflow_drain_and_clean_env() {
         .output()
         .expect("run worker 4");
     assert_eq!(out4.status.code(), Some(WORKER_EXIT_NON_ACCEPTED));
-    assert_eq!(fs::read(&tmp4).expect("tmp4"), b"keep-me");
+    assert_eq!(fs::read(tmp4).expect("tmp4"), b"keep-me");
     assert!(!res4.exists());
     assert_eq!(
-        fs::read_to_string(&rep4).expect("rep4"),
+        fs::read_to_string(rep4).expect("rep4"),
         format!("final check_rejected digest={proof_digest}\n")
     );
 
@@ -871,7 +871,7 @@ fn worker_con_ron_exit_zero_with_truncated_stdout_fails_closed() {
         &zero_bin,
         "#!/bin/sh\necho 'con-ron: accepted 0 declarations in 1ms'\nexit 0\n",
     );
-    let exp_argv = vec![
+    let exp_argv = [
         "--verified".to_owned(),
         "--jobs=1".to_owned(),
         "--".to_owned(),
@@ -906,7 +906,7 @@ fn worker_con_ron_exit_zero_with_truncated_stdout_fails_closed() {
 
         assert_eq!(out.status.code(), Some(WORKER_EXIT_NON_ACCEPTED));
         assert_eq!(
-            fs::read_to_string(&rep).expect("read report"),
+            fs::read_to_string(rep).expect("read report"),
             format!("final check_rejected digest={proof_digest}\n")
         );
         let rf = read_and_validate_worker_result(&res, CheckerKind::ConRon, proof_digest)

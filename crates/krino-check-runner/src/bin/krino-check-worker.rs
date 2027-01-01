@@ -3,7 +3,7 @@
 //! Dedicated proof-checker worker subprocess launched by `krino-check-runner`
 //! inside `krino-job`'s `WorkerRole::Check` jobs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, btree_map::Entry};
 use std::env;
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -43,7 +43,7 @@ fn write_sideband(tag: &str, proof_sha256: Digest) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(&report_path)?;
+        .open(report_path)?;
     writeln!(file, "final {tag} digest={proof_sha256}")?;
     file.flush()
 }
@@ -68,13 +68,13 @@ fn parse_args(args: &[String]) -> Result<WorkerConfig, String> {
         if !ALLOWED.split(' ').any(|a| a == tok) {
             return Err(format!("unknown argument {tok:?}"));
         }
-        if map.contains_key(tok) {
+        let Entry::Vacant(slot) = map.entry(tok) else {
             return Err(format!("duplicate argument {tok:?}"));
-        }
+        };
         let val = args
             .get(i + 1)
             .ok_or_else(|| format!("missing value for {tok:?}"))?;
-        map.insert(tok, val.as_str());
+        slot.insert(val.as_str());
         i += 2;
     }
     let req = |k: &str| {
@@ -220,7 +220,7 @@ fn run_worker(cfg: WorkerConfig) -> ExitCode {
     }
 
     // Share the worker's process group/session so fallback teardown kills both.
-    let mut cmd = Command::new(&cfg.staged_binary);
+    let mut cmd = Command::new(cfg.staged_binary);
     cmd.args(&argv)
         .env_clear()
         .stdin(Stdio::null())

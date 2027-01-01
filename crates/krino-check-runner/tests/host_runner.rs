@@ -134,7 +134,7 @@ fn make_options(root: &Path, worker_bin: PathBuf) -> CheckRunOptions {
 
 fn is_pid_alive(pid: u32) -> bool {
     let stat_path = format!("/proc/{pid}/stat");
-    let Ok(text) = fs::read_to_string(&stat_path) else {
+    let Ok(text) = fs::read_to_string(stat_path) else {
         return false;
     };
     let Some(rparen) = text.rfind(')') else {
@@ -193,27 +193,27 @@ fn fake_binaries_receive_exact_frozen_argv_and_clean_env() {
     assert_eq!(report.synthesis.verdict(), CombinedVerdict::Accepted);
 
     let proof_str = handoff.proof_path().to_string_lossy().into_owned();
-    let cr_lines: Vec<String> = fs::read_to_string(&cr_argv_file)
+    let cr_lines: Vec<String> = fs::read_to_string(cr_argv_file)
         .expect("cr argv")
         .lines()
         .map(str::to_owned)
         .collect();
-    assert_eq!(cr_lines, vec!["--verified", "--jobs=2", "--", &proof_str]);
+    assert_eq!(cr_lines, ["--verified", "--jobs=2", "--", &proof_str]);
 
-    let par_lines: Vec<String> = fs::read_to_string(&par_argv_file)
+    let par_lines: Vec<String> = fs::read_to_string(par_argv_file)
         .expect("par argv")
         .lines()
         .map(str::to_owned)
         .collect();
-    assert_eq!(par_lines, vec!["--from-export", &proof_str]);
+    assert_eq!(par_lines, ["--from-export", &proof_str]);
 
-    let cr_env = fs::read_to_string(&cr_env_file).expect("cr env");
+    let cr_env = fs::read_to_string(cr_env_file).expect("cr env");
     assert!(!cr_env.contains("LEAN_NUM_THREADS"));
     assert!(!cr_env.contains("LD_"));
     assert!(!cr_env.contains(REPORT_FILE_ENV));
     assert!(!cr_env.contains("PATH="));
 
-    let par_env = fs::read_to_string(&par_env_file).expect("par env");
+    let par_env = fs::read_to_string(par_env_file).expect("par env");
     assert!(par_env.lines().any(|l| l == "LEAN_NUM_THREADS=1"));
     assert!(!par_env.contains("LD_"));
     assert!(!par_env.contains(REPORT_FILE_ENV));
@@ -722,14 +722,14 @@ fn serial_non_overlap_across_accept_reject_decline_error_oom_and_bad_result() {
             ParanoidOutcome::Accepted
         );
         assert_eq!(report.synthesis.verdict(), expected_verdict);
-        let lines: Vec<String> = fs::read_to_string(&log)
+        let lines: Vec<String> = fs::read_to_string(log)
             .expect("read log")
             .lines()
             .map(str::to_owned)
             .collect();
         assert_eq!(
             lines,
-            vec![
+            [
                 "START:con-ron",
                 "END:con-ron",
                 "START:paranoid",
@@ -827,15 +827,12 @@ fn serial_non_overlap_across_accept_reject_decline_error_oom_and_bad_result() {
             CombinedVerdict::ResourceExhausted
         );
         assert!(report.synthesis.retryable_with_larger_budget());
-        let lines: Vec<String> = fs::read_to_string(&log)
+        let lines: Vec<String> = fs::read_to_string(log)
             .expect("log re")
             .lines()
             .map(str::to_owned)
             .collect();
-        assert_eq!(
-            lines,
-            vec!["START:con-ron", "START:paranoid", "END:paranoid"]
-        );
+        assert_eq!(lines, ["START:con-ron", "START:paranoid", "END:paranoid"]);
         assert!(layer.shutdown().is_empty());
     }
 
@@ -907,14 +904,14 @@ fn serial_non_overlap_across_accept_reject_decline_error_oom_and_bad_result() {
             ParanoidOutcome::Accepted
         );
         assert_eq!(report.synthesis.verdict(), CombinedVerdict::Error);
-        let lines: Vec<String> = fs::read_to_string(&log)
+        let lines: Vec<String> = fs::read_to_string(log)
             .expect("log bad-first")
             .lines()
             .map(str::to_owned)
             .collect();
         assert_eq!(
             lines,
-            vec![
+            [
                 "START:con-ron",
                 "END:con-ron",
                 "START:paranoid",
@@ -1133,11 +1130,8 @@ fn reverify_tamper_after_check_returns_invalidated_and_never_commits_parent() {
     let out = run_dual_check(&mut layer, &dispatch, &req, &AtomicBool::new(false)).expect("run");
     assert!(
         matches!(
-            out,
-            CheckRunOutcome::Invalidated {
-                ref cleanup_errors,
-                ..
-            } if cleanup_errors.is_empty()
+            &out,
+            CheckRunOutcome::Invalidated { cleanup_errors, .. } if cleanup_errors.is_empty()
         ),
         "expected Invalidated after tamper, got {out:?}"
     );
@@ -1217,17 +1211,18 @@ fn resource_exhausted_without_and_with_result_file_maps_to_resource_exhausted() 
             &req,
             &AtomicBool::new(false),
             |l, checker, jid| {
-                if checker == CheckerKind::ConRon {
-                    if !t1 && pid1.is_file() {
-                        clock.advance_ns(1_000);
-                        t1 = true;
-                    } else if t1
-                        && !g1
-                        && matches!(l.machine().phase(jid), Some(JobPhase::Stopping { .. }))
-                    {
-                        clock.advance_ns(500);
-                        g1 = true;
-                    }
+                if checker != CheckerKind::ConRon {
+                    return;
+                }
+                if !t1 && pid1.is_file() {
+                    clock.advance_ns(1_000);
+                    t1 = true;
+                } else if t1
+                    && !g1
+                    && matches!(l.machine().phase(jid), Some(JobPhase::Stopping { .. }))
+                {
+                    clock.advance_ns(500);
+                    g1 = true;
                 }
             },
         )
@@ -1298,17 +1293,18 @@ fn resource_exhausted_without_and_with_result_file_maps_to_resource_exhausted() 
             &req,
             &AtomicBool::new(false),
             |l, checker, jid| {
-                if checker == CheckerKind::LeanCheckerParanoid {
-                    if !t2 && ready2.is_file() {
-                        clock.advance_ns(1_000);
-                        t2 = true;
-                    } else if t2
-                        && !g2
-                        && matches!(l.machine().phase(jid), Some(JobPhase::Stopping { .. }))
-                    {
-                        clock.advance_ns(500);
-                        g2 = true;
-                    }
+                if checker != CheckerKind::LeanCheckerParanoid {
+                    return;
+                }
+                if !t2 && ready2.is_file() {
+                    clock.advance_ns(1_000);
+                    t2 = true;
+                } else if t2
+                    && !g2
+                    && matches!(l.machine().phase(jid), Some(JobPhase::Stopping { .. }))
+                {
+                    clock.advance_ns(500);
+                    g2 = true;
                 }
             },
         )
@@ -1347,7 +1343,7 @@ fn job_failed_and_contradictory_or_oversized_result_file_map_to_error() {
     let wrong_sha = "00".repeat(32);
 
     let proof_str = handoff.proof_path().to_string_lossy().into_owned();
-    let expected_cr_argv = vec![
+    let expected_cr_argv = [
         "--verified".to_owned(),
         "--jobs=1".to_owned(),
         "--".to_owned(),
@@ -1356,7 +1352,7 @@ fn job_failed_and_contradictory_or_oversized_result_file_map_to_error() {
     let valid_argv_json = format!(r#"["--verified","--jobs=1","--","{proof_str}"]"#);
 
     // Sub-cases covering contradictory exit status, oversize result, digest/checker/argv mismatch, and job Failed(ProtocolError).
-    let scenarios: Vec<(&str, String)> = vec![
+    let scenarios = [
         (
             "contradictory_exit1_on_succeeded",
             format!(
@@ -1534,11 +1530,8 @@ fn single_checker_api_requires_handoff_reverifies_and_omits_synthesis() {
         let out = run_single_checker(&mut layer, &dispatch, &req, &AtomicBool::new(false))
             .expect("single tamper");
         assert!(matches!(
-            out,
-            SingleCheckOutcome::Invalidated {
-                ref cleanup_errors,
-                ..
-            } if cleanup_errors.is_empty()
+            &out,
+            SingleCheckOutcome::Invalidated { cleanup_errors, .. } if cleanup_errors.is_empty()
         ));
         assert!(layer.committed_conclusions().is_empty());
         assert!(layer.shutdown().is_empty());
@@ -1658,7 +1651,7 @@ fn result_temp_file_uses_create_new_and_rejects_preexisting_tmp() {
     );
     assert_eq!(report.synthesis.verdict(), CombinedVerdict::Error);
     assert_eq!(
-        fs::read_to_string(&observed_tmp).expect("read sentinel"),
+        fs::read_to_string(observed_tmp).expect("read sentinel"),
         "sentinel-do-not-overwrite"
     );
 
@@ -1841,11 +1834,8 @@ fn mid_run_cancel_kills_live_checker_and_never_launches_second_checker() {
 
     assert!(
         matches!(
-            out,
-            CheckRunOutcome::Cancelled {
-                ref cleanup_errors,
-                ..
-            } if cleanup_errors.is_empty()
+            &out,
+            CheckRunOutcome::Cancelled { cleanup_errors, .. } if cleanup_errors.is_empty()
         ),
         "expected Cancelled, got {out:?}"
     );
@@ -1959,11 +1949,8 @@ fn cancel_after_second_checker_and_single_checker_terminal_skips_commit_and_comp
             .expect("dual post-terminal cancel");
         assert!(
             matches!(
-                out,
-                CheckRunOutcome::Cancelled {
-                    ref cleanup_errors,
-                    ..
-                } if cleanup_errors.is_empty()
+                &out,
+                CheckRunOutcome::Cancelled { cleanup_errors, .. } if cleanup_errors.is_empty()
             ),
             "expected Cancelled, got {out:?}"
         );
@@ -2009,11 +1996,8 @@ fn cancel_after_second_checker_and_single_checker_terminal_skips_commit_and_comp
             .expect("single post-terminal cancel");
         assert!(
             matches!(
-                out,
-                SingleCheckOutcome::Cancelled {
-                    ref cleanup_errors,
-                    ..
-                } if cleanup_errors.is_empty()
+                &out,
+                SingleCheckOutcome::Cancelled { cleanup_errors, .. } if cleanup_errors.is_empty()
             ),
             "expected Cancelled, got {out:?}"
         );
