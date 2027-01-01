@@ -126,14 +126,18 @@ def main (args : List String) : IO UInt32 := do
       break
 
     let currNs := cmdState.scopes.head!.currNamespace
-    let (_, nextCmdState) ← (elabCommandTopLevel cmd).run {
+    match (← EIO.toIO' <| ((elabCommandTopLevel cmd).run {
       cmdPos := cmdPos
       fileName := srcPath
       fileMap := inputCtx.fileMap
       snap? := none
       cancelTk? := none
-    } |>.run cmdState
-    cmdState := nextCmdState
+    }).run cmdState) with
+    | Except.error e =>
+      IO.eprintln (← e.toMessageData.toString)
+      return 2
+    | Except.ok (_, nextCmdState) =>
+      cmdState := nextCmdState
 
     if !cmdState.messages.hasErrors then
       for declNode in collectDeclNodes cmd do
