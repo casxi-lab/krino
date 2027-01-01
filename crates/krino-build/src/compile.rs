@@ -1035,7 +1035,7 @@ mod tests {
         );
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o500)).expect("lock");
         let ok_res = Ok(CompileOutcome::NeedsExecRight { stages: Vec::new() });
-        match finish_scratch_cleanup(scratch.clone(), true, ok_res) {
+        match finish_scratch_cleanup(scratch.clone(), true, ok_res, None) {
             Err(BuildError::CleanupFailed {
                 artifact_written: true,
                 prior,
@@ -1049,7 +1049,7 @@ mod tests {
             io::ErrorKind::AlreadyExists,
             "exists",
         )));
-        match finish_scratch_cleanup(scratch, false, err_res) {
+        match finish_scratch_cleanup(scratch.clone(), false, err_res, None) {
             Err(BuildError::CleanupFailed {
                 artifact_written: false,
                 prior,
@@ -1060,6 +1060,24 @@ mod tests {
             other => panic!("expected CleanupFailed(false), got {other:?}"),
         }
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("unlock");
+        let shutdown_ok_res = Ok(CompileOutcome::NeedsExecRight { stages: Vec::new() });
+        match finish_scratch_cleanup(
+            scratch,
+            true,
+            shutdown_ok_res,
+            Some("runtime_dir cleanup failed".to_owned()),
+        ) {
+            Err(BuildError::CleanupFailed {
+                artifact_written: true,
+                source,
+                prior,
+                ..
+            }) => {
+                assert!(source.to_string().contains("runtime_dir cleanup failed"));
+                assert!(matches!(*prior, Ok(CompileOutcome::NeedsExecRight { .. })));
+            }
+            other => panic!("expected CleanupFailed for shutdown_err, got {other:?}"),
+        }
         drop(restore);
         dir.cleanup().expect("cleanup");
     }

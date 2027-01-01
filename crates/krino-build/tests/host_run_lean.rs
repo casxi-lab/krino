@@ -1405,10 +1405,7 @@ fn d3_real_toolchain_eval_proof_passed_and_sorry_never_produce_check_conclusions
             "{label} stdout"
         );
         assert!(
-            rec.stderr
-                .as_ref()
-                .map_or("", |s| s.head.as_str())
-                .is_empty(),
+            rec.stderr.as_ref().is_none_or(|s| s.head.is_empty()),
             "{label} stderr"
         );
     }
@@ -1460,7 +1457,7 @@ fn prepare_run_command_enforces_admission_and_absolute_paths_without_scratch() {
         ..HostRunOptions::default()
     };
     let native_mode = RunMode::NativeCompiled {
-        binary_path: bin.clone(),
+        binary_path: bin,
         manifest_sha256: None,
     };
     let interp_main = RunMode::InterpretedRunMain {

@@ -1454,8 +1454,8 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
 
     match res {
         Ok((copied, shutdown_err)) => {
-            let scratch_dir = guard.path().to_path_buf();
-            let scratch_err = match fs::remove_dir_all(guard.disarm()) {
+            let scratch_dir = guard.disarm();
+            let scratch_err = match fs::remove_dir_all(&scratch_dir) {
                 Ok(()) => None,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => Some(e),
