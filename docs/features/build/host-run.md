@@ -23,7 +23,8 @@ development and CI verification:
   proof-check conclusions: isolation from `krino-check` is enforced by
   crate-graph separation (`Cargo.toml` has zero dependency in either
   direction), while non-convertibility between `CompileOutcome` and `RunRecord`
-  is enforced by `compile_fail,E0277` doctests on `RunRecord`.
+  is enforced by `compile_fail,E0277` doctests on `RunRecord` (stable rustdoc
+  verifies compilation failure).
 - Every `RunRecord` marks program output non-terminal
   (`non_terminal_output == true`), never authorizes proof-check conclusion
   submission (`may_submit_conclusion == false`), and emits program-only
@@ -42,9 +43,13 @@ execution paths, all setting `HostCommandSpec::with_forward_budget_args(false)`:
 | `InterpretedRunMain` | `bin/lean <budget_args> --run KrinoRunMain.lean <module> -- <user_args...>` | `[Interpret]` | No (pre-elaborated `.olean*` and `.ir`/`.ir.sig` only) |
 | `InterpretedSource` | `bin/lean <budget_args> --run <source> <user_args...>` | `[Elaborate, Interpret]` | Yes (fallback merging elaboration and interpretation) |
 
-- **`SnapshotDigest`, `binary_sha256`, and pre-launch TOCTOU boundary.**
-  Before launching a native executable, `prepare_run_command` requires an
-  absolute `binary_path`, hashes the regular binary file's contents via
+- **`SnapshotDigest`, `binary_sha256`, absolute paths, and pre-launch TOCTOU
+  boundary.** All host-side path inputs must be absolute: `binary_path`,
+  `olean_dir`, `extra_lean_paths`, `HostRunOptions::{working_dir, scratch_parent}`,
+  `elaborate_unit_for_interpret`'s `output_dir`, and the `PinnedToolchain`
+  directory (`source_path` in `InterpretedSource` stays a logical relative
+  `.lean` path inside private scratch). Before launching a native executable,
+  `prepare_run_command` hashes the regular binary file's contents via
   `sha256_regular_file_bounded` (refusing symlinks, non-regular files, and
   files above `HostRunOptions::max_binary_bytes`, default 512 MiB), checks that
   at least one execute bit (`mode & 0o111 != 0`) is set, records the digest in
@@ -153,6 +158,18 @@ Native runs strictly omit `LEAN_SYSROOT` and `LEAN_PATH`. As a consequence, a
 native compiled Lean binary that explicitly calls `Lean.findSysroot` will fail
 to locate a sysroot under `NativeCompiled` by design.
 
+**Sideband report opt-out and A0 same-user caveat.** `run_host`,
+`elaborate_unit_for_interpret`, and `compile_host` all set
+`HostCommandSpec::with_parse_sideband_report(false)`. `KRINO_REPORT_FILE`
+remains exported per `HostBackend`'s environment contract and is still cleaned
+up after exit, but `HostBackend` ignores its contents (skipping both stage
+polling and final report parsing) so user programs or elaboration `#eval` code
+writing to `$KRINO_REPORT_FILE` cannot forge stage outcomes, `NeedsExecRight`,
+or protocol errors. On the A0 host bench, however, the user program still runs
+as the same OS user as the host backend and can alter or occupy state files
+inside the backend runtime directory; A0 host records do not defend against an
+intentionally adversarial program.
+
 ## Panic policies and full-stream panic counting
 
 [panic.rs](../../../crates/krino-build/src/panic.rs) defines `PanicPolicy`,
@@ -237,16 +254,18 @@ Four counting limitations apply by construction:
   `setrlimit(RLIMIT_CORE, ...)` hook on every spawned worker in both cgroup and
   fallback modes: per Linux `core(5)`, `RLIMIT_CORE = 0` is ignored when
   `/proc/sys/kernel/core_pattern` pipes core dumps to a program starting with
-  `|`, whereas Linux kernel `fs/coredump.c` (`umh_coredump_setup()` and the
-  piped coredump `limit == 1` sentinel check) aborts core dumping when
-  `RLIMIT_CORE == 1` to prevent recursive handler dumps. Accordingly, when
-  `/proc/sys/kernel/core_pattern` starts with `|` and the parent hard
-  `RLIMIT_CORE` is at least 1 byte, the limit is set to `1` byte; otherwise it
-  is set to `0`. Under a piped `core_pattern` when the parent process already
-  has hard `RLIMIT_CORE == 0`, the child cannot raise the limit to `1`, Linux
-  still invokes the piped core handler, no-core-file is **not** guaranteed,
-  core dumps may still be written by the handler, `SIGABRT` teardown may be
-  slower, and `RunRecord::core_dump_caveat` surfaces that condition explicitly.
+  `|`, whereas Linux kernel `fs/coredump.c` (the piped coredump `limit == 1`
+  sentinel check) aborts core dumping when `RLIMIT_CORE == 1` to prevent
+  recursive handler dumps. Accordingly, when `/proc/sys/kernel/core_pattern`
+  starts with `|` and the parent hard `RLIMIT_CORE` is at least 1 byte, the
+  limit is set to `1` byte; otherwise it is set to `0`. Under a piped
+  `core_pattern` when the parent process already has hard `RLIMIT_CORE == 0`,
+  the child cannot raise the limit to `1`, Linux still invokes the piped core
+  handler, no-core-file is **not** guaranteed, core dumps may still be written
+  by the handler, `SIGABRT` teardown may be slower, and
+  `RunRecord::core_dump_caveat` surfaces that condition explicitly (and
+  likewise surfaces a conservative caveat when `/proc/sys/kernel/core_pattern`
+  cannot be read or uses an `@` socket target).
 
 ## Non-terminating programs and clocks
 
@@ -254,7 +273,10 @@ Managed runs execute through `krino_job::JobLayer` and accept any `JobClock`:
 
 - Deterministic cancellation, grace-period escalation, and deadline-vs-abort
   races use `ManualClock` via `create_run_backend`, `prepare_run_command`,
-  `submit_prepared_run`, and `finalize_run_record`.
+  `submit_prepared_run`, and `finalize_run_record`. `PreparedHostRun::spec` is
+  private (exposed read-only via `PreparedHostRun::spec()`); host test wrappers
+  that mutate a prepared command (invalidating pre-launch checks and digests)
+  are explicitly separated from the normal API.
 - Real-time execution uses `krino_job::HostMonotonicClock::new()`, whose
   real-clock time-budget expiration and `TeardownScope::ProcessTreeConfirmed`
   teardown on a compiled infinite-loop Lean program are verified by
@@ -271,6 +293,16 @@ and deterministic `ControllableBackend` races):
 
 ```sh
 cargo test --manifest-path crates/Cargo.toml --locked -p krino-build --test run_and_labels
+```
+
+Linux host runner tests that do not require a Lean toolchain (admission
+refusal, absolute-path validation, execute-bit pre-check and post-prepare
+unlink, early/double `finalize_run_record`, `submit_prepared_run` cleanup,
+sideband report opt-out, pre-record failure settlement, and elaboration
+artifact hardening):
+
+```sh
+cargo test --manifest-path crates/Cargo.toml --locked -p krino-build --test host_run_lean
 ```
 
 Pinned-toolchain Linux integration tests (`KRINO_LEAN_TOOLCHAIN_DIR` set to an

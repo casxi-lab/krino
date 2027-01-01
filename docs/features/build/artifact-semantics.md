@@ -27,7 +27,8 @@ unsupported:
   statically links Lean's runtime, core archives, and bundled third-party
   libraries (including `libInit.a`, `libleanrt.a`, `libStd.a`, `mimalloc`,
   GMP, `libuv`, `libunwind`, `libssl`, `libcrypto`, and `libc++` /
-  `libc++abi`, as tracked in [Third-party code and data](../../third-party.md)).
+  `libc++abi`; see [Third-party code and data](../../third-party.md) for the
+  GMP entry and the bundled libraries that do not yet have entries).
 - At runtime the executable dynamically links the host's `glibc` and dynamic
   loader (`/lib/ld-linux-aarch64.so.1`). The `lib/glibc` files shipped inside
   the Lean release package are link-time stubs only; `toolchain.package_sha256`

@@ -632,42 +632,37 @@ pub fn compile_host<C: JobClock + 'static>(
     })?;
     let mode = backend.execution_mode();
     let mut layer = JobLayer::new(backend, clock);
-    let session = layer.open_session().map_err(bad_req)?;
-    if let Some(early) = check_prestart_exec_right(&mut layer, session, req)? {
-        if let Some(detail) = crate::run::shutdown_and_check_backend(&mut layer) {
-            return Err(BuildError::CleanupFailed {
-                path: PathBuf::from("<host-backend-runtime-dir>"),
-                source: io::Error::other(detail),
-                artifact_written: false,
-                prior: Box::new(Ok(early)),
-            });
-        }
-        return Ok(early);
-    }
-
-    if let Err(err) = create_private_scratch_dir(&scratch) {
-        let prior = BuildError::Io(err);
-        if let Some(detail) = crate::run::shutdown_and_check_backend(&mut layer) {
-            return Err(BuildError::CleanupFailed {
-                path: PathBuf::from("<host-backend-runtime-dir>"),
-                source: io::Error::other(detail),
-                artifact_written: false,
-                prior: Box::new(Err(prior)),
-            });
-        }
-        return Err(prior);
-    }
+    let mut scratch_created = false;
     let mut artifact_written = false;
-    let res = run_in_scratch(
-        tc,
-        req,
-        opts,
-        &mut layer,
-        &slot,
-        (session, &scratch, mode, &stem, &mut artifact_written),
-    );
+    let res = (|| -> Result<CompileOutcome, BuildError> {
+        let session = layer.open_session().map_err(bad_req)?;
+        if let Some(early) = check_prestart_exec_right(&mut layer, session, req)? {
+            return Ok(early);
+        }
+        create_private_scratch_dir(&scratch)?;
+        scratch_created = true;
+        run_in_scratch(
+            tc,
+            req,
+            opts,
+            &mut layer,
+            &slot,
+            (session, &scratch, mode, &stem, &mut artifact_written),
+        )
+    })();
     let shutdown_err = crate::run::shutdown_and_check_backend(&mut layer);
-    finish_scratch_cleanup(scratch, artifact_written, res, shutdown_err)
+    if scratch_created {
+        finish_scratch_cleanup(scratch, artifact_written, res, shutdown_err)
+    } else if let Some(detail) = shutdown_err {
+        Err(BuildError::CleanupFailed {
+            path: PathBuf::from("<host-backend-runtime-dir>"),
+            source: io::Error::other(detail),
+            artifact_written,
+            prior: Box::new(res),
+        })
+    } else {
+        res
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -747,6 +742,7 @@ fn run_in_scratch<C: JobClock>(
             HostCommandSpec::new(tc.dir.join("bin").join(prog))
                 .with_args(args)
                 .with_forward_budget_args(false)
+                .with_parse_sideband_report(false)
                 .with_working_dir(scratch)
                 .with_extra_env(env),
         );
@@ -758,10 +754,10 @@ fn run_in_scratch<C: JobClock>(
                 digest,
             )
             .map_err(bad_req)?;
-        while layer.terminal(id).is_none() {
+        while layer.terminal(id).is_none() || !layer.backend().is_job_settled(id) {
             let _ = layer.poll_backend();
             layer.tick_clock();
-            if layer.terminal(id).is_none() {
+            if layer.terminal(id).is_none() || !layer.backend().is_job_settled(id) {
                 let _ = layer.wait_one_event();
             }
         }

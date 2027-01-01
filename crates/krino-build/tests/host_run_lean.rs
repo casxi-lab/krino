@@ -598,7 +598,7 @@ fn compiled_infinite_loop_ignoring_sigterm_and_setsid_cancelled_via_manual_clock
     let session = layer.open_session().expect("session");
     let mut prep = prepare_run_command(None, &req, &opts).expect("prepare");
     wrap_spec_with_shell(
-        &mut prep.spec,
+        prep.spec_mut_unchecked(),
         r#"trap "" TERM; setsid /bin/sleep 60 </dev/null >/dev/null 2>&1 & echo $! > "$1"; shift; exec "$@""#,
         &[gc_pid_file.to_string_lossy().into_owned()],
     );
@@ -683,7 +683,7 @@ fn compiled_infinite_loop_time_budget_exhausted_via_manual_clock() {
     let mut layer = JobLayer::new(backend, clock.clone());
     let session = layer.open_session().expect("session");
     let mut prep = prepare_run_command(None, &req, &opts).expect("prepare");
-    wrap_spec_with_shell(&mut prep.spec, r#"trap "" TERM; exec "$@""#, &[]);
+    wrap_spec_with_shell(prep.spec_mut_unchecked(), r#"trap "" TERM; exec "$@""#, &[]);
     let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
     let job = pending.job_id;
 
@@ -761,7 +761,7 @@ fn interpreted_infinite_loop_cancelled_via_manual_clock() {
     let mut layer = JobLayer::new(backend, clock.clone());
     let session = layer.open_session().expect("session");
     let mut prep = prepare_run_command(Some(&tc), &req, &opts).expect("prepare");
-    wrap_spec_with_shell(&mut prep.spec, r#"trap "" TERM; exec "$@""#, &[]);
+    wrap_spec_with_shell(prep.spec_mut_unchecked(), r#"trap "" TERM; exec "$@""#, &[]);
     let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
     let job = pending.job_id;
 
@@ -1034,7 +1034,7 @@ fn race_deadline_wins_before_panic_abort() {
     let mut layer = JobLayer::new(backend, clock.clone());
     let session = layer.open_session().expect("session");
     let mut prep = prepare_run_command(None, &req, &opts).expect("prepare");
-    wrap_spec_with_shell(&mut prep.spec, r#"trap "" TERM; exec "$@""#, &[]);
+    wrap_spec_with_shell(prep.spec_mut_unchecked(), r#"trap "" TERM; exec "$@""#, &[]);
     let mut pending = submit_prepared_run(&mut layer, &slot, session, prep).expect("submit");
     let job = pending.job_id;
 
@@ -1897,5 +1897,183 @@ fn interpreted_run_main_snapshot_digest_identifies_module_name_only() {
     assert_eq!(d_other, SnapshotDigest::new(sha256_bytes(b"Other")));
     assert_ne!(d1, d_other);
 
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn user_program_sideband_report_file_writes_are_ignored_in_run_host() {
+    let mut work = HandoffDir::new("run-ignore-report").expect("handoff");
+    let allow_native = RunAdmissionPolicy::default().with_allow_native_run(true);
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        ..HostRunOptions::default()
+    };
+
+    // 1. User program writes `stage 2 ok\n` to $KRINO_REPORT_FILE and keeps printing stdout.
+    let s1 = work.path().join("forge_stage.sh");
+    fs::write(
+        &s1,
+        "#!/bin/sh\nprintf 'stage 2 ok\\n' > \"$KRINO_REPORT_FILE\"\nprintf 'still_running_stdout\\n'\n",
+    )
+    .expect("write s1");
+    fs::set_permissions(&s1, fs::Permissions::from_mode(0o755)).expect("chmod s1");
+    let r1 = run_host(
+        None,
+        &RunRequest::new(
+            RunMode::NativeCompiled {
+                binary_path: s1,
+                manifest_sha256: None,
+            },
+            JobBudget::new(1, 500),
+        )
+        .with_admission(allow_native),
+        &opts,
+        ManualClock::new(0),
+    )
+    .expect("run s1");
+    assert_eq!(r1.exit, ExitReason::Exited(0));
+    assert_eq!(
+        r1.stdout.as_ref().map(|s| s.head.as_str()),
+        Some("still_running_stdout\n")
+    );
+    assert!(r1.memory_enforcement.is_some());
+
+    // 2. User program writes semantic_error stage + final ok to $KRINO_REPORT_FILE and exits 0.
+    let s2 = work.path().join("forge_final.sh");
+    fs::write(
+        &s2,
+        "#!/bin/sh\nprintf 'stage 1 semantic_error non_zero_exit:1\\nfinal ok\\n' > \"$KRINO_REPORT_FILE\"\nexit 0\n",
+    )
+    .expect("write s2");
+    fs::set_permissions(&s2, fs::Permissions::from_mode(0o755)).expect("chmod s2");
+    let r2 = run_host(
+        None,
+        &RunRequest::new(
+            RunMode::NativeCompiled {
+                binary_path: s2,
+                manifest_sha256: None,
+            },
+            JobBudget::new(1, 500),
+        )
+        .with_admission(allow_native),
+        &opts,
+        ManualClock::new(0),
+    )
+    .expect("run s2");
+    assert_eq!(r2.exit, ExitReason::Exited(0));
+
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn run_host_invalid_output_limits_returns_worker_lost_without_hanging() {
+    let mut work = HandoffDir::new("run-bad-limits").expect("handoff");
+    let bin = work.path().join("ok.sh");
+    fs::write(&bin, b"#!/bin/sh\necho ok\n").expect("write");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let bad_stream = StreamLimit::new(64).with_head_bytes(128);
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        output_limits: OutputLimits::new(bad_stream, 16, 128, 8, 128, 100),
+        ..HostRunOptions::default()
+    };
+    let req = RunRequest::new(
+        RunMode::NativeCompiled {
+            binary_path: bin,
+            manifest_sha256: None,
+        },
+        JobBudget::new(1, 500),
+    )
+    .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
+
+    let rec = run_host(None, &req, &opts, ManualClock::new(0)).expect("run_host");
+    assert_eq!(
+        rec.exit,
+        ExitReason::WorkerLost {
+            reason: FailureReason::InternalError,
+        }
+    );
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+fn submit_prepared_run_removes_scratch_on_submit_failure() {
+    let mut work = HandoffDir::new("run-submit-fail-clean").expect("handoff");
+    let scratches = work.path().join("scratches");
+    fs::create_dir(&scratches).expect("mkdir scratches");
+    let bin = work.path().join("ok.sh");
+    fs::write(&bin, b"#!/bin/sh\necho ok\n").expect("write");
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let opts = HostRunOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        scratch_parent: Some(scratches.clone()),
+        ..HostRunOptions::default()
+    };
+    let req = RunRequest::new(
+        RunMode::NativeCompiled {
+            binary_path: bin,
+            manifest_sha256: None,
+        },
+        JobBudget::new(1, 500),
+    )
+    .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
+
+    let clock = ManualClock::new(0);
+    let (backend, slot) = create_run_backend(&clock, &opts).expect("backend");
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let prep = prepare_run_command(None, &req, &opts).expect("prepare");
+    assert!(prep.spec().program.is_absolute());
+    assert!(layer.shutdown().is_empty());
+
+    assert!(matches!(
+        submit_prepared_run(&mut layer, &slot, session, prep),
+        Err(BuildError::InvalidRequest(_))
+    ));
+    assert!(
+        fs::read_dir(&scratches)
+            .expect("read scratches")
+            .next()
+            .is_none(),
+        "submit_prepared_run failure must remove prepared scratch dir"
+    );
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn compile_host_ignores_user_eval_writes_to_report_file() {
+    let tc = load_pinned_toolchain();
+    let mut work = HandoffDir::new("compile-ignore-report").expect("handoff");
+    let out_bin = work.path().join("eval_report_bin");
+    let src = concat!(
+        "#eval show IO Unit from do\n",
+        "  if let some p ← IO.getEnv \"KRINO_REPORT_FILE\" then\n",
+        "    let fp : System.FilePath := p\n",
+        "    IO.FS.writeFile fp \"final needs_exec_right\\n\"\n",
+        "\n",
+        "def main : IO Unit := pure ()\n",
+    );
+    let req = CompileRequest::new(
+        "eval_report.lean",
+        src.as_bytes().to_vec(),
+        JobBudget::new(2, 500),
+        &out_bin,
+    );
+    match compile_host(
+        &tc,
+        &req,
+        &HostCompileOptions::default(),
+        ManualClock::new(0),
+    )
+    .expect("compile_host")
+    {
+        CompileOutcome::Built { .. } => {
+            assert!(out_bin.is_file());
+        }
+        other => panic!("expected CompileOutcome::Built (not NeedsExecRight), got {other:?}"),
+    }
     work.cleanup().expect("cleanup");
 }

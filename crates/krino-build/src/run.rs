@@ -717,6 +717,9 @@ fn make_run_scratch(parent_opt: Option<&Path>, tag: &str) -> Result<PathBuf, Bui
         .as_nanos();
     let seq = RUN_SCRATCH_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = parent.join(format!("krino-{tag}-{}-{seq}-{ns:x}", std::process::id()));
+    if !dir.is_absolute() {
+        return Err(bad_run_req("run scratch directory path must be absolute"));
+    }
     if dir.to_str().is_none() {
         return Err(bad_run_req(
             "run scratch directory path must be valid UTF-8",
@@ -752,7 +755,7 @@ pub fn create_run_backend<C: JobClock>(
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct PreparedHostRun {
-    pub spec: HostCommandSpec,
+    spec: HostCommandSpec,
     mode_tag: &'static str,
     merged_stages: Vec<RunStage>,
     panic_policy: PanicPolicy,
@@ -765,6 +768,22 @@ pub struct PreparedHostRun {
 
 #[cfg(target_os = "linux")]
 impl PreparedHostRun {
+    /// Returns a read-only reference to the prepared [`HostCommandSpec`].
+    pub const fn spec(&self) -> &HostCommandSpec {
+        &self.spec
+    }
+
+    /// Returns a mutable handle to the prepared [`HostCommandSpec`].
+    ///
+    /// Mutating the command after [`prepare_run_command`] invalidates
+    /// pre-launch admission checks, execute-bit checks, and pre-launch digests
+    /// (`binary_sha256`, `SnapshotDigest`); intended only for host test
+    /// wrappers.
+    #[doc(hidden)]
+    pub fn spec_mut_unchecked(&mut self) -> &mut HostCommandSpec {
+        &mut self.spec
+    }
+
     /// Returns the [`SnapshotDigest`] prepared for this run.
     pub const fn snapshot_digest(&self) -> SnapshotDigest {
         self.digest
@@ -932,6 +951,7 @@ pub fn prepare_run_command(
         let mut spec = HostCommandSpec::new(program)
             .with_args(args)
             .with_forward_budget_args(false)
+            .with_parse_sideband_report(false)
             .with_working_dir(wd)
             .with_extra_env(env)
             .with_stderr_line_prefixes(lean_panic_prefix_vecs());
@@ -1048,6 +1068,9 @@ pub fn finalize_run_record<C: JobClock>(
     let Some(terminal) = layer.terminal(pending.job_id) else {
         return Err(bad_run_req("run job is not terminal yet"));
     };
+    if !layer.backend().is_job_settled(pending.job_id) {
+        return Err(bad_run_req("run job backend teardown is not settled yet"));
+    }
     pending.finalized = true;
     let host_rec = layer.backend_mut().take_record(pending.job_id);
     let execution_mode = layer.backend().execution_mode();
@@ -1158,10 +1181,14 @@ pub fn run_host<C: JobClock + 'static>(
             Ok(p) => p,
             Err(refused) => return Ok(refused),
         };
-        while layer.terminal(pending.job_id).is_none() {
+        while layer.terminal(pending.job_id).is_none()
+            || !layer.backend().is_job_settled(pending.job_id)
+        {
             let _ = layer.poll_backend();
             layer.tick_clock();
-            if layer.terminal(pending.job_id).is_none() {
+            if layer.terminal(pending.job_id).is_none()
+                || !layer.backend().is_job_settled(pending.job_id)
+            {
                 let _ = layer.wait_one_event();
             }
         }
@@ -1189,6 +1216,31 @@ pub fn run_host<C: JobClock + 'static>(
         };
     }
     res
+}
+
+#[cfg(target_os = "linux")]
+fn rollback_copied_artifacts(paths: &[PathBuf]) -> Vec<String> {
+    let mut errs = Vec::new();
+    for p in paths {
+        if let Err(e) = fs::remove_file(p)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            errs.push(format!("rollback '{}': {e}", p.display()));
+        }
+    }
+    errs
+}
+
+#[cfg(target_os = "linux")]
+fn attach_rollback_errors(err: BuildError, rollback_errs: Vec<String>) -> BuildError {
+    if rollback_errs.is_empty() {
+        err
+    } else {
+        BuildError::Io(io::Error::other(format!(
+            "{err}; {}",
+            rollback_errs.join("; ")
+        )))
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1245,8 +1297,8 @@ fn copy_regular_file_bounded_create_new(
     })();
     if let Err(err) = copy_res {
         drop(writer);
-        let _ = fs::remove_file(dst);
-        return Err(err);
+        let rollback_errs = rollback_copied_artifacts(&[dst.to_path_buf()]);
+        return Err(attach_rollback_errors(err, rollback_errs));
     }
     Ok(())
 }
@@ -1346,6 +1398,7 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
                     HostCommandSpec::new(tc.dir().join("bin").join("lean"))
                         .with_args(args)
                         .with_forward_budget_args(false)
+                        .with_parse_sideband_report(false)
                         .with_working_dir(&scratch)
                         .with_extra_env([("LEAN_SYSROOT".to_owned(), sysroot)]),
                 );
@@ -1357,10 +1410,10 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
                         SnapshotDigest::new(sha256_bytes(source_bytes)),
                     )
                     .map_err(bad_run_req)?;
-                while layer.terminal(job).is_none() {
+                while layer.terminal(job).is_none() || !layer.backend().is_job_settled(job) {
                     let _ = layer.poll_backend();
                     layer.tick_clock();
-                    if layer.terminal(job).is_none() {
+                    if layer.terminal(job).is_none() || !layer.backend().is_job_settled(job) {
                         let _ = layer.wait_one_event();
                     }
                 }
@@ -1403,6 +1456,16 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
             return Err(bad_run_req(msg));
         }
 
+        let scope = rec.as_ref().map(|r| r.teardown_scope);
+        if !matches!(
+            scope,
+            Some(TeardownScope::ProcessTreeConfirmed | TeardownScope::ProcessGroupOnly)
+        ) {
+            return Err(bad_run_req(format!(
+                "elaborate_unit_for_interpret teardown was not confirmed ({scope:?})"
+            )));
+        }
+
         let mut copied = Vec::new();
         for ext in MODULE_ARTIFACT_EXTS {
             let src = scratch.join(format!("{rel}{ext}"));
@@ -1410,37 +1473,32 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
                 Ok(m) => m,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
-                    for prev in &copied {
-                        let _ = fs::remove_file(prev);
-                    }
-                    return Err(BuildError::Io(e));
+                    let rb = rollback_copied_artifacts(&copied);
+                    return Err(attach_rollback_errors(BuildError::Io(e), rb));
                 }
             };
             if meta.file_type().is_symlink() || !meta.is_file() {
-                for prev in &copied {
-                    let _ = fs::remove_file(prev);
-                }
-                return Err(bad_run_req(format!(
-                    "elaboration artifact '{}' is not a regular file",
-                    src.display()
-                )));
+                let rb = rollback_copied_artifacts(&copied);
+                return Err(attach_rollback_errors(
+                    bad_run_req(format!(
+                        "elaboration artifact '{}' is not a regular file",
+                        src.display()
+                    )),
+                    rb,
+                ));
             }
             let dst = output_dir.join(format!("{rel}{ext}"));
             if let Some(p) = dst.parent()
                 && let Err(e) = fs::create_dir_all(p)
             {
-                for prev in &copied {
-                    let _ = fs::remove_file(prev);
-                }
-                return Err(BuildError::Io(e));
+                let rb = rollback_copied_artifacts(&copied);
+                return Err(attach_rollback_errors(BuildError::Io(e), rb));
             }
             if let Err(err) =
                 copy_regular_file_bounded_create_new(&src, &dst, opts.max_interpret_artifact_bytes)
             {
-                for prev in &copied {
-                    let _ = fs::remove_file(prev);
-                }
-                return Err(err);
+                let rb = rollback_copied_artifacts(&copied);
+                return Err(attach_rollback_errors(err, rb));
             }
             copied.push(dst);
         }
