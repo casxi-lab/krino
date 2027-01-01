@@ -1,15 +1,19 @@
 # Export and sealing
 
-`krino-check` holds the trusted export validation and sealing code for krino.
-Its current scope on the host checking bench is `partial`: today it implements
-the strict first-line export header parser and pinned whitelist verifier,
-streaming Lean export format 3.1.0 body and dependency-closure validation,
-FIPS 180-4 SHA-256 and RFC 8785 (JCS) canonical JSON encoding/verification,
-`krino.seal/0` handoff sealing, `.olean` path and magic rejection, safe private
-handoff opening (`open_for_check`), and post-check reverification
-(`reverify_after_check`). Statement-side source rewriting and comparison, axiom
-and unfinished-item analysis, and acceptance policy evaluation are planned;
-running the proof checkers is planned outside this crate.
+`krino-check` holds the trusted export validation, pure-byte source rewriting,
+and sealing code for krino, while `krino-export` is the untrusted orchestration
+crate that drives `lean` and `leanexport` through `krino-job` and hands bounded
+exports to `krino-check`. Their current scope on the host checking bench is
+`partial`: today they implement the strict first-line export header parser and
+pinned whitelist verifier, streaming Lean export format 3.1.0 body and
+dependency-closure validation, FIPS 180-4 SHA-256 and RFC 8785 (JCS) canonical
+JSON encoding/verification, `krino.seal/0` handoff sealing, `.olean` path and
+magic rejection, safe private handoff opening (`open_for_check`), post-check
+reverification (`reverify_after_check`), pure-byte statement-side source
+rewriting and verification (`rewrite`), and bounded proof-side plus independent
+statement-side export orchestration (`krino-export`). Statement comparison,
+axiom and unfinished-item analysis, acceptance policy evaluation, and running
+the proof checkers remain planned.
 
 ## Trust boundary
 
@@ -48,11 +52,20 @@ running the proof checkers is planned outside this crate.
   line (`ExportLimits::max_line_bytes`, default 16 MiB), total stream size
   (`ExportLimits::max_total_bytes`, default 256 MiB), and body JSON nesting
   depth (`MAX_BODY_NESTING_DEPTH`, 32). Each body line is parsed into a
-  `JsonValue` AST before schema validation, so peak in-memory usage per line is
-  bounded in proportion to the line cap, but can exceed the cap itself
-  (empirical memory profiling is planned alongside body fuzzing). JCS canonicalization and
-  raw-byte verification cap nesting at `MAX_JCS_NESTING_DEPTH` (32), and
-  manifest reads and writes are capped at `MAX_MANIFEST_BYTES` (1 MiB).
+  `JsonValue` AST before schema validation, so in-memory usage per line is
+  bounded linearly in the line cap, but can substantially exceed raw line byte
+  length: deterministic analytical AST estimation (excluding allocator metadata)
+  in `crates/krino-check/tests/body_seal_fuzz.rs`
+  (`profile_single_line_json_memory_bound`, modeling Rust `std::collections::BTreeMap`
+  11-entry leaf nodes at ~632 bytes on 64-bit targets with 6-entry sequential-insert
+  splits) bounds long-string lines at `< 2x` input bytes, dense single objects
+  (with at least 12 keys) at `< 32x`, dense flat integer arrays at `< 33x`, nested
+  arrays at `< 64x`–`80x`, and worst-case dense or 30-deep tiny 1-key objects
+  (`{"":0}`) at `< 128x`–`136x` raw line length (plus allocator overhead; downstream
+  check-worker budgets must size accordingly rather than assuming raw line size).
+  JCS canonicalization and raw-byte verification cap nesting at
+  `MAX_JCS_NESTING_DEPTH` (32), and manifest reads and writes are capped at
+  `MAX_MANIFEST_BYTES` (1 MiB).
 
 ## Pinned first-line export whitelist
 
@@ -122,8 +135,10 @@ SHA-256 digest on the fly (`validate_export_stream`):
   segment 1-to-1 with zero ambiguity: segments matching canonical non-negative
   decimals (`0` or `[1-9][0-9]*`, fitting in `u64`) resolve exclusively to
   `Name.num`, and all other segments resolve exclusively to `Name.str`. Lean
-  names containing literal dots (such as `«a.b»`) cannot be expressed in dotted
-  notation and fail as `MissingTarget`.
+  names containing literal dots (such as `«a.b»`) or segments that Lean prints
+  with guillemet escaping (`«...»`, for example identifiers requiring escaping
+  in Lean's name printer) cannot round-trip through dotted target names and fail
+  as `MissingTarget`.
 
 ## Canonical JCS sealing and check handoff
 
@@ -149,14 +164,20 @@ check operates on the exact artifact that was sealed.
   `null`). Absent optional fields (`statement`, `rewrite_spans`, `compression`)
   are always serialized as explicit `null` and never omitted, preventing
   canonical byte ambiguity. The seal digest is `SHA-256(JCS(manifest))`.
-  - **Caller-supplied provenance fields.** No component currently verifies
-    `source_sha256`, `exporter_sha256`, or `compile_job_id` against files or
-    jobs on disk: `krino-check` validates their structure (64-character
-    lowercase hex or safe integer) and binds them into the canonical seal
-    digest, while verification is the caller's responsibility today.
-    Integrating `exporter_sha256` verification against `toolchain/lean.toml`,
-    `source_sha256` computation from the input source, and `compile_job_id`
-    tracking into `krino-export` and `krino-job` is planned.
+  - **Provenance fields and `compile_job_id`.** `krino-check` validates the
+    structural format of `source_sha256`, `exporter_sha256`, and
+    `compile_job_id` and binds them into the canonical seal digest. When
+    orchestrated via `krino-export`, `ToolchainPaths::verify_digests` verifies
+    the SHA-256 digests of the `lean` and `leanexport` executables against the
+    caller's expected pinned digests (sourced from `toolchain/lean.toml` in
+    tests) before launching any job, computes `source_sha256` from the input
+    source bytes, and records the **proof-side** `krino-job` `JobId` as the
+    manifest's single `compile_job_id` field (the independent statement-side
+    `JobId` is returned separately in `ExportSideOutput::compile_job_id`). Note
+    that `verify_digests` covers only the two executables themselves (not the
+    shared libraries they dynamically load from `lib/lean/`, which are covered
+    by the release package digest), and a time-of-check to time-of-use window
+    remains between digest verification and process execution on the host.
 - **Opening for check (`open_for_check`).** Opens the manifest and each export
   file using `O_NOFOLLOW | O_NONBLOCK` on Unix (rejecting symlinks, FIFOs,
   directories, and other non-regular files without blocking), rejects `.olean`
@@ -202,6 +223,168 @@ checking boundary. Two distinct layers enforce this rule:
    any file whose first five bytes match the Lean `b"olean"` header magic, even
    when renamed to an unrelated extension.
 
+## Trusted source rewriting and untrusted export orchestration
+
+### Pure-byte proof-span rewriting (`krino-check::rewrite`)
+
+[rewrite.rs](../../../crates/krino-check/src/rewrite.rs) stays inside trusted
+`krino-check` (`#![forbid(unsafe_code)]`, zero Lean parsing, zero process
+spawning):
+
+- **LF-only UTF-8 input.** Both `rewrite_proof_spans_to_sorry` and
+  `verify_rewritten_source` reject invalid UTF-8 and any carriage-return byte
+  (`0x0D`) up front (`RewriteErrorKind::CarriageReturn`) so Lean's internal
+  CRLF-to-LF input normalization cannot shift reported UTF-8 byte offsets.
+- **Span validation.** Spans are half-open UTF-8 byte ranges `[start, end)`.
+  Empty lists, empty or inverted spans (`start >= end`), out-of-bounds spans,
+  unsorted or overlapping spans (`prev.end > next.start`), and offsets not on
+  UTF-8 character boundaries are rejected.
+- **Independent verification and contract boundary.** Each span is replaced
+  with the fixed bytes `:= sorry`, and `verify_rewritten_source` independently
+  checks that the rewritten buffer differs from the original exclusively inside
+  `spans` with each replaced span equal to `:= sorry`. **Contract boundary:**
+  this check guarantees only that edits stay inside `spans`; it does not parse
+  Lean or prove that `spans` belong strictly to theorem proof bodies (a span
+  covering a `def` body leaves theorem signatures intact while turning a
+  depended-on definition into `sorry`). Comparing depended-on definitions
+  belongs to downstream statement comparison.
+
+### Bounded export orchestration (`krino-export`)
+
+[crates/krino-export](../../../crates/krino-export/src/lib.rs) depends on both
+`krino-check` and `krino-job` (matching
+[Repository layout](../../layout.md#allowed-intra-workspace-dependencies)) and
+runs untrusted Lean compilation, span extraction, and exporting through a
+caller-owned `JobLayer<HostBackend, C>`:
+
+- **Entry point, clock, cancellation, and failure isolation.** On Linux hosts,
+  callers construct a `HostBackend` with `make_export_resolver(&dispatch)`,
+  wrap it in their own `JobLayer<HostBackend, C>`, and borrow it into:
+  `export_and_seal(&mut layer, &dispatch, session, versions, &toolchain, &options, &request, &cancel)`.
+  Polling advances deadlines exclusively through `layer`'s injected `JobClock`
+  (no wall-clock reads inside orchestration). `JobBudget::time_limit_ns`
+  defaults to `None` and applies per job, so a full three-stage run can take up
+  to 3x the per-job limit; the worker drains child stdout/stderr to EOF bounded
+  by the job's time limit and cancellation. Setting `cancel: &AtomicBool` to
+  `true` cancels before launching any stage, triggers
+  `layer.cancel(job_id, CancelReason::UserStop)` while a stage is running, and
+  aborts before sealing if set between the final stage and seal write; on
+  terminal exit `export_and_seal` waits for the backend teardown record before
+  removing the handoff directory and reports cleanup or unconfirmed-stop
+  failures in error details rather than discarding them silently (except
+  `ExportOversized { side, max_bytes }`, which still attempts handoff cleanup
+  but carries only its structured side and byte-limit fields). Proof-side export, span
+  extraction, and statement-side export run sequentially as separate
+  `WorkerRoleConfig::Compile(CompileRoleConfig::document_default())`
+  (`ExecRight::None`) jobs; if an earlier step fails, later steps never launch.
+  Note that `krino-export` host tests configure
+  `CgroupPolicy::ForceFallbackNoCgroup` while `HostBackendConfig::default()`
+  uses `AutoWithFallback`.
+- **Fixed arguments, budget forwarding, and clean child environments.**
+  `ExportOptions` exposes no caller-supplied extra Lean or exporter flags. The
+  dedicated worker binary (`krino-export-worker`) rejects unknown, duplicate,
+  non-UTF-8, or malformed flags with exit code `64`. When spawning `lean` or
+  `leanexport`, the worker calls `env_clear()` (never inheriting `PATH` or host
+  markers such as `KRINO_HOST_MARKER`), invokes explicit digest-verified paths,
+  forwards only `LEAN_SYSROOT`, `LEAN_PATH` (set strictly to that job's private
+  `0o700` scratch `TMPDIR`), `LEAN_ABORT_ON_PANIC=1`, `TMPDIR` (never `/tmp`),
+  and `LEAN_NUM_THREADS` (for `leanexport`), and passes fixed budget flags
+  (`-j`, optional `--memory` preferring hard then soft memory budget aligned
+  with `krino-job`, and optional `-DmaxHeartbeats=` on compilation jobs; span
+  extraction receives `maxHeartbeats` as a script argument rather than capping
+  the helper script itself). Neither `--plugin`/`--load-dynlib` nor
+  `--export-unsafe`/`--export-mdata`/`--ignore-missing` is ever passed.
+- **Embedded span extractor and untrusted report verification.**
+  [extract_proof_spans.lean](../../../crates/krino-export/lean/extract_proof_spans.lean)
+  is embedded via `include_str!` (`EXTRACT_PROOF_SPANS_LEAN`) and written into
+  the span-extraction job's private scratch directory as
+  `krino-extract-proof-spans.lean` (a hyphenated filename outside the valid
+  ASCII identifier module-name alphabet, preventing collision with any user
+  module). It runs via `lean --run`, which interprets the krino helper script,
+  accumulates parse and elaboration diagnostics across all commands (with
+  `Elab.async` left at its default `false`; if user source enables
+  `set_option Elab.async true`, proof-side compilation has already elaborated
+  the same source before span extraction runs), and
+  elaborates the user source using the forwarded `maxHeartbeats` budget option,
+  carrying the same untrusted execution risk tier as normal compilation
+  (`Compile(ExecRight::None)`). The extractor recognizes direct `theorem`
+  declarations at top level, inside `namespace` / `section`, inside `mutual`
+  blocks, and after `... in` command modifiers (such as `open ... in theorem`
+  and `set_option ... in theorem`), covering `declValSimple`, `declValEqns`,
+  `whereStructInst`, `where`, `termination_by`, `decreasing_by`, and
+  `private theorem`; it does not support Lean `module` headers (where
+  unannotated theorems default to private), macro-generated theorems, `lemma`
+  aliases, or non-`theorem` declarations (`def`, `instance`, `axiom`). If
+  another declaration references a local `where` helper defined inside a target
+  theorem (such as `T.helper`), rewriting `T`'s `declVal` removes that local
+  helper and statement-side elaboration fails with `ElaborationFailed`. Its JSON
+  output is treated as untrusted input capped at `MAX_SPAN_REPORT_BYTES`
+  (256 KiB), parsed strictly with `krino_check::json::parse_json`, and accepted
+  only when the reported theorem names form an exact 1-to-1 bijection with
+  `request.targets` (zero extra names, zero omissions, zero duplicates).
+  **Target-only name bijection:** checking the report guarantees only that the
+  reported theorem name set matches `request.targets` 1-to-1 and that spans are
+  valid non-overlapping UTF-8 ranges; it does not prove that reported byte
+  ranges lie strictly inside theorem proof bodies rather than definitions
+  (comparing depended-on definitions belongs to downstream statement
+  comparison).
+- **Independent statement-side job and safe handoff reading.** After
+  `krino-check` rewrites and verifies the source, statement-side compilation
+  and export run in a fresh `Compile(ExecRight::None)` job with a new empty
+  scratch directory and `LEAN_PATH` containing no proof-side `.olean`. Both
+  sides stream `leanexport` stdout into a hidden temporary file inside a
+  coordinator-owned `HandoffDir` and atomically rename to the final filename
+  only after exit status `0`, non-empty LF-terminated output, and byte-limit
+  checks pass. For worker-detectable errors (oversized, truncated, non-zero
+  exit), the worker deletes the temporary file; for forced kills (`SIGKILL`),
+  the parent `export_and_seal` verifies no final filename leaked and removes
+  the entire `HandoffDir`. After `HostBackend` validates the sideband
+  `KRINO_REPORT_FILE`, the parent re-opens the handoff file via
+  `O_NOFOLLOW | O_NONBLOCK`, rejects `.olean` paths/magic, and checks that the
+  read length matches the reported size and stays within `max_total_bytes`.
+- **Typed failures, worker exit codes, and name boundaries.**
+  `validate_module_name` and `validate_export_targets` reject empty, duplicate,
+  whitespace/control, and leading-`-` names up front. Failures distinguish
+  `ToolchainDigestMismatch`, `ElaborationFailed { side, diagnostics }` (bounded
+  to `MAX_ELAB_DIAGNOSTICS_BYTES`, 16 KiB, reserving per-stream head+tail
+  budgets plus 2 KiB headroom for worker prefixes and coordinator notes so
+  trailing errors and stderr survive single- or dual-stream warning floods
+  while draining excess output to EOF without closing child pipes; on
+  compilation jobs any non-zero non-signaled exit from `lean` reports
+  `ElaborationFailed`, which may also include environment failures such as
+  inability to write `.olean`, while on span extraction script exit code `2`
+  reports `ElaborationFailed`, other non-zero script exits or signaled `lean`
+  exits report `SpanExtractionFailed`, and worker I/O or spawn failures exit
+  `1` and report `JobFailed`), `ExportOversized`, `ExportTruncated`,
+  `SpanExtractionFailed`, `RewriteFailed`, `InvalidExport`, `SealFailed`, and
+  `JobFailed { side, terminal, detail }` preserving the raw
+  `krino_job::TerminalState` alongside any `protocol_error` or `teardown_note`
+  (routine confirmed fallback teardown notes are attached on `JobFailed` and
+  omitted from `ElaborationFailed`, while unconfirmed teardown notes are always
+  attached).
+  `krino-export-worker` isolates its own exit codes from raw child exit codes:
+  `0` (success with `final ok`), `1` (generic worker I/O or spawn failure,
+  signaled `lean` during compilation, or any non-zero `leanexport` exit), `2`
+  (`WORKER_EXIT_ELAB_ERROR` with `final elaboration_error`), `3`
+  (`WORKER_EXIT_EXPORT_OVERSIZED`), `4` (`WORKER_EXIT_EXPORT_TRUNCATED`), `5`
+  (`WORKER_EXIT_SPAN_EXTRACTOR_ERROR`, covering non-`2` script exits, signaled
+  `lean` during extraction, and missing, empty, oversized, or non-regular span
+  reports), and `64` (`WORKER_EXIT_USAGE`).
+- **Empirical `leanexport` determinism and name behavior.** On the pinned
+  4.37.1 AArch64 Linux toolchain, the pinned-toolchain suite
+  (`crates/krino-export/tests/leanexport_pipeline.rs`) verifies byte-for-byte
+  export determinism across all five `corpus/core/` theorem files (7 theorems)
+  under single-threaded runs (`-j 1`, `LEAN_NUM_THREADS=1`) both across
+  repeated `leanexport` runs on the same `.olean` and across fresh rebuilds in
+  clean directories of different path lengths, plus multi-threaded (`-j 2`,
+  `LEAN_NUM_THREADS=2`) clean-rebuild parity across all five files, while
+  sealing still binds the exact handed-off bytes. Real numeric name segments appear in private
+  theorem names (such as `_private.SyntaxCov.0.hidden_add`) and export cleanly;
+  missing or malformed constant names passed after `--` (such as
+  `EdgeNames.123`, `NoSuchConstant`, and `Edge..Bad`) trigger Lean panics that
+  abort non-zero when `LEAN_ABORT_ON_PANIC=1` is set (as `krino-export-worker`
+  always sets) without producing a sealable artifact.
+
 ## Interface
 
 - [whitelist.rs](../../../crates/krino-check/src/whitelist.rs): five pinned
@@ -221,13 +404,30 @@ checking boundary. Two distinct layers enforce this rule:
 - [export.rs](../../../crates/krino-check/src/export.rs):
   `MAX_BODY_NESTING_DEPTH` (`32`), `DEFAULT_MAX_LINE_BYTES`,
   `DEFAULT_MAX_TOTAL_BYTES`, `ExportLimits`, `ValidatedExport`, `ExportError`,
-  `ExportErrorKind`, `ALL_EXPORT_ERROR_KINDS`, and `validate_export_stream`.
+  `ExportErrorKind`, `ALL_EXPORT_ERROR_KINDS`, `is_valid_target_name`, and
+  `validate_export_stream`.
 - [seal.rs](../../../crates/krino-check/src/seal.rs): `SEAL_SCHEMA`,
   `OLEAN_MAGIC`, `MAX_MANIFEST_BYTES`, `is_forbidden_olean_path`,
   `ExportFileEntry`, `RewriteSpan`, `SealManifest`, `SealBundleRequest`,
   `SealedBundle`, `CheckedHandoff`, `CheckedHandoff::reverify_after_check`,
   `CheckedHandoff::close`, `SealError`, `SealErrorKind`, `seal_export_bundle`,
   and `open_for_check`.
+- [rewrite.rs](../../../crates/krino-check/src/rewrite.rs):
+  `PROOF_REPLACEMENT`, `RewriteErrorKind`, `ALL_REWRITE_ERROR_KINDS`,
+  `RewriteError`, `validate_rewrite_spans`, `rewrite_proof_spans_to_sorry`,
+  and `verify_rewritten_source`.
+- [krino-export](../../../crates/krino-export/src/lib.rs):
+  `EXTRACT_PROOF_SPANS_LEAN`, `MAX_SPAN_REPORT_BYTES`,
+  `MAX_ELAB_DIAGNOSTICS_BYTES`, `MAX_SPAN_JSON_DEPTH`,
+  `WORKER_EXIT_ELAB_ERROR`, `WORKER_EXIT_EXPORT_OVERSIZED`,
+  `WORKER_EXIT_EXPORT_TRUNCATED`, `WORKER_EXIT_SPAN_EXTRACTOR_ERROR`,
+  `WORKER_EXIT_USAGE`, `ExportSide`, `StatementSideMode`, `ToolchainPaths`,
+  `ExportOptions`, `ExportRequest`, `ExportSideOutput`, `ExportOutcome`,
+  `ExportRunError`, `validate_module_name`, `validate_export_targets`,
+  `budget_memory_mb`, `build_lean_compile_args`, `build_lean_extract_args`,
+  `build_leanexport_args`, `parse_and_verify_extracted_spans`,
+  `bound_diagnostics`, `read_handoff_file_checked`, and on Linux
+  `ExportDispatch`, `make_export_resolver`, and `export_and_seal`.
 
 ```rust
 use std::io::BufReader;
@@ -305,39 +505,64 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   directories, raw-byte non-canonical manifests, omitted optional fields,
   mid-check file/manifest replacement caught by `reverify_after_check`, and
   `.olean` rejection by both filename pattern and `b"olean"` magic bytes.
+- **Deterministic body and seal fuzz tests**
+  (`crates/krino-check/tests/body_seal_fuzz.rs`): fixed-seed `#[test]` suites
+  running inside `cargo xtask check` (4,096 deterministic export body samples,
+  of which >70% are randomized body-reaching mutations across all 22 format
+  3.1.0 record kinds including `inductive`/`quot`/`opaque`/`strVal`/`proj` and
+  the remainder exercise arbitrary raw bytes plus targeted rejection probes
+  hitting every entry in `ALL_EXPORT_ERROR_KINDS` at least once; exhaustive
+  single-byte tampering of every byte in `manifest.json`, `proof.ndjson`, and
+  `statement.ndjson` plus 256 random mutations hitting every `SealErrorKind`
+  category; and pure-safe single-line `JsonValue` analytical AST memory
+  profiling across flat, nested-array, and 30-deep tiny-object shapes).
+- **Pure-byte source rewrite tests** (`crates/krino-check/tests/rewrite_verify.rs`):
+  cover valid single/multi/adjacent/multibyte UTF-8 rewrites and every entry in
+  `ALL_REWRITE_ERROR_KINDS` including CRLF rejection and out-of-span diffs.
+- **Export orchestration unit, mock-host, and pinned-toolchain tests**
+  (`crates/krino-export/tests/export_unit.rs`,
+  `crates/krino-export/tests/leanexport_pipeline.rs`): verify fixed argv
+  construction, name validation, toolchain digest verification, untrusted span
+  JSON bijection checks, worker CLI flag rejection, Linux `HostBackend` budget
+  forwarding, clean child environments (`PATH` fake-`lean` negative and host
+  marker non-leak), oversized/truncated/elaboration-error/forced-kill/cancel
+  (including pre-seal cancellation) and `protocol_error:` diagnostics,
+  single- and dual-stream multibyte diagnostic flood handling, 5-file export
+  determinism (same `.olean`, different-length clean rebuild directories, and
+  `-j 2` multi-threaded clean-rebuild parity), dual proof+statement sealing
+  with byte-for-byte rewritten `statement_source` checks over all 7 corpus
+  theorems and syntax-coverage fixtures (`private`, `where`,
+  `termination_by`/`decreasing_by`, `whereStructInst`, `declValEqns`, `mutual`,
+  `... in` modifiers, multibyte UTF-8), direct span-extractor elaboration and
+  parse error negatives, and `leanexport` numeric/invalid name negatives.
 - **Pinned-toolchain integration tests**
   (`crates/krino-check/tests/leanexport_header.rs`,
-  `crates/krino-check/tests/leanexport_closure_seal.rs`): marked
+  `crates/krino-check/tests/leanexport_closure_seal.rs`,
+  `crates/krino-export/tests/leanexport_pipeline.rs`): marked
   `#[ignore = "requires pinned Lean toolchain"]` and executed automatically by
-  the `lean` step of `cargo xtask check` on 64-bit Arm Linux. They compile and
-  export corpus modules with the pinned `lean` and `leanexport`, validate
-  every real export stream, seal and open via `open_for_check`, verify closure
-  self-sufficiency using the pinned `leanchecker-paranoid --from-export`,
-  reverify after check, confirm that both `krino-check` and
-  `leanchecker-paranoid` reject real exports missing `Nat` or `total`, and
-  confirm that `krino-check` rejects real string-literal exports missing
-  `Char.ofNat` or `String.ofList`.
+  the `lean` step of `cargo xtask check` on 64-bit Arm Linux.
 
-Run the non-toolchain test suite for `krino-check` with:
+Run the non-toolchain test suites for `krino-check` and `krino-export` with:
 
 ```sh
-cargo test --manifest-path crates/Cargo.toml -p krino-check --locked
+cargo test --manifest-path crates/Cargo.toml -p krino-check -p krino-export --locked
 ```
 
 Run the ignored pinned-toolchain integration tests on 64-bit Arm Linux after
 the release package has been unpacked under `target/lean/package`:
 
 ```sh
-KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path crates/Cargo.toml -p krino-check --locked --lib --bins --tests -- --ignored
+KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path crates/Cargo.toml -p krino-check -p krino-export --locked --lib --bins --tests -- --ignored
 ```
 
 ## Limits and planned work
 
-- Statement-side source rewriting and comparison, axiom and unfinished-item
-  analysis, acceptance policy evaluation, and the `krino-export` orchestration
-  crate remain planned. Running `leanchecker-paranoid` and `con-ron` for actual
-  proof checking is planned outside `krino-check`, which starts no process. See
-  [Scope](../../scope.md), [Repository layout](../../layout.md), and
+- Statement comparison (including verifying that depended-on definitions match
+  between proof and statement exports), axiom and unfinished-item analysis, and
+  acceptance policy evaluation remain planned. Running `leanchecker-paranoid`
+  and `con-ron` for actual proof checking is planned outside `krino-check`,
+  which starts no process. See [Scope](../../scope.md),
+  [Repository layout](../../layout.md), and
   [Third-party code and data](../../third-party.md).
 - Sealed manifests currently accept only uncompressed exports
   (`"compression": null`).

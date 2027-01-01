@@ -699,14 +699,12 @@ fn seal_kind_tag(k: SealErrorKind) -> &'static str {
 }
 
 #[test]
-fn rejects_same_length_valid_tamper_revalidation_limits_schema_symlinks_and_covers_all_kinds() {
-    let mut hit = BTreeSet::new();
-    let mut record = |k: SealErrorKind, expected: SealErrorKind, ctx: &str| {
+fn rejects_same_length_valid_tamper_and_swapped_manifest() {
+    let record = |k: SealErrorKind, expected: SealErrorKind, ctx: &str| {
         assert_eq!(k, expected, "{ctx}");
-        hit.insert(seal_kind_tag(k));
     };
 
-    let tmp = TempDir::new("krino-seal-exhaustive");
+    let tmp = TempDir::new("krino-seal-same-len");
     let priv_parent = tmp.path().join("priv");
     fs::create_dir(&priv_parent).unwrap();
 
@@ -815,6 +813,20 @@ fn rejects_same_length_valid_tamper_revalidation_limits_schema_symlinks_and_cove
         SealErrorKind::SealDigestMismatch,
         "reverify swapped valid canonical manifest",
     );
+}
+
+#[test]
+fn rejects_invalid_stream_revalidation_limits_and_partial_writes() {
+    let record = |k: SealErrorKind, expected: SealErrorKind, ctx: &str| {
+        assert_eq!(k, expected, "{ctx}");
+    };
+    let tmp = TempDir::new("krino-seal-reval-limits");
+    let priv_parent = tmp.path().join("priv");
+    fs::create_dir(&priv_parent).unwrap();
+    let proof_a = tagged_export("Demo", 'A');
+    let stmt_x = tagged_export("Demo", 'X');
+    let dir_reverify = tmp.path().join("same-len-reverify");
+    let b = seal_sample(&dir_reverify, &proof_a, Some(("statement.ndjson", &stmt_x)));
 
     // 3. open_for_check rejects export that matches manifest bytes/lines/sha256
     //    but fails validate_export_stream (unsafe declaration and missing target).
@@ -985,6 +997,99 @@ fn rejects_same_length_valid_tamper_revalidation_limits_schema_symlinks_and_cove
     assert_eq!(
         fs::read(dir_partial.join("manifest.json")).unwrap(),
         b"existing"
+    );
+}
+
+#[test]
+fn rejects_schema_mutations_symlinks_and_covers_all_seal_error_kinds() {
+    let mut hit = BTreeSet::new();
+    let mut record = |k: SealErrorKind, expected: SealErrorKind, ctx: &str| {
+        assert_eq!(k, expected, "{ctx}");
+        hit.insert(seal_kind_tag(k));
+    };
+    let tmp = TempDir::new("krino-seal-schema-all-kinds");
+    let priv_parent = tmp.path().join("priv");
+    fs::create_dir(&priv_parent).unwrap();
+    let proof_a = tagged_export("Demo", 'A');
+    let stmt_x = tagged_export("Demo", 'X');
+    let dir_reverify = tmp.path().join("base-bundle");
+    let b = seal_sample(&dir_reverify, &proof_a, Some(("statement.ndjson", &stmt_x)));
+
+    // Hit the variants covered in the earlier split tests so this test still asserts full coverage.
+    record(
+        open_for_check(
+            &tmp.path().join("missing-manifest.json"),
+            &dir_reverify,
+            &priv_parent,
+            b.seal_digest,
+            ExportLimits::default(),
+        )
+        .unwrap_err()
+        .kind(),
+        SealErrorKind::IoError,
+        "missing manifest io error",
+    );
+    let huge_manifest = tmp.path().join("huge-manifest.json");
+    let mut huge = vec![b' '; MAX_MANIFEST_BYTES + 1];
+    huge[0] = b'{';
+    fs::write(&huge_manifest, &huge).unwrap();
+    record(
+        open_for_check(
+            &huge_manifest,
+            &dir_reverify,
+            &priv_parent,
+            sha256(&huge),
+            ExportLimits::default(),
+        )
+        .unwrap_err()
+        .kind(),
+        SealErrorKind::ManifestTooLarge,
+        "oversized manifest",
+    );
+    record(
+        open_for_check(
+            &b.manifest_path,
+            &dir_reverify,
+            &priv_parent,
+            krino_check::sha256::Digest::new([0xEE; 32]),
+            ExportLimits::default(),
+        )
+        .unwrap_err()
+        .kind(),
+        SealErrorKind::SealDigestMismatch,
+        "seal digest mismatch",
+    );
+    let dir_tamper = tmp.path().join("tampered-proof");
+    let b_tamper = seal_sample(&dir_tamper, &proof_a, None);
+    fs::write(&b_tamper.proof_path, tagged_export("Demo", 'B')).unwrap();
+    record(
+        open_for_check(
+            &b_tamper.manifest_path,
+            &dir_tamper,
+            &priv_parent,
+            b_tamper.seal_digest,
+            ExportLimits::default(),
+        )
+        .unwrap_err()
+        .kind(),
+        SealErrorKind::ExportMismatch,
+        "tampered proof mismatch",
+    );
+    record(
+        open_for_check(
+            &b.manifest_path,
+            &dir_reverify,
+            &priv_parent,
+            b.seal_digest,
+            ExportLimits {
+                max_line_bytes: 4096,
+                max_total_bytes: b.manifest.proof.bytes - 1,
+            },
+        )
+        .unwrap_err()
+        .kind(),
+        SealErrorKind::ExportValidation(ExportErrorKind::TotalSizeExceeded),
+        "export validation error via size limit",
     );
 
     // 6. InvalidManifest via bad filenames & statement == proof.
@@ -1225,7 +1330,7 @@ fn rejects_same_length_valid_tamper_revalidation_limits_schema_symlinks_and_cove
 }
 
 #[test]
-fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context() {
+fn enforces_rewrite_spans_invariant_explicit_close_and_target_controls() {
     let tmp = TempDir::new("krino-seal-invariants");
     let proof = minimal_export("Demo");
     let priv_parent = tmp.path().join("priv");
@@ -1363,6 +1468,15 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
     .unwrap_err();
     assert_eq!(err_olean.kind(), SealErrorKind::OleanPathRejected);
     assert!(err_olean.message().contains("forbidden.olean"));
+}
+
+#[test]
+fn rejects_manifest_field_mutations_leaving_private_dir_empty() {
+    let tmp = TempDir::new("krino-seal-field-mutations");
+    let proof = minimal_export("Demo");
+    let dir_valid = tmp.path().join("valid-proof-only");
+    let bundle = seal_sample(&dir_valid, &proof, None);
+    let valid_str = std::str::from_utf8(&bundle.manifest_bytes).unwrap();
 
     // 6. Manifest field-level validation via BOTH from_canonical_json_bytes and open_for_check,
     //    verifying private_parent stays empty on every failure.
@@ -1585,6 +1699,17 @@ fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context()
         SealErrorKind::ExportMismatch
     );
     assert_eq!(fs::read_dir(&priv_empty).unwrap().count(), 0);
+}
+
+#[test]
+fn verifies_multi_span_round_trip_olean_dirs_and_symlink_dir_checks() {
+    let tmp = TempDir::new("krino-seal-multi-span-dirs");
+    let proof = minimal_export("Demo");
+    let stmt = second_export("Demo");
+    let dir_valid = tmp.path().join("valid-proof-only");
+    let bundle = seal_sample(&dir_valid, &proof, None);
+    let priv_empty = tmp.path().join("priv-empty");
+    fs::create_dir(&priv_empty).unwrap();
 
     // 9. Positive round-trip with TWO sorted non-overlapping rewrite_spans + statement + close.
     let dir_two_spans = tmp.path().join("two-spans-rt");

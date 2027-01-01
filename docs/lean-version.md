@@ -57,8 +57,10 @@ against all five pinned fields (`exporter`, `exporter-version`,
 `pins` step of `cargo xtask check` checks that the compiled constants match
 `toolchain/lean.toml`. `krino-check` now implements export header whitelisting,
 streaming format 3.1.0 body and closure validation, canonical `krino.seal/0`
-sealing, safe private handoff opening and reverification, and `.olean`
-rejection; proof-checker invocation, statement rewriting and comparison,
+sealing, safe private handoff opening and reverification, `.olean` rejection,
+and pure-byte statement-side source rewriting and verification, while
+`krino-export` orchestrates bounded proof-side and independent statement-side
+exports through `krino-job`; proof-checker invocation, statement comparison,
 analysis, and acceptance policy remain planned; see
 [Export and sealing](features/checking/export-sealing.md). When
 the release changes, the accepted format changes with it; two formats are never

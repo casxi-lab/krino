@@ -234,14 +234,39 @@ fn has_ignore_ident(text: &str) -> bool {
         .any(|tok| tok == "ignore")
 }
 
+/// Strips a trailing `//` line comment outside double-quoted string literals.
+fn strip_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_string = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            }
+        } else if b == b'"' {
+            in_string = true;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        i += 1;
+    }
+    line
+}
+
 /// Discovers every package in `crates/` whose tracked `.rs` files declare
 /// `#[ignore = "requires pinned Lean toolchain"]`, returning
 /// `(package_name, declared_count)` sorted by package name.
 ///
 /// Fails if zero packages declare that attribute, if any non-comment line in
-/// `crates/**/*.rs` carries an unrecognized `#[ignore]` or `cfg_attr(..., ignore)`
-/// attribute, or if a file declaring the attribute matches no package manifest
-/// in `crates/`.
+/// `crates/**/*.rs` carries an unrecognized `#[ignore]`, `#![ignore]`, or
+/// `cfg_attr(..., ignore)` attribute, or if a file declaring the attribute
+/// matches no package manifest in `crates/`.
 fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, String> {
     let mut manifests: Vec<(String, String)> = Vec::new();
     for (path, text) in tree.texts() {
@@ -270,10 +295,19 @@ fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, Stri
             if trimmed.starts_with("//") {
                 continue;
             }
-            if !((trimmed.contains("#[") && has_ignore_ident(trimmed))
-                || trimmed.contains("ignore = \"")
-                || trimmed.trim_end_matches(',') == "ignore")
-            {
+            let code = strip_line_comment(trimmed).trim();
+            let raw_attr_ignore =
+                (trimmed.contains("#[") || trimmed.contains("#![")) && has_ignore_ident(trimmed);
+            let code_attr_ignore =
+                ((code.contains("#[") || code.contains("#![") || code.contains("cfg_attr("))
+                    && has_ignore_ident(code))
+                    || code.contains("ignore = \"")
+                    || code.contains("ignore = r")
+                    || code
+                        .strip_prefix("ignore")
+                        .is_some_and(|rest| rest.trim_start().starts_with('='))
+                    || code.trim_end_matches(',') == "ignore";
+            if !raw_attr_ignore && !code_attr_ignore {
                 continue;
             }
             if trimmed != LEAN_TOOLCHAIN_IGNORE_ATTR {
@@ -711,6 +745,47 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore,\n)]\nfn gated_multiline() {}\n",
                 4,
             ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore, // trailing comment\n)]\nfn gated_multiline_comment() {}\n",
+                4,
+            ),
+            ("#![ignore]\n", 1),
+            (
+                "#![cfg_attr(target_os = \"linux\", ignore = \"other\")]\n",
+                1,
+            ),
+            (
+                "#[test]\n#[ignore = \"requires pinned Lean toolchain\"] // trailing comment\nfn trailing_comment() {}\n",
+                2,
+            ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    cfg_attr(target_arch = \"aarch64\", ignore)\n)]\nfn nested_cfg_attr() {}\n",
+                4,
+            ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore = \"other\",\n)]\nfn standalone_ignore_reason() {}\n",
+                4,
+            ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore = r\"other\",\n)]\nfn standalone_raw_ignore_reason() {}\n",
+                4,
+            ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\", ignore = \"other\",\n)]\nfn inline_multiline_ignore_reason() {}\n",
+                3,
+            ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\", ignore = r\"other\",\n)]\nfn inline_multiline_raw_ignore_reason() {}\n",
+                3,
+            ),
+            (
+                "#[test]\n#[cfg_attr(foo = \"a//b\", ignore)]\nfn slash_in_string() {}\n",
+                2,
+            ),
+            (
+                "#[test]\n#[cfg_attr(feature = r#\"a\"//b\"#, ignore)]\nfn raw_string_attr() {}\n",
+                2,
+            ),
         ] {
             let bad = Tree::from_files(&[
                 (
@@ -758,6 +833,22 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             "{under}"
         );
         assert!(check_package_lean_test_count("krino-z", 1, 0).is_err());
+
+        // Direct unit tests for strip_line_comment string & escape handling.
+        assert_eq!(strip_line_comment("ignore, // trailing"), "ignore, ");
+        assert_eq!(
+            strip_line_comment("let s = \"a//b\"; // tail"),
+            "let s = \"a//b\"; "
+        );
+        assert_eq!(
+            strip_line_comment("let s = \"a\\\"//b\"; // tail"),
+            "let s = \"a\\\"//b\"; "
+        );
+        assert_eq!(
+            strip_line_comment("let s = \"a\\\\\"; // tail"),
+            "let s = \"a\\\\\"; "
+        );
+        assert_eq!(strip_line_comment("let s = \"\\"), "let s = \"\\");
     }
 
     #[test]

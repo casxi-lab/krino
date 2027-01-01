@@ -161,7 +161,9 @@ fn req(ok: bool, k: E, msg: impl Into<String>) -> Result<(), ExportError> {
     ok.then_some(()).ok_or_else(|| eerr(k, None, msg))
 }
 
-pub(crate) fn is_valid_target_name(target: &str) -> bool {
+/// Returns `true` if `target` is a non-empty dotted Lean constant name with no
+/// empty segments or control characters.
+pub fn is_valid_target_name(target: &str) -> bool {
     !target.is_empty()
         && !target.chars().any(char::is_control)
         && target.split('.').all(|seg| !seg.is_empty())
