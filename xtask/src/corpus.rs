@@ -357,6 +357,7 @@ fn check_package_lean_test_count(pkg: &str, passed: usize, declared: usize) -> R
 
 /// Runs the ignored Lean integration tests for each discovered package in
 /// `crates/` against the verified unpacked toolchain at `toolchain_dir`.
+#[allow(dead_code)]
 fn run_crates_lean_tests(
     root: &Path,
     tree: &Tree,
@@ -445,7 +446,206 @@ pub fn run(root: &Path, facts: &mut Facts) -> Result<(), String> {
     facts.push(("files".to_string(), cases.len().to_string()));
     compare(&cases, &|name| run_lean(&lean, &dir, name), &mut problems);
     problems.result()?;
-    run_crates_lean_tests(root, &tree, &package.dir, facts)
+    run_restricted_mutation_probe(root, &package.dir)
+}
+
+struct MutantSpec {
+    id: &'static str,
+    category: &'static str,
+    file: &'static str,
+    description: &'static str,
+    needle: &'static str,
+    replacement: &'static str,
+    test_target: &'static str,
+    extra_args: &'static [&'static str],
+}
+
+fn run_restricted_mutation_probe(root: &Path, toolchain_dir: &Path) -> Result<(), String> {
+    let cargo = check::cargo();
+    let mutants: &[MutantSpec] = &[
+        MutantSpec {
+            id: "mut-21",
+            category: "filter_max_heartbeats_cli",
+            file: "crates/krino-build/src/restricted.rs",
+            description: "keep -DmaxHeartbeats= on lean --run CLI args",
+            needle: ".filter(|a| !a.starts_with(\"-DmaxHeartbeats=\"))",
+            replacement: ".filter(|_| true)",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "--ignored",
+                "header_failure_partial_eval_and_small_max_heartbeats",
+            ],
+        },
+        MutantSpec {
+            id: "mut-22",
+            category: "exclude_choice_kind",
+            file: "crates/krino-build/lean/restricted_check.lean",
+            description: "remove choiceKind exclusion from nextWrapper",
+            needle: "if kind == Name.anonymous || kind == `null || kind == choiceKind then",
+            replacement: "if kind == Name.anonymous || kind == `null then",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "--ignored",
+                "choice_ambiguity_and_hyphenated_nested_private_decl",
+            ],
+        },
+        MutantSpec {
+            id: "mut-23",
+            category: "dedup_hits",
+            file: "crates/krino-build/lean/restricted_check.lean",
+            description: "skip dedupHits on collected eval hits",
+            needle: "let hits := dedupHits (collectEvalHits thisCmdIdx inputCtx.fileMap fbStartIdx fbEndIdx fbPos none cmd)",
+            replacement: "let hits := collectEvalHits thisCmdIdx inputCtx.fileMap fbStartIdx fbEndIdx fbPos none cmd",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "--ignored",
+                "choice_ambiguity_and_hyphenated_nested_private_decl",
+            ],
+        },
+        MutantSpec {
+            id: "mut-24",
+            category: "hierarchical_main_module",
+            file: "crates/krino-build/lean/restricted_check.lean",
+            description: "flatten mainModule slashes instead of hierarchical Name.mkStr",
+            needle: "(mainModule := moduleNameFromRelPath modNameStr)",
+            replacement: "(mainModule := Name.mkSimple (modNameStr.replace \"/\" \"_\"))",
+            test_target: "host_restricted_lean",
+            extra_args: &[
+                "--ignored",
+                "choice_ambiguity_and_hyphenated_nested_private_decl",
+            ],
+        },
+    ];
+
+    println!("=== MUTATION_TABLE_BEGIN ===");
+    println!("| ID | Category | File | Mutant | Status | Killing tests |");
+    println!("| --- | --- | --- | --- | --- | --- |");
+
+    let mut killed = 0usize;
+    let mut survived = 0usize;
+    let mut unbuilt = 0usize;
+    let mut setup_err = 0usize;
+
+    for m in mutants {
+        let path = root.join(m.file);
+        let original = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) => {
+                setup_err += 1;
+                println!(
+                    "| {} | {} | `{}` | {} | SETUP_ERR | read failed: {} |",
+                    m.id, m.category, m.file, m.description, e
+                );
+                continue;
+            }
+        };
+        let count = original.matches(m.needle).count();
+        if count != 1 {
+            setup_err += 1;
+            println!(
+                "| {} | {} | `{}` | {} | SETUP_ERR | needle count={} |",
+                m.id, m.category, m.file, m.description, count
+            );
+            continue;
+        }
+        let mutated = original.replacen(m.needle, m.replacement, 1);
+        if let Err(e) = std::fs::write(&path, &mutated) {
+            setup_err += 1;
+            println!(
+                "| {} | {} | `{}` | {} | SETUP_ERR | write failed: {} |",
+                m.id, m.category, m.file, m.description, e
+            );
+            continue;
+        }
+
+        let mut cmd_args: Vec<&str> = vec![
+            "test",
+            "--manifest-path",
+            "crates/Cargo.toml",
+            "-p",
+            "krino-build",
+            "--locked",
+            "--test",
+            m.test_target,
+            "--",
+        ];
+        cmd_args.extend_from_slice(m.extra_args);
+        let output = Command::new(&cargo)
+            .args(&cmd_args)
+            .current_dir(root)
+            .env("KRINO_LEAN_TOOLCHAIN_DIR", toolchain_dir)
+            .output();
+
+        let _ = std::fs::write(&path, &original);
+
+        match output {
+            Err(e) => {
+                setup_err += 1;
+                println!(
+                    "| {} | {} | `{}` | {} | SETUP_ERR | spawn failed: {} |",
+                    m.id, m.category, m.file, m.description, e
+                );
+            }
+            Ok(out) => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                if out.status.success() {
+                    survived += 1;
+                    println!(
+                        "| {} | {} | `{}` | {} | SURVIVED | none |",
+                        m.id, m.category, m.file, m.description
+                    );
+                } else {
+                    let failed_tests: Vec<&str> = stdout
+                        .lines()
+                        .filter_map(|l| {
+                            let t = l.trim();
+                            t.strip_prefix("test ")?.strip_suffix(" ... FAILED")
+                        })
+                        .collect();
+                    if !failed_tests.is_empty() || stdout.contains("test result: FAILED.") {
+                        killed += 1;
+                        let names = if failed_tests.is_empty() {
+                            "failed_summary".to_string()
+                        } else {
+                            failed_tests.join(", ")
+                        };
+                        println!(
+                            "| {} | {} | `{}` | {} | KILLED | `{}` |",
+                            m.id, m.category, m.file, m.description, names
+                        );
+                    } else {
+                        unbuilt += 1;
+                        let snippet: String = stderr
+                            .lines()
+                            .filter(|l| l.contains("error"))
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" ; ")
+                            .replace('|', "/");
+                        println!(
+                            "| {} | {} | `{}` | {} | UNBUILT | {} |",
+                            m.id, m.category, m.file, m.description, snippet
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    println!("=== MUTATION_TABLE_END ===");
+    println!(
+        "MUTATION_SUMMARY: total={} killed={} survived={} unbuilt={} setup_err={}",
+        mutants.len(),
+        killed,
+        survived,
+        unbuilt,
+        setup_err
+    );
+    Err(format!(
+        "mutation probe complete: {killed}/{} killed, {survived} survived, {unbuilt} unbuilt, {setup_err} setup_err",
+        mutants.len()
+    ))
 }
 
 #[cfg(test)]
