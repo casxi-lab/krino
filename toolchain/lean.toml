@@ -26,11 +26,16 @@ url = "https://github.com/leanprover/lean4/releases/download/v4.37.1/lean-4.37.1
 sha256 = "58a922df91f3ffb084639f0cacc2cf370716c520a41d26c2a4da7e22fc31078f"
 
 # The SHA-256 digests of the programs that krino will start, in `bin/` of the
-# package. `lean`, `lake` and `leanexport` load most of their code from the
-# shared libraries in `lib/lean/`, which only the digest of the package covers.
+# package. `leanc`, `clang` and `ld.lld` are the compiler and linker drivers
+# used for native compilation; `lean`, `lake` and `leanexport` load most of
+# their code from the shared libraries in `lib/lean/`, and static archives in
+# `lib/` are likewise covered by `[package].sha256`.
 [programs]
 lean = "0575085986a3f5e80231fe297f710449847b31248919325df4af334b8cd33735"
 lake = "88a5641a93b0d77b5387e5430ef28670a846d9cb9ea4f851f87aee9333b1c29f"
 leanexport = "fe84fd4fe88fe0f0d59c46da8c6c9fd2756545326a82ee68b680f8434f86044c"
 con-ron = "69e114ab61e2085b65f09e7704d06bdcaf6c1ca05cde6d22923887c58ce323f4"
 leanchecker-paranoid = "267684d6121f86c178b2382e59c935c7c0f8112c930e2be68929ca9487b34fac"
+leanc = "f0322fa2d9bdeb01dded59b00cb05a41017ac567b072e17d9579896ce0aabd3e"
+clang = "41a3859223bfa80b93d47a3575f424881df5bd2158df81dc5fe3d685661467fd"
+"ld.lld" = "f0c117aef93aab7a2e3296ebd9dbd6a48990c00dcdb7286604c999290dcddd62"

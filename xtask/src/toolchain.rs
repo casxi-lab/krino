@@ -266,7 +266,7 @@ mod tests {
         for (changed, found) in &programs {
             let entry = |(name, digest): &(&str, String)| {
                 let digest = if name == changed { &other } else { digest };
-                format!("{name} = {digest:?}\n")
+                format!("{name:?} = {digest:?}\n")
             };
             let text: String = programs.iter().map(entry).collect();
             lock.programs = toml::from_str(&text).unwrap();

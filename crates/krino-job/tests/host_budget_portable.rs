@@ -46,7 +46,15 @@ fn worker_budget_env_derives_strictly_from_budget() {
             env.env_pairs(),
             vec![("LEAN_NUM_THREADS", parallelism.to_string())]
         );
-        assert_eq!(env.cli_args(), vec!["--memory", "64"]);
+        assert_eq!(
+            env.cli_args(),
+            vec![
+                "-j".to_owned(),
+                parallelism.to_string(),
+                "--memory".to_owned(),
+                "64".to_owned(),
+            ]
+        );
     }
 
     // Soft-only sub-MiB limit rounds up to 1 MiB; max_heartbeats passes through unchanged.
@@ -58,7 +66,7 @@ fn worker_budget_env_derives_strictly_from_budget() {
     assert_eq!(env_small.max_heartbeats, Some(250_000));
     assert_eq!(
         env_small.cli_args(),
-        vec!["--memory", "1", "-DmaxHeartbeats=250000"]
+        vec!["-j", "2", "--memory", "1", "-DmaxHeartbeats=250000"]
     );
 
     // Direct zero-thread struct fails pre-spawn check.

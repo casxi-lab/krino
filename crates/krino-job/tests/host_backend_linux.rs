@@ -10,6 +10,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -17,12 +18,13 @@ use krino_job::host::cgroup;
 use krino_job::host::reap_adopted_child_if_owned;
 use krino_job::{
     BackendEvent, BackendJobRequest, BudgetKind, CancelAck, CancelCount, CancelDetail,
-    CancelReason, CgroupPolicy, CompileRoleConfig, CompletedOutcome, CompletionKind,
-    ControllableBackend, ExecutionMode, ExhaustionDetail, FailureReason, FinishReport, HostBackend,
-    HostBackendConfig, HostCommandSpec, HostError, JobBackend, JobBudget, JobClock, JobId,
-    JobLayer, JobPhase, JobSpec, ManualClock, MemoryEnforcement, OutputLimits, RunRoleConfig,
-    SemanticError, SessionPort, SnapshotDigest, StopCause, StreamLimit, TeardownScope,
-    TerminalState, Versions, WorkerRoleConfig,
+    CancelReason, CgroupPolicy, CheckRoleConfig, CompileRoleConfig, CompletedOutcome,
+    CompletionKind, ControllableBackend, ExecutionMode, ExhaustionDetail, FailureReason,
+    FinishReport, HandoffDir, HostBackend, HostBackendConfig, HostCommandSpec, HostError,
+    JobBackend, JobBudget, JobClock, JobId, JobLayer, JobPhase, JobSpec, ManualClock,
+    MemoryEnforcement, OutputLimits, RunRoleConfig, SemanticError, SessionPort, SnapshotDigest,
+    StopCause, StreamLimit, TeardownScope, TerminalState, Versions, WorkerRole, WorkerRoleConfig,
+    format_digest_hex,
 };
 
 static TEST_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1503,6 +1505,7 @@ fn real_worker_observes_derived_threads_memory_and_heartbeats() {
         observed.contains("LEAN_NUM_THREADS=3"),
         "expected LEAN_NUM_THREADS=3 in '{observed}'"
     );
+    assert!(observed.contains("-j 3"), "expected -j 3 in '{observed}'");
     assert!(
         observed.contains("--memory 64"),
         "expected --memory 64 in '{observed}'"
@@ -1746,7 +1749,7 @@ fn host_job_record_preserves_verbatim_and_truncated_stream_snapshots() {
     assert_eq!(out_snap.dropped_bytes, 0);
     assert_eq!(
         out_snap.render_with_marker(),
-        "LEAN_NUM_THREADS=2\nARGS=--memory 64 -DmaxHeartbeats=42000\n"
+        "LEAN_NUM_THREADS=2\nARGS=-j 2 --memory 64 -DmaxHeartbeats=42000\n"
     );
     let err_snap = rec
         .stderr_snapshot
@@ -2139,4 +2142,277 @@ fn take_record_releases_only_finalized_jobs() {
     assert_eq!(layer.backend_mut().take_record(job), None);
     assert!(layer.shutdown().is_empty());
     let _ = fs::remove_file(&stop_file);
+}
+
+#[test]
+fn clean_host_env_stripped_for_all_roles_in_cgroup_and_fallback() {
+    const CHILD_GUARD: &str = "KRINO_CLEAN_ENV_ALL_ROLES_CHILD";
+    if std::env::var_os(CHILD_GUARD).is_none() {
+        let exe = std::env::current_exe().expect("current test exe");
+        let output = Command::new(exe)
+            .args([
+                "--exact",
+                "clean_host_env_stripped_for_all_roles_in_cgroup_and_fallback",
+                "--nocapture",
+            ])
+            .env(CHILD_GUARD, "1")
+            .env("KRINO_HOST_SENTINEL_VAR", "leaked")
+            .env("LEAN_PATH", "/leaked/lean/path")
+            .env("LD_PRELOAD", "/leaked/preload.so")
+            .output()
+            .expect("re-exec clean-env child");
+        let stdout_str = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "clean-env child failed (status={}):\nstdout:\n{stdout_str}\nstderr:\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            stdout_str.contains("1 passed"),
+            "re-exec child must run the target test, got:\n{stdout_str}"
+        );
+        return;
+    }
+
+    assert_eq!(
+        std::env::var("KRINO_HOST_SENTINEL_VAR").as_deref(),
+        Ok("leaked")
+    );
+
+    let mut handoff = HandoffDir::new("clean-env-all-roles").expect("handoff");
+    let digest = sample_digest(0xac);
+    let digest_hex = format_digest_hex(digest);
+    let export_file = handoff.path().join("sealed.export");
+    fs::write(&export_file, format!("test-digest={digest_hex}\npayload\n")).expect("write export");
+    let check_bin = PathBuf::from(env!("CARGO_BIN_EXE_krino-worker-check"));
+
+    for policy in [
+        CgroupPolicy::RequireSystemdUserScope,
+        CgroupPolicy::ForceFallbackNoCgroup,
+    ] {
+        let clock = ManualClock::new(10);
+        let export_clone = export_file.clone();
+        let check_clone = check_bin.clone();
+        let backend = HostBackend::new(
+            clock.fork(),
+            HostBackendConfig::new(policy, default_limits()),
+            move |req| match req.role.role() {
+                WorkerRole::Compile | WorkerRole::Run => HostCommandSpec::new("/usr/bin/env")
+                    .with_forward_budget_args(false)
+                    .with_extra_env([
+                        ("KRINO_CUSTOM_OPT", "allowed"),
+                        ("PATH", "/evil/override"),
+                        ("TMPDIR", "/evil/tmp"),
+                        ("LEAN_NUM_THREADS", "99"),
+                    ]),
+                WorkerRole::Check => HostCommandSpec::new(&check_clone)
+                    .with_args([
+                        "--export-in",
+                        &export_clone.to_string_lossy(),
+                        "--script",
+                        "accept",
+                        "--assert-no-systemd-env",
+                        "--dump-env",
+                    ])
+                    .with_require_structured_report(true),
+            },
+        )
+        .expect("host backend");
+
+        let mut layer = JobLayer::new(backend, clock);
+        let session = layer.open_session().expect("session");
+        let budget = JobBudget::new(2, 500).with_memory_limits(None, Some(64 * 1024 * 1024));
+
+        let roles = [
+            (
+                "compile",
+                WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+                1u64,
+            ),
+            ("run", WorkerRoleConfig::Run(RunRoleConfig::new()), 2u64),
+            (
+                "check",
+                WorkerRoleConfig::Check(CheckRoleConfig::new()),
+                3u64,
+            ),
+        ];
+
+        for (label, role_cfg, src_ver) in roles {
+            let job = layer
+                .submit_single(
+                    JobSpec::single(session, Versions::new(src_ver, 0, 0)),
+                    role_cfg,
+                    budget,
+                    digest,
+                )
+                .expect("submit role job");
+            drain_until(&mut layer, Duration::from_secs(10), |l| {
+                l.terminal(job).is_some()
+            });
+            assert_eq!(
+                layer.terminal(job),
+                Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+                    CompletionKind::Standard
+                ))),
+                "role '{label}' failed under {policy:?}; stderr={:?}",
+                layer
+                    .backend()
+                    .record(job)
+                    .and_then(|r| r.stderr_snapshot.as_ref())
+                    .map(krino_job::StreamSnapshot::render_with_marker)
+            );
+            let rec = layer.backend().record(job).expect("role record");
+            let stdout = rec
+                .stdout_snapshot
+                .as_ref()
+                .expect("stdout")
+                .render_with_marker();
+            let prefix = if role_cfg.role() == WorkerRole::Check {
+                "ENV:"
+            } else {
+                ""
+            };
+            for forbidden in [
+                "KRINO_HOST_SENTINEL_VAR=",
+                "KRINO_CLEAN_ENV_ALL_ROLES_CHILD=",
+                "LEAN_PATH=",
+                "LD_PRELOAD=",
+                "XDG_RUNTIME_DIR=",
+                "DBUS_SESSION_BUS_ADDRESS=",
+                "HOME=",
+            ] {
+                let needle = format!("{prefix}{forbidden}");
+                assert!(
+                    !stdout.contains(&needle),
+                    "role '{label}' under {policy:?} leaked '{needle}':\n{stdout}"
+                );
+            }
+            let expected_path = format!("{prefix}PATH=/usr/bin:/bin");
+            let expected_threads = format!("{prefix}LEAN_NUM_THREADS=2");
+            let expected_tmp = format!("{prefix}TMPDIR={}", rec.scratch_path.as_deref().unwrap());
+            let expected_report = format!("{prefix}KRINO_REPORT_FILE=");
+            assert!(
+                stdout.contains(&expected_path),
+                "role '{label}' under {policy:?} missing '{expected_path}':\n{stdout}"
+            );
+            assert!(
+                stdout.contains(&expected_threads),
+                "role '{label}' under {policy:?} missing '{expected_threads}':\n{stdout}"
+            );
+            assert!(
+                stdout.contains(&expected_tmp),
+                "role '{label}' under {policy:?} missing '{expected_tmp}':\n{stdout}"
+            );
+            assert!(
+                stdout.contains(&expected_report),
+                "role '{label}' under {policy:?} missing '{expected_report}':\n{stdout}"
+            );
+            if role_cfg.role() != WorkerRole::Check {
+                assert!(
+                    stdout.contains("KRINO_CUSTOM_OPT=allowed"),
+                    "role '{label}' under {policy:?} missing explicit extra_env:\n{stdout}"
+                );
+            }
+        }
+        assert!(layer.shutdown().is_empty());
+    }
+    handoff.cleanup().expect("cleanup");
+}
+
+#[test]
+fn invalid_host_command_spec_rejected_with_zero_launch() {
+    let cases: [(&str, HostCommandSpec); 7] = [
+        (
+            "empty_program",
+            HostCommandSpec::new("").with_forward_budget_args(false),
+        ),
+        (
+            "program_with_equals",
+            HostCommandSpec::new("/nonexistent/foo=bar").with_forward_budget_args(false),
+        ),
+        (
+            "empty_env_key",
+            HostCommandSpec::new("/bin/true")
+                .with_forward_budget_args(false)
+                .with_extra_env([("", "val")]),
+        ),
+        (
+            "dash_env_key",
+            HostCommandSpec::new("/bin/true")
+                .with_forward_budget_args(false)
+                .with_extra_env([("-BAD", "val")]),
+        ),
+        (
+            "equals_in_env_key",
+            HostCommandSpec::new("/bin/true")
+                .with_forward_budget_args(false)
+                .with_extra_env([("A=B", "val")]),
+        ),
+        (
+            "nul_in_env_key",
+            HostCommandSpec::new("/bin/true")
+                .with_forward_budget_args(false)
+                .with_extra_env([("A\0B", "val")]),
+        ),
+        (
+            "nul_in_env_val",
+            HostCommandSpec::new("/bin/true")
+                .with_forward_budget_args(false)
+                .with_extra_env([("GOOD", "bad\0val")]),
+        ),
+    ];
+
+    for policy in [
+        CgroupPolicy::RequireSystemdUserScope,
+        CgroupPolicy::ForceFallbackNoCgroup,
+    ] {
+        for (label, bad_spec) in &cases {
+            for role in [
+                WorkerRoleConfig::Compile(CompileRoleConfig::document_default()),
+                WorkerRoleConfig::Run(RunRoleConfig::new()),
+            ] {
+                let clock = ManualClock::new(10);
+                let spec_clone = bad_spec.clone();
+                let backend = HostBackend::new(
+                    clock.fork(),
+                    HostBackendConfig::new(policy, default_limits()),
+                    move |_| spec_clone.clone(),
+                )
+                .expect("host backend");
+                let mut layer = JobLayer::new(backend, clock);
+                let session = layer.open_session().expect("session");
+                let job = layer
+                    .submit_single(
+                        JobSpec::single(session, Versions::new(1, 0, 0)),
+                        role,
+                        JobBudget::new(1, 500),
+                        sample_digest(0x42),
+                    )
+                    .expect("submit");
+                drain_until(&mut layer, Duration::from_secs(5), |l| {
+                    l.terminal(job).is_some()
+                });
+                assert_eq!(
+                    layer.terminal(job),
+                    Some(TerminalState::Failed(FailureReason::InternalError)),
+                    "case '{label}' ({role:?}) under {policy:?} must fail with InternalError"
+                );
+                let rec = layer.backend().record(job).expect("record");
+                assert!(
+                    rec.scratch_path.is_none(),
+                    "case '{label}' ({role:?}) under {policy:?} must not create scratch or spawn a process"
+                );
+                let note = rec
+                    .teardown_note
+                    .as_deref()
+                    .expect("rejection note must be recorded");
+                assert!(
+                    note.contains("host command spec rejected"),
+                    "case '{label}' ({role:?}) under {policy:?} missing rejection note: {note}"
+                );
+                assert!(layer.shutdown().is_empty());
+            }
+        }
+    }
 }

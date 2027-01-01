@@ -1,0 +1,362 @@
+//! Compile stage taxonomy, error attribution, UTF-8 byte ranges, and
+//! `@[extern "..."]` link-symbol reverse lookup.
+
+#![forbid(unsafe_code)]
+
+use std::fmt;
+use std::path::Path;
+
+use crate::jcs::{LenientJson, parse_json_lenient};
+
+macro_rules! str_enum {
+    ($name:ident { $($var:ident => $str:literal),+ $(,)? }) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum $name { $($var),+ }
+        impl $name {
+            pub const fn as_str(self) -> &'static str { match self { $(Self::$var => $str),+ } }
+        }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) }
+        }
+    };
+}
+
+str_enum!(CompileStage {
+    Elaborate => "elaborate", LowerIr => "lower_ir", EmitC => "emit_c",
+    CCompile => "c_compile", Link => "link",
+});
+str_enum!(CompileErrorClass {
+    Source => "source", Dependency => "dependency", ExternC => "extern_c",
+    Link => "link", Toolchain => "toolchain",
+});
+str_enum!(CompileSeverity {
+    Error => "error", Warning => "warning", Info => "info",
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Utf8ByteRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompileDiagnostic {
+    pub stage: CompileStage,
+    pub class: CompileErrorClass,
+    pub severity: CompileSeverity,
+    pub file: Option<String>,
+    pub byte_range: Option<Utf8ByteRange>,
+    pub line: Option<u32>,
+    pub column: Option<u32>,
+    pub kind: Option<String>,
+    pub symbol: Option<String>,
+    pub message: String,
+}
+
+use CompileErrorClass as Class;
+use CompileStage as Stage;
+
+fn diag(stage: Stage, class: Class, file: Option<&str>, msg: &str) -> CompileDiagnostic {
+    CompileDiagnostic {
+        stage,
+        class,
+        severity: CompileSeverity::Error,
+        file: file.map(str::to_owned),
+        message: msg.to_owned(),
+        byte_range: None,
+        line: None,
+        column: None,
+        kind: None,
+        symbol: None,
+    }
+}
+
+/// Maps 1-based line and 0-based Unicode column (`lean --json`) to a UTF-8 byte
+/// offset in `source` (LF and CRLF).
+pub fn line_col_to_byte_offset(source: &str, line_1based: u32, col_0based: u32) -> Option<usize> {
+    if line_1based == 0 {
+        return None;
+    }
+    let mut off = 0usize;
+    for (idx, raw) in source.split('\n').enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if idx + 1 == line_1based as usize {
+            let d = line
+                .char_indices()
+                .nth(col_0based as usize)
+                .map_or(line.len(), |(i, _)| i);
+            return Some(off + d);
+        }
+        off += raw.len() + 1;
+    }
+    None
+}
+
+pub fn span_to_byte_range(
+    source: &str,
+    start_line: u32,
+    start_col: u32,
+    end_pos: Option<(u32, u32)>,
+) -> Option<Utf8ByteRange> {
+    let start = line_col_to_byte_offset(source, start_line, start_col)?;
+    let end = end_pos
+        .and_then(|(l, c)| line_col_to_byte_offset(source, l, c))
+        .unwrap_or(start)
+        .max(start);
+    Some(Utf8ByteRange { start, end })
+}
+
+fn same_basename(a: &str, b: &str) -> bool {
+    a == b
+        || Path::new(a)
+            .file_name()
+            .zip(Path::new(b).file_name())
+            .is_some_and(|(x, y)| x == y)
+}
+
+fn classify_lean_msg(kind: Option<&str>, msg: &str, ok_fe: bool, fb: Class) -> (Stage, Class) {
+    let low = msg.to_ascii_lowercase();
+    let has = |xs: &[&str]| xs.iter().any(|n| low.contains(n));
+    let ir = [
+        "failed to compile",
+        "compiler ir",
+        "ir check",
+        "noncomputable",
+        "code generator",
+        "lcnf",
+    ];
+    let dep = [
+        "unknown module prefix",
+        "object file",
+        "incompatible header",
+        ".olean",
+        "unknown package",
+    ];
+    if ok_fe || low.contains("emit c") {
+        (Stage::EmitC, Class::Toolchain)
+    } else if kind.is_some_and(|k| k.contains("dependsOnNoncomputable")) || has(&ir) {
+        (Stage::LowerIr, Class::Source)
+    } else if has(&dep) {
+        (Stage::Elaborate, Class::Dependency)
+    } else {
+        (Stage::Elaborate, fb)
+    }
+}
+
+fn lean_pos(obj: &LenientJson, key: &str) -> Option<(u32, u32)> {
+    let p = obj.get(key)?;
+    Some((
+        p.get("line")?.as_u64()?.try_into().ok()?,
+        p.get("column")?.as_u64()?.try_into().ok()?,
+    ))
+}
+
+fn build_lean_diag(
+    obj: &LenientJson,
+    src_path: &str,
+    src_text: &str,
+    stage: Stage,
+    class: Class,
+    severity: CompileSeverity,
+) -> CompileDiagnostic {
+    let get = |k| obj.get(k).and_then(LenientJson::as_str);
+    let msg = get("data").unwrap_or("");
+    let file = get("fileName").filter(|s| !s.is_empty());
+    let kind = get("kind").filter(|s| !s.is_empty() && *s != "[anonymous]");
+    let mut d = diag(stage, class, Some(file.unwrap_or(src_path)), msg);
+    d.severity = severity;
+    if let Some((l, c)) = lean_pos(obj, "pos") {
+        (d.line, d.column) = (Some(l), Some(c));
+        if file.is_none_or(|f| same_basename(f, src_path)) {
+            d.byte_range = span_to_byte_range(src_text, l, c, lean_pos(obj, "endPos"));
+        }
+    }
+    d.kind = kind.map(str::to_owned);
+    d
+}
+
+/// Parses `lean --json` NDJSON output and stderr into attributed error diagnostics.
+pub fn attribute_lean_diagnostics(
+    src_path: &str,
+    src_text: &str,
+    stdout: &str,
+    stderr: &str,
+    ok_fe: bool,
+) -> (CompileStage, CompileErrorClass, Vec<CompileDiagnostic>) {
+    let mut diags = Vec::new();
+    for line in stdout.lines().map(str::trim).filter(|l| l.starts_with('{')) {
+        let Ok(obj) = parse_json_lenient(line) else {
+            continue;
+        };
+        let get = |k| obj.get(k).and_then(LenientJson::as_str);
+        if get("severity") != Some("error") {
+            continue;
+        }
+        let msg = get("data").unwrap_or("");
+        let kind = get("kind").filter(|s| !s.is_empty() && *s != "[anonymous]");
+        let (st, cls) = classify_lean_msg(kind, msg, ok_fe, Class::Source);
+        diags.push(build_lean_diag(
+            &obj,
+            src_path,
+            src_text,
+            st,
+            cls,
+            CompileSeverity::Error,
+        ));
+    }
+    if let Some(f) = diags.first() {
+        return (f.stage, f.class, diags);
+    }
+    let detail = [stderr.trim(), stdout.trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("lean failed");
+    let (st, cls) = classify_lean_msg(None, detail, ok_fe, Class::Toolchain);
+    (st, cls, vec![diag(st, cls, Some(src_path), detail)])
+}
+
+/// Extracts `warning` and `information` diagnostics from `lean --json` NDJSON
+/// stdout for retention in [`crate::CompileRecord`].
+pub fn collect_lean_non_error_diagnostics(
+    src_path: &str,
+    src_text: &str,
+    stdout: &str,
+) -> Vec<CompileDiagnostic> {
+    let mut diags = Vec::new();
+    for line in stdout.lines().map(str::trim).filter(|l| l.starts_with('{')) {
+        let Ok(obj) = parse_json_lenient(line) else {
+            continue;
+        };
+        let sev = match obj.get("severity").and_then(LenientJson::as_str) {
+            Some("warning") => CompileSeverity::Warning,
+            Some("information") => CompileSeverity::Info,
+            _ => continue,
+        };
+        diags.push(build_lean_diag(
+            &obj,
+            src_path,
+            src_text,
+            Stage::Elaborate,
+            Class::Source,
+            sev,
+        ));
+    }
+    diags
+}
+
+/// Attributes `leanc -c` / `clang` compilation stderr to `ExternC` or `Toolchain`.
+pub fn attribute_c_compile_error(
+    gen_c: &str,
+    stderr: &str,
+) -> (CompileErrorClass, Vec<CompileDiagnostic>) {
+    let hdrs = ["include/lean/", "include/clang/"];
+    let mut diags = Vec::new();
+    for (loc, msg) in stderr
+        .lines()
+        .filter_map(|l| l.trim().split_once(": error: "))
+    {
+        let msg = msg.trim();
+        if matches!(loc, "clang" | "leanc") {
+            diags.push(diag(Stage::CCompile, Class::Toolchain, None, msg));
+            continue;
+        }
+        let mut p = loc.rsplitn(3, ':');
+        let parsed = if let (Some(c), Some(l), Some(f)) = (p.next(), p.next(), p.next())
+            && let (Ok(col), Ok(ln)) = (c.parse::<u32>(), l.parse::<u32>())
+        {
+            Some((f, ln, Some(col.saturating_sub(1))))
+        } else {
+            loc.rsplit_once(':')
+                .and_then(|(f, l)| Some((f, l.parse::<u32>().ok()?, None)))
+        };
+        if let Some((file, ln, col)) = parsed {
+            let tc = same_basename(file, gen_c) || hdrs.iter().any(|h| file.contains(h));
+            let cls = if tc { Class::Toolchain } else { Class::ExternC };
+            let mut d = diag(Stage::CCompile, cls, Some(file), msg);
+            (d.line, d.column) = (Some(ln), col);
+            diags.push(d);
+        }
+    }
+    if diags.is_empty() {
+        let msg = match stderr.trim() {
+            "" => "C compilation failed",
+            t => t,
+        };
+        return (
+            Class::Toolchain,
+            vec![diag(Stage::CCompile, Class::Toolchain, Some(gen_c), msg)],
+        );
+    }
+    let has_ext = diags.iter().any(|d| d.class == Class::ExternC);
+    (
+        if has_ext {
+            Class::ExternC
+        } else {
+            Class::Toolchain
+        },
+        diags,
+    )
+}
+
+/// Attributes `ld.lld` / `leanc` link errors and reverse-searches `src_text`
+/// for `@[extern "<symbol>"]` declarations to populate source locations.
+pub fn attribute_link_error(
+    src_path: &str,
+    src_text: &str,
+    stderr: &str,
+) -> (CompileErrorClass, Vec<CompileDiagnostic>) {
+    let mut diags = Vec::new();
+    for line in stderr.lines().map(str::trim) {
+        let sym = line
+            .split_once("undefined symbol: ")
+            .and_then(|(_, r)| r.split_whitespace().next())
+            .or_else(|| {
+                let t = line.split_once("undefined reference to ")?.1.trim();
+                Some(
+                    t.strip_prefix(['\'', '`'])
+                        .and_then(|s| s.split(['\'', '`']).next())
+                        .unwrap_or(t),
+                )
+            })
+            .filter(|s| !s.is_empty());
+        let Some(sym) = sym else { continue };
+        let mut d = diag(Stage::Link, Class::Link, Some(src_path), line);
+        let (q, mut pos) = (format!("\"{sym}\""), 0usize);
+        while let Some(rel) = src_text[pos..].find("@[") {
+            let start = pos + rel;
+            let Some(len) = src_text[start..].find(']') else {
+                break;
+            };
+            let end = start + len + 1;
+            if src_text[start..end].contains("extern") && src_text[start..end].contains(&q) {
+                let pre = &src_text[..start];
+                let ls = pre.rfind('\n').map_or(0, |p| p + 1);
+                d.byte_range = Some(Utf8ByteRange { start, end });
+                d.line = Some(pre.bytes().filter(|&b| b == b'\n').count() as u32 + 1);
+                d.column = Some(pre[ls..].chars().filter(|&c| c != '\r').count() as u32);
+                break;
+            }
+            pos = end;
+        }
+        (d.kind, d.symbol) = (Some("undefined_symbol".to_owned()), Some(sym.to_owned()));
+        diags.push(d);
+    }
+    if !diags.is_empty() {
+        return (Class::Link, diags);
+    }
+    let t = stderr.trim();
+    let pats = [
+        "ld.lld:",
+        "linker command failed",
+        "undefined symbol",
+        "undefined reference",
+    ];
+    let is_link = pats.iter().any(|p| t.contains(p));
+    let cls = if is_link {
+        Class::Link
+    } else {
+        Class::Toolchain
+    };
+    let msg = if t.is_empty() { "linker failed" } else { t };
+    (cls, vec![diag(Stage::Link, cls, Some(src_path), msg)])
+}

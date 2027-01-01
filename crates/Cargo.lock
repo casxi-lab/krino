@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "krino-build"
+version = "0.1.0-dev.1"
+dependencies = [
+ "krino-job",
+]
+
+[[package]]
 name = "krino-check"
 version = "0.1.0-dev.1"
 

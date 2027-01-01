@@ -98,17 +98,24 @@ pub struct Programs {
     leanexport: Spanned<String>,
     con_ron: Spanned<String>,
     leanchecker_paranoid: Spanned<String>,
+    leanc: Spanned<String>,
+    clang: Spanned<String>,
+    #[serde(rename = "ld.lld")]
+    ld_lld: Spanned<String>,
 }
 
 impl Programs {
     /// The name and the digest of each program.
-    pub fn list(&self) -> [(&'static str, &Spanned<String>); 5] {
+    pub fn list(&self) -> [(&'static str, &Spanned<String>); 8] {
         [
             ("lean", &self.lean),
             ("lake", &self.lake),
             ("leanexport", &self.leanexport),
             ("con-ron", &self.con_ron),
             ("leanchecker-paranoid", &self.leanchecker_paranoid),
+            ("leanc", &self.leanc),
+            ("clang", &self.clang),
+            ("ld.lld", &self.ld_lld),
         ]
     }
 }

@@ -24,6 +24,9 @@ lake = "2222222222222222222222222222222222222222222222222222222222222222"
 leanexport = "3333333333333333333333333333333333333333333333333333333333333333"
 con-ron = "4444444444444444444444444444444444444444444444444444444444444444"
 leanchecker-paranoid = "5555555555555555555555555555555555555555555555555555555555555555"
+leanc = "6666666666666666666666666666666666666666666666666666666666666666"
+clang = "7777777777777777777777777777777777777777777777777777777777777777"
+"ld.lld" = "8888888888888888888888888888888888888888888888888888888888888888"
 "#;
 
 const WHITELIST_RS: &str = r#"pub const EXPORTER_NAME: &str = "lean4export";
@@ -200,6 +203,7 @@ fn an_unknown_or_missing_field_is_refused() {
         (LOCK, "[package]\n", 10),
         (LOCK, "\n[programs]\n", 13),
         (LOCK, "leanchecker-paranoid = ", 19),
+        (LOCK, "\"ld.lld\" = ", 22),
         (UPSTREAM, "tag = ", 2),
         (PATCHES, "[[patch]]\nfile = \"0001", 1),
         (PATCHES, "file = \"0002", 8),
@@ -211,14 +215,23 @@ fn an_unknown_or_missing_field_is_refused() {
         let expected = format!("{path}:{line}: unknown field `more`");
         assert!(error.starts_with(&expected), "{error}");
     }
-    let (result, _) = Fixture::new()
-        .change(LOCK, "leanchecker-paranoid = ", "# ")
-        .check();
-    let error = result.unwrap_err();
-    assert!(
-        error.contains("missing field `leanchecker-paranoid`"),
-        "{error}"
-    );
+    for (entry, field) in [
+        ("lean = ", "lean"),
+        ("lake = ", "lake"),
+        ("leanexport = ", "leanexport"),
+        ("con-ron = \"4444", "con-ron"),
+        ("leanchecker-paranoid = ", "leanchecker-paranoid"),
+        ("leanc = ", "leanc"),
+        ("clang = ", "clang"),
+        ("\"ld.lld\" = ", "ld.lld"),
+    ] {
+        let (result, _) = Fixture::new().change(LOCK, entry, "# ").check();
+        let error = result.unwrap_err();
+        assert!(
+            error.contains(&format!("missing field `{field}`")),
+            "{error}"
+        );
+    }
 }
 
 #[test]
@@ -301,6 +314,9 @@ fn a_digest_that_is_not_complete_is_refused() {
         ('3', 17),
         ('4', 18),
         ('5', 19),
+        ('6', 20),
+        ('7', 21),
+        ('8', 22),
     ] {
         let digest = digit.to_string().repeat(64);
         for other in [&digest[1..], &format!("{digest}0")] {

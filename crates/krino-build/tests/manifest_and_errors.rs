@@ -1,0 +1,630 @@
+//! Portable tests for build manifest identity vs record separation, staleness
+//! sensitivity, all five error attribution classes, `corpus/build/` manifest
+//! completeness, `PinnedToolchain` validation, and `NeedsExecRight` pre-start
+//! zero-launch short-circuiting.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+
+use krino_build::{
+    ArtifactFormat, ArtifactIdentity, BUILD_MANIFEST_SCHEMA, BuildError, CompileDiagnostic,
+    CompileErrorClass, CompileOutcome, CompileRecord, CompileRequest, CompileSeverity,
+    CompileStage, DEFAULT_MAX_ARTIFACT_BYTES, DEFAULT_MAX_INTERMEDIATE_BYTES, ManifestError,
+    PinnedToolchain, ProgramDigests, SizeLimits, SourceEntry, StageRecord, ToolchainIdentity,
+    Utf8ByteRange, attribute_c_compile_error, attribute_lean_diagnostics, attribute_link_error,
+    check_prestart_exec_right, collect_lean_non_error_diagnostics, line_col_to_byte_offset,
+    sha256_hex, validate_compile_request, validate_compile_source_path,
+};
+use krino_job::{
+    ControllableBackend, ExecRight, ExecutionMode, HandoffDir, JobBudget, JobId, JobLayer,
+    ManualClock,
+};
+
+fn hex64(ch: char) -> String {
+    ch.to_string().repeat(64)
+}
+
+fn sample_identity() -> ArtifactIdentity {
+    let mut runtime_config = BTreeMap::new();
+    runtime_config.insert("LEAN_IS_STAGE0".to_owned(), "0".to_owned());
+    runtime_config.insert("LEAN_MIMALLOC".to_owned(), "1".to_owned());
+
+    ArtifactIdentity {
+        schema: BUILD_MANIFEST_SCHEMA.to_owned(),
+        sources: vec![SourceEntry {
+            path: "fib_args.lean".to_owned(),
+            sha256: hex64('1'),
+        }],
+        imports: vec![SourceEntry {
+            path: "Init.olean".to_owned(),
+            sha256: hex64('2'),
+        }],
+        toolchain: ToolchainIdentity {
+            version: "4.37.1".to_owned(),
+            githash: "6be762c4573d467cf3159beda61a8e74cc269a36".to_owned(),
+            patchset: vec!["0001-base.patch".to_owned()],
+            package_sha256: hex64('3'),
+            config_h_sha256: hex64('4'),
+            runtime_config,
+        },
+        programs: ProgramDigests {
+            lean: hex64('5'),
+            leanc: hex64('6'),
+            clang: hex64('7'),
+            ld_lld: hex64('8'),
+        },
+        options: vec![
+            "--json".to_owned(),
+            "-O2".to_owned(),
+            "-ffile-prefix-map=<scratch>=.".to_owned(),
+            "-Wl,--build-id=none".to_owned(),
+        ],
+        intermediate_c_sha256: hex64('9'),
+        intermediate_c_bytes: 12_345,
+        artifact_format: ArtifactFormat::StaticElf,
+        artifact_bytes: 6_400_000,
+        artifact_sha256: hex64('a'),
+        built_on: "linux-aarch64".to_owned(),
+    }
+}
+
+#[test]
+fn manifest_identity_staleness_and_record_separation() {
+    let base = sample_identity();
+    let base_jcs = base.canonical_jcs_bytes().expect("canonical jcs");
+    let base_sha = base.manifest_sha256_hex().expect("manifest sha");
+    assert!(!base.is_stale(&base));
+
+    // Record-only metadata differs without changing identity or staleness.
+    let rec_a = CompileRecord {
+        manifest_sha256: base_sha.clone(),
+        stages: vec![StageRecord {
+            stage: CompileStage::Elaborate,
+            merged_stages: vec![CompileStage::Elaborate],
+            program: "lean".to_owned(),
+            program_version: "4.37.1".to_owned(),
+            program_sha256: hex64('5'),
+            canonical_args: vec!["fib_args.lean".to_owned()],
+            exit_code: Some(0),
+            succeeded: true,
+        }],
+        execution_mode: ExecutionMode::HostSimulated,
+        diagnostics: vec![CompileDiagnostic {
+            stage: CompileStage::Elaborate,
+            class: CompileErrorClass::Source,
+            severity: CompileSeverity::Warning,
+            file: Some("fib_args.lean".to_owned()),
+            byte_range: None,
+            line: Some(1),
+            column: Some(0),
+            kind: None,
+            symbol: None,
+            message: "declaration uses 'sorry'".to_owned(),
+        }],
+        job_ids: vec![JobId::new(1).expect("id")],
+        output_rel_path: Some("out_a".to_owned()),
+        intermediate_o_sha256: Some(hex64('b')),
+    };
+    let rec_b = CompileRecord {
+        manifest_sha256: base_sha.clone(),
+        stages: Vec::new(),
+        diagnostics: Vec::new(),
+        execution_mode: ExecutionMode::HostSimulated,
+        job_ids: vec![JobId::new(99).expect("id")],
+        output_rel_path: Some("out_b".to_owned()),
+        intermediate_o_sha256: Some(hex64('c')),
+    };
+    assert_ne!(rec_a, rec_b);
+    assert_eq!(rec_a.manifest_sha256, rec_b.manifest_sha256);
+    assert!(!base.is_stale(&base.clone()));
+
+    // Every identity field mutation triggers staleness and changes JCS + SHA-256.
+    type IdentityMutator = (&'static str, fn(&mut ArtifactIdentity));
+    let mutations: &[IdentityMutator] = &[
+        ("sources.path", |m| {
+            m.sources[0].path = "other.lean".to_owned()
+        }),
+        ("sources.sha256", |m| m.sources[0].sha256 = hex64('f')),
+        ("imports", |m| m.imports.clear()),
+        ("toolchain.version", |m| {
+            m.toolchain.version = "4.37.2".to_owned()
+        }),
+        ("toolchain.githash", |m| {
+            m.toolchain.githash = "0".repeat(40)
+        }),
+        ("toolchain.patchset", |m| {
+            m.toolchain.patchset.push("0002.patch".to_owned())
+        }),
+        ("toolchain.package_sha256", |m| {
+            m.toolchain.package_sha256 = hex64('f')
+        }),
+        ("toolchain.config_h_sha256", |m| {
+            m.toolchain.config_h_sha256 = hex64('f')
+        }),
+        ("toolchain.runtime_config", |m| {
+            m.toolchain
+                .runtime_config
+                .insert("LEAN_IS_STAGE0".to_owned(), "1".to_owned());
+        }),
+        ("programs.lean", |m| m.programs.lean = hex64('f')),
+        ("programs.leanc", |m| m.programs.leanc = hex64('f')),
+        ("programs.clang", |m| m.programs.clang = hex64('f')),
+        ("programs.ld_lld", |m| m.programs.ld_lld = hex64('f')),
+        ("options", |m| m.options.push("-g".to_owned())),
+        ("intermediate_c_sha256", |m| {
+            m.intermediate_c_sha256 = hex64('f')
+        }),
+        ("intermediate_c_bytes", |m| m.intermediate_c_bytes += 1),
+        ("artifact_format", |m| {
+            m.artifact_format = ArtifactFormat::SharedLibrary
+        }),
+        ("artifact_bytes", |m| m.artifact_bytes += 1),
+        ("artifact_sha256", |m| m.artifact_sha256 = hex64('f')),
+        ("built_on", |m| m.built_on = "linux-x86_64".to_owned()),
+    ];
+
+    for (label, mutate) in mutations {
+        let mut altered = base.clone();
+        mutate(&mut altered);
+        assert!(
+            base.is_stale(&altered),
+            "mutation '{label}' must mark stale"
+        );
+        let altered_jcs = altered.canonical_jcs_bytes().expect("altered jcs");
+        let altered_sha = altered.manifest_sha256_hex().expect("altered sha");
+        assert_ne!(altered_jcs, base_jcs, "JCS must change for '{label}'");
+        assert_ne!(altered_sha, base_sha, "SHA must change for '{label}'");
+    }
+
+    // Validation rejects absolute paths, parent traversal, and bad schemas.
+    let mut abs_path = base.clone();
+    abs_path.sources[0].path = "/abs/fib.lean".to_owned();
+    assert!(matches!(
+        abs_path.validate(),
+        Err(ManifestError::InvalidRelativePath(_))
+    ));
+
+    let mut parent_path = base.clone();
+    parent_path.imports[0].path = "../escape.olean".to_owned();
+    assert!(matches!(
+        parent_path.validate(),
+        Err(ManifestError::InvalidRelativePath(_))
+    ));
+
+    let mut bad_schema = base.clone();
+    bad_schema.schema = "krino.build/99".to_owned();
+    assert!(matches!(
+        bad_schema.validate(),
+        Err(ManifestError::InvalidSchema(_))
+    ));
+    assert!(base.is_stale(&bad_schema));
+
+    // Order-insensitive sources/imports produce identical JCS and are NOT stale.
+    let mut multi_a = base.clone();
+    multi_a.sources = vec![
+        SourceEntry {
+            path: "a.lean".to_owned(),
+            sha256: hex64('1'),
+        },
+        SourceEntry {
+            path: "b.lean".to_owned(),
+            sha256: hex64('2'),
+        },
+    ];
+    multi_a.imports = vec![
+        SourceEntry {
+            path: "Alpha.olean".to_owned(),
+            sha256: hex64('3'),
+        },
+        SourceEntry {
+            path: "Beta.olean".to_owned(),
+            sha256: hex64('4'),
+        },
+    ];
+    let mut multi_b = multi_a.clone();
+    multi_b.sources.reverse();
+    multi_b.imports.reverse();
+    assert_eq!(
+        multi_a.canonical_jcs_bytes().expect("multi_a jcs"),
+        multi_b.canonical_jcs_bytes().expect("multi_b jcs")
+    );
+    assert!(!multi_a.is_stale(&multi_b));
+
+    // Reject empty sources and empty required identity strings.
+    let mut empty_sources = base.clone();
+    empty_sources.sources.clear();
+    assert_eq!(empty_sources.validate(), Err(ManifestError::EmptySources));
+    assert!(base.is_stale(&empty_sources));
+
+    let mut empty_ver = base.clone();
+    empty_ver.toolchain.version.clear();
+    assert_eq!(
+        empty_ver.validate(),
+        Err(ManifestError::EmptyField("toolchain.version"))
+    );
+
+    let mut empty_git = base.clone();
+    empty_git.toolchain.githash.clear();
+    assert_eq!(
+        empty_git.validate(),
+        Err(ManifestError::EmptyField("toolchain.githash"))
+    );
+
+    let mut empty_built_on = base;
+    empty_built_on.built_on.clear();
+    assert_eq!(
+        empty_built_on.validate(),
+        Err(ManifestError::EmptyField("built_on"))
+    );
+}
+
+#[test]
+fn size_limits_defaults_and_overrides_match_exact_byte_budgets() {
+    assert_eq!(SizeLimits::default().max_intermediate_bytes, 16_777_216);
+    assert_eq!(SizeLimits::default().max_artifact_bytes, 33_554_432);
+    assert_eq!(DEFAULT_MAX_INTERMEDIATE_BYTES, 16_777_216);
+    assert_eq!(DEFAULT_MAX_ARTIFACT_BYTES, 33_554_432);
+    assert_eq!(
+        SizeLimits::default()
+            .with_max_artifact_bytes(300_000_000)
+            .max_artifact_bytes,
+        300_000_000
+    );
+}
+
+#[test]
+fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
+    // 1. Source error with multi-byte UTF-8 and CRLF line endings.
+    let utf8_crlf = "-- κρίνω\r\ndef bad : Nat := \"no\"\r\n";
+    let ndjson_type = r#"{"caption":"","data":"Type mismatch\n  \"no\"\nhas type\n  String","endPos":{"column":21,"line":2},"fileName":"bad.lean","isSilent":false,"keepFullRange":false,"kind":"[anonymous]","pos":{"column":17,"line":2},"severity":"error"}"#;
+    let (stage, class, diags) =
+        attribute_lean_diagnostics("bad.lean", utf8_crlf, ndjson_type, "", false);
+    assert_eq!(stage, CompileStage::Elaborate);
+    assert_eq!(class, CompileErrorClass::Source);
+    assert_eq!(diags.len(), 1);
+    let range = diags[0].byte_range.expect("byte range");
+    assert_eq!(&utf8_crlf[range.start..range.end], "\"no\"");
+    assert_eq!(line_col_to_byte_offset(utf8_crlf, 1, 3), Some(3));
+    assert_eq!(
+        line_col_to_byte_offset(utf8_crlf, 1, 8),
+        Some("-- κρίνω".len())
+    );
+
+    // 2. LowerIr / Source on noncomputable definition (named kind) and plain IR check error (anonymous kind).
+    let noncomp_src =
+        "noncomputable def nc : Nat := Classical.choice ⟨0⟩\ndef main : IO Unit := IO.println nc\n";
+    let ndjson_nc = r#"{"caption":"","data":"failed to compile definition, consider marking it as 'noncomputable' because it depends on 'nc', which is 'noncomputable'","endPos":{"column":8,"line":2},"fileName":"nc.lean","isSilent":false,"keepFullRange":false,"kind":"lean.dependsOnNoncomputable._namedError","pos":{"column":4,"line":2},"severity":"error"}"#;
+    let (stage_nc, class_nc, diags_nc) =
+        attribute_lean_diagnostics("nc.lean", noncomp_src, ndjson_nc, "", false);
+    assert_eq!(stage_nc, CompileStage::LowerIr);
+    assert_eq!(class_nc, CompileErrorClass::Source);
+    let range_nc = diags_nc[0].byte_range.expect("nc byte range");
+    assert_eq!(&noncomp_src[range_nc.start..range_nc.end], "main");
+
+    let ndjson_ir_anon = r#"{"caption":"","data":"failed to compile definition, compiler IR check failed","endPos":{"column":8,"line":2},"fileName":"nc.lean","isSilent":false,"keepFullRange":false,"kind":"[anonymous]","pos":{"column":4,"line":2},"severity":"error"}"#;
+    let (stage_ir, class_ir, diags_ir) =
+        attribute_lean_diagnostics("nc.lean", noncomp_src, ndjson_ir_anon, "", false);
+    assert_eq!(stage_ir, CompileStage::LowerIr);
+    assert_eq!(class_ir, CompileErrorClass::Source);
+    assert_eq!(diags_ir[0].kind, None);
+
+    // 3. Elaborate / Dependency on missing import.
+    let ndjson_dep = r#"{"caption":"","data":"unknown module prefix 'MissingMod'\n\nNo directory 'MissingMod' or file 'MissingMod.olean'","endPos":null,"fileName":"dep.lean","isSilent":false,"keepFullRange":false,"kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#;
+    let (stage_dep, class_dep, _) =
+        attribute_lean_diagnostics("dep.lean", "import MissingMod\n", ndjson_dep, "", false);
+    assert_eq!(stage_dep, CompileStage::Elaborate);
+    assert_eq!(class_dep, CompileErrorClass::Dependency);
+
+    // 4. EmitC / Toolchain after frontend succeeded.
+    let (stage_emit, class_emit, _) = attribute_lean_diagnostics(
+        "ok.lean",
+        "def main : IO Unit := pure ()\n",
+        "",
+        "emit failed",
+        true,
+    );
+    assert_eq!(stage_emit, CompileStage::EmitC);
+    assert_eq!(class_emit, CompileErrorClass::Toolchain);
+
+    // 5. CCompile: ExternC vs Toolchain.
+    let (cc_ext_class, cc_ext_diags) = attribute_c_compile_error(
+        "Mod.c",
+        "native/helper.c:12:5: error: use of undeclared identifier 'x'\n",
+    );
+    assert_eq!(cc_ext_class, CompileErrorClass::ExternC);
+    assert_eq!(cc_ext_diags[0].file.as_deref(), Some("native/helper.c"));
+    assert_eq!(cc_ext_diags[0].line, Some(12));
+    assert_eq!(cc_ext_diags[0].column, Some(4));
+
+    let (cc_tc_class, _) = attribute_c_compile_error(
+        "Mod.c",
+        "Mod.c:44:9: error: expected ';' after expression\n",
+    );
+    assert_eq!(cc_tc_class, CompileErrorClass::Toolchain);
+
+    // 6. Link / Link with @[extern "..."] reverse lookup across CRLF + UTF-8.
+    let ext_src = "-- κρίνω extern\r\n@[extern \"krino_missing_sym\"]\r\nopaque callMissing : Unit → IO Unit\r\n";
+    let lld_err = "ld.lld: error: undefined symbol: krino_missing_sym\n>>> referenced by Ext.c\n>>>               Ext.o:(_init_l_main___closed__0)\nclang: error: linker command failed with exit code 1\n";
+    let (link_class, link_diags) = attribute_link_error("ext.lean", ext_src, lld_err);
+    assert_eq!(link_class, CompileErrorClass::Link);
+    assert_eq!(link_diags.len(), 1);
+    assert_eq!(link_diags[0].symbol.as_deref(), Some("krino_missing_sym"));
+    assert_eq!(link_diags[0].line, Some(2));
+    assert_eq!(link_diags[0].column, Some(0));
+    let expected_start = ext_src.find("@[extern").expect("attr start");
+    let expected_end = expected_start + "@[extern \"krino_missing_sym\"]".len();
+    assert_eq!(
+        link_diags[0].byte_range,
+        Some(Utf8ByteRange {
+            start: expected_start,
+            end: expected_end,
+        })
+    );
+
+    // 7. Non-error warning and information diagnostics retained separately from errors.
+    let warn_src = "theorem unproved : True := sorry\n#check Nat\n";
+    let ndjson_non_err = concat!(
+        r#"{"caption":"","data":"declaration uses 'sorry'","endPos":{"column":16,"line":1},"fileName":"warn.lean","isSilent":false,"keepFullRange":false,"kind":"lean.sorry","pos":{"column":8,"line":1},"severity":"warning"}"#,
+        "\n",
+        r#"{"caption":"","data":"Nat : Type","endPos":{"column":10,"line":2},"fileName":"warn.lean","isSilent":false,"keepFullRange":false,"kind":"[anonymous]","pos":{"column":0,"line":2},"severity":"information"}"#,
+        "\n",
+        r#"{"caption":"","data":"skipped error line","endPos":null,"fileName":"warn.lean","isSilent":false,"keepFullRange":false,"kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+    );
+    let non_err = collect_lean_non_error_diagnostics("warn.lean", warn_src, ndjson_non_err);
+    assert_eq!(non_err.len(), 2);
+    assert_eq!(non_err[0].severity, CompileSeverity::Warning);
+    assert_eq!(non_err[0].kind.as_deref(), Some("lean.sorry"));
+    assert_eq!(non_err[0].message, "declaration uses 'sorry'");
+    let wr = non_err[0].byte_range.expect("warning byte range");
+    assert_eq!(&warn_src[wr.start..wr.end], "unproved");
+    assert_eq!(non_err[1].severity, CompileSeverity::Info);
+    assert_eq!(non_err[1].kind, None);
+    assert_eq!(non_err[1].message, "Nat : Type");
+}
+
+#[test]
+fn corpus_build_manifest_matches_all_lean_samples() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../corpus/build");
+    let manifest =
+        fs::read_to_string(dir.join("corpus.toml")).expect("read corpus/build/corpus.toml");
+
+    let mut listed = BTreeSet::new();
+    let mut current_name: Option<String> = None;
+    let mut current_exit: Option<i32> = None;
+    let mut current_for = false;
+
+    let flush = |name: &mut Option<String>,
+                 exit: &mut Option<i32>,
+                 has_for: &mut bool,
+                 listed: &mut BTreeSet<String>| {
+        if let Some(n) = name.take() {
+            let code = exit
+                .take()
+                .unwrap_or_else(|| panic!("case '{n}' missing exit"));
+            assert!(
+                !(129..=192).contains(&code),
+                "case '{n}' exit {code} overlaps POSIX signal range 129..=192"
+            );
+            assert!(*has_for, "case '{n}' missing non-empty `for`");
+            *has_for = false;
+            assert!(listed.insert(n.clone()), "duplicate case '{n}'");
+            assert!(
+                dir.join(format!("{n}.lean")).is_file(),
+                "missing corpus/build/{n}.lean"
+            );
+        }
+    };
+
+    for raw in manifest.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[[case]]" {
+            flush(
+                &mut current_name,
+                &mut current_exit,
+                &mut current_for,
+                &mut listed,
+            );
+        } else if let Some(rest) = line.strip_prefix("name = ") {
+            current_name = Some(rest.trim_matches('"').to_owned());
+        } else if let Some(rest) = line.strip_prefix("exit = ") {
+            current_exit = Some(rest.parse::<i32>().expect("integer exit"));
+        } else if let Some(rest) = line.strip_prefix("for = ") {
+            let desc = rest.trim_matches('"').trim();
+            current_for = !desc.is_empty();
+        }
+    }
+    flush(
+        &mut current_name,
+        &mut current_exit,
+        &mut current_for,
+        &mut listed,
+    );
+
+    let mut on_disk = BTreeSet::new();
+    for entry in fs::read_dir(&dir).expect("read corpus/build") {
+        let path = entry.expect("entry").path();
+        if path.extension().and_then(|e| e.to_str()) == Some("lean") {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .expect("utf-8 stem")
+                .to_owned();
+            on_disk.insert(stem);
+        }
+    }
+
+    assert_eq!(listed.len(), 6, "expected 6 frozen build samples");
+    assert_eq!(listed, on_disk, "corpus.toml cases must match *.lean files");
+}
+
+#[test]
+fn needs_exec_right_prestart_short_circuits_with_zero_launches() {
+    let clock = ManualClock::new(0);
+    let backend = ControllableBackend::new();
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+
+    let req_blocked = CompileRequest::new(
+        "plugin.lean",
+        b"def main : IO Unit := pure ()\n".to_vec(),
+        JobBudget::new(1, 500),
+        "out_plugin",
+    )
+    .with_requires_plugin_exec(true)
+    .with_exec_right(ExecRight::None);
+
+    let outcome = check_prestart_exec_right(&mut layer, session, &req_blocked).expect("preflight");
+    assert_eq!(
+        outcome,
+        Some(CompileOutcome::NeedsExecRight { stages: Vec::new() })
+    );
+    assert!(
+        layer.backend().submitted().is_empty(),
+        "pre-start NeedsExecRight must launch zero backend jobs"
+    );
+
+    let req_granted = req_blocked.with_exec_right(ExecRight::Workspace);
+    assert_eq!(
+        check_prestart_exec_right(&mut layer, session, &req_granted).expect("granted"),
+        None
+    );
+
+    let req_plain = CompileRequest::new(
+        "plain.lean",
+        b"def main : IO Unit := pure ()\n".to_vec(),
+        JobBudget::new(1, 500),
+        "out_plain",
+    );
+    assert_eq!(
+        check_prestart_exec_right(&mut layer, session, &req_plain).expect("plain"),
+        None
+    );
+    assert!(layer.backend().submitted().is_empty());
+
+    // Invalid source paths fail request validation before any job submission.
+    assert_eq!(
+        validate_compile_source_path("fib_args.lean").expect("valid stem"),
+        "fib_args"
+    );
+    assert_eq!(
+        validate_compile_source_path("sub/mod.lean").expect("nested stem"),
+        "sub_mod"
+    );
+    for bad_path in [
+        "--plugin=plugin/x.so",
+        "-o",
+        "sub/-x.lean",
+        "M.c",
+        ".lean",
+        "sub/.lean",
+    ] {
+        assert!(
+            matches!(
+                validate_compile_source_path(bad_path),
+                Err(BuildError::InvalidRequest(_))
+            ),
+            "path '{bad_path}' must be rejected"
+        );
+        let bad_req = CompileRequest::new(
+            bad_path,
+            b"def main : IO Unit := pure ()\n".to_vec(),
+            JobBudget::new(1, 500),
+            "out_bad",
+        );
+        assert!(
+            matches!(
+                validate_compile_request(&bad_req),
+                Err(BuildError::InvalidRequest(_))
+            ),
+            "request with path '{bad_path}' must fail validation"
+        );
+        assert!(
+            matches!(
+                check_prestart_exec_right(&mut layer, session, &bad_req),
+                Err(BuildError::InvalidRequest(_))
+            ),
+            "preflight with path '{bad_path}' must fail with InvalidRequest"
+        );
+    }
+    assert!(
+        layer.backend().submitted().is_empty(),
+        "invalid source paths must never submit any job"
+    );
+}
+
+#[test]
+fn pinned_toolchain_loads_config_h_and_rejects_symlinks() {
+    let mut dir = HandoffDir::new("mock-toolchain").expect("handoff dir");
+    let bin_dir = dir.path().join("bin");
+    let inc_dir = dir.path().join("include").join("lean");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&inc_dir).expect("mkdir include");
+
+    for prog in ["lean", "leanc", "clang", "ld.lld"] {
+        fs::write(bin_dir.join(prog), format!("mock-{prog}\n")).expect("write prog");
+    }
+    fs::write(
+        inc_dir.join("config.h"),
+        "#pragma once\n#define LEAN_MIMALLOC\n#define LEAN_IS_STAGE0 0\n",
+    )
+    .expect("write config.h");
+
+    let expected = ProgramDigests {
+        lean: sha256_hex(b"mock-lean\n"),
+        leanc: sha256_hex(b"mock-leanc\n"),
+        clang: sha256_hex(b"mock-clang\n"),
+        ld_lld: sha256_hex(b"mock-ld.lld\n"),
+    };
+
+    let tc = PinnedToolchain::load(dir.path(), "4.37.1", "abc", vec![], hex64('a'), &expected)
+        .expect("load mock toolchain");
+    assert_eq!(tc.programs, expected);
+    assert_eq!(
+        tc.runtime_config.get("LEAN_MIMALLOC").map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        tc.runtime_config.get("LEAN_IS_STAGE0").map(String::as_str),
+        Some("0")
+    );
+
+    // Tampering with any of the 4 expected program digests must fail loudly.
+    type DigestTamper = (&'static str, fn(&mut ProgramDigests));
+    let tampers: &[DigestTamper] = &[
+        ("lean", |p| p.lean = hex64('0')),
+        ("leanc", |p| p.leanc = hex64('0')),
+        ("clang", |p| p.clang = hex64('0')),
+        ("ld.lld", |p| p.ld_lld = hex64('0')),
+        ("malformed_hex", |p| p.lean = "not-a-digest".to_owned()),
+    ];
+    for (label, tamper) in tampers {
+        let mut wrong = expected.clone();
+        tamper(&mut wrong);
+        assert!(
+            matches!(
+                PinnedToolchain::load(dir.path(), "4.37.1", "abc", vec![], hex64('a'), &wrong),
+                Err(BuildError::Toolchain(_))
+            ),
+            "tampered {label} digest must be refused"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let real = dir.path().join("real-lean");
+        fs::write(&real, b"mock-lean\n").expect("write real");
+        fs::remove_file(bin_dir.join("lean")).expect("rm lean");
+        std::os::unix::fs::symlink(&real, bin_dir.join("lean")).expect("symlink lean");
+        let err = PinnedToolchain::load(dir.path(), "4.37.1", "abc", vec![], hex64('a'), &expected)
+            .expect_err("symlinked bin/lean must fail");
+        assert!(matches!(err, BuildError::Toolchain(_)));
+    }
+
+    dir.cleanup().expect("cleanup");
+}
