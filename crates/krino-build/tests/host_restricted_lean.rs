@@ -17,7 +17,8 @@ use krino_build::{
     prepare_run_command, run_host, sha256_hex,
 };
 use krino_job::{
-    CgroupPolicy, ExecRight, ExecutionMode, HandoffDir, JobBudget, ManualClock, TeardownScope,
+    CgroupPolicy, ExecRight, ExecutionMode, HandoffDir, JobBudget, ManualClock, OutputLimits,
+    StreamLimit, TeardownScope,
 };
 
 struct LeanPins {
@@ -207,6 +208,35 @@ fn compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch(
         );
     }
     assert!(!nonexistent_parent.exists());
+
+    // 1c. Invalid OutputLimits (head_bytes > max_bytes) would fail HostBackend::new with
+    // Err(BuildError::Host(_)); proving compile_host refuses before constructing HostBackend.
+    let invalid_limit_opts = HostCompileOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        output_limits: OutputLimits::new(
+            StreamLimit::new(64).with_head_bytes(128),
+            16,
+            128,
+            8,
+            128,
+            100,
+        ),
+        ..HostCompileOptions::default()
+    };
+    let pre_backend_out = compile_host(
+        &tc,
+        &plain_restricted,
+        &invalid_limit_opts,
+        ManualClock::new(0),
+    )
+    .expect("compile_host must refuse before HostBackend::new");
+    assert!(
+        matches!(
+            pre_backend_out,
+            CompileOutcome::RestrictedModeRefused { .. }
+        ),
+        "expected RestrictedModeRefused before HostBackend::new, got {pre_backend_out:?}"
+    );
 
     // 2. elaborate_unit_for_interpret with opts.restricted_mode = true refuses before scratch/spawn.
     let run_opts = HostRunOptions {

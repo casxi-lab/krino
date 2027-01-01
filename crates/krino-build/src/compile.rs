@@ -498,6 +498,14 @@ impl PinnedToolchain {
     }
 }
 
+fn refuse_compile_if_restricted(request: &CompileRequest) -> Option<CompileOutcome> {
+    request
+        .restricted_mode
+        .then(|| CompileOutcome::RestrictedModeRefused {
+            reason: "native compilation and plugins are disabled in restricted mode".to_owned(),
+        })
+}
+
 /// Checks pre-start compile execution rights and restricted-mode admission
 /// through [`JobLayer`].
 pub fn check_prestart_exec_right<B: JobBackend, C: JobClock>(
@@ -506,10 +514,8 @@ pub fn check_prestart_exec_right<B: JobBackend, C: JobClock>(
     request: &CompileRequest,
 ) -> Result<Option<CompileOutcome>, BuildError> {
     validate_compile_request(request)?;
-    if request.restricted_mode {
-        return Ok(Some(CompileOutcome::RestrictedModeRefused {
-            reason: "native compilation and plugins are disabled in restricted mode".to_owned(),
-        }));
+    if let Some(refused) = refuse_compile_if_restricted(request) {
+        return Ok(Some(refused));
     }
     let rc = request.compile_role_config();
     if !rc.needs_exec_right_before_start() {
@@ -631,10 +637,8 @@ pub fn compile_host<C: JobClock + 'static>(
     if tc.dir().to_str().is_none() {
         return Err(bad_req("toolchain directory path must be valid UTF-8"));
     }
-    if req.restricted_mode {
-        return Ok(CompileOutcome::RestrictedModeRefused {
-            reason: "native compilation and plugins are disabled in restricted mode".to_owned(),
-        });
+    if let Some(refused) = refuse_compile_if_restricted(req) {
+        return Ok(refused);
     }
 
     let tmp = std::env::temp_dir();
