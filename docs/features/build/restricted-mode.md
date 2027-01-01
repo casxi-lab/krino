@@ -17,11 +17,14 @@ Restricted mode on the host development bench is at verification level **A0**:
 - The auxiliary pre-elaboration syntax check is **not a security boundary**.
   During elaboration on the host, Lean executes elaboration-time code
   (`run_tac`, `by_elab`, `include_str`, `native_decide`, `bv_decide`,
-  `initialize`, `builtin_initialize`, and user-defined tactics and macros) in
-  the same Lean process with the host user's permissions. A user macro can
-  expand to `#eval` after syntax inspection, and elaboration-time code runs as
-  the same OS user and can tamper with files inside the scratch directory,
-  including in-scratch report files.
+  `initialize`, `builtin_initialize`, and user-defined tactics and macros)
+  with the host user's permissions inside `lean`, **and can also spawn external
+  child processes** (for example `bv_decide` invoking the binary configured by
+  `sat.solver`, defaulting to `cadical` beside `lean`, or user tactics and
+  macros calling `IO.Process.spawn`). A user macro can expand to `#eval` after
+  syntax inspection, and elaboration-time code runs as the same OS user and
+  can tamper with files inside the scratch directory, including in-scratch
+  report files.
 
 ## Entry inventory
 
@@ -41,14 +44,14 @@ specification entries rather than claiming interception.
 | `plugins_load_dynlib` | `closed_entry` | Dynamic library loading (--load-dynlib) | Arbitrary shared library loaded into lean via --load-dynlib | `yes` — Requires ExecRight::Workspace when exposed; forbidden in check workers | `refused` — Refused unconditionally in restricted mode once exposed | not exposed in krino yet (specification / planned entry only) |
 | `plugins_precompile_modules` | `closed_entry` | Lake precompiled modules (precompileModules) | Native shared objects compiled and loaded during module elaboration via Lake precompileModules | `yes` — Requires ExecRight::Workspace when Lake builds are implemented | `refused` — Refused unconditionally in restricted mode once Lake support is added | not exposed in krino yet (specification / planned entry only) |
 | `lake_scripts` | `closed_entry` | Lake executables and scripts | lake exe, lake script run, and Lake build scripts invoking workspace code or subprocesses | `yes` — Requires ExecRight::Workspace when krino-lake is implemented | `refused` — Refused unconditionally in restricted mode once krino-lake is added | not exposed in krino yet (specification / planned entry only) |
-| `check_job` | `allowed_entry` | Independent proof checking | Restricted proof checker verifying sealed proof exports under WorkerRole::Check / CheckRoleConfig | `no` — CheckRoleConfig has no execution-right field and always enforces strict_clean_env | `allowed` — Remains enabled in restricted mode without granting any program execution right | Enforced by `CheckRoleConfig`, `validate_role_declaration`, and `validate_clean_check_launch`; tested by `check_role_remains_allowed_without_exec_right` |
+| `check_job` | `allowed_entry` | Independent proof checking | Restricted proof checker verifying sealed proof exports under WorkerRole::Check / CheckRoleConfig | `no` — CheckRoleConfig has no execution-right field and always enforces strict_clean_env | `allowed` — Remains enabled in restricted mode without granting any program execution right | Enforced by `CheckRoleConfig`, `validate_role_declaration`, and `validate_clean_check_launch`; tested by `check_role_remains_allowed_without_exec_right` and `clean_check_prelaunch_rejects_plugins_olean_prefixes_and_deep_dirs_without_spawning` |
 | `elab_run_tac` | `unclosable_elaboration` | Elaboration tactic execution (run_tac) | Tactic-monad metaprogramming executed inside lean during proof elaboration | `no` — Runs inside lean under ExecRight::None without OS isolation on host | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
 | `elab_by_elab` | `unclosable_elaboration` | Elaboration term metaprogramming (by_elab) | Term-elaborator metaprogramming executed inside lean during elaboration | `no` — Runs inside lean under ExecRight::None without OS isolation on host | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
-| `elab_include_str` | `unclosable_elaboration` | Compile-time file read (include_str) | Reads host files relative to source path during term elaboration (Lean 4.37.1 src/Lean/Elab/BuiltinTerm.lean:432,437-446) | `no` — Runs inside lean under ExecRight::None with the host process user's filesystem access | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
-| `elab_native_decide` | `unclosable_elaboration` | Native decision procedure (native_decide) | Compiles and evaluates decidable propositions in-process during elaboration via Lean.ofReduceBool | `no` — Runs inside lean under ExecRight::None; independent checking flags Lean.ofReduceBool separately | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
-| `elab_bv_decide` | `unclosable_elaboration` | Bit-vector decision procedure (bv_decide) | Runs bit-blasting and SAT-solver tactic code during elaboration | `no` — Runs inside lean under ExecRight::None without OS isolation on host | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
-| `elab_initialize` | `unclosable_elaboration` | Module initializer (initialize) | Executes user IO initializer hooks when elaborating or importing modules | `no` — Runs inside lean under ExecRight::None when initializers are enabled | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
-| `elab_builtin_initialize` | `unclosable_elaboration` | Builtin module initializer (builtin_initialize) | Executes builtin IO initializer hooks during elaboration or import | `no` — Runs inside lean under ExecRight::None when initializers are enabled | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_include_str` | `unclosable_elaboration` | Compile-time file read (include_str) | Evaluates the path term, then reads the resulting host file (resolved against the source directory) during term elaboration (Lean 4.37.1 src/Lean/Elab/BuiltinTerm.lean:432,437-446) | `no` — Runs inside lean under ExecRight::None with the host process user's filesystem access | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_native_decide` | `unclosable_elaboration` | Native decision procedure (native_decide) | Compiles and evaluates a decidable proposition during elaboration and records the result as an added axiom | `no` — Runs inside lean under ExecRight::None; the resulting proof rests on the Lean compiler (see Lean version) | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_bv_decide` | `unclosable_elaboration` | Bit-vector decision procedure (bv_decide) | Runs bit-blasting and spawns an external SAT solver process configured by sat.solver (defaulting to cadical beside lean, or any program set via set_option sat.solver) via IO.Process.spawn (Lean 4.37.1 Attr.lean:32-42, TacticContext.lean:55-65, External.lean:99-101,219-231), then records the verified result as an added axiom | `no` — Runs under ExecRight::None without host OS isolation; can launch arbitrary external processes via sat.solver and the resulting proof rests on the Lean compiler (see Lean version) | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_initialize` | `unclosable_elaboration` | Module initializer (initialize) | Executes user IO initializer hooks when a file imports the module that defines them, not when elaborating the defining file itself (Lean 4.37.1 src/Lean/Compiler/InitAttr.lean:104-105) | `no` — Runs inside lean under ExecRight::None when initializers are enabled and the defining module is imported | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_builtin_initialize` | `unclosable_elaboration` | Builtin module initializer (builtin_initialize) | Builtin IO initializer hook for Lean bootstrapping; registered with runAfterImport = false and not run when importing user modules in Lean 4.37.1 (InitAttr.lean:36,125, ir_interpreter.cpp:1365-1366), listed because the syntax is available | `no` — Not executed on user-module import in Lean 4.37.1; listed honestly alongside initialize | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
 | `elab_user_tactics_macros` | `unclosable_elaboration` | User-defined tactics and macros | Arbitrary Lean metaprograms during elaboration, including macros expanding to #eval after syntax inspection | `no` — Runs inside lean under ExecRight::None and bypasses pre-elaboration syntax checks | `unclosable_declared` — Honestly declared unclosable during host elaboration; proves syntax check is auxiliary only | unclosable during host elaboration (honestly declared; not intercepted) |
 
 ## Execution-right placement and environment whitelist
@@ -87,18 +90,31 @@ specification entries rather than claiming interception.
 
 ### Strict three-role environment whitelist
 
-`krino_job::HostBackend` unconditionally strips the inherited host environment
-for all three worker roles (`Compile`, `Run`, `Check`) and injects four
-protected variables after any caller `extra_env`: `PATH=/usr/bin:/bin`,
-`TMPDIR`, `LEAN_NUM_THREADS`, and `KRINO_REPORT_FILE`. Beyond those four
-variables, each role receives only its whitelisted entries:
+Environment isolation spans two distinct enforcement layers:
 
-| Worker role / mode | Protected base variables | Whitelisted extra variables |
+1. **`krino_job::HostBackend` base strip and protected variables.** For all
+   three worker roles (`Compile`, `Run`, `Check`), `HostBackend` unconditionally
+   clears the inherited host environment and injects four protected variables
+   after any caller `extra_env`: `PATH=/usr/bin:/bin`, `TMPDIR`,
+   `LEAN_NUM_THREADS`, and `KRINO_REPORT_FILE`. For `Compile` and `Run` roles,
+   `HostBackend` forwards validated caller `extra_env` entries unchanged.
+2. **Per-role entrypoint whitelists vs. check pre-launch deny-list.** The
+   `Compile` and `Run` rows below are constructed and enforced by
+   `krino-build`'s entrypoints (`compile_host`, `elaborate_unit_for_interpret`,
+   `check_restricted_syntax_host`, and `build_run_env`); `LEAN_PATH` in the
+   `Compile` row is reserved for future multi-module builds and is not passed
+   by current single-unit compile entrypoints. The `Check` row is enforced by
+   `HostBackend`'s pre-launch deny-list (`validate_clean_check_launch` /
+   `is_forbidden_check_env_key`), which rejects `LD_*`, any `LEAN_*` key other
+   than protected `LEAN_NUM_THREADS`, and any `.olean` token in arguments,
+   environment values, or working directory.
+
+| Worker role / mode | Protected base variables | Extra variables / enforcement layer |
 | --- | --- | --- |
-| `Compile` (`compile_host`, `elaborate_unit_for_interpret`, restricted syntax check) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | `LEAN_SYSROOT`, optional `LEAN_PATH` (single-unit builds pass only `LEAN_SYSROOT`) |
-| `Run` — native (`RunMode::NativeCompiled`) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | `LEAN_BACKTRACE=0`, optional `LEAN_ABORT_ON_PANIC=1` (`PanicPolicy::Terminate`), optional `LEAN_STACK_SIZE_KB` (strictly omits `LEAN_SYSROOT` and `LEAN_PATH`) |
-| `Run` — interpreted (`InterpretedRunMain`, `InterpretedSource`) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | `LEAN_BACKTRACE=0`, optional `LEAN_ABORT_ON_PANIC=1`, optional `LEAN_STACK_SIZE_KB`, `LEAN_SYSROOT`, `LEAN_PATH` (optional for `InterpretedSource`) |
-| `Check` (`WorkerRole::Check`) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | No `LD_*`, no `LEAN_*` (other than protected `LEAN_NUM_THREADS`), and no `.olean` tokens in arguments, environment, or working directory |
+| `Compile` (`compile_host`, `elaborate_unit_for_interpret`, `check_restricted_syntax_host`) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | Enforced by `krino-build`: `LEAN_SYSROOT` only for current single-unit entrypoints (`LEAN_PATH` reserved for future multi-module builds) |
+| `Run` — native (`RunMode::NativeCompiled`) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | Enforced by `krino-build::build_run_env`: `LEAN_BACKTRACE=0`, optional `LEAN_ABORT_ON_PANIC=1` (`PanicPolicy::Terminate`), optional `LEAN_STACK_SIZE_KB` (strictly omits `LEAN_SYSROOT` and `LEAN_PATH`) |
+| `Run` — interpreted (`InterpretedRunMain`, `InterpretedSource`) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | Enforced by `krino-build::build_run_env`: `LEAN_BACKTRACE=0`, optional `LEAN_ABORT_ON_PANIC=1`, optional `LEAN_STACK_SIZE_KB`, `LEAN_SYSROOT`, `LEAN_PATH` (optional for `InterpretedSource`) |
+| `Check` (`WorkerRole::Check`) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | Enforced by `HostBackend` pre-launch deny-list (`is_forbidden_check_env_key`): rejects `LD_*`, `LEAN_*` other than `LEAN_NUM_THREADS`, and `.olean` tokens in arguments, environment, or working directory |
 
 ## Auxiliary pre-elaboration syntax check
 
@@ -154,24 +170,61 @@ on Lean 4.37.1's parser (`Parser.parseHeader`, `Elab.processHeader`, and
   `snapshotTasks` cleared between commands) so neither Lean's per-command log
   reset nor asynchronous proof elaboration can silently drop warnings or
   errors.
-- **Top-level status visibility.** When one or more disallowed commands are
-  skipped and all remaining commands elaborate cleanly, the checker reports a
-  dedicated top-level `CompletedWithSkipped` status rather than failing the job
-  or hiding the skipped commands inside a plain success status.
-- **Non-stdout scratch report file and strict report validation.** The Lean
-  helper writes its structured JSON report to a dedicated path inside the
-  private `0o700` scratch directory using `IO.FS.Mode.writeNew`
+- **Top-level status visibility (`RestrictedCheckStatus`).** Every completed or
+  stopped host check classifies into one of four top-level variants:
+
+  | `RestrictedCheckStatus` | Meaning |
+  | --- | --- |
+  | `Clean` | Zero disallowed commands skipped and zero header or elaboration errors. Covers commands only up to any terminal command such as `#exit`, after which checking stops with a warning matching Lean's own behavior. |
+  | `CompletedWithSkipped { skipped_count }` | One or more disallowed evaluation commands were skipped before elaboration while all remaining commands elaborated cleanly without failing the job. |
+  | `ElaborationErrors { error_count, skipped_count }` | Header processing failed (`header_failed == true`) or parsing/elaboration of non-skipped commands produced errors (including async errors drained from `snapshotTasks`). |
+  | `Stopped { terminal }` | Worker process stopped before completion due to cancellation, resource budget exhaustion, or worker crash. |
+
+- **Non-stdout scratch report file, default ceiling, and declaration scope.**
+  The Lean helper writes its structured JSON report to a dedicated path inside
+  the private `0o700` scratch directory using `IO.FS.Mode.writeNew`
   (`O_WRONLY | O_CREAT | O_TRUNC | O_EXCL`), never to stdout, and the host
   driver reads it via `read_and_parse_restricted_report` (bounded non-symlink
-  regular-file I/O) only after confirmed backend teardown
+  regular-file I/O, default `max_report_bytes = 4 MiB` via
+  `DEFAULT_MAX_RESTRICTED_REPORT_BYTES`) only after confirmed backend teardown
   (`ProcessTreeConfirmed` or `ProcessGroupOnly`). While in-process user
   elaboration code could still rewrite the report file to valid JSON claiming
   zero skips (because the syntax check is auxiliary and not a security
   boundary), any missing, symlinked, oversized, non-UTF-8, unparseable,
-  out-of-range, or internally inconsistent report file (including any mismatch
-  between `skipped_commands` and the distinct `command_index` count in
-  `skipped_diagnostics`, or non-monotonic `command_index` values) is rejected
-  as an error and **never** treated as `RestrictedCheckStatus::Clean`.
+  duplicate-key, out-of-range, unrecognized-kind, zero-line, or internally
+  inconsistent report file (including any mismatch between `skipped_commands`
+  and the distinct `command_index` count in `skipped_diagnostics`, or
+  non-monotonic `command_index` values) is rejected as an error and **never**
+  treated as `RestrictedCheckStatus::Clean`.
+  `RestrictedCheckRecord::elaborated_declarations` records top-level named
+  declarations (`def`, `theorem`, `abbrev`, `opaque`, `axiom`, `inductive`,
+  `class inductive`, `structure`, `class`) present in the environment after
+  elaboration and omits anonymous `example` and unnamed `instance`
+  declarations.
+
+### Rust usage example
+
+```rust
+use krino_build::{
+    HostRestrictedCheckOptions, PinnedToolchain, RestrictedCheckRequest, RestrictedCheckStatus,
+    check_restricted_syntax_host,
+};
+use krino_job::{JobBudget, ManualClock};
+
+fn inspect_restricted_unit(
+    tc: &PinnedToolchain,
+    source_bytes: Vec<u8>,
+) -> Result<RestrictedCheckStatus, krino_build::BuildError> {
+    let req = RestrictedCheckRequest::new("unit.lean", source_bytes, JobBudget::new(2, 500));
+    let record = check_restricted_syntax_host(
+        tc,
+        &req,
+        &HostRestrictedCheckOptions::default(),
+        ManualClock::new(0),
+    )?;
+    Ok(record.status)
+}
+```
 
 ## Running tests
 

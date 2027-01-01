@@ -87,7 +87,7 @@
       "exec_right_note": "CheckRoleConfig has no execution-right field and always enforces strict_clean_env",
       "restricted_mode_disposition": "allowed",
       "disposition_note": "Remains enabled in restricted mode without granting any program execution right",
-      "enforced_by": "Enforced by `CheckRoleConfig`, `validate_role_declaration`, and `validate_clean_check_launch`; tested by `check_role_remains_allowed_without_exec_right`"
+      "enforced_by": "Enforced by `CheckRoleConfig`, `validate_role_declaration`, and `validate_clean_check_launch`; tested by `check_role_remains_allowed_without_exec_right` and `clean_check_prelaunch_rejects_plugins_olean_prefixes_and_deep_dirs_without_spawning`"
     },
     {
       "id": "elab_run_tac",
@@ -115,7 +115,7 @@
       "id": "elab_include_str",
       "category": "unclosable_elaboration",
       "name": "Compile-time file read (include_str)",
-      "executes": "Reads host files relative to source path during term elaboration (Lean 4.37.1 src/Lean/Elab/BuiltinTerm.lean:432,437-446)",
+      "executes": "Evaluates the path term, then reads the resulting host file (resolved against the source directory) during term elaboration (Lean 4.37.1 src/Lean/Elab/BuiltinTerm.lean:432,437-446)",
       "blocked_by_revoking_exec_right": "no",
       "exec_right_note": "Runs inside lean under ExecRight::None with the host process user's filesystem access",
       "restricted_mode_disposition": "unclosable_declared",
@@ -126,9 +126,9 @@
       "id": "elab_native_decide",
       "category": "unclosable_elaboration",
       "name": "Native decision procedure (native_decide)",
-      "executes": "Compiles and evaluates decidable propositions in-process during elaboration via Lean.ofReduceBool",
+      "executes": "Compiles and evaluates a decidable proposition during elaboration and records the result as an added axiom",
       "blocked_by_revoking_exec_right": "no",
-      "exec_right_note": "Runs inside lean under ExecRight::None; independent checking flags Lean.ofReduceBool separately",
+      "exec_right_note": "Runs inside lean under ExecRight::None; the resulting proof rests on the Lean compiler (see Lean version)",
       "restricted_mode_disposition": "unclosable_declared",
       "disposition_note": "Honestly declared unclosable during host elaboration",
       "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
@@ -137,9 +137,9 @@
       "id": "elab_bv_decide",
       "category": "unclosable_elaboration",
       "name": "Bit-vector decision procedure (bv_decide)",
-      "executes": "Runs bit-blasting and SAT-solver tactic code during elaboration",
+      "executes": "Runs bit-blasting and spawns an external SAT solver process configured by sat.solver (defaulting to cadical beside lean, or any program set via set_option sat.solver) via IO.Process.spawn (Lean 4.37.1 Attr.lean:32-42, TacticContext.lean:55-65, External.lean:99-101,219-231), then records the verified result as an added axiom",
       "blocked_by_revoking_exec_right": "no",
-      "exec_right_note": "Runs inside lean under ExecRight::None without OS isolation on host",
+      "exec_right_note": "Runs under ExecRight::None without host OS isolation; can launch arbitrary external processes via sat.solver and the resulting proof rests on the Lean compiler (see Lean version)",
       "restricted_mode_disposition": "unclosable_declared",
       "disposition_note": "Honestly declared unclosable during host elaboration",
       "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
@@ -148,9 +148,9 @@
       "id": "elab_initialize",
       "category": "unclosable_elaboration",
       "name": "Module initializer (initialize)",
-      "executes": "Executes user IO initializer hooks when elaborating or importing modules",
+      "executes": "Executes user IO initializer hooks when a file imports the module that defines them, not when elaborating the defining file itself (Lean 4.37.1 src/Lean/Compiler/InitAttr.lean:104-105)",
       "blocked_by_revoking_exec_right": "no",
-      "exec_right_note": "Runs inside lean under ExecRight::None when initializers are enabled",
+      "exec_right_note": "Runs inside lean under ExecRight::None when initializers are enabled and the defining module is imported",
       "restricted_mode_disposition": "unclosable_declared",
       "disposition_note": "Honestly declared unclosable during host elaboration",
       "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
@@ -159,9 +159,9 @@
       "id": "elab_builtin_initialize",
       "category": "unclosable_elaboration",
       "name": "Builtin module initializer (builtin_initialize)",
-      "executes": "Executes builtin IO initializer hooks during elaboration or import",
+      "executes": "Builtin IO initializer hook for Lean bootstrapping; registered with runAfterImport = false and not run when importing user modules in Lean 4.37.1 (InitAttr.lean:36,125, ir_interpreter.cpp:1365-1366), listed because the syntax is available",
       "blocked_by_revoking_exec_right": "no",
-      "exec_right_note": "Runs inside lean under ExecRight::None when initializers are enabled",
+      "exec_right_note": "Not executed on user-module import in Lean 4.37.1; listed honestly alongside initialize",
       "restricted_mode_disposition": "unclosable_declared",
       "disposition_note": "Honestly declared unclosable during host elaboration",
       "enforced_by": "unclosable during host elaboration (honestly declared; not intercepted)"
