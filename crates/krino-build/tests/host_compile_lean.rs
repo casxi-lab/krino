@@ -436,9 +436,9 @@ fn real_toolchain_negative_diagnostics_and_size_limit() {
     }
     assert!(!nc_out.exists(), "failed build must not create output");
 
-    // 1b. Post-frontend EmitC failure (incorrect main arity after .olean emission).
+    // 1b. Post-frontend EmitC failure (extern opaque main fails in EmitC after .olean emission).
     let emit_out = work.path().join("emit_bin");
-    let emit_src = b"def main (a b : Nat) : IO Unit := pure ()\n";
+    let emit_src = b"@[extern \"krino_extern_main\"]\nopaque main : IO Unit\n";
     let emit_req = CompileRequest::new(
         "bad_main.lean",
         emit_src.to_vec(),
@@ -459,8 +459,8 @@ fn real_toolchain_negative_diagnostics_and_size_limit() {
             assert!(
                 diagnostics
                     .iter()
-                    .any(|d| d.message.contains("incorrect arity")),
-                "expected incorrect arity diagnostic, got {diagnostics:?}"
+                    .any(|d| d.message.contains("Expected Lean function declaration")),
+                "expected EmitC main declaration diagnostic, got {diagnostics:?}"
             );
         }
         other => panic!("expected EmitC CompileError, got {other:?}"),
