@@ -5,8 +5,9 @@ checkers that this release contains. This page says which one it is, what a
 proof check rests on, and when another release replaces it.
 `toolchain/lean.toml` holds the exact values: the commit, the address and the
 SHA-256 digest of the release package, the commit of `con-ron`, the name and
-version of the exporter, the export format, and the digests of the programs
-that krino will start.
+version of the exporter, the export format, the digests of the programs that
+krino will start (`[programs]`), and the digests of checked non-executable
+package files such as `include/lean/config.h` (`[files]`).
 
 | Item | Value |
 | --- | --- |
@@ -102,8 +103,9 @@ A change of the release updates these together:
    `crates/krino-check/src/whitelist.rs`. The `pins` step of `cargo xtask
    check` compares all three files and refuses a last day of use that is not
    six months after the release. It downloads nothing. The `lean` step
-   downloads the package and compares its digest, those of the programs and the
-   commit that `lean` prints. It also runs the `leanexport` of the package and
+   downloads the package and compares its digest, those of the programs
+   (`[programs]`), those of the checked files (`[files]`), and the commit that
+   `lean` prints. It also runs the `leanexport` of the package and
    compares the first line that it writes with the whitelist, so a wrong
    exporter name, exporter version or export format fails there. Whether the
    day of the release and the commit of `con-ron` are those of upstream is for
