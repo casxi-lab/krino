@@ -1,0 +1,151 @@
+[
+  {
+    "name": "ascii keys sorted by code unit",
+    "value": {
+      "9": 0,
+      "10": 0,
+      "b": 1,
+      "a": {
+        "d": [
+          3,
+          2,
+          1
+        ],
+        "c": null
+      },
+      "B": true,
+      "_": false
+    },
+    "jcs": "{\"10\":0,\"9\":0,\"B\":true,\"_\":false,\"a\":{\"c\":null,\"d\":[3,2,1]},\"b\":1}",
+    "sha256": "8636b9cd80b25d4165d996972ca59ed2b38c04ddb6d67df4c0ede37d181535c2"
+  },
+  {
+    "name": "strings: controls, quotes, backslash, slash, line separators, utf8",
+    "value": {
+      "s": "a\"b\\c\n\t\r\b\f\u0001\u001f   / κρίνω 𝄞"
+    },
+    "jcs": "{\"s\":\"a\\\"b\\\\c\\n\\t\\r\\b\\f\\u0001\\u001f   / κρίνω 𝄞\"}",
+    "sha256": "53c78d7fc2058185316fc08417e47e1fd2e6c5d5a893882ccf35ad611374f153"
+  },
+  {
+    "name": "integers at safe bounds",
+    "value": {
+      "max": 9007199254740991,
+      "min": -9007199254740991,
+      "zero": 0,
+      "neg": -7
+    },
+    "jcs": "{\"max\":9007199254740991,\"min\":-9007199254740991,\"neg\":-7,\"zero\":0}",
+    "sha256": "f83aa6c73be26828dc4f9431b95fb09e49ae3b274ff1e122e395c436e2ea59c9"
+  },
+  {
+    "name": "empty containers",
+    "value": {
+      "a": [],
+      "o": {},
+      "s": ""
+    },
+    "jcs": "{\"a\":[],\"o\":{},\"s\":\"\"}",
+    "sha256": "c127f9b3c6f4233b3976f8e2d54486ab15f9a46cfa50fc14ae6d0787d1ac2917"
+  },
+  {
+    "name": "nested arrays and objects",
+    "value": [
+      [
+        1,
+        [
+          2,
+          [
+            3,
+            {}
+          ]
+        ]
+      ],
+      "x",
+      true,
+      false,
+      null
+    ],
+    "jcs": "[[1,[2,[3,{}]]],\"x\",true,false,null]",
+    "sha256": "a69fa6128f4bdffdfae5eeffc05ca835bab70a24319ba7d72c918dbff08d9557"
+  },
+  {
+    "name": "seal manifest shape",
+    "value": {
+      "schema": "krino.seal/0",
+      "targets": [
+        "Same.equivalence",
+        "Difference.shift"
+      ],
+      "proof": {
+        "bytes": 18432,
+        "lines": 412,
+        "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+      },
+      "statement": null,
+      "toolchain": {
+        "version": "4.37.1",
+        "githash": "6be762c4573d467cf3159beda61a8e74cc269a36"
+      },
+      "compression": null
+    },
+    "jcs": "{\"compression\":null,\"proof\":{\"bytes\":18432,\"lines\":412,\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"},\"schema\":\"krino.seal/0\",\"statement\":null,\"targets\":[\"Same.equivalence\",\"Difference.shift\"],\"toolchain\":{\"githash\":\"6be762c4573d467cf3159beda61a8e74cc269a36\",\"version\":\"4.37.1\"}}",
+    "sha256": "bf1c04bc93bb1ba96b137e5febda8698f7a41709b2f29c1a1c9d2c586b3abda7"
+  },
+  {
+    "name": "build artifact manifest shape",
+    "value": {
+      "schema": "krino.build/0",
+      "source_sha256": "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210",
+      "options": [
+        "-O2",
+        "--emit=c"
+      ],
+      "toolchain_version": "4.37.1",
+      "exit_code": 0,
+      "output_bytes": 65536
+    },
+    "jcs": "{\"exit_code\":0,\"options\":[\"-O2\",\"--emit=c\"],\"output_bytes\":65536,\"schema\":\"krino.build/0\",\"source_sha256\":\"fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210\",\"toolchain_version\":\"4.37.1\"}",
+    "sha256": "a8de941369d1174e73872c5568d716b381c98451d6578f3e3ceedfefe4135772"
+  },
+  {
+    "name": "non-ascii key in bmp",
+    "value": {
+      "é": 1
+    },
+    "error": true,
+    "reason": "non-ascii key"
+  },
+  {
+    "name": "non-ascii key above bmp",
+    "value": {
+      "𝄞": 1
+    },
+    "error": true,
+    "reason": "non-ascii key"
+  },
+  {
+    "name": "fraction number",
+    "value": {
+      "x": 1.5
+    },
+    "error": true,
+    "reason": "non-integer number"
+  },
+  {
+    "name": "integer above 2^53 - 1",
+    "value": {
+      "x": 9007199254740992
+    },
+    "error": true,
+    "reason": "integer out of safe range"
+  },
+  {
+    "name": "integer below -(2^53 - 1)",
+    "value": {
+      "x": -9007199254740992
+    },
+    "error": true,
+    "reason": "integer out of safe range"
+  }
+]

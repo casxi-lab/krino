@@ -1,10 +1,13 @@
 [package]
 name = "krino-check"
 version = "0.1.0-dev.1"
-description = "Trusted export first-line header parser and whitelist verifier for krino"
+description = "Trusted export header, closure validation, canonical JCS/SHA-256 sealing, and .olean rejection for krino"
 edition = "2024"
 license = "MIT"
 publish = false
 rust-version = "1.99"
 
 [dependencies]
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.192"

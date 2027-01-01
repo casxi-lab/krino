@@ -61,10 +61,11 @@ relies on from the other parts of casξ.
 krino is under early development. The repository holds documentation, the krino
 logo, a commit hook, the repository checks in `xtask/`, and two packages in
 `crates/`: `krino-job`, which runs jobs on a Linux host for development, and
-`krino-check`, which so far verifies only the first line of an export. CI runs
-the repository checks, which cover both Cargo workspaces, on every pull request
-to `main` and every push to `main`. None of the workbench features above work
-today.
+`krino-check`, which verifies export headers, streaming format 3.1.0 closure,
+canonical JCS/SHA-256 sealing, safe private check handoff, and `.olean`
+rejection. CI runs the repository checks, which cover both Cargo workspaces, on
+every pull request to `main` and every push to `main`. None of the workbench
+features above work today.
 
 The repository checks run from the repository root:
 

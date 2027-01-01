@@ -16,7 +16,7 @@ something into it, and that change updates this page.
 | `.github/` | The CI workflows and the krino logo | present |
 | `third-party.toml` | The register of third-party code and data; [Third-party code and data](third-party.md) describes it | present |
 | `crates/` | The Rust packages of krino, one Cargo workspace | present |
-| `crates/test-vectors/` | Shared checked-in test vectors for cross-crate validation | planned |
+| `crates/test-vectors/` | Shared checked-in test vectors for cross-crate validation | present |
 | `engine/` | The port of Lean and Lake: which upstream commit it starts from, the patches to it, and the recipes that build it. It is not a Cargo workspace, because Lean is built with CMake. [The port of Lean](engine.md) describes it | present; patches and recipes planned |
 | `toolchain/` | Which Lean release krino uses, with the digests of the release package and of the programs in it. [Lean version](lean-version.md) describes it | present |
 | `corpus/` | The Lean sources that the checks run, with the results they must give: `corpus/core/` for files that use the core library only. `corpus/upstream-failures.toml` lists the tests of Lean itself that fail for a known reason | present |
@@ -31,7 +31,7 @@ The names are working names; a package may get another one when it is added.
 
 | Package | Role | Status |
 | --- | --- | --- |
-| `krino-check` | Reads exported proofs, compares statements, lists axioms and unfinished items, applies the acceptance policy and writes the check record | present; export first-line header whitelist implemented; closure check, sealing, statement comparison, analysis and policy planned |
+| `krino-check` | Reads exported proofs, compares statements, lists axioms and unfinished items, applies the acceptance policy and writes the check record | present; export first-line header whitelist, streaming format 3.1.0 body and closure validation, canonical JCS/SHA-256 `krino.seal/0` sealing, safe private handoff opening and reverification, and `.olean` path/magic rejection implemented; statement rewrite and comparison, analysis and policy planned |
 | `krino-job` | Runs elaboration, compiling, running and checking as jobs with budgets, cancellation and one final state | present; pure state machine, backend-independent ports, role/execution-right model, bounded output/diagnostics/control-channel pipeline, Linux host process runner, sideband structured reporting, per-job scratch management, three-worker checking coordinator, parallel live-job quota decorator, and interactive elaboration session controller implemented |
 | `krino-export` | Runs the pinned Lean exporter and hands bounded exports to `krino-check` | planned |
 | `krino-source` | Holds versions of the source, with the goals and diagnostics that belong to each version | planned |
@@ -42,9 +42,10 @@ The names are working names; a package may get another one when it is added.
 | `krino-region` | The proof region inside a document | planned |
 | `krino-app` | The workbench application | planned |
 
-What a passed proof means rests on `krino-check`, so it takes the fewest
-packages from others: in principle only what it needs to read the export
-format and to compute digests.
+What a passed proof means rests on `krino-check`, so it keeps
+`#![forbid(unsafe_code)]` and takes the fewest packages from others: it
+implements strict JSON parsing, canonical JCS, and SHA-256 internally and
+reuses only the pinned `libc` constants on Unix for safe file-open flags.
 
 ## Allowed intra-workspace dependencies
 
