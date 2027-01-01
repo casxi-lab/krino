@@ -373,6 +373,16 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
             CompileErrorClass::Toolchain,
         ),
         (
+            r#"{"data":"failed to open file '/opt/o'brien/lean/Foo.olean': Permission denied","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
+            r#"{"data":"failed to read file '/opt/lean/Foo'.olean', invalid header","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Dependency,
+        ),
+        (
             r#"{"data":"failed to open file '/opt/lean/data.txt': expected .olean","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::Elaborate,
             CompileErrorClass::Source,
@@ -675,6 +685,14 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
         ("angle_char_lit", "def u3 := ⟨'\"', x⟩\n"),
         ("lambda_char_lit", "def u4 := λ'\"'\n"),
         ("arrow_char_lit", "def u5 := ←'\"'\n"),
+        ("digit_char_lit", "def u6 := f 1'\"'\n"),
+        ("bang_char_lit", "def u7 := !'\"'\n"),
+        ("adjacent_char_lits", "def u8 := 'a''\"'\n"),
+        (
+            "ident_ending_in_r_before_string",
+            "def u9 := foo_r\"a\\\"@[extern \\\"krino_u_sym\\\"]\"\n",
+        ),
+        ("escaped_ident_char_lit", "def u10 := «f»'\"'\n"),
     ] {
         let u_src =
             format!("{prefix_line}@[extern \"krino_u_sym\"]\nopaque uSym : Unit → IO Unit\n");

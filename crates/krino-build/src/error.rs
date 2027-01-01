@@ -124,14 +124,14 @@ fn has_module_artifact_ext(path: &str) -> bool {
 
 fn quoted_module_artifact(after_open_quote: &str) -> bool {
     after_open_quote
-        .split_once('\'')
-        .is_some_and(|(path, _)| has_module_artifact_ext(path))
+        .match_indices('\'')
+        .any(|(idx, _)| has_module_artifact_ext(&after_open_quote[..idx]))
 }
 
 fn is_lean_dependency_msg(low: &str) -> bool {
     // Lean 4.37.1: src/Lean/Util/Path.lean:153,163;
     // src/Lean/Environment.lean:2472,2482,2488-2506,2804,2808;
-    // src/library/module.cpp:447,453,461,465,472,562,610.
+    // src/library/module.cpp:447,453,461,465,472,562,611.
     let region_prefixes = [
         "failed to open file '",
         "failed to stat file '",
@@ -437,15 +437,15 @@ fn is_lean_subscript_alnum(c: char) -> bool {
         || v == 0x2c7c
 }
 
+fn is_lean_id_first(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || is_lean_letter_like(c)
+}
+
 fn is_lean_id_rest(c: char) -> bool {
     c.is_ascii_alphanumeric()
         || matches!(c, '_' | '\'' | '!' | '?')
         || is_lean_letter_like(c)
         || is_lean_subscript_alnum(c)
-}
-
-fn prev_char_is_id_rest(src: &str, i: usize) -> bool {
-    src[..i].chars().next_back().is_some_and(is_lean_id_rest)
 }
 
 fn skip_quoted_string(bytes: &[u8], mut i: usize) -> usize {
@@ -541,15 +541,14 @@ fn find_extern_attr(src: &str, sym: &str) -> Option<(usize, usize)> {
                     i += 1;
                 }
             }
-        } else if b[i] == b'\'' && !prev_char_is_id_rest(src, i) {
-            i = skip_char_literal(b, i);
         } else if b[i] == b'r'
-            && !prev_char_is_id_rest(src, i)
             && let Some(next) = try_skip_raw_string(b, i)
         {
             i = next;
         } else if b[i] == b'"' {
             i = skip_quoted_string(b, i);
+        } else if b[i] == b'\'' {
+            i = skip_char_literal(b, i);
         } else if b[i..].starts_with(b"@[") {
             let start = i;
             i += 2;
@@ -568,8 +567,26 @@ fn find_extern_attr(src: &str, sym: &str) -> Option<(usize, usize)> {
                 return Some((start, end));
             }
             i = end;
+        } else if src[i..].starts_with('«') {
+            i += '«'.len_utf8();
+            if let Some(end) = src[i..].find('»') {
+                i += end + '»'.len_utf8();
+            } else {
+                i = b.len();
+            }
+        } else if let Some(c) = src[i..].chars().next() {
+            i += c.len_utf8();
+            if is_lean_id_first(c) {
+                while let Some(next_c) = src[i..].chars().next() {
+                    if is_lean_id_rest(next_c) {
+                        i += next_c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+            }
         } else {
-            i += 1;
+            break;
         }
     }
     None
