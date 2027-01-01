@@ -238,6 +238,14 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AttrHashState {
+    #[default]
+    None,
+    AfterHash,
+    AfterBang,
+}
+
 /// Stateful line-by-line Rust attribute lexer tracking multi-line `#[...]` /
 /// `#![...]` bracket depth while skipping comments, strings, raw strings, and
 /// character literals.
@@ -247,6 +255,7 @@ struct AttrIgnoreScanner {
     in_string: bool,
     raw_string_hashes: Option<usize>,
     attr_bracket_depth: usize,
+    attr_hash: AttrHashState,
 }
 
 impl AttrIgnoreScanner {
@@ -319,6 +328,7 @@ impl AttrIgnoreScanner {
                         j += 1;
                     }
                     if j < bytes.len() && bytes[j] == b'"' {
+                        self.attr_hash = AttrHashState::None;
                         self.raw_string_hashes = Some(j - (i + 1));
                         i = j + 1;
                         if self.attr_bracket_depth > 0 {
@@ -330,6 +340,7 @@ impl AttrIgnoreScanner {
             }
             // Standard string literal `"..."`.
             if b == b'"' {
+                self.attr_hash = AttrHashState::None;
                 self.in_string = true;
                 i += 1;
                 if self.attr_bracket_depth > 0 {
@@ -345,6 +356,7 @@ impl AttrIgnoreScanner {
                         j += 1;
                     }
                     if j < bytes.len() {
+                        self.attr_hash = AttrHashState::None;
                         if self.attr_bracket_depth > 0 {
                             attr_code.push(' ');
                         }
@@ -354,6 +366,7 @@ impl AttrIgnoreScanner {
                 } else if let Some(ch) = line[i + 1..].chars().next() {
                     let end = i + 1 + ch.len_utf8();
                     if ch != '\'' && end < bytes.len() && bytes[end] == b'\'' {
+                        self.attr_hash = AttrHashState::None;
                         if self.attr_bracket_depth > 0 {
                             attr_code.push(' ');
                         }
@@ -362,37 +375,34 @@ impl AttrIgnoreScanner {
                     }
                 }
             }
-            // Attribute start `#[`, `#![`, `# [`, `# ! [`, etc. when outside attributes.
-            if self.attr_bracket_depth == 0 && b == b'#' {
-                let mut j = i + 1;
-                while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'!' {
-                    j += 1;
-                    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
-                        j += 1;
+            // Cross-line attribute prefix state machine (`#[`, `#![`, `#\n[`, `#/*c*/[`, etc.).
+            if self.attr_bracket_depth == 0 {
+                match b {
+                    b'#' => self.attr_hash = AttrHashState::AfterHash,
+                    b' ' | b'\t' | b'\r' => {}
+                    b'!' if self.attr_hash == AttrHashState::AfterHash => {
+                        self.attr_hash = AttrHashState::AfterBang;
                     }
-                }
-                if j < bytes.len() && bytes[j] == b'[' {
-                    self.attr_bracket_depth = 1;
-                    attr_code.push(' ');
-                    i = j + 1;
-                    continue;
-                }
-            }
-            if self.attr_bracket_depth > 0 {
-                if b == b'[' {
-                    self.attr_bracket_depth += 1;
-                    attr_code.push(' ');
-                } else if b == b']' {
-                    self.attr_bracket_depth -= 1;
-                    if self.attr_bracket_depth > 0 {
+                    b'[' if self.attr_hash != AttrHashState::None => {
+                        self.attr_hash = AttrHashState::None;
+                        self.attr_bracket_depth = 1;
                         attr_code.push(' ');
                     }
-                } else {
-                    attr_code.push(b as char);
+                    _ => self.attr_hash = AttrHashState::None,
                 }
+                i += 1;
+                continue;
+            }
+            if b == b'[' {
+                self.attr_bracket_depth += 1;
+                attr_code.push(' ');
+            } else if b == b']' {
+                self.attr_bracket_depth -= 1;
+                if self.attr_bracket_depth > 0 {
+                    attr_code.push(' ');
+                }
+            } else {
+                attr_code.push(b as char);
             }
             i += 1;
         }
@@ -424,8 +434,9 @@ impl AttrIgnoreScanner {
 ///
 /// Fails if zero packages declare that attribute, if any non-comment line in
 /// `crates/**/*.rs` carries an unrecognized `#[ignore]`, `#![ignore]`, or
-/// `cfg_attr(..., ignore)` attribute, or if a file declaring the attribute
-/// matches no package manifest in `crates/`.
+/// `cfg_attr(..., ignore)` attribute, if any tracked `crates/**/*.rs` file ends
+/// at EOF with an unclosed comment, string, raw string, or attribute bracket,
+/// or if a file declaring the attribute matches no package manifest in `crates/`.
 fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, String> {
     let mut manifests: Vec<(String, String)> = Vec::new();
     for (path, text) in tree.texts() {
@@ -977,10 +988,31 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             ("# ! [ignore]\nfn spaced_inner_attr() {}\n", 1),
             ("#! [ignore]\nfn half_spaced_inner_attr() {}\n", 1),
             ("# ![ignore]\nfn space_before_bang_inner_attr() {}\n", 1),
+            (
+                "#\n[ignore = \"x\"]\nfn newline_between_hash_and_bracket() {}\n",
+                2,
+            ),
+            ("#!\n[ignore]\nfn bang_newline_attr() {}\n", 2),
+            (
+                "#/*c*/[ignore = \"x\"]\nfn comment_between_hash_and_bracket_eq() {}\n",
+                1,
+            ),
+            (
+                "#/*c*/[ignore]\nfn comment_between_hash_and_bracket() {}\n",
+                1,
+            ),
             // Lexical branches: char literals, nested/multiline comments, multiline raw strings,
             // byte raw strings, and nested attribute brackets must never swallow a following #[ignore].
             (
                 "const C: char = '\"';\n#[ignore]\nfn after_quote_char() {}\n",
+                2,
+            ),
+            (
+                "const C: char = '\\\"';\n#[ignore]\nfn after_escaped_dquote_char() {}\n",
+                2,
+            ),
+            (
+                "const C: [char; 2] = ['\\'','\"'];\n#[ignore]\nfn after_escaped_squote_then_dquote_char() {}\n",
                 2,
             ),
             (
@@ -1009,6 +1041,10 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             ),
             (
                 "const B: &[u8] = br##\"a\"# #[ignore]\"##;\n#[ignore]\nfn after_byte_raw_str() {}\n",
+                2,
+            ),
+            (
+                "m!(foo_r\"\\\"\");\n#[ignore]\nfn after_ident_ending_in_r_before_quote() {}\n",
                 2,
             ),
             (
@@ -1057,6 +1093,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                     "    );\n",
                     "    ignore == other\n",
                     "}\n",
+                    "fn macro_hash_reset() { m!(#name [ignore]); m!(# \"s\" [ignore]); m!(# 'a' [ignore]); m!(# r\"s\" [ignore]); m!(# '\\n' [ignore]); m!(#!![ignore]); }\n",
                     "fn read_mode() -> bool { false }\n",
                     "#[test]\n",
                     "#[ignore = \"requires pinned Lean toolchain\"]\n",

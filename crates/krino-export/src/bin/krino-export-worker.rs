@@ -645,10 +645,15 @@ mod tests {
             if cap == 14 {
                 assert_eq!(s, "\n...[omitted]\n", "cap=14 must emit exact marker");
             } else if cap < 14 {
-                assert!(
-                    "abc".starts_with(&s[..s.len().min(3)]),
-                    "cap={cap}: expected head prefix, got {s:?}"
-                );
+                let expected = match cap {
+                    0 => "",
+                    1 => "a",
+                    2 => "ab",
+                    10 => "abc\u{FFFD}\u{FFFD}",
+                    13 => "abc\u{FFFD}\u{FFFD}\u{FFFD}",
+                    _ => unreachable!("unexpected cap {cap}"),
+                };
+                assert_eq!(s, expected, "cap={cap}: unexpected small-cap prefix");
             }
         }
 
@@ -695,5 +700,40 @@ mod tests {
         assert!(text.starts_with("FIRST_LINE\n"), "{text:?}");
         assert!(text.contains("\n...[omitted]\n"), "{text:?}");
         assert!(text.ends_with("\nLAST_ERROR"), "{text:?}");
+
+        // Small-chunk reader (7 bytes/read) exercises multi-chunk tail accumulation and truncation.
+        struct SmallChunkReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            chunk: usize,
+        }
+        impl std::io::Read for SmallChunkReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let n = (self.data.len() - self.pos).min(self.chunk).min(buf.len());
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+        let chunked_out = drain_bounded(
+            SmallChunkReader {
+                data: &flood,
+                pos: 0,
+                chunk: 7,
+            },
+            120,
+        );
+        assert!(chunked_out.len() <= 120);
+        assert_eq!(chunked_out, out);
+        let chunked_text = std::str::from_utf8(&chunked_out).unwrap();
+        assert!(chunked_text.starts_with("FIRST_LINE\n"), "{chunked_text:?}");
+        assert!(
+            chunked_text.contains("\n...[omitted]\n"),
+            "{chunked_text:?}"
+        );
+        assert!(chunked_text.ends_with("\nLAST_ERROR"), "{chunked_text:?}");
     }
 }

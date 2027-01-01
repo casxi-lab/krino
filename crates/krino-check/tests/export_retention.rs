@@ -605,6 +605,31 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
         "estimated_heap_bytes {} < lower bound {min_heap}",
         parsed.estimated_heap_bytes()
     );
+
+    // Name-dominated export (1,000 distinct names, 1 expr, 1 axiom) distinguishes the
+    // hashbrown load-factor bucket calculation from an unexpanded capacity estimate.
+    let mut name_lines = Vec::with_capacity(1003);
+    let mut total_str_bytes = 0usize;
+    for i in 1..=1000usize {
+        let seg = format!("n{i:04}");
+        total_str_bytes += seg.len();
+        name_lines.push(format!(r#"{{"in":{i},"str":{{"pre":0,"str":"{seg}"}}}}"#));
+    }
+    name_lines.push(r#"{"ie":0,"sort":0}"#.to_string());
+    name_lines
+        .push(r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#.to_string());
+    let name_refs: Vec<&str> = name_lines.iter().map(String::as_str).collect();
+    let name_heavy = export_with(&name_refs);
+    let mut r_nh = BufReader::new(Cursor::new(name_heavy.as_bytes()));
+    let parsed_nh = parse_export_stream(&mut r_nh, &["n0001"], ExportLimits::default()).unwrap();
+    // 1,000 intern entries -> 2,048 hashbrown buckets (41 B/bucket with ctrl byte);
+    // 1,001 NameNodes (32 B each) + string bytes.
+    let min_name_dominated = 2048 * 41 + 1001 * std::mem::size_of::<NameNode>() + total_str_bytes;
+    assert!(
+        parsed_nh.estimated_heap_bytes() >= min_name_dominated,
+        "name-dominated estimated_heap_bytes {} < {min_name_dominated}",
+        parsed_nh.estimated_heap_bytes()
+    );
 }
 
 #[test]
@@ -678,6 +703,20 @@ fn parse_export_stream_retains_mutual_inductive_block() {
         }
         other => panic!("expected InductiveCtor, got {other:?}"),
     }
+    match parsed.decl(even).unwrap().kind() {
+        DeclKind::InductiveType { all, ctors, .. } => {
+            assert_eq!(all, &[even, odd]);
+            assert_eq!(ctors, &[even_zero, even_succ]);
+        }
+        other => panic!("expected InductiveType for Even, got {other:?}"),
+    }
+    match parsed.decl(odd).unwrap().kind() {
+        DeclKind::InductiveType { all, ctors, .. } => {
+            assert_eq!(all, &[even, odd]);
+            assert_eq!(ctors, &[odd_succ]);
+        }
+        other => panic!("expected InductiveType for Odd, got {other:?}"),
+    }
     match parsed.decl(even_rec).unwrap().kind() {
         DeclKind::InductiveRec { all, rules, .. } => {
             assert_eq!(all, &[even, odd]);
@@ -690,7 +729,21 @@ fn parse_export_stream_retains_mutual_inductive_block() {
         }
         other => panic!("expected InductiveRec, got {other:?}"),
     }
-    assert_eq!(parsed.decls().len(), 7);
+    match parsed.decl(odd_rec).unwrap().kind() {
+        DeclKind::InductiveRec { all, rules, .. } => {
+            assert_eq!(all, &[even, odd]);
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].ctor(), odd_succ);
+            assert_eq!(rules[0].nfields(), 1);
+            assert_eq!(rules[0].rhs().raw(), 3);
+        }
+        other => panic!("expected InductiveRec for odd_rec, got {other:?}"),
+    }
+    let decl_names: Vec<NameId> = parsed.decls().iter().map(|d| d.name()).collect();
+    assert_eq!(
+        decl_names,
+        vec![even, odd, even_zero, even_succ, odd_succ, even_rec, odd_rec]
+    );
 }
 
 #[test]
@@ -798,15 +851,11 @@ fn parse_export_stream_matches_validator_rejections() {
     ];
     for (src, targets, expected) in cases {
         let mut r1 = BufReader::new(Cursor::new(src.as_bytes()));
-        let e1 = validate_export_stream(&mut r1, targets, ExportLimits::default())
-            .unwrap_err()
-            .kind();
+        let e1 = validate_export_stream(&mut r1, targets, ExportLimits::default()).unwrap_err();
         let mut r2 = BufReader::new(Cursor::new(src.as_bytes()));
-        let e2 = parse_export_stream(&mut r2, targets, ExportLimits::default())
-            .unwrap_err()
-            .kind();
-        assert_eq!(e1, *expected);
-        assert_eq!(e2, *expected);
+        let e2 = parse_export_stream(&mut r2, targets, ExportLimits::default()).unwrap_err();
+        assert_eq!(e1.kind(), *expected);
+        assert_eq!(e1, e2);
     }
 }
 
@@ -1016,24 +1065,19 @@ fn load_from_checked_handoff_single_pass_and_post_load_swap_behavior() {
         );
         fs::remove_file(stmt_path).unwrap();
 
-        // Restore valid files so longer-valid-export cap and private_dir symlink checks are clean.
+        // Restore valid files so oversized-replacement cap and private_dir symlink checks are clean.
         fs::set_permissions(handoff.proof_path(), fs::Permissions::from_mode(0o600)).unwrap();
-        let longer_proof = export_with(&[
-            r#"{"in":1,"str":{"pre":0,"str":"ExtraPaddingNameForLongerValidExport"}}"#,
-            r#"{"in":2,"str":{"pre":0,"str":"Demo"}}"#,
-            r#"{"ie":0,"sort":0}"#,
-            r#"{"ie":1,"sort":0}"#,
-            r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
-            r#"{"thm":{"name":2,"levelParams":[],"type":0,"value":1,"all":[2]}}"#,
-        ]);
+        let mut longer_proof = proof_src.clone();
+        longer_proof.push_str("NOT_VALID_JSON\n");
         assert!(longer_proof.len() > proof_src.len());
         fs::write(handoff.proof_path(), longer_proof.as_bytes()).unwrap();
         fs::set_permissions(handoff.proof_path(), fs::Permissions::from_mode(0o400)).unwrap();
-        assert_eq!(
-            load_proof_from_handoff(&handoff, ExportLimits::default())
-                .unwrap_err()
-                .kind(),
-            ExportLoadErrorKind::DigestMismatch
+        let cap_err = load_proof_from_handoff(&handoff, ExportLimits::default()).unwrap_err();
+        assert_eq!(cap_err.kind(), ExportLoadErrorKind::DigestMismatch);
+        assert!(
+            cap_err.message().contains("exceeded manifest byte length"),
+            "expected manifest-cap detail, got {:?}",
+            cap_err.message()
         );
 
         // Restore valid proof & statement, then swap private_dir itself for a symlink to a copy.

@@ -14,8 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use krino_check::export::{
     BinderInfo, DeclKind, ExportErrorKind, ExportLimits, ExprId, ExprNode, LevelId, LevelNode,
-    NameComponent, NameId, ParsedExport, QuotKind, ReducibilityHints, load_proof_from_handoff,
-    parse_export_stream, validate_export_stream,
+    NameComponent, NameId, NameNode, ParsedExport, QuotKind, ReducibilityHints,
+    load_proof_from_handoff, parse_export_stream, validate_export_stream,
 };
 use krino_check::json::{JsonValue, parse_json_line};
 use krino_check::seal::{SealBundleRequest, open_for_check, seal_export_bundle};
@@ -1085,7 +1085,14 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
             );
         }
         verify_parsed_against_raw_json(&export_bytes, &parsed);
-        assert!(parsed.estimated_heap_bytes() > 0);
+        let min_heap = parsed.expr_count() * std::mem::size_of::<ExprNode>()
+            + parsed.level_count() * std::mem::size_of::<LevelNode>()
+            + parsed.unique_name_count() * std::mem::size_of::<NameNode>();
+        assert!(
+            parsed.estimated_heap_bytes() >= min_heap,
+            "estimated_heap_bytes {} < lower bound {min_heap} for {file_stem}",
+            parsed.estimated_heap_bytes()
+        );
 
         tc.verify_closure_oracle(handoff.proof_path());
         handoff
@@ -1106,19 +1113,19 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
     fs::create_dir(&eval_work).unwrap();
     let eval_export = tc.compile_and_export(&eval_work, "EvalCase", &eval_source, &["fib"]);
     let mut r1 = BufReader::new(Cursor::new(eval_export.as_slice()));
-    assert_eq!(
-        validate_export_stream(&mut r1, &[], ExportLimits::default())
-            .unwrap_err()
-            .kind(),
-        ExportErrorKind::EmptyTargets
-    );
+    let e1 = validate_export_stream(&mut r1, &[], ExportLimits::default()).unwrap_err();
+    let mut r1p = BufReader::new(Cursor::new(eval_export.as_slice()));
+    let e1p = parse_export_stream(&mut r1p, &[], ExportLimits::default()).unwrap_err();
+    assert_eq!(e1.kind(), ExportErrorKind::EmptyTargets);
+    assert_eq!(e1, e1p);
     let mut r2 = BufReader::new(Cursor::new(eval_export.as_slice()));
-    assert_eq!(
-        validate_export_stream(&mut r2, &["nonexistent_theorem"], ExportLimits::default())
-            .unwrap_err()
-            .kind(),
-        ExportErrorKind::MissingTarget
-    );
+    let e2 = validate_export_stream(&mut r2, &["nonexistent_theorem"], ExportLimits::default())
+        .unwrap_err();
+    let mut r2p = BufReader::new(Cursor::new(eval_export.as_slice()));
+    let e2p = parse_export_stream(&mut r2p, &["nonexistent_theorem"], ExportLimits::default())
+        .unwrap_err();
+    assert_eq!(e2.kind(), ExportErrorKind::MissingTarget);
+    assert_eq!(e2, e2p);
 
     // Negative: deleting the real Nat inductive declaration from numbers.lean breaks closure.
     let broken_nat = strip_declaration(&numbers_export.expect("numbers export"), &["Nat"]);
@@ -1129,7 +1136,15 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
         ExportLimits::default(),
     )
     .unwrap_err();
+    let mut r_nat_p = BufReader::new(Cursor::new(broken_nat.as_slice()));
+    let err_nat_p = parse_export_stream(
+        &mut r_nat_p,
+        &["factors_of_mersenne_67", "remainder"],
+        ExportLimits::default(),
+    )
+    .unwrap_err();
     assert_eq!(err_nat.kind(), ExportErrorKind::UndeclaredConstant);
+    assert_eq!(err_nat, err_nat_p);
     assert!(
         err_nat.message().starts_with("id "),
         "unexpected Nat rejection detail: {:?}",
@@ -1145,7 +1160,12 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
     let err_total =
         validate_export_stream(&mut r_total, &["total_append"], ExportLimits::default())
             .unwrap_err();
+    let mut r_total_p = BufReader::new(Cursor::new(broken_total.as_slice()));
+    let err_total_p =
+        parse_export_stream(&mut r_total_p, &["total_append"], ExportLimits::default())
+            .unwrap_err();
     assert_eq!(err_total.kind(), ExportErrorKind::UndeclaredConstant);
+    assert_eq!(err_total, err_total_p);
     assert!(
         err_total.message().starts_with("id "),
         "unexpected helper rejection detail: {:?}",
@@ -1191,11 +1211,14 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
         let broken = strip_declaration(&str_export, dep);
         let mut r = BufReader::new(Cursor::new(broken.as_slice()));
         let err = validate_export_stream(&mut r, &["t"], ExportLimits::default()).unwrap_err();
+        let mut rp = BufReader::new(Cursor::new(broken.as_slice()));
+        let err_p = parse_export_stream(&mut rp, &["t"], ExportLimits::default()).unwrap_err();
         assert_eq!(
             err.kind(),
             ExportErrorKind::UndeclaredConstant,
             "stripping {dep:?} must fail UndeclaredConstant"
         );
+        assert_eq!(err, err_p);
         assert_eq!(
             err.message(),
             "literal dep undeclared",

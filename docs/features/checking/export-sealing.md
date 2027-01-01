@@ -14,10 +14,12 @@ rewriting and verification (`rewrite`), bounded proof-side plus independent
 statement-side export orchestration (`krino-export`), and compiled proof-checker
 pins, exit-code classification, exhaustive 5x4 six-state synthesis, and
 no-follow binary verification and private staging (`checker`; see
-[Dual proof checkers and synthesis](dual-checkers.md)), as well as untrusted
-host dual-checker orchestration and pinned-toolchain frozen-sample end-to-end
-checker runs (`krino-check-runner`). Statement comparison, axiom and
-unfinished-item analysis, and acceptance policy evaluation remain planned.
+[Dual proof checkers and synthesis](dual-checkers.md)), proof-side axiom and
+`krino.canon/0` standard-axiom canonical digest analysis (`analyze`; see
+[Proof analysis and statement comparison](analysis-comparison.md)), as well as
+untrusted host dual-checker orchestration and pinned-toolchain frozen-sample
+end-to-end checker runs (`krino-check-runner`). Statement comparison and
+acceptance policy evaluation remain planned.
 
 ## Trust boundary
 
@@ -209,7 +211,8 @@ check operates on the exact artifact that was sealed.
   stream against the manifest's `header`, `bytes`, `lines`, `sha256`, and
   `targets`. Unix `O_NOFOLLOW` applies only to the final path component;
   directory checks on `output_dir` (in `seal_export_bundle`), `handoff_dir`,
-  `private_parent`, and `private_dir` (in `reverify_after_check` and `close`)
+  `private_parent`, and `private_dir` (in `reverify_after_check`, `close`, and
+  the single-pass handoff loaders)
   are check-then-use (`symlink_metadata`) and cannot prevent concurrent
   replacement of intermediate directory components. The
   private `0o700`/`0o400` copy and no-follow opens reduce accidental tampering
@@ -542,7 +545,8 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   [canonical-json.json](../../../crates/test-vectors/canonical-json.json), and
   raw-byte canonical JCS negatives.
 - **Export body, closure, and single-pass retention tests**
-  (`crates/krino-check/tests/export_closure.rs`,
+  (`crates/krino-check/src/export.rs`,
+  `crates/krino-check/tests/export_closure.rs`,
   `crates/krino-check/tests/export_retention.rs`):
   exercise every format 3.1.0 record and declaration kind, inductive block
   mutual references, `proj.typeName` and implicit `Nat` / `Char.ofNat` /
@@ -599,6 +603,7 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
 - **Pinned-toolchain integration tests**
   (`crates/krino-check/tests/leanexport_header.rs`,
   `crates/krino-check/tests/leanexport_closure_seal.rs`,
+  `crates/krino-check/tests/leanexport_analyze.rs`,
   `crates/krino-export/tests/leanexport_pipeline.rs`,
   `crates/krino-check-runner/tests/pinned_corpus_e2e.rs`): marked
   `#[ignore = "requires pinned Lean toolchain"]` and executed automatically by
@@ -614,7 +619,7 @@ Run the ignored pinned-toolchain integration tests on 64-bit Arm Linux after
 the release package has been unpacked under `target/lean/package`:
 
 ```sh
-KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path crates/Cargo.toml -p krino-check -p krino-export --locked --lib --bins --tests -- --ignored
+KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path crates/Cargo.toml -p krino-check -p krino-export -p krino-check-runner --locked --lib --bins --tests -- --ignored
 ```
 
 ## Limits and planned work
@@ -622,10 +627,13 @@ KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path c
 - Host orchestration and pinned-toolchain frozen-sample end-to-end runs of
   `con-ron` and `leanchecker-paranoid` are implemented outside `krino-check`
   (which starts no process) in `krino-check-runner`; see
-  [Dual proof checkers and synthesis](dual-checkers.md). Statement comparison
-  (including verifying that depended-on definitions match between proof and
-  statement exports), axiom and unfinished-item analysis, and acceptance policy
-  evaluation remain planned. See [Scope](../../scope.md),
+  [Dual proof checkers and synthesis](dual-checkers.md). Proof-side axiom,
+  `sorryAx`, `_native`, legacy-native, and standard-axiom canonical digest
+  analysis are implemented in `krino-check`; see
+  [Proof analysis and statement comparison](analysis-comparison.md). Statement
+  comparison (including verifying that depended-on definitions match between
+  proof and statement exports) and acceptance policy evaluation remain
+  planned. See [Scope](../../scope.md),
   [Repository layout](../../layout.md), and
   [Third-party code and data](../../third-party.md).
 - Sealed manifests currently accept only uncompressed exports
