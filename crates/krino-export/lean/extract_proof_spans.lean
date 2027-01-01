@@ -95,6 +95,7 @@ def main (args : List String) : IO UInt32 := do
 
   let sysroot ← Lean.findSysroot
   Lean.initSearchPath sysroot
+  unsafe Lean.enableInitializersExecution
 
   let inputCtx := Parser.mkInputContext source srcPath
   let (header, parserState, messages) ← Parser.parseHeader inputCtx
