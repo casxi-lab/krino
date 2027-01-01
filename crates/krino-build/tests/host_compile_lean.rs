@@ -410,12 +410,12 @@ fn all_six_frozen_samples_reproducible_across_different_scratch_lengths_and_run(
 
 #[test]
 #[ignore = "requires pinned Lean toolchain"]
-fn real_toolchain_negative_diagnostics_and_size_limit() {
+fn real_toolchain_noncomputable_ir_and_invalid_main_diagnostics() {
     let tc = load_pinned_toolchain();
-    let mut work = HandoffDir::new("neg-build").expect("handoff dir");
+    let mut work = HandoffDir::new("neg-ir-elab").expect("handoff dir");
     let opts = HostCompileOptions::default();
 
-    // 1. Noncomputable IR lowering failure.
+    // Noncomputable IR lowering failure.
     let nc_out = work.path().join("nc_bin");
     let nc_src = b"noncomputable def nc : Nat := Classical.choice \xe2\x9f\xa80\xe2\x9f\xa9\ndef main : IO Unit := IO.println nc\n";
     let nc_req = CompileRequest::new("nc.lean", nc_src.to_vec(), JobBudget::new(2, 500), &nc_out);
@@ -436,7 +436,46 @@ fn real_toolchain_negative_diagnostics_and_size_limit() {
     }
     assert!(!nc_out.exists(), "failed build must not create output");
 
-    // 1b. Post-frontend EmitC failure (extern opaque main fails in EmitC after .olean emission).
+    // Invalid `main` signature rejected in frontend before `.olean` emission.
+    let bad_main_out = work.path().join("bad_main_elab_bin");
+    let bad_main_src = b"def main (a b : Nat) : IO Unit := pure ()\n";
+    let bad_main_req = CompileRequest::new(
+        "bad_main_elab.lean",
+        bad_main_src.to_vec(),
+        JobBudget::new(2, 500),
+        &bad_main_out,
+    );
+    let bad_main_outcome =
+        compile_host(&tc, &bad_main_req, &opts, ManualClock::new(0)).expect("bad_main compile");
+    match bad_main_outcome {
+        CompileOutcome::CompileError {
+            failed_stage,
+            error_class,
+            diagnostics,
+            ..
+        } => {
+            assert_eq!(failed_stage, CompileStage::Elaborate);
+            assert_eq!(error_class, CompileErrorClass::Source);
+            assert!(!diagnostics.is_empty());
+        }
+        other => panic!("expected Elaborate CompileError, got {other:?}"),
+    }
+    assert!(
+        !bad_main_out.exists(),
+        "frontend main error must not create output"
+    );
+
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn real_toolchain_post_frontend_emit_c_failure() {
+    let tc = load_pinned_toolchain();
+    let mut work = HandoffDir::new("neg-emit-c").expect("handoff dir");
+    let opts = HostCompileOptions::default();
+
+    // Extern opaque `main` passes frontend and writes `.olean`, then fails in EmitC.
     let emit_out = work.path().join("emit_bin");
     let emit_src = b"@[extern \"krino_extern_main\"]\nopaque main : IO Unit\n";
     let emit_req = CompileRequest::new(
@@ -470,11 +509,21 @@ fn real_toolchain_negative_diagnostics_and_size_limit() {
         "EmitC failure must not write output artifact"
     );
 
-    // 1c. Successful build with `sorry` retains warning diagnostic outside manifest_jcs.
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn real_toolchain_sorry_warnings_and_truncated_diagnostics() {
+    let tc = load_pinned_toolchain();
+    let mut work = HandoffDir::new("neg-warnings").expect("handoff dir");
+    let opts = HostCompileOptions::default();
+
+    // Successful build with `sorry` retains warning diagnostic outside manifest_jcs.
     let sorry_out = work.path().join("sorry_bin");
     let sorry_src = "theorem unproved : True := sorry\ndef main : IO Unit := IO.println \"ok\"\n";
     let sorry_req = CompileRequest::new(
-        "warn_sorry.lean",
+        "warn_unproved.lean",
         sorry_src.as_bytes().to_vec(),
         JobBudget::new(2, 500),
         &sorry_out,
@@ -507,15 +556,15 @@ fn real_toolchain_negative_diagnostics_and_size_limit() {
             );
             let jcs_str = String::from_utf8_lossy(&manifest_jcs);
             assert!(
-                !jcs_str.contains("sorry"),
-                "warning text must not enter manifest_jcs: {jcs_str}"
+                !jcs_str.contains("sorry") && !jcs_str.contains("diagnostics"),
+                "warning text and diagnostics must not enter manifest_jcs: {jcs_str}"
             );
         }
         other => panic!("expected Built for sorry sample, got {other:?}"),
     }
     assert!(sorry_out.is_file());
 
-    // 1d. Truncated `lean --json` stdout marks `record.diagnostics_complete == false`.
+    // Truncated `lean --json` stdout marks `record.diagnostics_complete == false`.
     let trunc_out = work.path().join("trunc_warn_bin");
     let trunc_src = "\
 #check Nat
@@ -551,7 +600,17 @@ def main : IO Unit := IO.println \"ok\"
     }
     assert!(trunc_out.is_file());
 
-    // 2. Missing @[extern] link symbol reverse-mapped to source declaration.
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn real_toolchain_missing_extern_link_error() {
+    let tc = load_pinned_toolchain();
+    let mut work = HandoffDir::new("neg-link").expect("handoff dir");
+    let opts = HostCompileOptions::default();
+
+    // Missing @[extern] link symbol reverse-mapped to source declaration.
     let ext_out = work.path().join("ext_bin");
     let ext_src = "\
 @[extern \"krino_test_missing_sym\"]
@@ -590,7 +649,17 @@ def main : IO Unit := missingExtern ()
     }
     assert!(!ext_out.exists(), "failed link must not create output");
 
-    // 3. Artifact size ceiling rejection before writing output binary.
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn real_toolchain_size_limits_and_needs_exec_right() {
+    let tc = load_pinned_toolchain();
+    let mut work = HandoffDir::new("neg-limits").expect("handoff dir");
+    let opts = HostCompileOptions::default();
+
+    // Artifact size ceiling rejection before writing output binary.
     let lim_out = work.path().join("lim_bin");
     let fib_src = fs::read(corpus_build_dir().join("fib_args.lean")).expect("read fib_args.lean");
     let lim_req = CompileRequest::new(
@@ -619,7 +688,7 @@ def main : IO Unit := missingExtern ()
         "oversized artifact must not be written to output path"
     );
 
-    // 3b. Intermediate .c size ceiling rejection before C compilation or output.
+    // Intermediate .c size ceiling rejection before C compilation or output.
     let c_lim_out = work.path().join("c_lim_bin");
     let c_lim_req = CompileRequest::new(
         "fib_args.lean",
@@ -648,7 +717,7 @@ def main : IO Unit := missingExtern ()
         "oversized intermediate must not create output binary"
     );
 
-    // 4. Pre-start NeedsExecRight short-circuit on real host driver.
+    // Pre-start NeedsExecRight short-circuit on real host driver.
     let perm_out = work.path().join("perm_bin");
     let perm_req = CompileRequest::new("fib_args.lean", fib_src, JobBudget::new(2, 500), &perm_out)
         .with_requires_plugin_exec(true)
