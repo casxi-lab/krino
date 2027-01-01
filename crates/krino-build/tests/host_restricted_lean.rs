@@ -183,6 +183,31 @@ fn compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch(
     );
     assert!(!out_bin.exists());
 
+    // 1b. Nonexistent scratch_parent proves compile_host refuses before touching the filesystem
+    // for both plain restricted_mode and workspace-plugin restricted_mode requests.
+    let nonexistent_parent = work.path().join("nonexistent_scratch_parent");
+    let nonexistent_opts = HostCompileOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        scratch_parent: Some(nonexistent_parent.clone()),
+        ..HostCompileOptions::default()
+    };
+    let plain_restricted = CompileRequest::new(
+        "main.lean",
+        b"def main : IO Unit := pure ()\n".to_vec(),
+        JobBudget::new(1, 500),
+        &out_bin,
+    )
+    .with_restricted_mode(true);
+    for req_case in [&plain_restricted, &compile_req] {
+        let out = compile_host(&tc, req_case, &nonexistent_opts, ManualClock::new(0))
+            .expect("compile_host with nonexistent scratch_parent");
+        assert!(
+            matches!(out, CompileOutcome::RestrictedModeRefused { .. }),
+            "expected RestrictedModeRefused without filesystem access, got {out:?}"
+        );
+    }
+    assert!(!nonexistent_parent.exists());
+
     // 2. elaborate_unit_for_interpret with opts.restricted_mode = true refuses before scratch/spawn.
     let run_opts = HostRunOptions {
         cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
@@ -451,6 +476,60 @@ fn check_restricted_syntax_host_errors_and_cleans_scratch_when_helper_exits_zero
 }
 
 #[test]
+fn check_restricted_syntax_host_cleanup_failed_preserves_completed_record() {
+    struct RestoreMode(PathBuf);
+    impl Drop for RestoreMode {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let mut work = HandoffDir::new("restricted-cleanup-failed").expect("handoff");
+    let parent = work.path().join("parent");
+    fs::create_dir(&parent).expect("mkdir parent");
+    let restore = RestoreMode(parent.clone());
+
+    let mock_script = concat!(
+        "#!/bin/sh\n",
+        "while [ \"$#\" -gt 0 ]; do\n",
+        "  if [ \"$1\" = \"--run\" ]; then\n",
+        "    shift\n",
+        "    break\n",
+        "  fi\n",
+        "  shift\n",
+        "done\n",
+        "printf '{\"schema\":\"krino.restricted-check/0\",\"header_failed\":false,\"skipped_commands\":0,\"skipped\":[],\"messages\":[],\"declarations\":[\"ok\"]}\\n' > \"$4\"\n",
+        "chmod 500 \"$PWD/..\"\n",
+        "exit 0\n",
+    );
+    let tc = make_mock_toolchain(&work.path().join("mock_tc"), mock_script.as_bytes());
+    let req = RestrictedCheckRequest::new(
+        "cleanup_fail.lean",
+        b"def ok : Nat := 1\n".to_vec(),
+        JobBudget::new(1, 500),
+    );
+    let opts = HostRestrictedCheckOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        scratch_parent: Some(parent.clone()),
+        ..HostRestrictedCheckOptions::default()
+    };
+
+    let res = check_restricted_syntax_host(&tc, &req, &opts, ManualClock::new(0));
+    fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("unlock parent");
+    match res {
+        Err(BuildError::RestrictedCheckCleanupFailed { record, .. }) => {
+            assert_eq!(record.status, RestrictedCheckStatus::Clean);
+            assert_eq!(record.elaborated_declarations, vec!["ok"]);
+            assert_eq!(record.execution_mode, ExecutionMode::HostSimulated);
+            assert_eq!(record.teardown_scope, TeardownScope::ProcessGroupOnly);
+        }
+        other => panic!("expected BuildError::RestrictedCheckCleanupFailed, got {other:?}"),
+    }
+    drop(restore);
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
 #[ignore = "requires pinned Lean toolchain"]
 fn allowed_constructs_comments_strings_and_all_six_quotations_pass_cleanly() {
     let tc = load_pinned_toolchain();
@@ -469,6 +548,13 @@ fn allowed_constructs_comments_strings_and_all_six_quotations_pass_cleanly() {
         "def qDynCmd : MacroM Syntax := do let s ← `(command| #eval 1); pure s.raw\n",
         "def qTac : MacroM Syntax := do let s ← `(tactic| trivial); pure s.raw\n",
         "def qTacSeq : MacroM Syntax := do let s ← `(tactic| trivial; trivial); pure s.raw\n",
+        "\n",
+        "structure SampleStruct where\n",
+        "  x : Nat\n",
+        "inductive SampleInd where\n",
+        "  | mk : Nat → SampleInd\n",
+        "class SampleClass (α : Type) where\n",
+        "  val : α\n",
         "\n",
         "theorem okThm : 1 + 1 = 2 := rfl\n",
     );
@@ -498,11 +584,15 @@ fn allowed_constructs_comments_strings_and_all_six_quotations_pass_cleanly() {
         rec.teardown_scope,
         TeardownScope::ProcessTreeConfirmed | TeardownScope::ProcessGroupOnly
     ));
-    assert!(
-        rec.elaborated_declarations.iter().any(|d| d == "okThm"),
-        "expected okThm in elaborated_declarations: {:?}",
-        rec.elaborated_declarations
-    );
+    for expected_decl in ["SampleStruct", "SampleInd", "SampleClass", "okThm"] {
+        assert!(
+            rec.elaborated_declarations
+                .iter()
+                .any(|d| d == expected_decl),
+            "expected {expected_decl} in elaborated_declarations: {:?}",
+            rec.elaborated_declarations
+        );
+    }
 }
 
 #[test]
@@ -991,5 +1081,163 @@ fn async_elaboration_errors_from_snapshot_tasks_are_not_reported_as_clean() {
             .any(|d| d == "afterBadAsync"),
         "subsequent valid def afterBadAsync must be elaborated: {:?}",
         rec.elaborated_declarations
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn mid_file_import_reports_elaboration_errors_and_exit_retains_warning() {
+    let tc = load_pinned_toolchain();
+    let opts = HostRestrictedCheckOptions::default();
+    let budget = JobBudget::new(2, 500);
+
+    // (a) Mid-file `import` logs an error rather than breaking silently as Clean.
+    let mid_import_src =
+        "def a : Nat := 1\nimport Lean\n#eval 1\ntheorem bad : False := by trivial\n";
+    let imp_req = RestrictedCheckRequest::new(
+        "mid_import.lean",
+        mid_import_src.as_bytes().to_vec(),
+        budget,
+    );
+    let imp_rec = check_restricted_syntax_host(&tc, &imp_req, &opts, ManualClock::new(0))
+        .expect("check mid_import");
+    assert!(
+        matches!(
+            imp_rec.status,
+            RestrictedCheckStatus::ElaborationErrors { error_count, .. } if error_count >= 1
+        ),
+        "mid-file import must produce ElaborationErrors, got {:?}, messages={:?}",
+        imp_rec.status,
+        imp_rec.elaboration_messages
+    );
+    assert!(
+        imp_rec
+            .elaboration_messages
+            .iter()
+            .any(|m| m.severity == CompileSeverity::Error && m.message.contains("import")),
+        "expected import error message, got {:?}",
+        imp_rec.elaboration_messages
+    );
+
+    // (b) `#exit` logs its warning, keeps prior decls, stops before trailing `#eval`, and returns Clean.
+    let mut work = HandoffDir::new("restricted-exit").expect("handoff");
+    let marker = work.path().join("after_exit_marker");
+    let exit_src = format!(
+        "def a : Nat := 1\n#exit\n#eval show IO Unit from IO.FS.writeFile (\"{}\" : System.FilePath) \"NO\"\n",
+        escape_lean_str(&marker)
+    );
+    let exit_req =
+        RestrictedCheckRequest::new("exit_cmd.lean", exit_src.as_bytes().to_vec(), budget);
+    let exit_rec = check_restricted_syntax_host(&tc, &exit_req, &opts, ManualClock::new(0))
+        .expect("check exit_cmd");
+    assert_eq!(
+        exit_rec.status,
+        RestrictedCheckStatus::Clean,
+        "messages={:?}",
+        exit_rec.elaboration_messages
+    );
+    assert!(
+        exit_rec.elaborated_declarations.iter().any(|d| d == "a"),
+        "expected 'a' elaborated before #exit: {:?}",
+        exit_rec.elaborated_declarations
+    );
+    assert!(
+        exit_rec
+            .elaboration_messages
+            .iter()
+            .any(|m| m.severity == CompileSeverity::Warning
+                && m.message.to_ascii_lowercase().contains("exit")),
+        "expected #exit warning in messages: {:?}",
+        exit_rec.elaboration_messages
+    );
+    assert!(!marker.exists(), "#eval after #exit must not execute");
+    work.cleanup().expect("cleanup");
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn header_failure_partial_eval_and_small_max_heartbeats() {
+    let tc = load_pinned_toolchain();
+    let opts = HostRestrictedCheckOptions::default();
+    let budget = JobBudget::new(2, 500);
+
+    // (a) Missing import produces header_failed = true and ElaborationErrors.
+    let hdr_req = RestrictedCheckRequest::new(
+        "bad_header.lean",
+        b"import KrinoNonExistentModule999\ndef x : Nat := 1\n".to_vec(),
+        budget,
+    );
+    let hdr_rec = check_restricted_syntax_host(&tc, &hdr_req, &opts, ManualClock::new(0))
+        .expect("check bad_header");
+    assert!(hdr_rec.header_failed);
+    assert!(
+        matches!(
+            hdr_rec.status,
+            RestrictedCheckStatus::ElaborationErrors {
+                error_count,
+                skipped_count: 0,
+            } if error_count >= 1
+        ),
+        "expected ElaborationErrors on bad header, got {:?}",
+        hdr_rec.status
+    );
+
+    // (b) Partial/malformed `#eval (` still records parse error, skips `#eval`, and elaborates `afterPartial`.
+    let partial_req = RestrictedCheckRequest::new(
+        "partial_eval.lean",
+        b"#eval (\ndef afterPartial : Nat := 1\n".to_vec(),
+        budget,
+    );
+    let partial_rec = check_restricted_syntax_host(&tc, &partial_req, &opts, ManualClock::new(0))
+        .expect("check partial_eval");
+    assert!(
+        matches!(
+            partial_rec.status,
+            RestrictedCheckStatus::ElaborationErrors {
+                error_count,
+                skipped_count,
+            } if error_count >= 1 && skipped_count >= 1
+        ),
+        "expected ElaborationErrors with skipped eval on partial '#eval (', got {:?}, messages={:?}",
+        partial_rec.status,
+        partial_rec.elaboration_messages
+    );
+    assert!(
+        partial_rec
+            .skipped_diagnostics
+            .iter()
+            .any(|d| d.kind == "Lean.Parser.Command.eval"),
+        "expected Lean.Parser.Command.eval hit: {:?}",
+        partial_rec.skipped_diagnostics
+    );
+    assert!(
+        partial_rec
+            .elaborated_declarations
+            .iter()
+            .any(|d| d == "afterPartial"),
+        "expected afterPartial elaborated: {:?}",
+        partial_rec.elaborated_declarations
+    );
+
+    // (c) Tiny user max_heartbeats throttles user elaboration (ElaborationErrors), not `lean --run` helper itself.
+    let tiny_hb_budget = JobBudget::new(2, 500).with_max_heartbeats(Some(1));
+    let hb_req = RestrictedCheckRequest::new(
+        "tiny_hb.lean",
+        b"theorem hb : (List.replicate 40 1).length = 40 := by decide\n".to_vec(),
+        tiny_hb_budget,
+    );
+    let hb_rec = check_restricted_syntax_host(&tc, &hb_req, &opts, ManualClock::new(0))
+        .expect("helper must not be throttled by user max_heartbeats=1");
+    assert!(
+        matches!(
+            hb_rec.status,
+            RestrictedCheckStatus::ElaborationErrors {
+                error_count,
+                skipped_count: 0,
+            } if error_count >= 1
+        ),
+        "expected ElaborationErrors from user max_heartbeats=1, got {:?}, messages={:?}",
+        hb_rec.status,
+        hb_rec.elaboration_messages
     );
 }

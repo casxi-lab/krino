@@ -404,6 +404,7 @@ fn restricted_entries_json_matches_markdown_and_workspace_symbols() {
     collect_rust_sources(&manifest_dir.join("src"), &mut sources);
     collect_rust_sources(&manifest_dir.join("tests"), &mut sources);
     collect_rust_sources(&manifest_dir.join("../krino-job/src"), &mut sources);
+    collect_rust_sources(&manifest_dir.join("../krino-job/tests"), &mut sources);
 
     let mut all_types = BTreeSet::new();
     let mut all_fns = BTreeSet::new();
@@ -413,21 +414,24 @@ fn restricted_entries_json_matches_markdown_and_workspace_symbols() {
         all_fns.extend(fs);
     }
 
+    // Compile-time checked table for qualified `Type::method` tokens cited in `enforced_by`.
+    let _verified_run_admission_check_mode: fn(
+        &krino_build::RunAdmissionPolicy,
+        &krino_build::RunMode,
+    ) -> Result<(), String> = krino_build::RunAdmissionPolicy::check_mode;
+    let verified_qualified_methods: BTreeSet<&str> =
+        ["RunAdmissionPolicy::check_mode"].into_iter().collect();
+
     let mut checked_symbols = 0usize;
     for entry in &parsed.entries {
         for token in extract_backtick_spans(&entry.enforced_by) {
-            if let Some((ty_name, method_name)) = token.split_once("::") {
+            if token.contains("::") {
                 assert!(
-                    all_types.contains(ty_name),
-                    "entry '{}' cites `{token}` in enforced_by, but no real struct/enum/trait definition for '{ty_name}' exists",
+                    verified_qualified_methods.contains(token),
+                    "entry '{}' cites qualified `{token}` in enforced_by, which is not in verified_qualified_methods",
                     entry.id
                 );
-                assert!(
-                    all_fns.contains(method_name),
-                    "entry '{}' cites `{token}` in enforced_by, but no real fn definition for '{method_name}' exists",
-                    entry.id
-                );
-                checked_symbols += 2;
+                checked_symbols += 1;
             } else {
                 assert!(
                     all_types.contains(token) || all_fns.contains(token),
@@ -761,6 +765,59 @@ fn restricted_report_unparseable_or_bad_spans_returns_err_never_clean() {
         r#"{{"schema":"{RESTRICTED_CHECK_REPORT_SCHEMA}","header_failed":false,"skipped_commands":1,"skipped":[{{"command_index":0,"kind":"Lean.Parser.Command.eval","wrapper_kind":null,"lf_start":13,"lf_end":6,"line":2,"column":0}}],"messages":[],"declarations":[]}}"#
     );
     assert!(parse_restricted_check_report(&reversed_span, &map).is_err());
+
+    // 6. Unknown disallowed eval kind rejected.
+    let unknown_kind = format!(
+        r#"{{"schema":"{RESTRICTED_CHECK_REPORT_SCHEMA}","header_failed":false,"skipped_commands":1,"skipped":[{{"command_index":0,"kind":"Lean.Parser.Command.unknownEval","wrapper_kind":null,"lf_start":6,"lf_end":13,"line":2,"column":0}}],"messages":[],"declarations":[]}}"#
+    );
+    assert!(parse_restricted_check_report(&unknown_kind, &map).is_err());
+
+    // 7. Missing or malformed `wrapper_kind` (missing key, empty string, integer) rejected.
+    let missing_wrapper = format!(
+        r#"{{"schema":"{RESTRICTED_CHECK_REPORT_SCHEMA}","header_failed":false,"skipped_commands":1,"skipped":[{{"command_index":0,"kind":"Lean.Parser.Command.eval","lf_start":6,"lf_end":13,"line":2,"column":0}}],"messages":[],"declarations":[]}}"#
+    );
+    assert!(parse_restricted_check_report(&missing_wrapper, &map).is_err());
+    let empty_wrapper = format!(
+        r#"{{"schema":"{RESTRICTED_CHECK_REPORT_SCHEMA}","header_failed":false,"skipped_commands":1,"skipped":[{{"command_index":0,"kind":"Lean.Parser.Command.eval","wrapper_kind":"","lf_start":6,"lf_end":13,"line":2,"column":0}}],"messages":[],"declarations":[]}}"#
+    );
+    assert!(parse_restricted_check_report(&empty_wrapper, &map).is_err());
+    let int_wrapper = format!(
+        r#"{{"schema":"{RESTRICTED_CHECK_REPORT_SCHEMA}","header_failed":false,"skipped_commands":1,"skipped":[{{"command_index":0,"kind":"Lean.Parser.Command.eval","wrapper_kind":42,"lf_start":6,"lf_end":13,"line":2,"column":0}}],"messages":[],"declarations":[]}}"#
+    );
+    assert!(parse_restricted_check_report(&int_wrapper, &map).is_err());
+
+    // 8. Zero 1-based line number rejected.
+    let zero_line = format!(
+        r#"{{"schema":"{RESTRICTED_CHECK_REPORT_SCHEMA}","header_failed":false,"skipped_commands":1,"skipped":[{{"command_index":0,"kind":"Lean.Parser.Command.eval","wrapper_kind":null,"lf_start":6,"lf_end":13,"line":0,"column":0}}],"messages":[],"declarations":[]}}"#
+    );
+    assert!(parse_restricted_check_report(&zero_line, &map).is_err());
+
+    // 9. Duplicate JSON keys rejected (prevents shadowing `skipped_commands`).
+    let dup_keys = format!(
+        r#"{{"schema":"{RESTRICTED_CHECK_REPORT_SCHEMA}","header_failed":false,"skipped_commands":1,"skipped_commands":0,"skipped":[],"messages":[],"declarations":[]}}"#
+    );
+    assert!(parse_restricted_check_report(&dup_keys, &map).is_err());
+
+    // 10. Unknown message severity rejected.
+    let unknown_sev = format!(
+        r#"{{"schema":"{RESTRICTED_CHECK_REPORT_SCHEMA}","header_failed":false,"skipped_commands":0,"skipped":[],"messages":[{{"severity":"fatal","line":1,"column":0,"message":"bad"}}],"declarations":[]}}"#
+    );
+    assert!(parse_restricted_check_report(&unknown_sev, &map).is_err());
+
+    // 11. `header_failed = true` with empty messages still classifies as ElaborationErrors(1, 0).
+    let header_fail_empty = format!(
+        r#"{{"schema":"{RESTRICTED_CHECK_REPORT_SCHEMA}","header_failed":true,"skipped_commands":0,"skipped":[],"messages":[],"declarations":[]}}"#
+    );
+    let parsed_hf =
+        parse_and_validate_restricted_report(header_fail_empty.as_bytes(), raw_src).expect("hf");
+    assert!(parsed_hf.header_failed);
+    assert_eq!(
+        RestrictedCheckStatus::from_report(&parsed_hf),
+        RestrictedCheckStatus::ElaborationErrors {
+            error_count: 1,
+            skipped_count: 0,
+        }
+    );
 }
 
 #[test]

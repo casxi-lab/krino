@@ -14,7 +14,7 @@ use krino_job::{
 
 use crate::compile::BuildError;
 use crate::error::{CompileSeverity, Utf8ByteRange};
-use crate::jcs::{LenientJson, parse_json_lenient};
+use crate::jcs::{LenientJson, parse_json_lenient, parse_json_lenient_unique_keys};
 use crate::sha256::{FileHashError, read_regular_file_bounded};
 
 /// Canonical schema version for `crates/krino-build/data/restricted-entries.json`.
@@ -568,6 +568,10 @@ pub struct RestrictedCheckRecord {
     pub header_failed: bool,
     pub skipped_diagnostics: Vec<SkippedEvalDiagnostic>,
     pub elaboration_messages: Vec<RestrictedElabMessage>,
+    /// Top-level named declarations (`def`, `theorem`, `abbrev`, `opaque`,
+    /// `axiom`, `inductive`, `class inductive`, `structure`, `class`)
+    /// elaborated in the unit; omits anonymous `example` and unnamed
+    /// `instance` declarations.
     pub elaborated_declarations: Vec<String>,
     pub execution_mode: ExecutionMode,
     pub teardown_scope: TeardownScope,
@@ -585,6 +589,10 @@ pub struct ParsedRestrictedReport {
     pub skipped_commands: usize,
     pub skipped_diagnostics: Vec<SkippedEvalDiagnostic>,
     pub elaboration_messages: Vec<RestrictedElabMessage>,
+    /// Top-level named declarations (`def`, `theorem`, `abbrev`, `opaque`,
+    /// `axiom`, `inductive`, `class inductive`, `structure`, `class`)
+    /// elaborated in the unit; omits anonymous `example` and unnamed
+    /// `instance` declarations.
     pub elaborated_declarations: Vec<String>,
 }
 
@@ -610,7 +618,7 @@ pub fn parse_restricted_check_report(
     report_json: &str,
     byte_map: &LfToRawByteMap,
 ) -> Result<ParsedRestrictedReport, BuildError> {
-    let root = parse_json_lenient(report_json)
+    let root = parse_json_lenient_unique_keys(report_json)
         .map_err(|e| bad_restricted(format!("invalid restricted-check report JSON: {e}")))?;
     let schema = req_non_empty_str(&root, "schema", "restricted-check report")?;
     if schema != RESTRICTED_CHECK_REPORT_SCHEMA {
@@ -644,9 +652,19 @@ pub fn parse_restricted_check_report(
         prev_cmd_index = Some(command_index);
         distinct_cmd_indices.insert(command_index);
         let kind = req_non_empty_str(item, "kind", &ctx)?.to_owned();
+        if !DISALLOWED_EVAL_KINDS.contains(&kind.as_str()) {
+            return Err(bad_restricted(format!(
+                "{ctx}: unrecognized disallowed eval kind '{kind}'"
+            )));
+        }
         let wrapper_kind = match item.get("wrapper_kind") {
-            Some(LenientJson::Null) | None => None,
+            Some(LenientJson::Null) => None,
             Some(LenientJson::String(s)) if !s.is_empty() => Some(s.clone()),
+            None => {
+                return Err(bad_restricted(format!(
+                    "{ctx}: missing required field 'wrapper_kind'"
+                )));
+            }
             _ => {
                 return Err(bad_restricted(format!(
                     "{ctx}: 'wrapper_kind' must be null or non-empty string"
@@ -657,6 +675,9 @@ pub fn parse_restricted_check_report(
         let lf_end = req_usize(item, "lf_end", &ctx)?;
         let span = byte_map.map_range(lf_start, lf_end)?;
         let line = req_u32(item, "line", &ctx)?;
+        if line == 0 {
+            return Err(bad_restricted(format!("{ctx}: 'line' must be >= 1")));
+        }
         let column = req_u32(item, "column", &ctx)?;
         skipped_diagnostics.push(SkippedEvalDiagnostic {
             command_index,
@@ -907,7 +928,12 @@ pub fn check_restricted_syntax_host<C: JobClock + 'static>(
             .max_heartbeats
             .map_or_else(|| "default".to_owned(), |n| n.to_string());
 
-        let mut args = budget_args;
+        // Keep -j and --memory for `lean --run`, but do not throttle the helper
+        // itself with user max_heartbeats (already passed via `max_hb_str`).
+        let mut args: Vec<String> = budget_args
+            .into_iter()
+            .filter(|a| !a.starts_with("-DmaxHeartbeats="))
+            .collect();
         args.extend([
             "--run".to_owned(),
             helper_str,

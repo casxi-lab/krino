@@ -152,6 +152,11 @@ pub fn parse_json_lenient(input: &str) -> Result<LenientJson, JcsError> {
     parse_root(input, false)
 }
 
+/// Parses JSON into [`LenientJson`] while rejecting duplicate object keys.
+pub fn parse_json_lenient_unique_keys(input: &str) -> Result<LenientJson, JcsError> {
+    parse_root(input, true)
+}
+
 fn to_strict(val: LenientJson) -> Result<JsonValue, JcsError> {
     use {JsonValue as J, LenientJson as L};
     let safe = i128::from(MIN_SAFE_INT)..=i128::from(MAX_SAFE_INT);

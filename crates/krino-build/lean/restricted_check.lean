@@ -72,13 +72,20 @@ private partial def collectEvalHits
       match wrapper? with
       | some w => some w
       | none =>
-        if kind == Name.anonymous || kind == `null then
+        if kind == Name.anonymous || kind == `null || kind == choiceKind then
           none
         else
           some kind.toString
     stx.getArgs.foldl
       (fun acc arg => acc ++ collectEvalHits commandIndex fileMap fallbackStartIdx fallbackEndIdx fallbackPos nextWrapper arg)
       #[]
+
+private def dedupHits (hits : Array EvalHit) : Array EvalHit :=
+  hits.foldl (init := #[]) fun acc h =>
+    if acc.any (fun prev => prev.kind == h.kind && prev.lfStart == h.lfStart && prev.lfEnd == h.lfEnd) then
+      acc
+    else
+      acc.push h
 
 private partial def hasPrivateModifier (mods : Syntax) : Bool :=
   if mods.getKind == ``Lean.Parser.Command.private then
@@ -118,7 +125,10 @@ private def isNamedDeclKind (k : Name) : Bool :=
   k == ``Lean.Parser.Command.theorem ||
   k == ``Lean.Parser.Command.abbrev ||
   k == ``Lean.Parser.Command.opaque ||
-  k == ``Lean.Parser.Command.axiom
+  k == ``Lean.Parser.Command.axiom ||
+  k == ``Lean.Parser.Command.inductive ||
+  k == ``Lean.Parser.Command.classInductive ||
+  k == ``Lean.Parser.Command.structure
 
 private def severityToString : MessageSeverity → String
   | .information => "info"
@@ -234,8 +244,8 @@ def main (args : List String) : IO UInt32 := do
 
   let inputCtx := Parser.mkInputContext source srcPath
   let (header, parserState, headerMessages) ← Parser.parseHeader inputCtx
-  let (env, headerMessages) ← Elab.processHeader header userOpts headerMessages inputCtx
-  let env := env.setMainModule (modNameStr.toName)
+  let (env, headerMessages) ←
+    Elab.processHeader header userOpts headerMessages inputCtx (mainModule := Name.mkSimple modNameStr)
   if headerMessages.hasErrors then
     let msgItems ← collectMessages headerMessages #[]
     writeReportNew outPath (formatReportJson true 0 #[] msgItems #[])
@@ -264,8 +274,7 @@ def main (args : List String) : IO UInt32 := do
     pState := nextPState
     let parseHasErr := parseMessages.hasErrors
     allMessages := allMessages ++ parseMessages
-    if Parser.isTerminalCommand cmd then
-      break
+    let isTerm := Parser.isTerminalCommand cmd
 
     let thisCmdIdx := cmdIdx
     cmdIdx := cmdIdx + 1
@@ -277,7 +286,7 @@ def main (args : List String) : IO UInt32 := do
       | some p => p.byteIdx
       | none => fbStartIdx
     let fbPos := inputCtx.fileMap.toPosition fbStartPos
-    let hits := collectEvalHits thisCmdIdx inputCtx.fileMap fbStartIdx fbEndIdx fbPos none cmd
+    let hits := dedupHits (collectEvalHits thisCmdIdx inputCtx.fileMap fbStartIdx fbEndIdx fbPos none cmd)
     if !hits.isEmpty then
       skippedCommands := skippedCommands + 1
       skippedHits := skippedHits ++ hits
@@ -320,6 +329,9 @@ def main (args : List String) : IO UInt32 := do
                     let fullName := resolveDeclName cmdState.env currNs rawId isPriv
                     if (cmdState.env.find? fullName).isSome then
                       elaboratedDecls := elaboratedDecls.push fullName.toString
+
+    if isTerm then
+      break
 
   let msgItems ← collectMessages allMessages extraErrors
   writeReportNew outPath (formatReportJson false skippedCommands skippedHits msgItems elaboratedDecls)
