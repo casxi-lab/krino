@@ -34,9 +34,10 @@ the proof checkers remain planned.
   `cargo xtask check`.
 - **No process spawning in library code.** Nothing under
   `crates/krino-check/src/` spawns subprocesses (`std::process::Command` is not
-  used; `seal.rs` queries only `std::process::id()` for unique private directory
-  names); running `leanexport` and the proof checkers belongs outside
-  `krino-check`. Any caller invoking
+  used; `fs_util.rs`, shared by `seal.rs` and `checker.rs`, queries only
+  `std::process::id()` for unique private directory names); running
+  `leanexport` and the proof checkers belongs outside `krino-check`. Any caller
+  invoking
   `leanexport` must explicitly set `LEAN_SYSROOT` to the digest-verified
   toolchain directory: when `LEAN_SYSROOT` is unset, `leanexport` resolves the
   sysroot by running `lean --print-prefix` from `PATH`, which may name another

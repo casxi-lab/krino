@@ -182,6 +182,59 @@ fn synthesis_table_matches_all_twenty_hardcoded_cells() {
 }
 
 #[test]
+fn enum_display_labels_and_verdict_priority_order() {
+    // Hardcoded Display labels for trusted outcome and verdict enums.
+    assert_eq!(
+        ConRonOutcome::ALL
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![
+            "accepted",
+            "rejected",
+            "declined",
+            "resource_exhausted",
+            "error"
+        ]
+    );
+    assert_eq!(
+        ParanoidOutcome::ALL
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec!["accepted", "not_accepted", "resource_exhausted", "error"]
+    );
+    assert_eq!(
+        CombinedVerdict::ALL
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>(),
+        vec![
+            "rejected",
+            "not_accepted",
+            "error",
+            "resource_exhausted",
+            "declined",
+            "accepted"
+        ]
+    );
+    // Derived Ord on CombinedVerdict matches priority order in CombinedVerdict::ALL.
+    for pair in CombinedVerdict::ALL.windows(2) {
+        assert!(
+            pair[0] < pair[1],
+            "expected {:?} < {:?} in priority order",
+            pair[0],
+            pair[1]
+        );
+    }
+    assert_eq!(CheckerKind::ConRon.to_string(), "con-ron");
+    assert_eq!(
+        CheckerKind::LeanCheckerParanoid.to_string(),
+        "leanchecker-paranoid"
+    );
+}
+
+#[test]
 fn con_ron_exit_code_classification() {
     use CheckerProcessStatus as S;
     use ConRonOutcome as C;
@@ -337,8 +390,9 @@ fn frozen_cli_argv_builders_and_guards() {
 
     assert_eq!(
         leanchecker_paranoid_args("/work/handoff/proof.ndjson").unwrap(),
-        vec![PARANOID_FROM_EXPORT_FLAG, "/work/handoff/proof.ndjson"]
+        vec!["--from-export", "/work/handoff/proof.ndjson"]
     );
+    assert_eq!(PARANOID_FROM_EXPORT_FLAG, "--from-export");
     assert_eq!(
         leanchecker_paranoid_args("").unwrap_err().kind(),
         CheckerArgErrorKind::EmptyPath
@@ -617,6 +671,99 @@ fn binary_staging_writes_private_bin_copy_and_cleans_up_on_mismatch() {
             BinaryVerifyErrorKind::SymlinkRejected
         );
     }
+
+    // Source negative cases on staging (symlink, FIFO, empty, oversized) leave stage_root empty.
+    let empty_src = tmp.path().join("empty-src");
+    fs::write(&empty_src, b"").unwrap();
+    assert_eq!(
+        stage_verified_binary_with_digest("con-ron", &empty_src, &stage_root, sha256(b""), 4096)
+            .unwrap_err()
+            .kind(),
+        BinaryVerifyErrorKind::EmptyBinary
+    );
+    assert_eq!(
+        stage_verified_binary_with_digest(
+            "con-ron",
+            &src_bin,
+            &stage_root,
+            digest,
+            (payload.len() - 1) as u64,
+        )
+        .unwrap_err()
+        .kind(),
+        BinaryVerifyErrorKind::BinaryTooLarge
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let sym_src = tmp.path().join("sym-src");
+        symlink(&src_bin, &sym_src).unwrap();
+        assert_eq!(
+            stage_verified_binary_with_digest("con-ron", &sym_src, &stage_root, digest, 4096)
+                .unwrap_err()
+                .kind(),
+            BinaryVerifyErrorKind::SymlinkRejected
+        );
+
+        let fifo_src = tmp.path().join("fifo-src");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_src)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        assert_eq!(
+            stage_verified_binary_with_digest("con-ron", &fifo_src, &stage_root, digest, 4096)
+                .unwrap_err()
+                .kind(),
+            BinaryVerifyErrorKind::NotRegularFile
+        );
+    }
+    assert_eq!(
+        fs::read_dir(&stage_root).unwrap().count(),
+        0,
+        "failed staging must leave stage_root empty"
+    );
+
+    // Drop removes staged private directory automatically.
+    let dropped_dir = {
+        let staged_drop =
+            stage_verified_binary_with_digest("con-ron", &src_bin, &stage_root, digest, 4096)
+                .expect("stage for drop");
+        let p = staged_drop.private_dir().to_path_buf();
+        assert!(p.exists());
+        p
+    };
+    assert!(!dropped_dir.exists(), "Drop must remove private dir");
+
+    // StagedBinary::close reports errors when the directory was removed externally or replaced with a symlink.
+    let staged_missing =
+        stage_verified_binary_with_digest("con-ron", &src_bin, &stage_root, digest, 4096)
+            .expect("stage for missing close");
+    fs::remove_dir_all(staged_missing.private_dir()).unwrap();
+    assert_eq!(
+        staged_missing.close().unwrap_err().kind(),
+        BinaryVerifyErrorKind::NotFound
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let victim = tmp.path().join("victim-dir");
+        fs::create_dir(&victim).unwrap();
+        let staged_sym =
+            stage_verified_binary_with_digest("con-ron", &src_bin, &stage_root, digest, 4096)
+                .expect("stage for symlink close");
+        let d = staged_sym.private_dir().to_path_buf();
+        fs::remove_dir_all(&d).unwrap();
+        symlink(&victim, &d).unwrap();
+        assert_eq!(
+            staged_sym.close().unwrap_err().kind(),
+            BinaryVerifyErrorKind::SymlinkRejected
+        );
+        assert!(victim.exists(), "close must not follow symlink");
+        fs::remove_file(&d).unwrap();
+    }
+    assert_eq!(fs::read_dir(&stage_root).unwrap().count(), 0);
 }
 
 #[test]

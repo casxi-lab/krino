@@ -1,10 +1,13 @@
 # Dual Proof Checkers and Synthesis
 
-krino validates exported Lean proofs with two independent, pinned checkers:
+krino will validate exported Lean proofs with two independent, pinned checkers:
 `con-ron` (Rust) and `leanchecker-paranoid` (the official Lean kernel in
-`--from-export` mode, statically linked against the Lean runtime with
-hardened `mimalloc`). A proof counts as accepted if and only if both checkers
-accept the sealed proof-side export.
+`--from-export` mode, linked with a memory allocator that detects more errors).
+The combined checker verdict is `Accepted` if and only if both checkers accept
+the sealed proof-side export. This verdict is not the final acceptance decision:
+statement-side comparison, axiom analysis, and the acceptance policy are
+separate planned stages, and the host check runner (`crates/krino-check-runner`)
+is planned.
 
 This document specifies the pinned binary contract, exact command-line
 invocations, exit-code classification rules, the exhaustive 5x4 six-state
@@ -57,8 +60,7 @@ Dynamic library dependencies recorded on the hosted `ubuntu-24.04-arm` runner
 
 The verification and staging helpers below are implemented in
 `crates/krino-check/src/checker.rs`; pre-launch orchestration in the host
-check runner (`crates/krino-check-runner`) is planned for the next
-implementation step.
+check runner (`crates/krino-check-runner`) is planned.
 
 Before launching a checker, krino will verify the target binary using
 `O_NOFOLLOW | O_NONBLOCK` on Unix — which refuses a symlink on the **final
@@ -86,9 +88,9 @@ immutable, signed read-only binary delivery belongs to the device build.
 
 ## Frozen Invocations and Sealed Input Boundary
 
-Both checkers run strictly on the sealed proof-side export from
+Both checkers will run strictly on the sealed proof-side export from
 [`CheckedHandoff`](export-sealing.md) (never the statement-side export, which
-contains `sorryAx`). Upstream testing on the pinned toolchain shows that both
+contains `sorryAx`). Measurements on the pinned toolchain show that both
 `con-ron` and `leanchecker-paranoid --from-export` exit `0` on empty files and
 header-only exports, and `leanchecker-paranoid` additionally exits `0` on
 missing-header, invalid-UTF-8, and lone-surrogate inputs while blocking
@@ -109,9 +111,9 @@ target file and preventing `-`-prefixed paths from being misparsed as flags by
 ## Exit-Code Classification
 
 Per-checker verdicts are determined strictly from process exit codes and
-enclosing job terminal states. Standard output and standard error are captured
-as bounded diagnostics (`64 KiB` each) and are **never** used to accept a run.
-Whole-run cancellation does not enter classification or synthesis.
+enclosing job terminal states. Standard output and standard error will be
+captured as bounded diagnostics (`64 KiB` each) and are **never** used to accept
+a run. Whole-run cancellation does not enter classification or synthesis.
 
 ### `con-ron` (`ConRonOutcome`)
 
@@ -179,9 +181,11 @@ Invariants enforced by `synthesize` and its hardcoded 20-cell unit test:
   non-standard axioms, `native_decide`, and `sorryAx` and is **not** flagged
   as a disagreement; both per-checker outcomes remain on `SynthesisResult`.
 - **Retryable under larger budget (`retryable_with_larger_budget == true`).**
-  Set on exactly the 4 `CombinedVerdict::ResourceExhausted` cells, where
-  budget exhaustion is positively known. Retrying is strictly a
-  caller-initiated full rerun of both checkers under a larger budget (no
+  Set if and only if the combined verdict is `CombinedVerdict::ResourceExhausted`
+  (the 4 cells where budget exhaustion is not masked by a higher-priority
+  verdict; callers can inspect `con_ron()` and `leanchecker_paranoid()` when a
+  higher-priority verdict masks one checker's exhaustion). Retrying is strictly
+  a caller-initiated full rerun of both checkers under a larger budget (no
   automatic retry and no reuse of a single checker's prior result). Because
   `con-ron` exit `3` can also result from resource exhaustion (such as thread
   spawn failure), `Error` does not preclude a caller from retrying a full run
@@ -204,10 +208,13 @@ Empirical measurements on the hosted `ubuntu-24.04-arm` runner (4 vCPU,
   cgroup v2 scope), maximum cgroup `memory.peak` `69.3 MiB` (`72,712,192 B`),
   maximum `/usr/bin/time -v` RSS `73.4 MiB` (`75,208 KiB`). `--jobs=1,2,4`
   produced identical exit codes (`0`) and declaration counts across all 9
-  exports (`memory.peak` up to `93.8 MiB` at `--jobs=4`). Under `RLIMIT_AS`,
+  exports (with `memory.peak` measured up to `93.8 MiB` at `--jobs=4` on the
+  largest export, `file-quotient`, 4.15 MB). Under `RLIMIT_AS`,
   `con-ron --jobs=1` failed immediately with exit `3` (`os error 11`, thread
   creation failure) even at `2048 MiB`, whereas cgroup v2 `MemoryMax`
-  (`MemorySwapMax=0`) succeeded cleanly without `LEAN_STACK_SIZE_KB`.
+  (`MemorySwapMax=0`) succeeded cleanly without `LEAN_STACK_SIZE_KB` at `128`,
+  `256`, and `512 MiB` on `file-quotient` (while smaller inputs were OOM-killed
+  at `32 MiB` and below).
 - **`leanchecker-paranoid`**: maximum wall time `0.42 s` (`424.72 ms` in a
   cgroup v2 scope), maximum cgroup `memory.peak` `21.1 MiB` (`22,110,208 B`),
   maximum `/usr/bin/time -v` RSS `31.9 MiB` (`32,668 KiB`).

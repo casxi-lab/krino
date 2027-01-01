@@ -211,14 +211,14 @@ impl ParanoidOutcome {
 }
 
 define_unit_enum!(
-    "Six-state combined verdict of the 5x4 dual-checker synthesis table.",
+    "Six-state combined verdict of the 5x4 dual-checker synthesis table, ordered by priority.",
     CombinedVerdict {
-        Accepted => "accepted",
         Rejected => "rejected",
         NotAccepted => "not_accepted",
         Error => "error",
         ResourceExhausted => "resource_exhausted",
         Declined => "declined",
+        Accepted => "accepted",
     }
 );
 
@@ -236,10 +236,12 @@ impl CombinedVerdict {
 
 /// Complete output of the trusted dual-checker synthesis table.
 ///
-/// All fields are private so that a [`CombinedVerdict::Accepted`] value can
-/// only be constructed by [`synthesize`].
+/// All fields are private so that a [`SynthesisResult`] whose verdict is
+/// [`CombinedVerdict::Accepted`] can only be constructed by [`synthesize`].
+/// Callers remain responsible for obtaining the two input outcomes from
+/// [`classify_con_ron`] and [`classify_leanchecker_paranoid`].
 ///
-/// ```compile_fail
+/// ```compile_fail,E0451
 /// use krino_check::checker::{CombinedVerdict, ConRonOutcome, ParanoidOutcome, SynthesisResult};
 ///
 /// let _forged = SynthesisResult {
@@ -281,8 +283,11 @@ impl SynthesisResult {
         self.checker_disagreement
     }
 
-    /// Returns `true` when budget exhaustion is positively known (the four
-    /// [`CombinedVerdict::ResourceExhausted`] cells).
+    /// Returns `true` if and only if the combined verdict is
+    /// [`CombinedVerdict::ResourceExhausted`] (the four cells where budget
+    /// exhaustion is not masked by a higher-priority verdict; callers can
+    /// inspect [`Self::con_ron`] and [`Self::leanchecker_paranoid`] for
+    /// per-checker exhaustion).
     pub const fn retryable_with_larger_budget(self) -> bool {
         self.retryable_with_larger_budget
     }
@@ -318,6 +323,10 @@ pub fn con_ron_reports_zero_declarations(bounded_stdout: &str) -> bool {
 
 /// Classifies one `con-ron` run strictly from process/job termination status,
 /// using `bounded_stdout` solely to reject an exit-0 zero-declaration run.
+///
+/// Callers that need to record a distinct zero-declaration error cause (for
+/// example, a structured `ZeroDeclarations` diagnostic) should also call
+/// [`con_ron_reports_zero_declarations`] directly alongside this classifier.
 ///
 /// Exit codes on pinned `con-ron` (`45af676e`):
 /// - `0`: accepted (rejected as `Error` if stdout reports 0 declarations)
@@ -490,8 +499,11 @@ fn map_fs(err: FsError) -> BinaryVerifyError {
     berr(kind, err.message())
 }
 
-/// Verified metadata of a regular checker binary whose SHA-256 matches the
-/// expected pinned digest.
+/// Verified metadata of a regular binary whose SHA-256 matches the expected
+/// digest.
+///
+/// Production callers should obtain this via [`verify_checker_binary`], which
+/// uses the compiled digest pinned for [`CheckerKind`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VerifiedBinary {
     digest: Digest,
@@ -584,6 +596,9 @@ pub fn verify_binary_digest(
 /// Verifies `source_path` against `checker`'s pinned SHA-256 while streaming it
 /// into a fresh private `0o700` directory at `<dir>/bin/<binary_name>` (`0o500`)
 /// and confirming `<dir>/lib` does not exist.
+///
+/// Callers that pass [`StagedBinary::exec_path`] to a subprocess runner whose
+/// working directory may change should supply an absolute `private_parent`.
 pub fn stage_verified_checker_binary(
     checker: CheckerKind,
     source_path: &Path,
@@ -621,10 +636,7 @@ pub fn stage_verified_binary_with_digest(
     let res = (|| -> Result<StagedBinary, BinaryVerifyError> {
         let bin_dir = priv_dir.join("bin");
         fs_util::create_dir_0700(&bin_dir).map_err(map_fs)?;
-        let lib_dir = priv_dir.join("lib");
-        if fs::symlink_metadata(&lib_dir).is_ok() {
-            return Err(bpath(B::LibDirPresent, &lib_dir));
-        }
+        ensure_lib_dir_absent(&priv_dir.join("lib"))?;
 
         let exec_path = bin_dir.join(program_name);
         let mut dest = fs_util::create_priv_file(&exec_path).map_err(map_fs)?;
@@ -653,6 +665,14 @@ pub fn stage_verified_binary_with_digest(
     match res {
         Ok(staged) => Ok(staged),
         Err(err) => Err(cleanup_after_staging_error(err, &priv_dir)),
+    }
+}
+
+fn ensure_lib_dir_absent(lib_dir: &Path) -> Result<(), BinaryVerifyError> {
+    match fs::symlink_metadata(lib_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(bpath(B::LibDirPresent, lib_dir)),
+        Err(e) => Err(bio(lib_dir, e)),
     }
 }
 
@@ -730,5 +750,30 @@ mod tests {
             reported.message()
         );
         assert!(reported.message().contains(&missing.display().to_string()));
+    }
+
+    #[test]
+    fn ensure_lib_dir_absent_distinguishes_absent_present_and_io_error() {
+        let dir = fs_util::create_private_dir(&std::env::temp_dir(), "krino-lib-absent-test")
+            .expect("create private dir");
+
+        // Absent path succeeds.
+        let lib_dir = dir.join("lib");
+        assert!(ensure_lib_dir_absent(&lib_dir).is_ok());
+
+        // Existing directory is rejected as LibDirPresent.
+        fs::create_dir(&lib_dir).unwrap();
+        assert_eq!(
+            ensure_lib_dir_absent(&lib_dir).unwrap_err().kind(),
+            B::LibDirPresent
+        );
+
+        // Non-NotFound error (parent is a regular file -> ENOTDIR on Unix) is rejected as IoError.
+        let regular = dir.join("not-a-dir");
+        fs::write(&regular, b"x").unwrap();
+        let err = ensure_lib_dir_absent(&regular.join("lib")).unwrap_err();
+        assert_eq!(err.kind(), B::IoError);
+
+        fs_util::remove_private_dir(&dir).expect("remove private dir");
     }
 }

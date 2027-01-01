@@ -137,7 +137,8 @@ A change of the release updates these together:
    the schedule is disabled. Nothing else compares the date.
 2. The table and the text of this page, the pinned whitelist table and
    example in [Export and sealing](features/checking/export-sealing.md), and
-   the pinned binary table and exit-code contract in
+   the pinned binary table, dynamic library lists, exit-code contract, and
+   measured host budgets in
    [Dual proof checkers and synthesis](features/checking/dual-checkers.md).
 3. The entry of GMP in `third-party.toml`.
 4. The output that `corpus/core/` and `corpus/build/` expect, and

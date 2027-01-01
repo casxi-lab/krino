@@ -359,8 +359,35 @@ fn parse_pub_str_const_at<'a>(
     Some((name, Ok(inner)))
 }
 
+/// Returns `true` when `line` contains adjacent whole-word identifier tokens
+/// `const <name>` or `static <name>`.
+fn line_declares_const_or_static(line: &str, name: &str) -> bool {
+    let mut prev: Option<&str> = None;
+    for word in line.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+        if word.is_empty() {
+            continue;
+        }
+        if word == name && matches!(prev, Some("const" | "static")) {
+            return true;
+        }
+        prev = Some(word);
+    }
+    false
+}
+
 /// Compares a list of compiled `pub const NAME: &str` values in `path` against
 /// `toolchain/lean.toml`.
+///
+/// Only names listed in `expected` are validated so unrelated string constants
+/// in the same module do not fail this step. In addition to matching single-
+/// and two-line `pub const NAME: &str = "VALUE";` items, every expected name
+/// may appear as `const NAME` or `static NAME` on at most one non-`//` line in
+/// the file (and it must be that parsed declaration), rejecting shadow
+/// declarations inside block comments, multiline strings, nested modules, or
+/// non-`pub const ...: &str` forms. Macro-generated items remain outside
+/// source-line scanning and are verified by the compiled-constant tests in
+/// `crates/krino-check/tests/checker_synthesis.rs` and
+/// `crates/krino-check/tests/leanexport_header.rs`.
 fn check_pinned_consts(
     tree: &Tree,
     path: &'static str,
@@ -371,24 +398,57 @@ fn check_pinned_consts(
         problems.add(path, 0, "is missing or is not a UTF-8 file");
         return;
     };
+    let expected_names: BTreeSet<&str> = expected.iter().map(|&(name, _)| name).collect();
     let lines: Vec<&str> = text.lines().collect();
     let mut found: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
     let mut malformed: BTreeSet<&str> = BTreeSet::new();
+    let mut reported_lines: BTreeSet<(usize, &str)> = BTreeSet::new();
     for index in 0..lines.len() {
         let line_no = index + 1;
         let Some((name, parsed)) = parse_pub_str_const_at(&lines, index) else {
             continue;
         };
+        if !expected_names.contains(name) {
+            continue;
+        }
         match parsed {
-            Ok(value) => {
-                if found.insert(name, (line_no, value)).is_some() {
+            Ok(value) => match found.entry(name) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((line_no, value));
+                }
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    reported_lines.insert((line_no, name));
                     problems.add(path, line_no, format!("{name}: defined more than once"));
                 }
-            }
+            },
             Err(reason) => {
                 malformed.insert(name);
+                reported_lines.insert((line_no, name));
                 problems.add(path, line_no, format!("{name}: {reason}"));
             }
+        }
+    }
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        let line_no = index + 1;
+        for &(name, _) in expected {
+            if !line_declares_const_or_static(line, name) {
+                continue;
+            }
+            let is_unique_parsed = found
+                .get(name)
+                .is_some_and(|&(parsed_line, _)| parsed_line == line_no);
+            if is_unique_parsed || reported_lines.contains(&(line_no, name)) {
+                continue;
+            }
+            malformed.insert(name);
+            problems.add(
+                path,
+                line_no,
+                format!("{name}: must appear only as a single `pub const {name}: &str = \"...\";`"),
+            );
         }
     }
     for &(name, want) in expected {

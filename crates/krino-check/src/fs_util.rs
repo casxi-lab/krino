@@ -167,8 +167,19 @@ pub(crate) fn create_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf,
         match b.create(&dir) {
             Ok(()) => {
                 if let Err(e) = set_path_mode(&dir, 0o700) {
-                    let _ = fs::remove_dir(&dir);
-                    return Err(e);
+                    let err = match fs::remove_dir(&dir) {
+                        Ok(()) => e,
+                        Err(cleanup_err) => FsError::with_detail(
+                            e.kind,
+                            &e.path,
+                            format!(
+                                "{}; cleanup of private directory '{}' also failed: {cleanup_err}",
+                                e.detail.as_deref().unwrap_or("set permissions failed"),
+                                dir.display()
+                            ),
+                        ),
+                    };
+                    return Err(err);
                 }
                 return Ok(dir);
             }
@@ -229,22 +240,131 @@ pub(crate) fn set_path_mode(path: &Path, mode: u32) -> Result<(), FsError> {
     }
 }
 
-/// Removes a private directory recursively, clearing read-only flags on
-/// non-Unix platforms first.
-pub(crate) fn remove_private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(not(unix))]
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                let _ = remove_private_dir(&p);
-            } else if let Ok(mut perms) = fs::symlink_metadata(&p).map(|m| m.permissions())
-                && perms.readonly()
-            {
-                perms.set_readonly(false);
-                let _ = fs::set_permissions(&p, perms);
-            }
+#[cfg(any(not(unix), test))]
+fn clear_readonly_tree(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let p = entry.path();
+        if ft.is_dir() {
+            clear_readonly_tree(&p);
+        } else if let Ok(mut perms) = fs::symlink_metadata(&p).map(|m| m.permissions())
+            && perms.readonly()
+        {
+            perms.set_readonly(false);
+            let _ = fs::set_permissions(&p, perms);
         }
     }
+}
+
+/// Removes a private directory recursively, clearing read-only flags on
+/// non-Unix platforms first without following symlinks.
+pub(crate) fn remove_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(not(unix))]
+    clear_readonly_tree(dir);
     fs::remove_dir_all(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn create_priv_file_sets_initial_mode_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = create_private_dir(&std::env::temp_dir(), "krino-fs-util-test")
+            .expect("create private dir");
+        let file_path = dir.join("secret");
+        let file = create_priv_file(&file_path).expect("create priv file");
+        let mode = file.metadata().unwrap().permissions().mode() & 0o777;
+        drop(file);
+        remove_private_dir(&dir).expect("remove private dir");
+        assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clear_readonly_tree_clears_real_subdirs_and_skips_dir_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = create_private_dir(&std::env::temp_dir(), "krino-readonly-tree-test")
+            .expect("create test root");
+        let outside = root.join("outside");
+        let priv_dir = root.join("priv");
+        let inner_sub = priv_dir.join("bin");
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(&priv_dir).unwrap();
+        fs::create_dir(&inner_sub).unwrap();
+
+        let outside_file = outside.join("victim");
+        fs::write(&outside_file, b"keep-readonly").unwrap();
+        fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let outside_direct = root.join("victim-direct");
+        fs::write(&outside_direct, b"keep-direct-readonly").unwrap();
+        fs::set_permissions(&outside_direct, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let inner_file = inner_sub.join("staged");
+        fs::write(&inner_file, b"clear-readonly").unwrap();
+        fs::set_permissions(&inner_file, fs::Permissions::from_mode(0o400)).unwrap();
+
+        let dir_link = priv_dir.join("escape-dir-link");
+        symlink(&outside, &dir_link).unwrap();
+        let file_link = priv_dir.join("escape-file-link");
+        symlink(&outside_direct, &file_link).unwrap();
+
+        clear_readonly_tree(&priv_dir);
+
+        // Real nested file inside priv_dir had its read-only bit cleared.
+        assert!(
+            !fs::symlink_metadata(&inner_file)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "expected inner read-only file to become writable"
+        );
+        // Outside targets behind directory and file symlinks were untouched.
+        assert_eq!(fs::read(&outside_file).unwrap(), b"keep-readonly");
+        assert!(
+            fs::symlink_metadata(&outside_file)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "clear_readonly_tree must not follow directory symlinks"
+        );
+        assert_eq!(fs::read(&outside_direct).unwrap(), b"keep-direct-readonly");
+        assert!(
+            fs::symlink_metadata(&outside_direct)
+                .unwrap()
+                .permissions()
+                .readonly(),
+            "clear_readonly_tree must not follow file symlinks"
+        );
+        assert!(
+            fs::symlink_metadata(&dir_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(&file_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Restore write bits on outside files so cleanup succeeds cleanly.
+        fs::set_permissions(&outside_file, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&outside_direct, fs::Permissions::from_mode(0o600)).unwrap();
+        remove_private_dir(&root).expect("remove test root");
+    }
 }

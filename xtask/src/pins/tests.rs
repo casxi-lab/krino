@@ -517,6 +517,114 @@ fn a_missing_duplicate_or_malformed_checker_pin_constant_is_refused() {
         .fails(&[
             "crates/krino-check/src/checker.rs:3: LEANCHECKER_PARANOID_SHA256: must be a plain string literal",
         ]);
+    // Missing semicolon.
+    Fixture::new()
+        .change(
+            CHECKER_PINS,
+            "pub const CON_RON_COMMIT: &str = \"89abcdef0123456789abcdef0123456789abcdef\";",
+            "pub const CON_RON_COMMIT: &str = \"89abcdef0123456789abcdef0123456789abcdef\"",
+        )
+        .fails(&["crates/krino-check/src/checker.rs:1: CON_RON_COMMIT: must end with `;`"]);
+    // File ends right after `=`.
+    Fixture::new()
+        .change(
+            CHECKER_PINS,
+            "pub const LEANCHECKER_PARANOID_SHA256: &str =\n    \"5555555555555555555555555555555555555555555555555555555555555555\";\n",
+            "pub const LEANCHECKER_PARANOID_SHA256: &str =",
+        )
+        .fails(&[
+            "crates/krino-check/src/checker.rs:3: LEANCHECKER_PARANOID_SHA256: must end with `;`",
+        ]);
+    // Escaped string literal is refused.
+    Fixture::new()
+        .change(
+            CHECKER_PINS,
+            "\"89abcdef0123456789abcdef0123456789abcdef\";",
+            "\"89abcdef\\x00\";",
+        )
+        .fails(&[
+            "crates/krino-check/src/checker.rs:1: CON_RON_COMMIT: must be an unescaped plain string literal",
+        ]);
+    // Missing `=`.
+    Fixture::new()
+        .change(
+            CHECKER_PINS,
+            "pub const CON_RON_COMMIT: &str = \"89abcdef0123456789abcdef0123456789abcdef\";",
+            "pub const CON_RON_COMMIT: &str ;",
+        )
+        .fails(&[
+            "crates/krino-check/src/checker.rs:1: CON_RON_COMMIT: must be `pub const NAME: &str = \"...\";`",
+        ]);
+    // Comment line inserted between `=` and value is refused.
+    Fixture::new()
+        .change(
+            CHECKER_PINS,
+            "pub const LEANCHECKER_PARANOID_SHA256: &str =\n    \"5555555555555555555555555555555555555555555555555555555555555555\";",
+            "pub const LEANCHECKER_PARANOID_SHA256: &str =\n    // \"5555555555555555555555555555555555555555555555555555555555555555\";\n    \"5555555555555555555555555555555555555555555555555555555555555555\";",
+        )
+        .fails(&[
+            "crates/krino-check/src/checker.rs:3: LEANCHECKER_PARANOID_SHA256: must be a plain string literal",
+        ]);
+    // Line comment carrying the true value cannot mask a wrong constant.
+    Fixture::new()
+        .file(
+            CHECKER_PINS,
+            &format!(
+                "// pub const CON_RON_COMMIT: &str = \"89abcdef0123456789abcdef0123456789abcdef\";\n{}",
+                CHECKER_PINS_RS.replace(
+                    "89abcdef0123456789abcdef0123456789abcdef",
+                    "0000000000000000000000000000000000000000",
+                )
+            ),
+        )
+        .fails(&[
+            "crates/krino-check/src/checker.rs:2: CON_RON_COMMIT: must be \"89abcdef0123456789abcdef0123456789abcdef\", matching toolchain/lean.toml",
+        ]);
+    // Shadow declarations in block comments, raw strings, or nested modules are refused.
+    for (extra, expected_err) in [
+        (
+            "/*\npub const CON_RON_COMMIT: &str = \"89abcdef0123456789abcdef0123456789abcdef\";\n*/\n",
+            "crates/krino-check/src/checker.rs:6: CON_RON_COMMIT: defined more than once",
+        ),
+        (
+            "const DOC: &str = r#\"\npub const CON_RON_COMMIT: &str = \"89abcdef0123456789abcdef0123456789abcdef\";\n\"#;\n",
+            "crates/krino-check/src/checker.rs:6: CON_RON_COMMIT: defined more than once",
+        ),
+        (
+            "#[cfg(test)]\nmod shadow {\n    pub(crate) const CON_RON_COMMIT: &str = \"89abcdef0123456789abcdef0123456789abcdef\";\n}\n",
+            "crates/krino-check/src/checker.rs:7: CON_RON_COMMIT: must appear only as a single `pub const CON_RON_COMMIT: &str = \"...\";`",
+        ),
+    ] {
+        Fixture::new()
+            .file(CHECKER_PINS, &format!("{CHECKER_PINS_RS}{extra}"))
+            .fails(&[expected_err]);
+    }
+    // Non-`pub const ...: &str` forms paired with a block-comment true value are refused.
+    for real_decl in [
+        "pub(crate) const CON_RON_COMMIT: &str = \"0000000000000000000000000000000000000000\";",
+        "pub static CON_RON_COMMIT: &str = \"0000000000000000000000000000000000000000\";",
+        "pub const CON_RON_COMMIT: &'static str = \"0000000000000000000000000000000000000000\";",
+    ] {
+        let body = format!(
+            "/*\npub const CON_RON_COMMIT: &str = \"89abcdef0123456789abcdef0123456789abcdef\";\n*/\n{}",
+            CHECKER_PINS_RS.replace(
+                "pub const CON_RON_COMMIT: &str = \"89abcdef0123456789abcdef0123456789abcdef\";",
+                real_decl,
+            )
+        );
+        Fixture::new().file(CHECKER_PINS, &body).fails(&[
+            "crates/krino-check/src/checker.rs:4: CON_RON_COMMIT: must appear only as a single `pub const CON_RON_COMMIT: &str = \"...\";`",
+        ]);
+    }
+    // Unrelated `pub const` constants with escapes or repeated names in impl blocks are allowed.
+    Fixture::new()
+        .file(
+            CHECKER_PINS,
+            &format!(
+                "{CHECKER_PINS_RS}pub const UNRELATED_ESCAPED: &str = \"a\\\"b\";\npub const UNRELATED_DUP: &str = \"x\";\npub const UNRELATED_DUP: &str = \"y\";\n"
+            ),
+        )
+        .passes();
 }
 
 #[test]
