@@ -189,7 +189,7 @@ fn enum_display_labels_and_verdict_priority_order() {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
-        vec![
+        [
             "accepted",
             "rejected",
             "declined",
@@ -202,14 +202,14 @@ fn enum_display_labels_and_verdict_priority_order() {
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
-        vec!["accepted", "not_accepted", "resource_exhausted", "error"]
+        ["accepted", "not_accepted", "resource_exhausted", "error"]
     );
     assert_eq!(
         CombinedVerdict::ALL
             .iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
-        vec![
+        [
             "rejected",
             "not_accepted",
             "error",

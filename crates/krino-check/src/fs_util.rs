@@ -240,7 +240,11 @@ pub(crate) fn set_path_mode(path: &Path, mode: u32) -> Result<(), FsError> {
     }
 }
 
+// Invoked in production only on `#[cfg(not(unix))]` (where `set_readonly(false)`
+// is the standard portable API); compiled under `#[cfg(test)]` on Unix solely to
+// test the symlink-skipping traversal in CI.
 #[cfg(any(not(unix), test))]
+#[allow(clippy::permissions_set_readonly_false)]
 fn clear_readonly_tree(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
