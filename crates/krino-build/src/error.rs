@@ -119,7 +119,10 @@ fn is_lean_dependency_msg(low: &str) -> bool {
         || low.starts_with("invalid object file")
         || low.starts_with("incompatible header")
         || low.starts_with("unknown package")
-        || (low.contains("file '") && low.contains(".olean"))
+        || (low.contains(".olean")
+            && (low.starts_with("object file '")
+                || low.starts_with("no directory '")
+                || low.starts_with("file '")))
 }
 
 fn classify_lean_msg(kind: Option<&str>, msg: &str, fb: Class) -> (Stage, Class) {
@@ -135,9 +138,8 @@ fn classify_lean_msg(kind: Option<&str>, msg: &str, fb: Class) -> (Stage, Class)
     }
     let is_ir = low.starts_with("failed to compile")
         || low.starts_with("(compiler)")
-        || low.contains("compiler ir check failed")
-        || low.contains("code generator")
-        || low.contains("failed to compile definition");
+        || low.starts_with("compiler ir")
+        || low.starts_with("code generator");
     if is_ir {
         return (Stage::LowerIr, Class::Source);
     }

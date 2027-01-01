@@ -334,7 +334,7 @@ fn compile_host_surfaces_cleanup_failed_when_scratch_parent_locked() {
     let mut work = HandoffDir::new("compile-cleanup-fail").expect("work");
     let parent = work.path().join("parent");
     fs::create_dir(&parent).expect("mkdir parent");
-    let _restore = RestoreMode(parent.clone());
+    let restore = RestoreMode(parent.clone());
     let out = work.path().join("out_bin");
     let req = CompileRequest::new(
         "a.lean",
@@ -361,7 +361,7 @@ fn compile_host_surfaces_cleanup_failed_when_scratch_parent_locked() {
         }
         other => panic!("expected CleanupFailed preserving CompileError, got {other:?}"),
     }
-    drop(_restore);
+    drop(restore);
     work.cleanup().expect("cleanup work");
     tc_dir.cleanup().expect("cleanup tc");
 }

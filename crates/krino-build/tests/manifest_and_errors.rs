@@ -328,6 +328,16 @@ fn error_attribution_covers_all_five_classes_utf8_crlf_and_extern_lookup() {
             CompileErrorClass::Source,
         ),
         (
+            r#"{"data":"Type mismatch \"code generator\"","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Source,
+        ),
+        (
+            r#"{"data":"Type mismatch \"file 'a.olean'\"","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
+            CompileStage::Elaborate,
+            CompileErrorClass::Source,
+        ),
+        (
             r#"{"data":"unknown module prefix 'LCNF'","fileName":"c.lean","kind":"[anonymous]","pos":{"column":0,"line":1},"severity":"error"}"#,
             CompileStage::Elaborate,
             CompileErrorClass::Dependency,

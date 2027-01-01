@@ -958,7 +958,7 @@ mod tests {
         // Scratch dir has exact 0o700 mode; CleanupFailed preserves prior & artifact_written.
         let parent = dir.path().join("locked");
         fs::create_dir(&parent).expect("parent");
-        let _restore = RestoreMode(parent.clone());
+        let restore = RestoreMode(parent.clone());
         let scratch = parent.join("s");
         create_private_scratch_dir(&scratch).expect("scratch");
         assert_eq!(
@@ -992,7 +992,7 @@ mod tests {
             other => panic!("expected CleanupFailed(false), got {other:?}"),
         }
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).expect("unlock");
-        drop(_restore);
+        drop(restore);
         dir.cleanup().expect("cleanup");
     }
 }
