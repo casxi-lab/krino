@@ -62,8 +62,9 @@ krino is under early development. The repository holds documentation, the krino
 logo, a commit hook, the repository checks in `xtask/`, and four packages in
 `crates/`: `krino-job`, which runs jobs on a Linux host for development;
 `krino-check`, which verifies export headers, streaming format 3.1.0 closure,
-canonical JCS/SHA-256 sealing, safe private check handoff, `.olean` rejection,
-and pure-byte statement-side source rewriting; `krino-export`, which runs
+single-pass retained export loading, canonical JCS/SHA-256 sealing, safe
+private check handoff, `.olean` rejection, pure-byte statement-side source
+rewriting, and proof-side axiom and standard-axiom canonical digest analysis; `krino-export`, which runs
 pinned `lean` and `leanexport` jobs through `krino-job` to produce sealed
 proof and statement exports; and `krino-build`, which provides host native Lean
 compilation, canonical JCS build manifests, and stage-attributed compile

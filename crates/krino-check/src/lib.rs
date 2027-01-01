@@ -1,14 +1,16 @@
 #![forbid(unsafe_code)]
 
-//! Trusted export validation, sealing, and dual-checker synthesis primitives
-//! for krino: pinned header verification ([`whitelist`], [`header`]), strict
-//! RFC 8259 JSON ([`json`]), FIPS 180-4 SHA-256 ([`sha256`]), RFC 8785
-//! canonical JCS ([`jcs`]), streaming format 3.1.0 closure checking
-//! ([`export`]), `krino.seal/0` sealing with `.olean` dual defense and
-//! no-follow handoff opening ([`seal`]), pure-byte statement-side source
-//! rewriting and verification ([`rewrite`]), and pinned proof-checker
-//! identities, exit-code classification, exhaustive 5x4 synthesis, and
-//! no-follow binary verification/staging ([`checker`]).
+//! Trusted export validation, axiom analysis, sealing, and dual-checker
+//! synthesis primitives for krino: pinned header verification ([`whitelist`],
+//! [`header`]), strict RFC 8259 JSON ([`json`]), FIPS 180-4 SHA-256
+//! ([`sha256`]), RFC 8785 canonical JCS ([`jcs`]), streaming format 3.1.0
+//! closure checking and single-pass retention ([`export`]), axiom, `sorryAx`,
+//! `_native`, and standard-axiom canonical digest analysis ([`analyze`]),
+//! `krino.seal/0` sealing with `.olean` dual defense and no-follow handoff
+//! opening ([`seal`]), pure-byte statement-side source rewriting and
+//! verification ([`rewrite`]), and pinned proof-checker identities, exit-code
+//! classification, exhaustive 5x4 synthesis, and no-follow binary
+//! verification/staging ([`checker`]).
 //!
 //! Forbids unsafe code, spawns no processes, depends on no other workspace
 //! crate, and reuses only pinned `libc` open flags on Unix.
@@ -59,6 +61,8 @@ macro_rules! define_error {
     };
 }
 
+pub mod analyze;
+pub(crate) mod canon;
 pub mod checker;
 pub mod export;
 pub(crate) mod fs_util;

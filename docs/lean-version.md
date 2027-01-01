@@ -74,20 +74,24 @@ against all five pinned fields (`exporter`, `exporter-version`,
 `export-format`, `version`, and `commit` in `toolchain/lean.toml`), and the
 `pins` step of `cargo xtask check` checks that the compiled constants match
 `toolchain/lean.toml`. `krino-check` now implements export header whitelisting,
-streaming format 3.1.0 body and closure validation, canonical `krino.seal/0`
-sealing, safe private handoff opening and reverification, `.olean` rejection,
-and pure-byte statement-side source rewriting and verification, plus compiled
-proof-checker pins, exit-code classification, exhaustive 5x4 six-state
-synthesis, and no-follow binary verification/staging
+streaming format 3.1.0 body and closure validation, single-pass retained export
+loading, canonical `krino.seal/0` sealing, safe private handoff opening and
+reverification, `.olean` rejection, pure-byte statement-side source rewriting
+and verification, proof-side axiom/`sorryAx`/`_native`/legacy-native and
+`krino.canon/0` standard-axiom transitive digest analysis
+(`crates/krino-check/src/analyze.rs` and `crates/krino-check/src/canon.rs`),
+plus compiled proof-checker pins, exit-code classification, exhaustive 5x4
+six-state synthesis, and no-follow binary verification/staging
 (`crates/krino-check/src/checker.rs`, whose three pinned constants are checked
 against `toolchain/lean.toml` by `xtask/src/pins.rs`), `krino-export`
 orchestrates bounded proof-side and independent statement-side exports through
 `krino-job`, and `krino-check-runner` implements the host dual-checker and
 single-checker runners and worker protocol; end-to-end frozen-sample runs in
-CI against the real pinned toolchain, statement comparison, analysis, and
-acceptance policy remain planned; see
-[Export and sealing](features/checking/export-sealing.md) and
-[Dual proof checkers and synthesis](features/checking/dual-checkers.md). When
+CI against the real pinned toolchain, statement comparison, and acceptance
+policy remain planned; see
+[Export and sealing](features/checking/export-sealing.md),
+[Dual proof checkers and synthesis](features/checking/dual-checkers.md), and
+[Proof analysis and statement comparison](features/checking/analysis-comparison.md). When
 the release changes, the accepted format changes with it; two formats are never
 accepted at the same time.
 
@@ -111,7 +115,10 @@ code `2` with `Native` internal table limits. The exceptions are
 `Lean.trustCompiler`, `Lean.ofReduceBool` and `Lean.ofReduceNat`, which older
 releases of Lean had and this one does not: `con-ron` accepts them when an
 export declares them. Neither checker lists the axioms that an accepted proof
-uses; krino will list them, and its acceptance policy will decide.
+uses; `krino-check` lists and classifies them (including flagging those three
+legacy native axioms as non-standard; see
+[Proof analysis and statement comparison](features/checking/analysis-comparison.md)),
+and its acceptance policy will decide.
 
 ## When the release changes
 
@@ -147,10 +154,15 @@ A change of the release updates these together:
    month, so it says so up to a month late, or later when a run is dropped or
    the schedule is disabled. Nothing else compares the date.
 2. The table and the text of this page, the pinned whitelist table and
-   example in [Export and sealing](features/checking/export-sealing.md), and
-   the pinned binary table, dynamic library lists, exit-code contract, and
+   example in [Export and sealing](features/checking/export-sealing.md), the
+   pinned binary table, dynamic library lists, exit-code contract, and
    measured host budgets in
-   [Dual proof checkers and synthesis](features/checking/dual-checkers.md).
+   [Dual proof checkers and synthesis](features/checking/dual-checkers.md), and
+   the pinned `krino.canon/0` standard-axiom digests in
+   `crates/krino-check/src/analyze.rs` and
+   [Proof analysis and statement comparison](features/checking/analysis-comparison.md)
+   (verified against the pinned toolchain by `leanexport_analyze.rs` during the
+   `lean` step).
 3. The entry of GMP in `third-party.toml`.
 4. The output that `corpus/core/` and `corpus/build/` expect, and
    `corpus/upstream-failures.toml`, when the new release gives another result

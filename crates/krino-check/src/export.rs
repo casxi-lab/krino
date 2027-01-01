@@ -218,6 +218,10 @@ impl NameId {
     pub fn raw(self) -> u32 {
         self.0
     }
+
+    pub(crate) fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
 }
 
 /// Compact identifier for a universe level in a [`ParsedExport`].
@@ -232,6 +236,10 @@ impl LevelId {
     pub fn raw(self) -> u32 {
         self.0
     }
+
+    pub(crate) fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
 }
 
 /// Compact identifier for an expression node in a [`ParsedExport`].
@@ -242,6 +250,10 @@ impl ExprId {
     /// Returns the raw `u32` index inside the owning [`ParsedExport`].
     pub fn raw(self) -> u32 {
         self.0
+    }
+
+    pub(crate) fn from_raw(raw: u32) -> Self {
+        Self(raw)
     }
 }
 
@@ -2164,6 +2176,34 @@ mod tests {
                 &expected_hdr,
                 &["T"],
                 ExportLimits::default(),
+            )
+            .unwrap_err()
+            .kind(),
+            ExportLoadErrorKind::DigestMismatch
+        );
+
+        // Exact-equality caller cap (`max_total_bytes == manifest bytes`): valid file succeeds
+        // and trailing-garbage file still hits the manifest cap and reports DigestMismatch.
+        let exact_cap = ExportLimits {
+            max_line_bytes: 4096,
+            max_total_bytes: good_entry.bytes,
+        };
+        let exact_ok = load_export_file_single_pass(
+            &valid_path,
+            &good_entry,
+            &expected_hdr,
+            &["T"],
+            exact_cap,
+        )
+        .expect("valid export at exact manifest byte cap must succeed");
+        assert_eq!(exact_ok.summary().bytes, good_entry.bytes);
+        assert_eq!(
+            load_export_file_single_pass(
+                &trailing_garbage_path,
+                &good_entry,
+                &expected_hdr,
+                &["T"],
+                exact_cap,
             )
             .unwrap_err()
             .kind(),

@@ -14,10 +14,12 @@ rewriting and verification (`rewrite`), bounded proof-side plus independent
 statement-side export orchestration (`krino-export`), and compiled proof-checker
 pins, exit-code classification, exhaustive 5x4 six-state synthesis, and
 no-follow binary verification and private staging (`checker`; see
-[Dual proof checkers and synthesis](dual-checkers.md)), as well as untrusted
-host dual-checker orchestration (`krino-check-runner`). End-to-end CI runs with
-pinned real checker binaries over frozen samples, statement comparison, axiom
-and unfinished-item analysis, and acceptance policy evaluation remain planned.
+[Dual proof checkers and synthesis](dual-checkers.md)), proof-side axiom and
+`krino.canon/0` standard-axiom canonical digest analysis (`analyze`; see
+[Proof analysis and statement comparison](analysis-comparison.md)), as well as
+untrusted host dual-checker orchestration (`krino-check-runner`). End-to-end CI
+runs with pinned real checker binaries over frozen samples, statement
+comparison, and acceptance policy evaluation remain planned.
 
 ## Trust boundary
 
@@ -209,7 +211,8 @@ check operates on the exact artifact that was sealed.
   stream against the manifest's `header`, `bytes`, `lines`, `sha256`, and
   `targets`. Unix `O_NOFOLLOW` applies only to the final path component;
   directory checks on `output_dir` (in `seal_export_bundle`), `handoff_dir`,
-  `private_parent`, and `private_dir` (in `reverify_after_check` and `close`)
+  `private_parent`, and `private_dir` (in `reverify_after_check`, `close`, and
+  the single-pass handoff loaders)
   are check-then-use (`symlink_metadata`) and cannot prevent concurrent
   replacement of intermediate directory components. The
   private `0o700`/`0o400` copy and no-follow opens reduce accidental tampering
@@ -542,7 +545,8 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   [canonical-json.json](../../../crates/test-vectors/canonical-json.json), and
   raw-byte canonical JCS negatives.
 - **Export body, closure, and single-pass retention tests**
-  (`crates/krino-check/tests/export_closure.rs`,
+  (`crates/krino-check/src/export.rs`,
+  `crates/krino-check/tests/export_closure.rs`,
   `crates/krino-check/tests/export_retention.rs`):
   exercise every format 3.1.0 record and declaration kind, inductive block
   mutual references, `proj.typeName` and implicit `Nat` / `Char.ofNat` /
