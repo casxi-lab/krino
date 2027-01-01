@@ -280,6 +280,7 @@ pub struct CompileRecord {
     pub manifest_sha256: String,
     pub stages: Vec<StageRecord>,
     pub diagnostics: Vec<CompileDiagnostic>,
+    pub diagnostics_complete: bool,
     pub execution_mode: ExecutionMode,
     pub job_ids: Vec<JobId>,
     pub output_rel_path: Option<String>,

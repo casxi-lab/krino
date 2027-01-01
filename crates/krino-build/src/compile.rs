@@ -6,7 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::error::Error;
-use std::{fmt, fs, io, path::PathBuf};
+use std::path::{Path, PathBuf};
+use std::{fmt, fs, io};
 
 use krino_job::{
     CompileRoleConfig, ExecRight, JobBackend, JobBudget, JobClock, JobLayer, JobSpec, SessionId,
@@ -208,22 +209,49 @@ pub fn validate_compile_request(req: &CompileRequest) -> Result<String, BuildErr
     Ok(stem)
 }
 
+/// Verified handle to an unpacked pinned Lean toolchain directory.
+///
+/// All fields are private so external callers cannot forge an unverified
+/// toolchain handle bypassing [`PinnedToolchain::load`]:
+///
+/// ```compile_fail,E0451
+/// use std::collections::BTreeMap;
+/// use std::path::PathBuf;
+/// use krino_build::{PinnedToolchain, ProgramDigests};
+///
+/// let _ = PinnedToolchain {
+///     dir: PathBuf::from("unverified"),
+///     version: String::new(),
+///     githash: String::new(),
+///     patchset: Vec::new(),
+///     package_sha256: String::new(),
+///     config_h_sha256: String::new(),
+///     runtime_config: BTreeMap::new(),
+///     programs: ProgramDigests {
+///         lean: String::new(),
+///         leanc: String::new(),
+///         clang: String::new(),
+///         ld_lld: String::new(),
+///     },
+/// };
+/// ```
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedToolchain {
-    pub dir: PathBuf,
-    pub version: String,
-    pub githash: String,
-    pub patchset: Vec<String>,
-    pub package_sha256: String,
-    pub config_h_sha256: String,
-    pub runtime_config: BTreeMap<String, String>,
-    pub programs: ProgramDigests,
+    dir: PathBuf,
+    version: String,
+    githash: String,
+    patchset: Vec<String>,
+    package_sha256: String,
+    config_h_sha256: String,
+    runtime_config: BTreeMap<String, String>,
+    programs: ProgramDigests,
 }
 
 impl PinnedToolchain {
-    /// Loads an unpacked pinned Lean toolchain directory, verifies that all
-    /// four compiler/linker binaries are regular files whose SHA-256 digests
-    /// match `expected_programs`, and parses `include/lean/config.h`.
+    /// Loads an unpacked pinned Lean toolchain directory, verifies that its
+    /// path is valid UTF-8, verifies that all four compiler/linker binaries
+    /// are regular files whose SHA-256 digests match `expected_programs`, and
+    /// parses `include/lean/config.h`.
     ///
     /// Because `package_sha256` is the archive digest of the upstream release
     /// tarball and cannot be recomputed from an unpacked directory, callers
@@ -238,6 +266,11 @@ impl PinnedToolchain {
         expected_programs: &ProgramDigests,
     ) -> Result<Self, BuildError> {
         let (dir, package_sha256) = (dir.into(), package_sha256.into());
+        if dir.to_str().is_none() {
+            return Err(BuildError::Toolchain(
+                "toolchain directory path must be valid UTF-8".to_owned(),
+            ));
+        }
         if !is_valid_sha256_hex(&package_sha256) {
             return Err(BuildError::Toolchain(format!(
                 "invalid package_sha256 '{package_sha256}'"
@@ -300,6 +333,38 @@ impl PinnedToolchain {
         })
     }
 
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn githash(&self) -> &str {
+        &self.githash
+    }
+
+    pub fn patchset(&self) -> &[String] {
+        &self.patchset
+    }
+
+    pub fn package_sha256(&self) -> &str {
+        &self.package_sha256
+    }
+
+    pub fn config_h_sha256(&self) -> &str {
+        &self.config_h_sha256
+    }
+
+    pub fn runtime_config(&self) -> &BTreeMap<String, String> {
+        &self.runtime_config
+    }
+
+    pub fn programs(&self) -> &ProgramDigests {
+        &self.programs
+    }
+
     pub fn to_identity(&self) -> ToolchainIdentity {
         ToolchainIdentity {
             version: self.version.clone(),
@@ -353,7 +418,6 @@ use std::{
     cell::RefCell,
     fs::OpenOptions,
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-    path::Path,
     rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -396,19 +460,8 @@ pub fn compile_host<C: JobClock + 'static>(
     clock: C,
 ) -> Result<CompileOutcome, BuildError> {
     let stem = validate_compile_request(req)?;
-
-    let slot: Rc<RefCell<Option<HostCommandSpec>>> = Rc::new(RefCell::new(None));
-    let cb = Rc::clone(&slot);
-    let cfg = HostBackendConfig::new(opts.cgroup_policy, opts.output_limits);
-    let backend = HostBackend::new(clock.fork(), cfg, move |_| {
-        cb.borrow_mut().take().expect("spec")
-    })?;
-    let mode = backend.execution_mode();
-    let mut layer = JobLayer::new(backend, clock);
-    let session = layer.open_session().map_err(bad_req)?;
-    if let Some(early) = check_prestart_exec_right(&mut layer, session, req)? {
-        let _ = layer.shutdown();
-        return Ok(early);
+    if tc.dir().to_str().is_none() {
+        return Err(bad_req("toolchain directory path must be valid UTF-8"));
     }
 
     let tmp = std::env::temp_dir();
@@ -426,6 +479,24 @@ pub fn compile_host<C: JobClock + 'static>(
         }
     };
     let scratch = parent.join(name);
+    if scratch.to_str().is_none() {
+        return Err(bad_req("scratch directory path must be valid UTF-8"));
+    }
+
+    let slot: Rc<RefCell<Option<HostCommandSpec>>> = Rc::new(RefCell::new(None));
+    let cb = Rc::clone(&slot);
+    let cfg = HostBackendConfig::new(opts.cgroup_policy, opts.output_limits);
+    let backend = HostBackend::new(clock.fork(), cfg, move |_| {
+        cb.borrow_mut().take().expect("spec")
+    })?;
+    let mode = backend.execution_mode();
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().map_err(bad_req)?;
+    if let Some(early) = check_prestart_exec_right(&mut layer, session, req)? {
+        let _ = layer.shutdown();
+        return Ok(early);
+    }
+
     fs::DirBuilder::new().mode(0o700).create(&scratch)?;
     let res = run_in_scratch(
         tc,
@@ -482,8 +553,15 @@ fn run_in_scratch<C: JobClock>(
     let inter = req.size_limits.max_intermediate_bytes;
     let art = req.size_limits.max_artifact_bytes;
     let sp = req.source_path.as_str();
-    let sysroot = tc.dir.to_string_lossy().into_owned();
-    let pmap = format!("-ffile-prefix-map={}=.", scratch.display());
+    let sysroot = tc
+        .dir()
+        .to_str()
+        .ok_or_else(|| bad_req("toolchain directory path must be valid UTF-8"))?
+        .to_owned();
+    let scratch_str = scratch
+        .to_str()
+        .ok_or_else(|| bad_req("scratch directory path must be valid UTF-8"))?;
+    let pmap = format!("-ffile-prefix-map={scratch_str}=.");
     let ld_th = format!("-Wl,--threads={}", req.budget.parallelism);
     let mut a1 = budget_args;
     a1.extend(svec(&["--json", "-o", &ol, "-i", &il]));
@@ -493,7 +571,7 @@ fn run_in_scratch<C: JobClock>(
     let a3 = svec(&["-o", stem, &of, "-Wl,--build-id=none", &ld_th]);
     let role = WorkerRoleConfig::Compile(req.compile_role_config());
     let (mut stages, mut job_ids, mut hashed) = (Vec::new(), Vec::new(), Vec::new());
-    let mut diagnostics = Vec::new();
+    let (mut diagnostics, mut diagnostics_complete) = (Vec::new(), false);
     const ELAB: &[S] = &[S::Elaborate, S::LowerIr, S::EmitC];
     let plan = [
         (1, S::Elaborate, a1.clone(), a1, cf.as_str(), inter),
@@ -550,7 +628,8 @@ fn run_in_scratch<C: JobClock>(
         let snap = |s: Option<&StreamSnapshot>| {
             s.map_or_else(String::new, StreamSnapshot::render_with_marker)
         };
-        let out = snap(rec.as_ref().and_then(|x| x.stdout_snapshot.as_ref()));
+        let out_snap = rec.as_ref().and_then(|x| x.stdout_snapshot.as_ref());
+        let out = snap(out_snap);
         if !term.is_succeeded() {
             let err = snap(rec.as_ref().and_then(|x| x.stderr_snapshot.as_ref()));
             return Ok(match term {
@@ -581,6 +660,7 @@ fn run_in_scratch<C: JobClock>(
             });
         }
         if st == S::Elaborate {
+            diagnostics_complete = out_snap.is_some_and(|s| !s.truncated);
             diagnostics = collect_lean_non_error_diagnostics(sp, &src_text, &out);
         }
         match sha256_regular_file_bounded(&scratch.join(out_f), lim) {
@@ -637,6 +717,7 @@ fn run_in_scratch<C: JobClock>(
         manifest_sha256,
         stages,
         diagnostics,
+        diagnostics_complete,
         execution_mode,
         job_ids,
         output_rel_path: out_p.file_name().map(|n| n.to_string_lossy().into_owned()),

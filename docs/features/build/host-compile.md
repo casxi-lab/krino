@@ -130,7 +130,11 @@ timestamps, zero host absolute paths, and zero job IDs:
 - `programs`: measured 64-hex SHA-256 digests of `bin/lean`, `bin/leanc`,
   `bin/clang`, and `bin/ld.lld`, verified by `PinnedToolchain::load` against
   the caller-supplied `expected_programs` (pinned in
-  [toolchain/lean.toml](../../../toolchain/lean.toml)).
+  [toolchain/lean.toml](../../../toolchain/lean.toml)). `PinnedToolchain` keeps
+  all of its fields private behind read-only accessors so external callers
+  cannot forge an unverified toolchain handle bypassing `PinnedToolchain::load`,
+  and rejects non-UTF-8 toolchain or scratch directory paths before launching
+  any process.
 - `options`: semantic compiler/linker options affecting code generation and
   reproducibility (`--json`, `-O2`, `-ffile-prefix-map=<scratch>=.`,
   `-Wl,--build-id=none`), with scratch paths normalized to the literal
@@ -154,9 +158,13 @@ JCS bytes and staleness checks:
   `program`, `program_version`, `program_sha256`, `canonical_args`,
   `exit_code`, `succeeded`), including per-run execution budget arguments such
   as `-j <P>`, `--memory <MiB>`, `-DmaxHeartbeats=<N>`, and `-Wl,--threads=<P>`.
-- `diagnostics`: non-error (`Warning` and `Info`) diagnostics collected from
-  `lean --json` stdout on successful builds (for example `sorry` warnings),
-  kept strictly outside `ArtifactIdentity` and `manifest_jcs`.
+- `diagnostics` and `diagnostics_complete`: non-error (`Warning` and `Info`)
+  diagnostics collected from `lean --json` stdout on successful builds (for
+  example `sorry` warnings), kept strictly outside `ArtifactIdentity` and
+  `manifest_jcs`. `diagnostics_complete` is `true` only when Step 1's captured
+  `stdout_snapshot` was not truncated (`!stdout_snapshot.truncated`); when
+  stdout retention truncation occurs, `diagnostics_complete` is `false` to
+  signal that warning or info diagnostics may have been dropped.
 - `execution_mode`: `krino_job::ExecutionMode` (`HostSimulated` on host).
 - `job_ids`: `krino_job::JobId` sequence allocated by `JobLayer`.
 - `output_rel_path`: basename of the written output artifact.

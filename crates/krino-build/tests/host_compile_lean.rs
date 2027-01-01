@@ -13,9 +13,9 @@ use std::process::{Command, Stdio};
 use krino_build::{
     BuildError, CANONICAL_PREFIX_MAP_OPTION, CompileErrorClass, CompileOutcome, CompileRequest,
     CompileSeverity, CompileStage, HostCompileOptions, PinnedToolchain, ProgramDigests, SizeLimits,
-    compile_host,
+    compile_host, sha256_hex,
 };
-use krino_job::{ExecRight, HandoffDir, JobBudget, ManualClock};
+use krino_job::{ExecRight, HandoffDir, JobBudget, ManualClock, OutputLimits, StreamLimit};
 
 fn parse_lean_toml_pins() -> (String, String, String, BTreeMap<String, String>) {
     let lock_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../toolchain/lean.toml");
@@ -154,22 +154,78 @@ const FROZEN_SAMPLES: [SampleSpec<'static>; 6] = [
 ];
 
 #[test]
+fn frozen_samples_match_corpus_toml_filenames_and_exits() {
+    let manifest = fs::read_to_string(corpus_build_dir().join("corpus.toml"))
+        .expect("read corpus/build/corpus.toml");
+    let mut from_toml: Vec<(String, i32)> = Vec::new();
+    let mut current_name: Option<String> = None;
+    let mut current_exit: Option<i32> = None;
+
+    let flush =
+        |name: &mut Option<String>, exit: &mut Option<i32>, out: &mut Vec<(String, i32)>| {
+            if let Some(n) = name.take() {
+                let code = exit
+                    .take()
+                    .unwrap_or_else(|| panic!("case '{n}' missing exit"));
+                out.push((format!("{n}.lean"), code));
+            }
+        };
+
+    for raw in manifest.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[[case]]" {
+            flush(&mut current_name, &mut current_exit, &mut from_toml);
+        } else if let Some(rest) = line.strip_prefix("name = ") {
+            current_name = Some(rest.trim_matches('"').to_owned());
+        } else if let Some(rest) = line.strip_prefix("exit = ") {
+            current_exit = Some(rest.parse::<i32>().expect("integer exit"));
+        }
+    }
+    flush(&mut current_name, &mut current_exit, &mut from_toml);
+
+    let from_frozen: Vec<(String, i32)> = FROZEN_SAMPLES
+        .iter()
+        .map(|s| (s.file.to_owned(), s.expected_exit))
+        .collect();
+    assert_eq!(
+        from_toml, from_frozen,
+        "FROZEN_SAMPLES (file, expected_exit) must match corpus/build/corpus.toml"
+    );
+}
+
+#[test]
 fn compile_host_rejects_invalid_source_paths_before_launching() {
-    let fake_tc = PinnedToolchain {
-        dir: PathBuf::from("/nonexistent/krino-pinned-toolchain"),
-        version: "4.37.1".to_owned(),
-        githash: "0".repeat(40),
-        patchset: Vec::new(),
-        package_sha256: "a".repeat(64),
-        config_h_sha256: "b".repeat(64),
-        runtime_config: BTreeMap::new(),
-        programs: ProgramDigests {
-            lean: "1".repeat(64),
-            leanc: "2".repeat(64),
-            clang: "3".repeat(64),
-            ld_lld: "4".repeat(64),
-        },
+    let mut tc_dir = HandoffDir::new("mock-tc-invalid-src").expect("mock tc dir");
+    let bin_dir = tc_dir.path().join("bin");
+    let inc_dir = tc_dir.path().join("include").join("lean");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&inc_dir).expect("mkdir include");
+    for prog in ["lean", "leanc", "clang", "ld.lld"] {
+        fs::write(bin_dir.join(prog), format!("placeholder-{prog}\n")).expect("write prog");
+    }
+    fs::write(
+        inc_dir.join("config.h"),
+        "#pragma once\n#define LEAN_IS_STAGE0 0\n",
+    )
+    .expect("write config.h");
+    let expected = ProgramDigests {
+        lean: sha256_hex(b"placeholder-lean\n"),
+        leanc: sha256_hex(b"placeholder-leanc\n"),
+        clang: sha256_hex(b"placeholder-clang\n"),
+        ld_lld: sha256_hex(b"placeholder-ld.lld\n"),
     };
+    let fake_tc = PinnedToolchain::load(
+        tc_dir.path(),
+        "4.37.1",
+        "0".repeat(40),
+        Vec::new(),
+        "a".repeat(64),
+        &expected,
+    )
+    .expect("load mock toolchain");
     let mut work = HandoffDir::new("bad-source-paths").expect("handoff dir");
     let scratch_name = "must_not_be_created";
     let opts = HostCompileOptions {
@@ -211,6 +267,7 @@ fn compile_host_rejects_invalid_source_paths_before_launching() {
     }
 
     work.cleanup().expect("cleanup");
+    tc_dir.cleanup().expect("cleanup tc");
 }
 
 #[test]
@@ -430,6 +487,10 @@ fn real_toolchain_negative_diagnostics_and_size_limit() {
             record,
             ..
         } => {
+            assert!(
+                record.diagnostics_complete,
+                "untruncated sorry build must mark diagnostics_complete = true"
+            );
             let warn = record
                 .diagnostics
                 .iter()
@@ -453,6 +514,42 @@ fn real_toolchain_negative_diagnostics_and_size_limit() {
         other => panic!("expected Built for sorry sample, got {other:?}"),
     }
     assert!(sorry_out.is_file());
+
+    // 1d. Truncated `lean --json` stdout marks `record.diagnostics_complete == false`.
+    let trunc_out = work.path().join("trunc_warn_bin");
+    let trunc_src = "\
+#check Nat
+#check String
+#check List
+theorem u1 : True := sorry
+theorem u2 : True := sorry
+theorem u3 : True := sorry
+theorem u4 : True := sorry
+theorem u5 : True := sorry
+def main : IO Unit := IO.println \"ok\"
+";
+    let trunc_req = CompileRequest::new(
+        "trunc_warn.lean",
+        trunc_src.as_bytes().to_vec(),
+        JobBudget::new(2, 500),
+        &trunc_out,
+    );
+    let trunc_opts = HostCompileOptions {
+        output_limits: OutputLimits::new(StreamLimit::new(256), 256, 4096, 64, 4096, 100),
+        ..HostCompileOptions::default()
+    };
+    let trunc_outcome =
+        compile_host(&tc, &trunc_req, &trunc_opts, ManualClock::new(0)).expect("trunc compile");
+    match trunc_outcome {
+        CompileOutcome::Built { record, .. } => {
+            assert!(
+                !record.diagnostics_complete,
+                "truncated lean --json stdout must mark diagnostics_complete = false"
+            );
+        }
+        other => panic!("expected Built for truncated-warning sample, got {other:?}"),
+    }
+    assert!(trunc_out.is_file());
 
     // 2. Missing @[extern] link symbol reverse-mapped to source declaration.
     let ext_out = work.path().join("ext_bin");

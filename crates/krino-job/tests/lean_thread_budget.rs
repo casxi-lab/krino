@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use krino_job::{
     CgroupPolicy, CompileRoleConfig, CompletedOutcome, CompletionKind, HandoffDir, HostBackend,
-    HostBackendConfig, HostCommandSpec, JobBudget, JobLayer, JobSpec, ManualClock, OutputLimits,
-    SnapshotDigest, StreamLimit, StreamSnapshot, TerminalState, Versions, WorkerBudgetEnv,
-    WorkerRoleConfig,
+    HostBackendConfig, HostCommandSpec, JobBudget, JobClock, JobLayer, JobSpec, ManualClock,
+    OutputLimits, SnapshotDigest, StreamLimit, StreamSnapshot, TerminalState, Versions,
+    WorkerBudgetEnv, WorkerRoleConfig,
 };
 
 const PARALLEL_TASKS_LEAN: &str = "\

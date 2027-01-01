@@ -104,6 +104,7 @@ fn manifest_identity_staleness_and_record_separation() {
             symbol: None,
             message: "declaration uses 'sorry'".to_owned(),
         }],
+        diagnostics_complete: true,
         job_ids: vec![JobId::new(1).expect("id")],
         output_rel_path: Some("out_a".to_owned()),
         intermediate_o_sha256: Some(hex64('b')),
@@ -112,6 +113,7 @@ fn manifest_identity_staleness_and_record_separation() {
         manifest_sha256: base_sha.clone(),
         stages: Vec::new(),
         diagnostics: Vec::new(),
+        diagnostics_complete: false,
         execution_mode: ExecutionMode::HostSimulated,
         job_ids: vec![JobId::new(99).expect("id")],
         output_rel_path: Some("out_b".to_owned()),
@@ -582,15 +584,33 @@ fn pinned_toolchain_loads_config_h_and_rejects_symlinks() {
         ld_lld: sha256_hex(b"mock-ld.lld\n"),
     };
 
-    let tc = PinnedToolchain::load(dir.path(), "4.37.1", "abc", vec![], hex64('a'), &expected)
-        .expect("load mock toolchain");
-    assert_eq!(tc.programs, expected);
+    let tc = PinnedToolchain::load(
+        dir.path(),
+        "4.37.1",
+        "abc",
+        vec!["0001.patch".to_owned()],
+        hex64('a'),
+        &expected,
+    )
+    .expect("load mock toolchain");
+    assert_eq!(tc.dir(), dir.path());
+    assert_eq!(tc.version(), "4.37.1");
+    assert_eq!(tc.githash(), "abc");
+    assert_eq!(tc.patchset(), ["0001.patch"]);
+    assert_eq!(tc.package_sha256(), hex64('a'));
     assert_eq!(
-        tc.runtime_config.get("LEAN_MIMALLOC").map(String::as_str),
+        tc.config_h_sha256(),
+        sha256_hex(b"#pragma once\n#define LEAN_MIMALLOC\n#define LEAN_IS_STAGE0 0\n")
+    );
+    assert_eq!(tc.programs(), &expected);
+    assert_eq!(
+        tc.runtime_config().get("LEAN_MIMALLOC").map(String::as_str),
         Some("1")
     );
     assert_eq!(
-        tc.runtime_config.get("LEAN_IS_STAGE0").map(String::as_str),
+        tc.runtime_config()
+            .get("LEAN_IS_STAGE0")
+            .map(String::as_str),
         Some("0")
     );
 
@@ -617,6 +637,19 @@ fn pinned_toolchain_loads_config_h_and_rejects_symlinks() {
 
     #[cfg(unix)]
     {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::path::PathBuf;
+
+        let non_utf8_dir = PathBuf::from(OsString::from_vec(vec![b't', b'c', 0xff]));
+        let err =
+            PinnedToolchain::load(non_utf8_dir, "4.37.1", "abc", vec![], hex64('a'), &expected)
+                .expect_err("non-UTF-8 toolchain dir must be rejected");
+        assert!(
+            matches!(err, BuildError::Toolchain(ref msg) if msg.contains("UTF-8")),
+            "expected UTF-8 toolchain error, got {err:?}"
+        );
+
         let real = dir.path().join("real-lean");
         fs::write(&real, b"mock-lean\n").expect("write real");
         fs::remove_file(bin_dir.join("lean")).expect("rm lean");
