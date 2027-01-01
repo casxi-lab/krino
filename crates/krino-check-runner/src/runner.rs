@@ -25,7 +25,8 @@ use krino_job::{
 
 use crate::budget::{CheckerBudget, DEFAULT_GRACE_PERIOD_NS};
 use crate::protocol::{
-    read_and_validate_worker_result, reclassify_con_ron_outcome, reclassify_paranoid_outcome,
+    read_and_validate_worker_result, read_launch_marker, reclassify_con_ron_outcome,
+    reclassify_paranoid_outcome,
 };
 use crate::{
     CheckRunOutcome, CheckRunRequest, CheckRunnerError, CheckerBinarySpec, CheckerResourceUsage,
@@ -96,6 +97,15 @@ fn staging_root(configured: Option<&Path>) -> Result<PathBuf, CheckRunnerError> 
     if !root.is_absolute() {
         return Err(err_cfg(format!(
             "staging_parent '{}' must be absolute",
+            root.display()
+        )));
+    }
+    let root: PathBuf = root.components().collect();
+    let meta = fs::symlink_metadata(&root)
+        .map_err(|e| err_cfg(format!("staging_parent '{}': {e}", root.display())))?;
+    if !meta.file_type().is_dir() {
+        return Err(err_cfg(format!(
+            "staging_parent '{}' is not a directory",
             root.display()
         )));
     }
@@ -278,6 +288,7 @@ fn base_record(
         stderr: String::new(),
         stderr_truncated: false,
         zero_declarations: false,
+        checker_launched: false,
         resource_usage: CheckerResourceUsage {
             elapsed_clock_ns,
             worker_elapsed_ms: None,
@@ -521,6 +532,7 @@ fn run_one_checker_job<C: JobClock>(
     let elapsed_ns = layer.clock_mut().now_ns().saturating_sub(start_ns);
     let parsed =
         read_and_validate_worker_result(&prep.result_path, input.checker, prep.proof_sha256);
+    let checker_launched = read_launch_marker(&prep.result_path);
     let mut cleanup_errors = cleanup_pair(Some(&mut prep.handoff_dir), Some(prep.staged));
     cleanup_errors.extend(collect_job_cleanup_errors(host_record.as_ref()));
 
@@ -542,6 +554,7 @@ fn run_one_checker_job<C: JobClock>(
     );
     rec.job_id = Some(job_id);
     rec.terminal_state = Some(terminal);
+    rec.checker_launched = checker_launched;
 
     let (verdict, has_discrepancy) = match input.checker {
         CheckerKind::ConRon => {

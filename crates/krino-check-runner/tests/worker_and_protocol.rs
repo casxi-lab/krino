@@ -18,13 +18,14 @@ use krino_check::sha256::{Digest, sha256};
 use krino_check_runner::{
     CON_RON_DEFAULT_JOBS, CON_RON_DEFAULT_MEMORY_HARD_BYTES, CON_RON_DEFAULT_MEMORY_SOFT_BYTES,
     CheckerBudget, CheckerBudgetError, DEFAULT_GRACE_PERIOD_NS, DEFAULT_STREAM_CAP_BYTES,
-    DEFAULT_TIME_LIMIT_NS, DualCheckBudgets, MAX_ERROR_NOTE_BYTES, MAX_ETXTBSY_RETRIES,
-    MAX_WORKER_RESULT_BYTES, PARANOID_DEFAULT_MEMORY_HARD_BYTES,
+    DEFAULT_TIME_LIMIT_NS, DualCheckBudgets, LAUNCH_MARKER_FILENAME, MAX_ERROR_NOTE_BYTES,
+    MAX_ETXTBSY_RETRIES, MAX_WORKER_RESULT_BYTES, PARANOID_DEFAULT_MEMORY_HARD_BYTES,
     PARANOID_DEFAULT_MEMORY_SOFT_BYTES, PARANOID_DEFAULT_THREADS, ResultFileReadError,
     VerifiedSpawnError, WORKER_EXIT_NON_ACCEPTED, WORKER_EXIT_USAGE, WORKER_RESULT_SCHEMA,
-    WorkerResultFile, drain_stream_bounded_to_eof, is_etxtbsy, read_and_validate_worker_result,
-    reclassify_con_ron_outcome, reclassify_paranoid_outcome, retry_verified_spawn,
-    temp_result_path, write_result_file_atomic,
+    WorkerResultFile, drain_stream_bounded_to_eof, is_etxtbsy, launch_marker_path,
+    read_and_validate_worker_result, read_launch_marker, reclassify_con_ron_outcome,
+    reclassify_paranoid_outcome, retry_verified_spawn, temp_result_path, write_launch_marker,
+    write_result_file_atomic,
 };
 use krino_job::{
     BudgetKind, CancelDetail, CancelReason, CompletedOutcome, CompletionKind, ExhaustionDetail,
@@ -1297,6 +1298,48 @@ fn worker_records_signal_kill_and_spawn_failure_as_non_accepted_error() {
         Ok(&bad_rf),
     );
     assert_eq!(bad_recl.outcome, ConRonOutcome::Error);
+
+    dir.cleanup().expect("cleanup");
+}
+
+#[test]
+fn launch_marker_create_new_and_strict_read() {
+    let mut dir = test_handoff_dir("launch-marker");
+    let result_file = dir.path().join("result.json");
+    let marker_path = launch_marker_path(&result_file);
+    assert_eq!(
+        marker_path.file_name().and_then(|n| n.to_str()),
+        Some(LAUNCH_MARKER_FILENAME)
+    );
+
+    // Absent marker reads false.
+    assert!(!read_launch_marker(&result_file));
+
+    // Clean write creates a regular file and reads true; a second write fails AlreadyExists.
+    write_launch_marker(&result_file).expect("write launch marker");
+    assert!(read_launch_marker(&result_file));
+    let err = write_launch_marker(&result_file).expect_err("must reject existing marker");
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    fs::remove_file(&marker_path).expect("remove marker");
+
+    // Pre-existing directory at marker path reads false and rejects write.
+    fs::create_dir(&marker_path).expect("create dir at marker");
+    assert!(!read_launch_marker(&result_file));
+    assert!(write_launch_marker(&result_file).is_err());
+    fs::remove_dir(&marker_path).expect("remove marker dir");
+
+    // Pre-existing symlink at marker path reads false and rejects write without following target.
+    #[cfg(unix)]
+    {
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"untouched").expect("write victim");
+        std::os::unix::fs::symlink(&victim, &marker_path).expect("create symlink");
+        assert!(!read_launch_marker(&result_file));
+        let err = write_launch_marker(&result_file).expect_err("must reject symlink marker");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&victim).expect("read victim"), b"untouched");
+        fs::remove_file(&marker_path).expect("remove symlink");
+    }
 
     dir.cleanup().expect("cleanup");
 }
