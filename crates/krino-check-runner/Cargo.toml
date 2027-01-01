@@ -1,0 +1,16 @@
+[package]
+name = "krino-check-runner"
+version = "0.1.0-dev.1"
+description = "Host dual-checker process runner and worker protocol for krino"
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.99"
+
+[dependencies]
+krino-check = { path = "../krino-check", version = "=0.1.0-dev.1" }
+krino-job = { path = "../krino-job", version = "=0.1.0-dev.1" }
+
+[[bin]]
+name = "krino-check-worker"
+path = "src/bin/krino-check-worker.rs"

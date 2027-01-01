@@ -80,9 +80,12 @@ and pure-byte statement-side source rewriting and verification, plus compiled
 proof-checker pins, exit-code classification, exhaustive 5x4 six-state
 synthesis, and no-follow binary verification/staging
 (`crates/krino-check/src/checker.rs`, whose three pinned constants are checked
-against `toolchain/lean.toml` by `xtask/src/pins.rs`), while `krino-export` orchestrates bounded proof-side and independent statement-side
-exports through `krino-job`; proof-checker process runners, statement
-comparison, analysis, and acceptance policy remain planned; see
+against `toolchain/lean.toml` by `xtask/src/pins.rs`), `krino-export`
+orchestrates bounded proof-side and independent statement-side exports through
+`krino-job`, and `krino-check-runner` implements the host dual-checker and
+single-checker runners and worker protocol; end-to-end frozen-sample runs in
+CI against the real pinned toolchain, statement comparison, analysis, and
+acceptance policy remain planned; see
 [Export and sealing](features/checking/export-sealing.md) and
 [Dual proof checkers and synthesis](features/checking/dual-checkers.md). When
 the release changes, the accepted format changes with it; two formats are never

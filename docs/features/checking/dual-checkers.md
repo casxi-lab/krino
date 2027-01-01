@@ -1,18 +1,19 @@
 # Dual Proof Checkers and Synthesis
 
-krino will validate exported Lean proofs with two independent, pinned checkers:
+krino validates exported Lean proofs with two independent, pinned checkers:
 `con-ron` (Rust) and `leanchecker-paranoid` (the official Lean kernel in
 `--from-export` mode, linked with a memory allocator that detects more errors).
 The combined checker verdict is `Accepted` if and only if both checkers accept
-the sealed proof-side export. This verdict is not the final acceptance decision:
-statement-side comparison, axiom analysis, and the acceptance policy are
-separate planned stages, and the host check runner (`crates/krino-check-runner`)
-is planned.
+the sealed proof-side export and post-check handoff reverification succeeds.
+This verdict is not the final acceptance decision: statement-side comparison,
+axiom analysis, and the acceptance policy are separate planned stages, and
+end-to-end frozen-sample runs against the real pinned toolchain in CI remain
+planned.
 
 This document specifies the pinned binary contract, exact command-line
 invocations, exit-code classification rules, the exhaustive 5x4 six-state
-synthesis table, serial execution and budget rules, and the host trust
-boundary.
+synthesis table, host runner and worker protocol, serial execution and budget
+rules, and the host trust boundary.
 
 ## Implementation Status
 
@@ -24,10 +25,17 @@ boundary.
   binary verification and private staging (`verify_checker_binary`,
   `stage_verified_checker_binary`). `crates/krino-check` forbids `unsafe`
   code, spawns no processes, and does not depend on `krino-job`.
-- Planned in `crates/krino-check-runner`: check-role subprocess orchestration
-  through `krino-job`, serial two-checker execution over `CheckedHandoff`,
-  post-check reverification, worker result protocol, and end-to-end frozen
-  sample execution in CI.
+- Implemented in `crates/krino-check-runner` (including the
+  `krino-check-worker` binary): `#![forbid(unsafe_code)]`, zero `libc` and
+  zero new external dependencies, `WorkerRole::Check` host orchestration
+  through `krino-job`, outside-cgroup staging plus pre-exec second digest
+  verification, bounded EOF stream draining, atomic JSON worker result
+  protocol with runner-side reclassification cross-checking, serial composite
+  parent orchestration with post-check reverification and commit-gate
+  verification, named default host budgets, and a single-checker API over
+  `CheckedHandoff`.
+- Planned: end-to-end frozen-sample execution against the real pinned
+  `con-ron` and `leanchecker-paranoid` binaries in CI.
 
 ## Pinned Binaries and Dynamic Libraries
 
@@ -58,11 +66,11 @@ Dynamic library dependencies recorded on the hosted `ubuntu-24.04-arm` runner
 
 ### Host Binary Verification and TOCTOU Boundary
 
-The verification and staging helpers below are implemented in
-`crates/krino-check/src/checker.rs`; pre-launch orchestration in the host
-check runner (`crates/krino-check-runner`) is planned.
+The verification and staging helpers live in
+`crates/krino-check/src/checker.rs`, and pre-launch plus pre-exec orchestration
+lives in `crates/krino-check-runner`.
 
-Before launching a checker, krino will verify the target binary using
+Before launching a checker, krino verifies the target binary using
 `O_NOFOLLOW | O_NONBLOCK` on Unix — which refuses a symlink on the **final
 path component** (not intermediate parent directories) and avoids blocking on
 a writerless FIFO — rejecting final-component symlinks, directories, FIFOs or
@@ -71,16 +79,19 @@ other non-regular files, missing files, empty files, oversized files
 
 To narrow time-of-check-to-time-of-use (TOCTOU) and prevent
 `leanchecker-paranoid`'s `$ORIGIN/../lib` `RUNPATH` from searching the shared
-toolchain package directory, `stage_verified_checker_binary` streams and
-hashes the binary in a single pass into a fresh private `0o700` directory `D`
-at `D/bin/<program>`, confirms `D/lib` does not exist, and sets mode `0o500`
-only after the SHA-256 matches (removing `D` on any error and attaching any
-cleanup failure to the returned error). In the planned host check runner,
-staging will occur outside the checker's cgroup scope so that copying the
-binary does not inflate `memory.peak` or trigger low-memory OOM during
-staging.
+toolchain package directory, `krino-check-runner` stages the binary outside
+the checker's cgroup scope via `stage_verified_checker_binary` (streaming and
+hashing in a single pass into a fresh private `0o700` directory `D` at
+`D/bin/<program>`, confirming `D/lib` is absent, and setting mode `0o500` only
+after the SHA-256 matches, while removing `D` on error and preserving any
+cleanup failure). Staging outside the checker's cgroup prevents copying the
+binary from inflating `memory.peak` or triggering low-memory OOM during
+staging. Immediately before `Command::spawn`, `krino-check-worker` performs a
+second digest check (`verify_binary_digest`) on the staged copy; any mismatch,
+swap, symlink, or FIFO aborts with zero checker launches and records an
+explicit pre-exec verification error.
 
-On a mutable host filesystem, pre-launch hashing and private staging reduce
+On a mutable host filesystem, two-stage hashing and private staging reduce
 risk but **cannot eliminate TOCTOU** (including symlink replacement of
 intermediate parent directories or concurrent modification by another process
 with the same host privileges), nor do they replace OS-level isolation;
@@ -88,8 +99,9 @@ immutable, signed read-only binary delivery belongs to the device build.
 
 ## Frozen Invocations and Sealed Input Boundary
 
-Both checkers will run strictly on the sealed proof-side export from
-[`CheckedHandoff`](export-sealing.md) (never the statement-side export, which
+Both dual-checker (`run_dual_check`) and single-checker (`run_single_checker`)
+entry points accept `&CheckedHandoff` only (never raw proof paths) and run
+strictly on `handoff.proof_path()` (never the statement-side export, which
 contains `sorryAx`). Measurements on the pinned toolchain show that both
 `con-ron` and `leanchecker-paranoid --from-export` exit `0` on empty files and
 header-only exports, and `leanchecker-paranoid` additionally exits `0` on
@@ -111,9 +123,9 @@ target file and preventing `-`-prefixed paths from being misparsed as flags by
 ## Exit-Code Classification
 
 Per-checker verdicts are determined strictly from process exit codes and
-enclosing job terminal states. Standard output and standard error will be
-captured as bounded diagnostics (`64 KiB` each) and are **never** used to accept
-a run. Whole-run cancellation does not enter classification or synthesis.
+enclosing job terminal states. Standard output and standard error are captured
+as bounded diagnostics (`64 KiB` each) and are **never** used to accept a run.
+Whole-run cancellation does not enter classification or synthesis.
 
 ### `con-ron` (`ConRonOutcome`)
 
@@ -192,15 +204,108 @@ Invariants enforced by `synthesize` and its hardcoded 20-cell unit test:
   spawn failure), `Error` does not preclude a caller from retrying a full run
   with a larger budget.
 
+## Host Runner, Worker Protocol, and Operational Boundaries
+
+`crates/krino-check-runner` orchestrates `con-ron` and `leanchecker-paranoid`
+through `krino-job`'s `WorkerRole::Check` jobs using the dedicated
+`krino-check-worker` binary:
+
+- **Clean launch and shared process group.** Each check job launches in a
+  fresh empty `0o700` working directory (no `.olean` entries, no symlinks)
+  with `parse_sideband_report = true`, `forward_budget_args = false`, and
+  `require_structured_report = true`. Inside `krino-check-worker`, the checker
+  child is spawned with `env_clear()` (forwarding only `TMPDIR` when set and
+  `LEAN_NUM_THREADS=1` exclusively for `leanchecker-paranoid`) and stays in
+  the worker's process group and session (no `setsid` or `setpgid`), so
+  fallback-mode process-group teardown and cgroup `cgroup.kill` terminate both
+  worker and checker together. Transient `ETXTBSY` on `Command::spawn` is
+  retried a bounded number of times (`MAX_ETXTBSY_RETRIES`) strictly inside
+  `krino-check-worker`; exhausted retries fail cleanly as `Error`.
+- **Bounded EOF draining and atomic worker result protocol.** Two reader
+  threads capture up to `64 KiB` of stdout and `64 KiB` of stderr each and
+  continue draining and discarding until EOF (setting truncation flags) so a
+  verbose checker never deadlocks on a full pipe. The worker classifies the
+  raw termination status exclusively via
+  `krino_check::checker::{classify_con_ron, classify_leanchecker_paranoid}`,
+  writes a bounded `krino.check-worker-result/0` JSON file (`<= 192 KiB`)
+  atomically via `OpenOptions::create_new(true)` on `<result>.tmp` plus
+  `sync_all()` and `rename`, and then writes
+  `final check_accepted digest=<proof_sha256>` (exit `0`) only when classified
+  as `Accepted`, or `final check_rejected digest=<proof_sha256>` (exit `1`)
+  otherwise. If `con-ron` exits `0` with `stdout_truncated == true`, the
+  truncated suffix could hide `con-ron: accepted 0 declarations`, so both the
+  worker (emits `check_rejected`, exits `1`) and the runner's reclassifier
+  treat that run fail-closed as `ConRonOutcome::Error`.
+- **Job-layer status is not a checking verdict.** At the `krino-job` layer,
+  `SemanticError::CheckerRejected` covers all non-accepted worker exits
+  (`Rejected`, `NotAccepted`, `Declined`, `Error`, pre-exec refusal, and spawn
+  failure), and a standalone fallback leaf's `Completed(Succeeded(Standard))`
+  does not represent dual acceptance. The checking verdict comes solely from
+  `krino-check-runner`'s result after reading the bounded regular result file,
+  re-invoking `krino-check`'s classifiers, and cross-checking against the job
+  terminal state and sideband report. Any missing, oversized, symlinked,
+  malformed, mismatched, or contradictory result file degrades that side to
+  `Error`; `TerminalState::ResourceExhausted` maps to `ResourceExhausted` even
+  when the worker was OOM-killed before writing a result file (preserving
+  diagnostics if a valid result file exists); `TerminalState::Cancelled` ends
+  the whole run as `CheckRunOutcome::Cancelled` without entering synthesis.
+- **Serial composite-parent orchestration and post-check reverification.**
+  `run_dual_check` submits a composite checking parent `P` (expecting 2
+  children, no parent wall-time ceiling so per-checker budgets govern) and runs
+  `con-ron` as child 1. If `con-ron` is validated as `Accepted`,
+  `leanchecker-paranoid` runs as child 2 of `P`. If `con-ron` is not accepted
+  — including when child 1 returned `Completed(Succeeded)` at the job layer
+  with a missing, malformed, or contradictory result file, in which case `P` is
+  cancelled with `CancelReason::SessionClosed` first — `leanchecker-paranoid`
+  still runs serially as a standalone `WorkerRole::Check` leaf (unless
+  whole-run cancellation was requested). After both checkers finish,
+  `handoff.reverify_after_check()` runs before synthesis and before
+  `commit_gate(P)`: tampering returns `CheckRunOutcome::Invalidated` with zero
+  committed conclusions, and `commit_gate(P)` is called and verified
+  (`EventOutcome::Applied`, committed terminal state, exact single entry in
+  `committed_conclusions()`) strictly when `synthesis.is_accepted()` holds.
+  If `commit_gate(P)` fails to apply, synthesis degrades fail-closed to
+  `Error` (recording the gate-failure reason in `con_ron.diagnostic_notes`,
+  even when `con_ron.exit_code` is `Some(0)`). Whenever the runner converges an
+  uncommitted composite parent `P` (for example, pre-submission failure of
+  child 1 or child 2, bad child 1 or child 2 result file, between-checker or
+  post-child-2 cancellation, dispatch/submission error, post-check
+  reverification failure, or commit-gate failure), it cancels `P` with
+  `CancelReason::SessionClosed` as a fixed placeholder reason: that placeholder
+  does **not** mean the caller's session was closed, and callers must read the
+  actual cause from the `CheckRunOutcome` variant, `SynthesisResult`, and
+  per-checker `diagnostic_notes`. Dedicating a fresh `SessionId` per checking
+  run is the caller's responsibility (`run_dual_check` submits directly under
+  `request.session`). In each `CheckerRunRecord`, `pinned_revision` records the
+  compiled pinned upstream revision requested by the binary spec; whether the
+  binary passed two-stage SHA-256 verification is reported solely by
+  `verified_binary_sha256` (`Some` means both staging and pre-exec digest
+  checks were confirmed; `None` means no confirmed verification result,
+  including verification failure, `ResourceExhausted`, or missing/contradictory
+  worker results).
+- **Non-cgroup fallback mode caveats.** Under non-cgroup process-group
+  fallback mode, two host boundaries apply: (1) memory budgets are **not
+  enforced** — `krino-job` records `MemoryEnforcement::UnenforcedNoCgroup`
+  (whose formatted message includes `"host has no enforced memory budget"`),
+  which callers observe on each run via
+  `CheckerRunRecord.host_record.as_ref().map(|r| &r.memory_enforcement)`
+  alongside `CheckerRunRecord.resource_usage.peak_memory_bytes == None`; and
+  (2) concurrent subprocess activity or inherited pipe descriptors can
+  occasionally cause teardown to be reported as `Unconfirmed`, turning a job
+  whose checkers both accepted into `Failed(ProtocolError)` and degrading the
+  run to `Error` (strictly fail-closed in the safe direction).
+- **Single-checker API.** `run_single_checker` accepts `&CheckedHandoff` only,
+  performs outside-cgroup staging, worker pre-exec double verification, and
+  post-check `handoff.reverify_after_check()`, and returns
+  `SingleCheckOutcome` carrying `SingleCheckerVerdict` without constructing
+  `SynthesisResult`, committing a parent conclusion, or exposing an overall
+  acceptance state.
+
 ## Serial Execution and Measured Default Budgets
 
-This section specifies the planned execution policy and default budgets for
-the upcoming host check runner (`crates/krino-check-runner`), based on
-empirical measurements against the pinned toolchain.
-
-In the planned runner, checkers will run serially by default (`con-ron` first,
+`crates/krino-check-runner` runs checkers serially by default (`con-ron` first,
 then `leanchecker-paranoid`), and regardless of the first checker's outcome,
-the second checker will still run (unless the entire check is cancelled).
+the second checker still runs unless whole-run cancellation was requested.
 
 Empirical measurements on the hosted `ubuntu-24.04-arm` runner (4 vCPU,
 16 GiB RAM, Lean v4.37.1, core corpus 7 theorems and 2 multi-theorem files):
@@ -221,15 +326,21 @@ Empirical measurements on the hosted `ubuntu-24.04-arm` runner (4 vCPU,
   cgroup v2 scope), maximum cgroup `memory.peak` `21.1 MiB` (`22,110,208 B`),
   maximum `/usr/bin/time -v` RSS `31.9 MiB` (`32,668 KiB`).
 
-Because Linux cgroup `memory.peak` may exclude already-cached clean file pages
-that appear in process RSS (illustrated by `21.1 MiB` cgroup peak vs.
-`31.9 MiB` RSS for `leanchecker-paranoid`), cgroup `memory.peak` will be
-recorded as a cgroup-local diagnostic lower bound rather than a direct
-estimate of standalone device RSS requirements.
+`peak_memory_bytes` is read from the worker's dedicated `krino-job-*.scope`
+cgroup v2 `memory.peak` file when running under cgroup v2 (`None` in fallback
+mode or outside a dedicated scope). When a cgroup OOM kills the entire scope,
+`krino-check-worker` may be terminated before writing its result file, so
+`peak_memory_bytes` may also be `None` on OOM-killed runs. Note two measurement
+caveats: first, `memory.peak` covers the entire worker scope and therefore
+**includes `krino-check-worker`'s own memory footprint** alongside the checker
+process rather than the checker alone; second, Linux cgroup `memory.peak` may
+exclude already-cached clean file pages that appear in process RSS (illustrated
+by `21.1 MiB` cgroup peak vs. `31.9 MiB` RSS for `leanchecker-paranoid`), so it
+must be interpreted as a cgroup-local diagnostic metric rather than a direct
+standalone device RSS requirement.
 
-Planned named default per-checker budgets (to be enforced via `krino-job`
-cgroup v2 `MemoryMax` and injected `JobClock` deadlines in
-`crates/krino-check-runner`):
+Named default per-checker budgets enforced via `krino-job` cgroup v2
+`MemoryMax` and injected `JobClock` deadlines in `crates/krino-check-runner`:
 
 | Checker | Default Parallelism | Time Limit | Memory Soft / Hard | Stdout / Stderr Cap |
 | --- | --- | --- | --- | --- |
