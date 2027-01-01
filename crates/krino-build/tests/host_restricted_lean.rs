@@ -1406,5 +1406,45 @@ fn choice_ambiguity_and_hyphenated_nested_private_decl() {
         reserved_rec.elaboration_messages
     );
 
+    // (d) Two ambiguous wrapper grammars around the same `#eval` produce duplicate
+    // `Lean.Parser.Command.eval` hits across both branches of the `choice` node;
+    // `dedupHits` must collapse them to 1 diagnostic at the exact inner `#eval` span.
+    let marker2 = work.path().join("ambig_wrap_marker");
+    let eval_cmd2 = format!(
+        "#eval show IO Unit from IO.FS.writeFile (\"{}\" : System.FilePath) \"NO\"",
+        escape_lean_str(&marker2)
+    );
+    let ambig_wrap_src = format!(
+        "syntax (name := ambigWrapA) \"ambig_wrap \" command : command\nsyntax (name := ambigWrapB) \"ambig_wrap \" command : command\nambig_wrap {eval_cmd2}\ndef afterAmbigWrap : Nat := 2\n"
+    );
+    let raw2 = ambig_wrap_src.as_bytes();
+    let ambig_req = RestrictedCheckRequest::new("ambig_wrap.lean", raw2.to_vec(), budget);
+    let ambig_rec = check_restricted_syntax_host(&tc, &ambig_req, &opts, ManualClock::new(0))
+        .expect("check ambig_wrap.lean");
+    assert_eq!(
+        ambig_rec.status,
+        RestrictedCheckStatus::CompletedWithSkipped { skipped_count: 1 },
+        "messages={:?}",
+        ambig_rec.elaboration_messages
+    );
+    assert_eq!(
+        ambig_rec.skipped_diagnostics.len(),
+        1,
+        "duplicate hits across ambiguous choice wrappers must be deduplicated: {:?}",
+        ambig_rec.skipped_diagnostics
+    );
+    let d2 = &ambig_rec.skipped_diagnostics[0];
+    assert_eq!(d2.kind, "Lean.Parser.Command.eval");
+    assert_eq!(&raw2[d2.span.start..d2.span.end], eval_cmd2.as_bytes());
+    assert!(!marker2.exists(), "ambig_wrap #eval must not execute");
+    assert!(
+        ambig_rec
+            .elaborated_declarations
+            .iter()
+            .any(|x| x == "afterAmbigWrap"),
+        "expected afterAmbigWrap elaborated: {:?}",
+        ambig_rec.elaborated_declarations
+    );
+
     work.cleanup().expect("cleanup");
 }
