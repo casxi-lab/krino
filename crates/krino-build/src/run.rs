@@ -213,7 +213,7 @@ impl RunRequest {
 ///
 /// `StackOverflow`, `InternalPanic`, and `UncaughtException` are stderr
 /// heuristics applied only on non-zero exit / crash; exit code `0` always
-/// classifies as [`ExitReason::Exited(0)`].
+/// classifies as [`ExitReason::Exited`]`(0)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExitReason {
     /// Process exited normally with the given exit code.
@@ -249,7 +249,7 @@ fn find_line_after_prefix(stderr: &str, prefix: &str) -> Option<String> {
 /// and captured stderr into a mutually exclusive [`ExitReason`].
 ///
 /// Precedence guarantees that [`CompletedOutcome::Succeeded`] (exit code `0`)
-/// always returns [`ExitReason::Exited(0)`] regardless of stderr text.
+/// always returns [`ExitReason::Exited`]`(0)` regardless of stderr text.
 pub fn classify_exit_reason(
     terminal: TerminalState,
     termination_signal: Option<i32>,
@@ -311,8 +311,8 @@ pub fn classify_exit_reason(
 ///   contents before launch (`Some(hex)` for [`RunMode::NativeCompiled`],
 ///   `None` for interpreted or refused runs).
 /// - `manifest_sha256` is caller-declared metadata forwarded from
-///   [`RunMode::NativeCompiled::manifest_sha256`] and is not re-verified
-///   against a build manifest file on disk.
+///   [`RunMode::NativeCompiled`] and is not re-verified against a build
+///   manifest file on disk.
 ///
 /// ```compile_fail
 /// use krino_build::{CompileOutcome, RunRecord};
@@ -417,8 +417,6 @@ pub fn validate_module_name(name: &str) -> Result<(), BuildError> {
     for seg in name.split('.') {
         if seg.is_empty()
             || seg.starts_with('-')
-            || seg == "."
-            || seg == ".."
             || !seg
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '\'')
@@ -754,8 +752,9 @@ pub fn prepare_run_command(
                         FileHashError::Io { source, .. } => BuildError::Io(source),
                         other => bad_run_req(other),
                     })?;
-                let dig = parse_digest_hex(&hex)
-                    .ok_or_else(|| bad_run_req("computed binary SHA-256 digest malformed"))?;
+                let dig = parse_digest_hex(&hex).map_err(|e| {
+                    bad_run_req(format!("computed binary SHA-256 digest malformed: {e}"))
+                })?;
                 (
                     binary_path.clone(),
                     req.args.clone(),

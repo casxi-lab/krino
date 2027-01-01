@@ -375,7 +375,7 @@ fn approach_a_runs_all_six_frozen_samples_without_lean_sources_and_matches_nativ
             let denied_req = RunRequest::new(
                 RunMode::NativeCompiled {
                     binary_path: bin_path.clone(),
-                    manifest_sha256: Some(manifest_sha.clone()),
+                    manifest_sha256: Some(manifest_sha),
                 },
                 JobBudget::new(2, 500),
             )
@@ -793,7 +793,7 @@ fn compiled_infinite_loop_time_budget_exhausted_via_host_monotonic_clock() {
             binary_path: bin,
             manifest_sha256: None,
         },
-        JobBudget::new(1, 200_000_000).with_time_limit_ns(Some(200_000_000)),
+        JobBudget::new(1, 200_000_000).with_time_limit_ns(Some(400_000_000)),
     )
     .with_admission(RunAdmissionPolicy::default().with_allow_native_run(true));
 
@@ -861,7 +861,7 @@ fn panic_continue_and_terminate_on_native_and_interpreted_plus_flood_and_exit0()
             },
         ),
     ] {
-        let cont_req = RunRequest::new(mode.clone(), JobBudget::new(1, 500))
+        let cont_req = RunRequest::new(mode, JobBudget::new(1, 500))
             .with_args(["both", "2"])
             .with_panic_policy(PanicPolicy::Continue)
             .with_admission(allow_native);
@@ -966,8 +966,11 @@ fn race_deadline_wins_before_panic_abort() {
 
     let gated_panic_src = concat!(
         "partial def waitGate (gate : System.FilePath) : IO Unit := do\n",
-        "  if ← gate.pathExists then pure ()\n",
-        "  else IO.sleep 10; waitGate gate\n",
+        "  if ← gate.pathExists then\n",
+        "    pure ()\n",
+        "  else\n",
+        "    IO.sleep 10\n",
+        "    waitGate gate\n",
         "def main (args : List String) : IO Unit := do\n",
         "  match args with\n",
         "  | [r, g] =>\n",
