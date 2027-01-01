@@ -982,6 +982,10 @@ fn rejects_same_length_valid_tamper_revalidation_limits_schema_symlinks_and_cove
     );
     assert!(!dir_partial.join("proof.ndjson").exists());
     assert!(!dir_partial.join("statement.ndjson").exists());
+    assert_eq!(
+        fs::read(dir_partial.join("manifest.json")).unwrap(),
+        b"existing"
+    );
 
     // 6. InvalidManifest via bad filenames & statement == proof.
     for (p_name, stmt) in [
@@ -1218,4 +1222,125 @@ fn rejects_same_length_valid_tamper_revalidation_limits_schema_symlinks_and_cove
         expected.insert("NotRegularFile");
     }
     assert_eq!(hit, expected, "every SealErrorKind variant must be covered");
+}
+
+#[test]
+fn enforces_rewrite_spans_invariant_explicit_close_target_controls_and_context() {
+    let tmp = TempDir::new("krino-seal-followups");
+    let proof = minimal_export("Demo");
+    let priv_parent = tmp.path().join("priv");
+    fs::create_dir(&priv_parent).unwrap();
+
+    // 1. rewrite_spans: Some(_) with statement: None rejected by seal_export_bundle.
+    let err = seal_export_bundle(&SealBundleRequest {
+        output_dir: &tmp.path().join("spans-no-stmt"),
+        proof_filename: "proof.ndjson",
+        proof_bytes: &proof,
+        statement: None,
+        targets: &["Demo"],
+        rewrite_spans: Some(vec![RewriteSpan { start: 0, end: 5 }]),
+        source_sha256: sha256(b"src"),
+        exporter_sha256: sha256(b"exp"),
+        compile_job_id: 1,
+        limits: ExportLimits::default(),
+    })
+    .unwrap_err();
+    assert_eq!(err.kind(), SealErrorKind::InvalidManifest);
+    assert!(err.message().contains("rewrite_spans"));
+
+    // 2. SealManifest::from_canonical_json_bytes rejects statement:null + non-null rewrite_spans.
+    let dir_valid = tmp.path().join("valid-proof-only");
+    let bundle = seal_sample(&dir_valid, &proof, None);
+    let valid_str = std::str::from_utf8(&bundle.manifest_bytes).unwrap();
+    let bad_spans = valid_str.replacen(
+        "\"rewrite_spans\":null",
+        "\"rewrite_spans\":[{\"end\":5,\"start\":0}]",
+        1,
+    );
+    assert_ne!(bad_spans, valid_str);
+    let err = SealManifest::from_canonical_json_bytes(bad_spans.as_bytes()).unwrap_err();
+    assert_eq!(err.kind(), SealErrorKind::InvalidManifest);
+    assert!(err.message().contains("rewrite_spans"));
+
+    // 3. CheckedHandoff::close removes private_dir on success and reports IoError when removal fails.
+    let checked_ok = open_for_check(
+        &bundle.manifest_path,
+        &dir_valid,
+        &priv_parent,
+        bundle.seal_digest,
+        ExportLimits::default(),
+    )
+    .unwrap();
+    let priv_dir_ok = checked_ok.private_dir().to_path_buf();
+    assert!(priv_dir_ok.is_dir());
+    checked_ok.close().unwrap();
+    assert!(!priv_dir_ok.exists());
+
+    let checked_gone = open_for_check(
+        &bundle.manifest_path,
+        &dir_valid,
+        &priv_parent,
+        bundle.seal_digest,
+        ExportLimits::default(),
+    )
+    .unwrap();
+    let priv_dir_gone = checked_gone.private_dir().to_path_buf();
+    fs::remove_dir_all(&priv_dir_gone).unwrap();
+    let err_close = checked_gone.close().unwrap_err();
+    assert_eq!(err_close.kind(), SealErrorKind::IoError);
+    assert!(
+        err_close
+            .message()
+            .contains(&priv_dir_gone.display().to_string())
+    );
+
+    // 4. Control characters in manifest targets rejected via seal_export_bundle & from_canonical_json_bytes.
+    for (bad_target, json_escaped) in [
+        ("A\0B", "A\\u0000B"),
+        ("A\nB", "A\\nB"),
+        ("A\tB", "A\\tB"),
+        ("A\x7fB", "A\x7fB"),
+    ] {
+        let err_bundle = seal_export_bundle(&SealBundleRequest {
+            output_dir: &tmp.path().join("ctrl-target"),
+            proof_filename: "proof.ndjson",
+            proof_bytes: &proof,
+            statement: None,
+            targets: &[bad_target],
+            rewrite_spans: None,
+            source_sha256: sha256(b"src"),
+            exporter_sha256: sha256(b"exp"),
+            compile_job_id: 1,
+            limits: ExportLimits::default(),
+        })
+        .unwrap_err();
+        assert_eq!(
+            err_bundle.kind(),
+            SealErrorKind::ExportValidation(ExportErrorKind::InvalidTarget)
+        );
+
+        let bad_target_manifest = valid_str.replacen(
+            "\"targets\":[\"Demo\"]",
+            &format!("\"targets\":[\"{json_escaped}\"]"),
+            1,
+        );
+        assert_ne!(bad_target_manifest, valid_str);
+        let err_manifest =
+            SealManifest::from_canonical_json_bytes(bad_target_manifest.as_bytes()).unwrap_err();
+        assert_eq!(err_manifest.kind(), SealErrorKind::InvalidManifest);
+        assert!(err_manifest.message().contains("targets"));
+    }
+
+    // 5. Contextual error messages include path/field context.
+    let olean_path = tmp.path().join("forbidden.olean");
+    let err_olean = open_for_check(
+        &olean_path,
+        &dir_valid,
+        &priv_parent,
+        bundle.seal_digest,
+        ExportLimits::default(),
+    )
+    .unwrap_err();
+    assert_eq!(err_olean.kind(), SealErrorKind::OleanPathRejected);
+    assert!(err_olean.message().contains("forbidden.olean"));
 }

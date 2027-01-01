@@ -733,3 +733,134 @@ fn rejects_all_body_framing_schema_index_safety_and_target_negatives() {
         "every non-InvalidHeader ExportErrorKind must be covered"
     );
 }
+
+#[test]
+fn enforces_unambiguous_targets_control_chars_and_decl_undeclared_refs() {
+    // 1. Unambiguous target resolution: decimal segments resolve ONLY to Name.num, never Name.str.
+    // (a) Only string-segment `_private.M.«0».foo` is declared -> target `_private.M.0.foo` fails.
+    let only_str_zero = export_with(&[
+        r#"{"in":1,"str":{"pre":0,"str":"_private"}}"#,
+        r#"{"in":2,"str":{"pre":1,"str":"M"}}"#,
+        r#"{"in":3,"str":{"pre":2,"str":"0"}}"#,
+        r#"{"in":4,"str":{"pre":3,"str":"foo"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"axiom":{"name":4,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+    ]);
+    let mut reader = BufReader::new(Cursor::new(only_str_zero.as_bytes()));
+    let err = validate_export_stream(&mut reader, &["_private.M.0.foo"], ExportLimits::default())
+        .unwrap_err();
+    assert_eq!(err.kind(), ExportErrorKind::MissingTarget);
+    assert!(err.message().contains("_private.M.0.foo"));
+
+    // (b) Both string `"0"` and numeric `0` exist in the name table.
+    let both_only_str_decl = export_with(&[
+        r#"{"in":1,"str":{"pre":0,"str":"_private"}}"#,
+        r#"{"in":2,"str":{"pre":1,"str":"M"}}"#,
+        r#"{"in":3,"str":{"pre":2,"str":"0"}}"#,
+        r#"{"in":4,"str":{"pre":3,"str":"foo"}}"#,
+        r#"{"in":5,"num":{"pre":2,"i":0}}"#,
+        r#"{"in":6,"str":{"pre":5,"str":"foo"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"axiom":{"name":4,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+    ]);
+    assert_eq!(
+        run(both_only_str_decl.as_bytes(), &["_private.M.0.foo"]),
+        Err(ExportErrorKind::MissingTarget)
+    );
+
+    let both_num_decl = export_with(&[
+        r#"{"in":1,"str":{"pre":0,"str":"_private"}}"#,
+        r#"{"in":2,"str":{"pre":1,"str":"M"}}"#,
+        r#"{"in":3,"str":{"pre":2,"str":"0"}}"#,
+        r#"{"in":4,"str":{"pre":3,"str":"foo"}}"#,
+        r#"{"in":5,"num":{"pre":2,"i":0}}"#,
+        r#"{"in":6,"str":{"pre":5,"str":"foo"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"axiom":{"name":6,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+    ]);
+    assert!(run(both_num_decl.as_bytes(), &["_private.M.0.foo"]).is_ok());
+
+    let both_decl = export_with(&[
+        r#"{"in":1,"str":{"pre":0,"str":"_private"}}"#,
+        r#"{"in":2,"str":{"pre":1,"str":"M"}}"#,
+        r#"{"in":3,"str":{"pre":2,"str":"0"}}"#,
+        r#"{"in":4,"str":{"pre":3,"str":"foo"}}"#,
+        r#"{"in":5,"num":{"pre":2,"i":0}}"#,
+        r#"{"in":6,"str":{"pre":5,"str":"foo"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"axiom":{"name":4,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+        r#"{"axiom":{"name":6,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+    ]);
+    assert!(run(both_decl.as_bytes(), &["_private.M.0.foo"]).is_ok());
+
+    // Overflow decimal segment fails MissingTarget cleanly.
+    assert_eq!(
+        run(
+            both_decl.as_bytes(),
+            &["_private.M.999999999999999999999999999999.foo"]
+        ),
+        Err(ExportErrorKind::MissingTarget)
+    );
+
+    // 2. Control characters in target names are rejected as InvalidTarget.
+    let minimal = export_with(&[
+        r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+    ]);
+    for bad_t in ["A\0B", "A\nB", "A\tB", "A\x7fB"] {
+        let mut r = BufReader::new(Cursor::new(minimal.as_bytes()));
+        let err = validate_export_stream(&mut r, &[bad_t], ExportLimits::default()).unwrap_err();
+        assert_eq!(err.kind(), ExportErrorKind::InvalidTarget, "for {bad_t:?}");
+    }
+
+    // 3. Undeclared constant in type/value across def, opaque, thm, axiom, and quot.
+    let decl_cases: &[(&str, &str)] = &[
+        (
+            "def type",
+            r#"{"def":{"name":2,"levelParams":[],"type":1,"value":0,"hints":"opaque","safety":"safe","all":[2]}}"#,
+        ),
+        (
+            "def value",
+            r#"{"def":{"name":2,"levelParams":[],"type":0,"value":1,"hints":"opaque","safety":"safe","all":[2]}}"#,
+        ),
+        (
+            "opaque type",
+            r#"{"opaque":{"name":2,"levelParams":[],"type":1,"value":0,"all":[2],"isUnsafe":false}}"#,
+        ),
+        (
+            "opaque value",
+            r#"{"opaque":{"name":2,"levelParams":[],"type":0,"value":1,"all":[2],"isUnsafe":false}}"#,
+        ),
+        (
+            "thm type",
+            r#"{"thm":{"name":2,"levelParams":[],"type":1,"value":0,"all":[2]}}"#,
+        ),
+        (
+            "thm value",
+            r#"{"thm":{"name":2,"levelParams":[],"type":0,"value":1,"all":[2]}}"#,
+        ),
+        (
+            "axiom type",
+            r#"{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}"#,
+        ),
+        (
+            "quot type",
+            r#"{"quot":{"name":2,"levelParams":[],"type":1,"kind":"type"}}"#,
+        ),
+    ];
+    for &(label, decl_line) in decl_cases {
+        let data = export_with(&[
+            r#"{"in":1,"str":{"pre":0,"str":"Missing"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"T"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+            decl_line,
+        ]);
+        assert_eq!(
+            run(data.as_bytes(), &["T"]),
+            Err(ExportErrorKind::UndeclaredConstant),
+            "expected UndeclaredConstant for {label}"
+        );
+    }
+}

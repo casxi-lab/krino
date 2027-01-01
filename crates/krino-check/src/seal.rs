@@ -84,14 +84,17 @@ define_error!(
     SealErrorKind
 );
 
-fn serr(k: S) -> SealError {
-    SealError::new(k, k.to_string())
+fn perr(k: S, p: &Path) -> SealError {
+    SealError::new(k, p.display().to_string())
 }
-fn req(ok: bool, k: S) -> Result<(), SealError> {
-    ok.then_some(()).ok_or_else(|| serr(k))
+fn req(ok: bool, k: S, msg: impl Into<String>) -> Result<(), SealError> {
+    ok.then_some(()).ok_or_else(|| SealError::new(k, msg))
 }
-fn bad<T>(opt: Option<T>) -> Result<T, SealError> {
-    opt.ok_or_else(|| serr(S::InvalidManifest))
+fn reqp(ok: bool, k: S, p: &Path) -> Result<(), SealError> {
+    ok.then_some(()).ok_or_else(|| perr(k, p))
+}
+fn bad<T>(opt: Option<T>, field: &str) -> Result<T, SealError> {
+    opt.ok_or_else(|| SealError::new(S::InvalidManifest, field))
 }
 fn io_err(p: &Path, e: io::Error) -> SealError {
     SealError::new(S::IoError, format!("{}: {e}", p.display()))
@@ -100,7 +103,7 @@ fn map_jcs(e: JcsError) -> SealError {
     SealError::new(S::InvalidCanonicalJson(e.kind()), e.message())
 }
 fn take_digest(o: &mut JsonObj, k: &str) -> Result<Digest, SealError> {
-    Digest::from_hex(&bad(o.str(k))?).map_err(|_| serr(S::InvalidManifest))
+    Digest::from_hex(&bad(o.str(k), k)?).map_err(|_| SealError::new(S::InvalidManifest, k))
 }
 
 /// Digest and framing metadata for one sealed export file.
@@ -209,100 +212,109 @@ impl SealManifest {
     }
     fn validate(&self) -> Result<(), SealError> {
         let h = &self.header;
-        let ok = self.schema == SEAL_SCHEMA
-            && h.first_mismatch().is_none()
-            && self.toolchain_version == h.lean_version
-            && self.toolchain_githash == h.lean_githash
-            && self.compile_job_id <= MAX_SAFE_U64
-            && !self.targets.is_empty();
-        req(ok, S::InvalidManifest)?;
+        let inv = |ok: bool, m: &str| req(ok, S::InvalidManifest, m);
+        inv(self.schema == SEAL_SCHEMA, "schema")?;
+        inv(h.first_mismatch().is_none(), "header")?;
+        inv(
+            self.toolchain_version == h.lean_version && self.toolchain_githash == h.lean_githash,
+            "toolchain",
+        )?;
+        inv(self.compile_job_id <= MAX_SAFE_U64, "compile_job_id")?;
+        inv(!self.targets.is_empty(), "targets")?;
         validate_entry(&self.proof)?;
         if let Some(ref st) = self.statement {
             validate_entry(st)?;
-            req(st.file != self.proof.file, S::InvalidManifest)?;
+            inv(st.file != self.proof.file, "statement.file")?;
         }
         let mut seen = HashSet::with_capacity(self.targets.len());
-        req(
-            self.targets
-                .iter()
-                .all(|t| export::is_valid_target_name(t) && seen.insert(t.as_str())),
-            S::InvalidManifest,
-        )?;
+        let ok_t = self
+            .targets
+            .iter()
+            .all(|t| export::is_valid_target_name(t) && seen.insert(t.as_str()));
+        inv(ok_t, "targets")?;
         if let Some(ref spans) = self.rewrite_spans {
+            inv(
+                self.statement.is_some(),
+                "rewrite_spans requires statement export",
+            )?;
             let ok = !spans.is_empty()
                 && spans
                     .iter()
                     .all(|s| s.start < s.end && s.end <= MAX_SAFE_U64)
                 && spans.windows(2).all(|w| w[0].end <= w[1].start);
-            req(ok, S::InvalidManifest)?;
+            inv(ok, "rewrite_spans")?;
         }
-        req(self.compression.is_none(), S::UnsupportedCompression)
+        req(
+            self.compression.is_none(),
+            S::UnsupportedCompression,
+            "compression",
+        )
     }
 
     fn from_json(value: JsonValue) -> Result<Self, SealError> {
         let keys = "schema header proof statement targets rewrite_spans source_sha256 toolchain exporter_sha256 compile_job_id compression";
-        let mut r = bad(JsonObj::exact(value, keys))?;
-        let mut ho = bad(r.obj("header", "exporter format lean"))?;
-        let mut exp = bad(ho.obj("exporter", "name version"))?;
-        let mut fo = bad(ho.obj("format", "version"))?;
-        let mut lo = bad(ho.obj("lean", "version githash"))?;
-        let mut tc = bad(r.obj("toolchain", "version githash"))?;
-        let entry = |v: JsonValue| -> Result<ExportFileEntry, SealError> {
-            let mut o = bad(JsonObj::exact(v, "file bytes lines sha256"))?;
+        let mut r = bad(JsonObj::exact(value, keys), "manifest")?;
+        let mut ho = bad(r.obj("header", "exporter format lean"), "header")?;
+        let mut exp = bad(ho.obj("exporter", "name version"), "header.exporter")?;
+        let mut fo = bad(ho.obj("format", "version"), "header.format")?;
+        let mut lo = bad(ho.obj("lean", "version githash"), "header.lean")?;
+        let mut tc = bad(r.obj("toolchain", "version githash"), "toolchain")?;
+        let entry = |v: JsonValue, ctx: &str| -> Result<ExportFileEntry, SealError> {
+            let mut o = bad(JsonObj::exact(v, "file bytes lines sha256"), ctx)?;
             Ok(ExportFileEntry {
-                file: bad(o.str("file"))?,
-                bytes: bad(o.u64("bytes"))?,
-                lines: bad(o.u64("lines"))?,
+                file: bad(o.str("file"), "file")?,
+                bytes: bad(o.u64("bytes"), "bytes")?,
+                lines: bad(o.u64("lines"), "lines")?,
                 sha256: take_digest(&mut o, "sha256")?,
             })
         };
         let mut targets = Vec::new();
-        for item in bad(r.arr("targets"))? {
+        for item in bad(r.arr("targets"), "targets")? {
             let JsonValue::String(s) = item else {
-                return Err(serr(S::InvalidManifest));
+                return Err(SealError::new(S::InvalidManifest, "targets"));
             };
             targets.push(s);
         }
-        let rewrite_spans = match bad(r.take("rewrite_spans"))? {
+        let rewrite_spans = match bad(r.take("rewrite_spans"), "rewrite_spans")? {
             JsonValue::Null => None,
             JsonValue::Array(items) => {
                 let mut spans = Vec::with_capacity(items.len());
                 for it in items {
-                    let mut o = bad(JsonObj::exact(it, "start end"))?;
+                    let mut o = bad(JsonObj::exact(it, "start end"), "rewrite_spans")?;
                     spans.push(RewriteSpan {
-                        start: bad(o.u64("start"))?,
-                        end: bad(o.u64("end"))?,
+                        start: bad(o.u64("start"), "start")?,
+                        end: bad(o.u64("end"), "end")?,
                     });
                 }
                 Some(spans)
             }
-            _ => return Err(serr(S::InvalidManifest)),
+            _ => return Err(SealError::new(S::InvalidManifest, "rewrite_spans")),
         };
         Ok(Self {
-            schema: bad(r.str("schema"))?,
+            schema: bad(r.str("schema"), "schema")?,
             header: ExportHeader {
-                exporter_name: bad(exp.str("name"))?,
-                exporter_version: bad(exp.str("version"))?,
-                format_version: bad(fo.str("version"))?,
-                lean_version: bad(lo.str("version"))?,
-                lean_githash: bad(lo.str("githash"))?,
+                exporter_name: bad(exp.str("name"), "header.exporter.name")?,
+                exporter_version: bad(exp.str("version"), "header.exporter.version")?,
+                format_version: bad(fo.str("version"), "header.format.version")?,
+                lean_version: bad(lo.str("version"), "header.lean.version")?,
+                lean_githash: bad(lo.str("githash"), "header.lean.githash")?,
             },
-            proof: entry(bad(r.take("proof"))?)?,
-            statement: match bad(r.take("statement"))? {
+            proof: entry(bad(r.take("proof"), "proof")?, "proof")?,
+            statement: match bad(r.take("statement"), "statement")? {
                 JsonValue::Null => None,
-                v => Some(entry(v)?),
+                v => Some(entry(v, "statement")?),
             },
             targets,
             rewrite_spans,
             source_sha256: take_digest(&mut r, "source_sha256")?,
-            toolchain_version: bad(tc.str("version"))?,
-            toolchain_githash: bad(tc.str("githash"))?,
+            toolchain_version: bad(tc.str("version"), "toolchain.version")?,
+            toolchain_githash: bad(tc.str("githash"), "toolchain.githash")?,
             exporter_sha256: take_digest(&mut r, "exporter_sha256")?,
-            compile_job_id: bad(r.u64("compile_job_id"))?,
-            compression: match bad(r.take("compression"))? {
+            compile_job_id: bad(r.u64("compile_job_id"), "compile_job_id")?,
+            compression: match bad(r.take("compression"), "compression")? {
                 JsonValue::Null => None,
                 JsonValue::String(s) => Some(s),
-                _ => return Err(serr(S::InvalidManifest)),
+                _ => return Err(SealError::new(S::InvalidManifest, "compression")),
             },
         })
     }
@@ -337,26 +349,32 @@ pub struct SealedBundle {
 /// Validates proof (and optional statement) exports, writes them alongside a
 /// canonical JCS `manifest.json`, and returns the sealed bundle and digest.
 pub fn seal_export_bundle(r: &SealBundleRequest<'_>) -> Result<SealedBundle, SealError> {
-    req(!is_forbidden_olean_path(r.output_dir), S::OleanPathRejected)?;
+    reqp(
+        !is_forbidden_olean_path(r.output_dir),
+        S::OleanPathRejected,
+        r.output_dir,
+    )?;
     let check = |file: &str, bytes: &[u8]| -> Result<(ExportHeader, ExportFileEntry), SealError> {
         validate_filename(file)?;
-        req(!bytes.starts_with(OLEAN_MAGIC), S::OleanMagicRejected)?;
+        req(!bytes.starts_with(OLEAN_MAGIC), S::OleanMagicRejected, file)?;
         let mut cur = bytes;
         let v = export::validate_export_stream(&mut cur, r.targets, r.limits)
             .map_err(|e| SealError::new(S::ExportValidation(e.kind()), e.to_string()))?;
-        let entry = ExportFileEntry {
-            file: file.to_string(),
-            bytes: v.bytes,
-            lines: v.lines,
-            sha256: v.sha256,
-        };
-        Ok((v.header, entry))
+        Ok((
+            v.header,
+            ExportFileEntry {
+                file: file.to_string(),
+                bytes: v.bytes,
+                lines: v.lines,
+                sha256: v.sha256,
+            },
+        ))
     };
     let (header, proof) = check(r.proof_filename, r.proof_bytes)?;
     let stmt = r
         .statement
         .map(|(f, b)| {
-            req(f != r.proof_filename, S::InvalidManifest)?;
+            req(f != r.proof_filename, S::InvalidManifest, "statement.file")?;
             check(f, b).map(|(_, e)| (f, b, e))
         })
         .transpose()?;
@@ -378,26 +396,22 @@ pub fn seal_export_bundle(r: &SealBundleRequest<'_>) -> Result<SealedBundle, Sea
     let manifest_bytes = canon.into_bytes();
     ensure_dir(r.output_dir, true)?;
     let mut written = Vec::with_capacity(3);
-    let mut put = |f: &str, b: &[u8]| -> Result<PathBuf, SealError> {
-        let p = write_new_file(&r.output_dir.join(f), b, false)?;
-        written.push(p.clone());
-        Ok(p)
-    };
-    let paths = (|| -> Result<_, SealError> {
-        let proof_path = put(r.proof_filename, r.proof_bytes)?;
-        let statement_path = stmt.map(|(f, b, _)| put(f, b)).transpose()?;
-        let manifest_path = put(MANIFEST_FILENAME, &manifest_bytes)?;
-        Ok((proof_path, statement_path, manifest_path))
+    let write_all = (|| -> Result<_, SealError> {
+        let mut put = |f: &str, b: &[u8]| -> Result<PathBuf, SealError> {
+            let p = write_new_file(&r.output_dir.join(f), b, false)?;
+            written.push(p.clone());
+            Ok(p)
+        };
+        let p = put(r.proof_filename, r.proof_bytes)?;
+        let s = stmt.map(|(f, b, _)| put(f, b)).transpose()?;
+        let m = put(MANIFEST_FILENAME, &manifest_bytes)?;
+        Ok((p, s, m))
     })();
-    let (proof_path, statement_path, manifest_path) = match paths {
-        Ok(p) => p,
-        Err(e) => {
-            for p in written {
-                let _ = fs::remove_file(p);
-            }
-            return Err(e);
+    let (proof_path, statement_path, manifest_path) = write_all.inspect_err(|_| {
+        for p in &written {
+            let _ = fs::remove_file(p);
         }
-    };
+    })?;
     Ok(SealedBundle {
         manifest,
         manifest_bytes,
@@ -408,7 +422,8 @@ pub fn seal_export_bundle(r: &SealBundleRequest<'_>) -> Result<SealedBundle, Sea
     })
 }
 
-/// Verified private copy of a sealed export bundle. Dropped directories are removed.
+/// Verified private copy of a sealed export bundle. Call [`CheckedHandoff::close`]
+/// for error-checked cleanup; dropping performs best-effort removal.
 #[derive(Debug)]
 pub struct CheckedHandoff {
     manifest: SealManifest,
@@ -417,6 +432,7 @@ pub struct CheckedHandoff {
     manifest_path: PathBuf,
     proof_path: PathBuf,
     statement_path: Option<PathBuf>,
+    closed: bool,
 }
 
 impl CheckedHandoff {
@@ -443,10 +459,11 @@ impl CheckedHandoff {
     /// and magic, and re-verifies canonical JCS, seal digest, byte lengths, and SHA-256.
     pub fn reverify_after_check(&self) -> Result<(), SealError> {
         ensure_dir(&self.private_dir, false)?;
-        let raw = read_manifest(&self.manifest_path)?;
+        let mp = &self.manifest_path;
+        let raw = read_manifest(mp)?;
         let (parsed, digest) = SealManifest::from_canonical_json_bytes(&raw)?;
-        req(digest == self.seal_digest, S::SealDigestMismatch)?;
-        req(parsed == self.manifest, S::ExportMismatch)?;
+        reqp(digest == self.seal_digest, S::SealDigestMismatch, mp)?;
+        reqp(parsed == self.manifest, S::ExportMismatch, mp)?;
         let stmt = self
             .statement_path
             .as_ref()
@@ -457,15 +474,21 @@ impl CheckedHandoff {
         {
             let src = open_no_follow(p)?;
             let (b, d) = stream_hash_no_olean(p, src, None, e.bytes, S::ExportMismatch)?;
-            req(b == e.bytes && d == e.sha256, S::ExportMismatch)?;
+            reqp(b == e.bytes && d == e.sha256, S::ExportMismatch, p)?;
         }
         Ok(())
     }
+    /// Removes the private handoff directory and reports any cleanup I/O error.
+    pub fn close(mut self) -> Result<(), SealError> {
+        self.closed = true;
+        remove_private_dir(&self.private_dir).map_err(|e| io_err(&self.private_dir, e))
+    }
 }
-
 impl Drop for CheckedHandoff {
     fn drop(&mut self) {
-        remove_private_dir(&self.private_dir);
+        if !self.closed {
+            let _ = remove_private_dir(&self.private_dir);
+        }
     }
 }
 
@@ -480,14 +503,15 @@ pub fn open_for_check(
     limits: ExportLimits,
 ) -> Result<CheckedHandoff, SealError> {
     for p in [manifest_path, handoff_dir, private_parent] {
-        req(!is_forbidden_olean_path(p), S::OleanPathRejected)?;
+        reqp(!is_forbidden_olean_path(p), S::OleanPathRejected, p)?;
     }
     ensure_dir(handoff_dir, false)?;
     ensure_dir(private_parent, false)?;
 
     let raw = read_manifest(manifest_path)?;
     let (manifest, seal_digest) = SealManifest::from_canonical_json_bytes(&raw)?;
-    req(seal_digest == expected_seal_digest, S::SealDigestMismatch)?;
+    let dm = seal_digest == expected_seal_digest;
+    reqp(dm, S::SealDigestMismatch, manifest_path)?;
 
     let priv_dir = create_private_dir(private_parent)?;
     let res = (|| -> Result<CheckedHandoff, SealError> {
@@ -497,6 +521,7 @@ pub fn open_for_check(
             req(
                 e.bytes <= limits.max_total_bytes,
                 S::ExportValidation(ExportErrorKind::TotalSizeExceeded),
+                &e.file,
             )?;
             let (src_p, dst_p) = (handoff_dir.join(&e.file), priv_dir.join(&e.file));
             let mut dest = create_priv_file(&dst_p)?;
@@ -511,7 +536,7 @@ pub fn open_for_check(
             dest.flush().map_err(|err| io_err(&dst_p, err))?;
             drop(dest);
             set_mode(&dst_p, 0o400)?;
-            req(b == e.bytes && d == e.sha256, S::ExportMismatch)?;
+            reqp(b == e.bytes && d == e.sha256, S::ExportMismatch, &src_p)?;
             let mut r = BufReader::new(open_no_follow(&dst_p)?);
             let v = export::validate_export_stream(&mut r, &tgs, limits)
                 .map_err(|err| SealError::new(S::ExportValidation(err.kind()), err.to_string()))?;
@@ -519,7 +544,7 @@ pub fn open_for_check(
                 && v.bytes == e.bytes
                 && v.lines == e.lines
                 && v.sha256 == e.sha256;
-            req(ok, S::ExportMismatch)?;
+            reqp(ok, S::ExportMismatch, &dst_p)?;
             Ok(dst_p)
         };
         let proof_path = copy(&manifest.proof)?;
@@ -531,10 +556,11 @@ pub fn open_for_check(
             manifest_path: priv_manifest,
             proof_path,
             statement_path,
+            closed: false,
         })
     })();
     if res.is_err() {
-        remove_private_dir(&priv_dir);
+        let _ = remove_private_dir(&priv_dir);
     }
     res
 }
@@ -560,10 +586,14 @@ fn stream_hash_no_olean(
             let take = (5 - mlen).min(chunk.len());
             magic[mlen..mlen + take].copy_from_slice(&chunk[..take]);
             mlen += take;
-            req(mlen < 5 || &magic != OLEAN_MAGIC, S::OleanMagicRejected)?;
+            reqp(
+                mlen < 5 || &magic != OLEAN_MAGIC,
+                S::OleanMagicRejected,
+                src_path,
+            )?;
         }
         total = total.saturating_add(n as u64);
-        req(total <= max_bytes, over_kind)?;
+        reqp(total <= max_bytes, over_kind, src_path)?;
         if let Some((dp, d)) = sink.as_mut() {
             d.write_all(chunk).map_err(|e| io_err(dp, e))?;
         }
@@ -579,11 +609,11 @@ fn read_manifest(path: &Path) -> Result<Vec<u8>, SealError> {
 fn open_no_follow(path: &Path) -> Result<File, SealError> {
     let check_ft = |m: io::Result<fs::Metadata>| -> Result<(), SealError> {
         let ft = m.map_err(|e| io_err(path, e))?.file_type();
-        req(!ft.is_symlink(), S::SymlinkRejected)?;
-        req(!ft.is_dir(), S::DirectoryRejected)?;
-        req(ft.is_file(), S::NotRegularFile)
+        reqp(!ft.is_symlink(), S::SymlinkRejected, path)?;
+        reqp(!ft.is_dir(), S::DirectoryRejected, path)?;
+        reqp(ft.is_file(), S::NotRegularFile, path)
     };
-    req(!is_forbidden_olean_path(path), S::OleanPathRejected)?;
+    reqp(!is_forbidden_olean_path(path), S::OleanPathRejected, path)?;
     #[cfg(not(unix))]
     check_ft(fs::symlink_metadata(path))?;
     let mut opts = OpenOptions::new();
@@ -596,7 +626,7 @@ fn open_no_follow(path: &Path) -> Result<File, SealError> {
     let file = opts.open(path).map_err(|e| {
         #[cfg(unix)]
         if e.raw_os_error() == Some(libc::ELOOP) {
-            return serr(S::SymlinkRejected);
+            return perr(S::SymlinkRejected, path);
         }
         io_err(path, e)
     })?;
@@ -605,8 +635,8 @@ fn open_no_follow(path: &Path) -> Result<File, SealError> {
 }
 fn ensure_dir(path: &Path, create: bool) -> Result<(), SealError> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => Err(serr(S::SymlinkRejected)),
-        Ok(m) if !m.is_dir() => Err(serr(S::IoError)),
+        Ok(m) if m.file_type().is_symlink() => Err(perr(S::SymlinkRejected, path)),
+        Ok(m) if !m.is_dir() => Err(perr(S::IoError, path)),
         Ok(_) => Ok(()),
         Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
             fs::create_dir_all(path).map_err(|err| io_err(path, err))
@@ -641,7 +671,7 @@ fn create_private_dir(parent: &Path) -> Result<PathBuf, SealError> {
             Err(e) => return Err(io_err(&dir, e)),
         }
     }
-    Err(serr(S::IoError))
+    Err(perr(S::IoError, parent))
 }
 
 fn create_priv_file(path: &Path) -> Result<File, SealError> {
@@ -654,16 +684,30 @@ fn create_priv_file(path: &Path) -> Result<File, SealError> {
     }
     opts.open(path).map_err(|e| io_err(path, e))
 }
-fn write_new_file(path: &Path, bytes: &[u8], read_only: bool) -> Result<PathBuf, SealError> {
+fn write_new_file_with(
+    path: &Path,
+    read_only: bool,
+    write_fn: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<PathBuf, SealError> {
     let mut f = create_priv_file(path)?;
-    f.write_all(bytes)
+    let res = write_fn(&mut f)
         .and_then(|()| f.flush())
-        .map_err(|e| io_err(path, e))?;
-    drop(f);
-    if read_only {
-        set_mode(path, 0o400)?;
-    }
+        .map_err(|e| io_err(path, e))
+        .and_then(|()| {
+            drop(f);
+            if read_only {
+                set_mode(path, 0o400)
+            } else {
+                Ok(())
+            }
+        });
+    res.inspect_err(|_| {
+        let _ = fs::remove_file(path);
+    })?;
     Ok(path.to_path_buf())
+}
+fn write_new_file(path: &Path, bytes: &[u8], read_only: bool) -> Result<PathBuf, SealError> {
+    write_new_file_with(path, read_only, |f| f.write_all(bytes))
 }
 fn set_mode(path: &Path, mode: u32) -> Result<(), SealError> {
     #[cfg(unix)]
@@ -682,7 +726,7 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), SealError> {
         Ok(())
     }
 }
-fn remove_private_dir(dir: &Path) {
+fn remove_private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(not(unix))]
     if let Ok(entries) = fs::read_dir(dir) {
         for p in entries.flatten().map(|e| e.path()) {
@@ -694,7 +738,7 @@ fn remove_private_dir(dir: &Path) {
             }
         }
     }
-    let _ = fs::remove_dir_all(dir);
+    fs::remove_dir_all(dir)
 }
 fn validate_filename(name: &str) -> Result<(), SealError> {
     let path = Path::new(name);
@@ -704,11 +748,33 @@ fn validate_filename(name: &str) -> Result<(), SealError> {
         || name.contains(['/', '\\', '\0'])
         || name.bytes().any(|b| b < 0x20 || b == 0x7F);
     let ok = !bad_ch && matches!((c.next(), c.next()), (Some(Component::Normal(_)), None));
-    req(ok, S::InvalidManifest)?;
-    req(!is_forbidden_olean_path(path), S::OleanPathRejected)
+    req(ok, S::InvalidManifest, format!("filename {name:?}"))?;
+    reqp(!is_forbidden_olean_path(path), S::OleanPathRejected, path)
 }
 fn validate_entry(e: &ExportFileEntry) -> Result<(), SealError> {
     validate_filename(&e.file)?;
     let ok = (1..=MAX_SAFE_U64).contains(&e.bytes) && (2..=MAX_SAFE_U64).contains(&e.lines);
-    req(ok, S::InvalidManifest)
+    req(ok, S::InvalidManifest, &e.file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn write_new_file_cleans_up_partial_and_preserves_existing() {
+        let p = std::env::temp_dir().join(format!("krino-seal-wnf-{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&p);
+        let e = write_new_file_with(&p, false, |f| {
+            f.write_all(b"partial")?;
+            Err(io::Error::other("injected"))
+        })
+        .unwrap_err();
+        assert_eq!(e.kind(), S::IoError);
+        assert!(!p.exists());
+        fs::write(&p, b"keep").unwrap();
+        let e2 = write_new_file(&p, b"new", false).unwrap_err();
+        assert_eq!(e2.kind(), S::IoError);
+        assert_eq!(fs::read(&p).unwrap(), b"keep");
+        let _ = fs::remove_file(&p);
+    }
 }

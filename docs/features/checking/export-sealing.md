@@ -29,8 +29,10 @@ running the proof checkers is planned outside this crate.
   enforced across all dependency tables by the `deps` step of
   `cargo xtask check`.
 - **No process spawning in library code.** Nothing under
-  `crates/krino-check/src/` uses `std::process`; running `leanexport` and the
-  proof checkers belongs outside `krino-check`. Any caller invoking
+  `crates/krino-check/src/` spawns subprocesses (`std::process::Command` is not
+  used; `seal.rs` queries only `std::process::id()` for unique private directory
+  names); running `leanexport` and the proof checkers belongs outside
+  `krino-check`. Any caller invoking
   `leanexport` must explicitly set `LEAN_SYSROOT` to the digest-verified
   toolchain directory: when `LEAN_SYSROOT` is unset, `leanexport` resolves the
   sysroot by running `lean --print-prefix` from `PATH`, which may name another
@@ -107,9 +109,16 @@ SHA-256 digest on the fly (`validate_export_stream`):
   - `proj.typeName` is settled as a constant reference.
   - `def`, `opaque`, and `thm` `all` arrays validate name-table indices without
     requiring mutual siblings to have been declared yet.
-- **Non-empty export and target presence.** Duplicate declarations are
-  rejected, streams with zero declarations fail with `EmptyExport`, and every
-  requested target constant name must be structurally declared before EOF.
+- **Non-empty export and unambiguous target resolution.** Duplicate
+  declarations are rejected, streams with zero declarations fail with
+  `EmptyExport`, targets containing control characters or empty segments fail
+  with `InvalidTarget`, and every requested target constant name must be
+  structurally declared before EOF. Target resolution maps each `.`-separated
+  segment 1-to-1 with zero ambiguity: segments matching canonical non-negative
+  decimals (`0` or `[1-9][0-9]*`, fitting in `u64`) resolve exclusively to
+  `Name.num`, and all other segments resolve exclusively to `Name.str`. Lean
+  names containing literal dots (such as `«a.b»`) cannot be expressed in dotted
+  notation and fail as `MissingTarget`.
 
 ## Canonical JCS sealing and check handoff
 
@@ -128,12 +137,23 @@ check operates on the exact artifact that was sealed.
   A `SealManifest` records `schema` (`"krino.seal/0"`), pinned `header`,
   `proof` (`file`, `bytes`, `lines`, `sha256`), optional `statement` (a second
   independent export file in the same bundle), non-empty unique `targets`,
-  optional sorted non-overlapping `rewrite_spans`, `source_sha256`,
-  `toolchain` (`version` and `githash`), `exporter_sha256`, `compile_job_id`,
-  and `compression` (currently only `null`). Absent optional fields
-  (`statement`, `rewrite_spans`, `compression`) are always serialized as
-  explicit `null` and never omitted, preventing canonical byte ambiguity. The
-  seal digest is `SHA-256(JCS(manifest))`.
+  optional sorted non-overlapping `rewrite_spans` (permitted only when
+  `statement` is present; `rewrite_spans` with `"statement": null` is rejected
+  as `InvalidManifest`), `source_sha256`, `toolchain` (`version` and `githash`),
+  `exporter_sha256`, `compile_job_id`, and `compression` (currently only
+  `null`). Absent optional fields (`statement`, `rewrite_spans`, `compression`)
+  are always serialized as explicit `null` and never omitted, preventing
+  canonical byte ambiguity. The seal digest is `SHA-256(JCS(manifest))`.
+  - **Caller-supplied provenance fields.** `source_sha256`, `exporter_sha256`,
+    and `compile_job_id` are caller-supplied provenance fields that
+    `krino-check` validates structurally (64-character lowercase hex or safe
+    integer) and binds into the canonical seal digest, but does not verify
+    against files or jobs on disk: `exporter_sha256` is verified against
+    `toolchain/lean.toml` by the toolchain installation / orchestration layer
+    (`krino-export`) before running `leanexport`, `source_sha256` is computed
+    from the input source by the caller/orchestrator and checked against the
+    source under review, and `compile_job_id` is assigned and tracked by the
+    job orchestration layer (`krino-job` / `krino-export`).
 - **Opening for check (`open_for_check`).** Opens the manifest and each export
   file using `O_NOFOLLOW | O_NONBLOCK` on Unix (rejecting symlinks, FIFOs,
   directories, and other non-regular files without blocking), rejects `.olean`
@@ -142,14 +162,21 @@ check operates on the exact artifact that was sealed.
   manifest and export file(s) into a newly created private `0o700` directory
   with `0o400` read-only file modes, and re-validates every copied export
   stream against the manifest's `header`, `bytes`, `lines`, `sha256`, and
-  `targets`. The private `0o700`/`0o400` copy reduces the risk of accidental
-  host-side tampering while checking is in progress; it is not OS or hardware
+  `targets`. Unix `O_NOFOLLOW` applies only to the final path component;
+  directory checks on `handoff_dir`, `private_parent`, and `private_dir` (in
+  `reverify_after_check`) are check-then-use (`symlink_metadata`) and cannot
+  prevent concurrent replacement of intermediate directory components. The
+  private `0o700`/`0o400` copy and no-follow opens reduce accidental tampering
+  risk; they do not eliminate host TOCTOU races or provide OS or hardware
   isolation.
-- **Post-check reverification (`reverify_after_check`).** Re-opens the private
-  manifest and export copies with no-follow opens, rejects `.olean` paths and
-  magic, and re-verifies canonical JCS manifest bytes, seal digest, byte
-  lengths, and SHA-256 digests so mid-check file replacement or tampering is
-  detected before any conclusion is accepted.
+- **Post-check reverification (`reverify_after_check`) and cleanup (`close`).**
+  `reverify_after_check` re-checks `private_dir`, re-opens the private manifest
+  and export copies with no-follow opens, rejects `.olean` paths and magic, and
+  re-verifies canonical JCS manifest bytes, seal digest, byte lengths, and
+  SHA-256 digests so mid-check file replacement or tampering is detected before
+  any conclusion is accepted. Callers can call `CheckedHandoff::close` for
+  error-checked removal of the private directory (dropping performs best-effort
+  cleanup when `close` was not called).
 
 ## Cache-only `.olean` rule and two-layer defense
 
@@ -189,7 +216,8 @@ checking boundary. Two distinct layers enforce this rule:
 - [seal.rs](../../../crates/krino-check/src/seal.rs): `SEAL_SCHEMA`,
   `OLEAN_MAGIC`, `is_forbidden_olean_path`, `ExportFileEntry`, `RewriteSpan`,
   `SealManifest`, `SealBundleRequest`, `SealedBundle`, `CheckedHandoff`,
-  `SealError`, `SealErrorKind`, `seal_export_bundle`, and `open_for_check`.
+  `CheckedHandoff::reverify_after_check`, `CheckedHandoff::close`, `SealError`,
+  `SealErrorKind`, `seal_export_bundle`, and `open_for_check`.
 
 ```rust
 use std::io::BufReader;

@@ -154,12 +154,17 @@ fn eerr(kind: E, line: Option<u64>, msg: impl Into<String>) -> ExportError {
 fn lerr(l: u64, k: E) -> ExportError {
     eerr(k, Some(l), k.to_string())
 }
-fn req(ok: bool, k: E) -> Result<(), ExportError> {
-    ok.then_some(()).ok_or_else(|| eerr(k, None, k.to_string()))
+fn lmsg(l: u64, k: E, msg: impl Into<String>) -> ExportError {
+    eerr(k, Some(l), msg)
+}
+fn req(ok: bool, k: E, msg: impl Into<String>) -> Result<(), ExportError> {
+    ok.then_some(()).ok_or_else(|| eerr(k, None, msg))
 }
 
 pub(crate) fn is_valid_target_name(target: &str) -> bool {
-    !target.is_empty() && target.split('.').all(|seg| !seg.is_empty())
+    !target.is_empty()
+        && !target.chars().any(char::is_control)
+        && target.split('.').all(|seg| !seg.is_empty())
 }
 
 /// Validates a format 3.1.0 export stream while hashing every consumed byte
@@ -169,11 +174,12 @@ pub fn validate_export_stream<R: BufRead>(
     targets: &[&str],
     limits: ExportLimits,
 ) -> Result<ValidatedExport, ExportError> {
-    req(!targets.is_empty(), E::EmptyTargets)?;
+    req(!targets.is_empty(), E::EmptyTargets, "targets is empty")?;
     let mut seen = HashSet::with_capacity(targets.len());
     for &t in targets {
-        req(is_valid_target_name(t), E::InvalidTarget)?;
-        req(seen.insert(t), E::DuplicateTarget)?;
+        let msg = || format!("target {t:?}");
+        req(is_valid_target_name(t), E::InvalidTarget, msg())?;
+        req(seen.insert(t), E::DuplicateTarget, msg())?;
     }
 
     let mut ctr = CountingReader {
@@ -210,9 +216,10 @@ pub fn validate_export_stream<R: BufRead>(
         st.process_line(&buf)?;
     }
 
-    req(st.decls > 0, E::EmptyExport)?;
+    req(st.decls > 0, E::EmptyExport, "zero declarations")?;
     for &t in targets {
-        req(st.is_target_declared(t), E::MissingTarget)?;
+        let ok = st.is_target_declared(t);
+        req(ok, E::MissingTarget, format!("target {t:?}"))?;
     }
     Ok(ValidatedExport {
         header,
@@ -304,6 +311,9 @@ impl State {
     fn ok(&self, cond: bool, k: E) -> Result<(), ExportError> {
         cond.then_some(()).ok_or_else(|| lerr(self.line, k))
     }
+    fn okm(&self, cond: bool, k: E, m: impl Into<String>) -> Result<(), ExportError> {
+        cond.then_some(()).ok_or_else(|| lmsg(self.line, k, m))
+    }
     fn bad<T>(&self, opt: Option<T>) -> Result<T, ExportError> {
         opt.ok_or_else(|| lerr(self.line, E::InvalidSchema))
     }
@@ -326,7 +336,8 @@ impl State {
         self.bad(u32::try_from(idx).ok())
     }
     fn o_u64(&self, o: &mut JsonObj, k: &str) -> Result<u64, ExportError> {
-        self.bad(o.u64(k))
+        o.u64(k)
+            .ok_or_else(|| lmsg(self.line, E::InvalidSchema, format!("field {k:?}")))
     }
     fn o_name(&self, o: &mut JsonObj, k: &str, anon: bool) -> Result<u32, ExportError> {
         self.name(self.o_u64(o, k)?, anon)
@@ -411,7 +422,11 @@ impl State {
         match key.as_str() {
             "axiom" | "quot" | "def" | "opaque" | "thm" => self.on_simple_decl(&key, val),
             "inductive" => self.on_inductive(val),
-            _ => Err(lerr(self.line, E::UnknownRecordKind)),
+            _ => Err(lmsg(
+                self.line,
+                E::UnknownRecordKind,
+                format!("record {key:?}"),
+            )),
         }
     }
 
@@ -549,9 +564,10 @@ impl State {
             }
             let n = self.exprs[id];
             let cok = n.const_ref == 0 || self.declared.contains(&n.const_ref);
+            self.okm(cok, E::UndeclaredConstant, format!("id {}", n.const_ref))?;
             let lok = (!n.needs_nat || self.lit_ok[0])
                 && (!n.needs_str || (self.lit_ok[1] && self.lit_ok[2]));
-            self.ok(cok && lok, E::UndeclaredConstant)?;
+            self.okm(lok, E::UndeclaredConstant, "literal dep undeclared")?;
             self.verified[id] = true;
             for &c in &n.children[..usize::from(n.child_count)] {
                 if !self.verified[c as usize] {
@@ -564,7 +580,7 @@ impl State {
 
     fn register(&mut self, cid: u32) -> Result<(), ExportError> {
         let fresh = self.declared.insert(cid);
-        self.ok(fresh, E::DuplicateDeclaration)?;
+        self.okm(fresh, E::DuplicateDeclaration, format!("id {cid}"))?;
         for (i, s) in [(0, 0), (3, 1), (4, 2)] {
             if self.lit_ids[i] == Some(cid) {
                 self.lit_ok[s] = true;
@@ -666,9 +682,13 @@ impl State {
             }
         }
         block.into_iter().try_for_each(|cid| self.register(cid))?;
-        crefs
-            .into_iter()
-            .try_for_each(|cid| self.ok(self.declared.contains(&cid), E::UndeclaredConstant))?;
+        crefs.into_iter().try_for_each(|cid| {
+            self.okm(
+                self.declared.contains(&cid),
+                E::UndeclaredConstant,
+                format!("id {cid}"),
+            )
+        })?;
         erefs
             .into_iter()
             .chain(rhs_erefs)
@@ -677,27 +697,21 @@ impl State {
         Ok(())
     }
     fn is_target_declared(&self, target: &str) -> bool {
-        let mut cands = vec![0u32];
+        let mut cur = 0u32;
         for seg in target.split('.') {
-            let num = if json::is_nat_decimal(seg) {
-                seg.parse().ok()
+            let key = if json::is_nat_decimal(seg) {
+                let Ok(v) = seg.parse::<u64>() else {
+                    return false;
+                };
+                NameSeg::Num(v)
             } else {
-                None
+                NameSeg::Str(seg.to_string())
             };
-            let mut next = Vec::new();
-            for &p in &cands {
-                if let Some(&id) = self.intern.get(&(p, NameSeg::Str(seg.to_string()))) {
-                    next.push(id);
-                }
-                if let Some(id) = num.and_then(|v| self.intern.get(&(p, NameSeg::Num(v)))) {
-                    next.push(*id);
-                }
-            }
-            if next.is_empty() {
+            let Some(&next) = self.intern.get(&(cur, key)) else {
                 return false;
-            }
-            cands = next;
+            };
+            cur = next;
         }
-        cands.iter().any(|id| self.declared.contains(id))
+        self.declared.contains(&cur)
     }
 }
