@@ -1,11 +1,11 @@
 # Export and sealing
 
-`krino-check` forms the trusted validation and sealing kernel for exported Lean
-proofs. Its current scope on the host checking bench is `partial`: the
-first-line export header whitelist is implemented and tested, while streaming
-body and dependency-closure validation, sealed export packaging, statement-side
-rewrite and comparison, axiom and unfinished-item analysis, acceptance policy,
-and checker invocation are planned.
+`krino-check` holds the trusted export validation code for krino. Its current
+scope on the host checking bench is `partial`: today it implements the strict
+first-line export header parser and pinned whitelist verifier, while streaming
+body and dependency-closure validation, export sealing, statement-side rewrite
+and comparison, axiom and unfinished-item analysis, acceptance policy, and
+checker invocation are planned.
 
 ## Trust boundary
 
@@ -61,8 +61,8 @@ values.
     `\n` and leaves `reader` positioned at byte 0 of line 2 on success;
   - `parse_and_verify_header_line(bytes: &[u8]) -> Result<ExportHeader, HeaderError>`,
     which verifies the first line of an in-memory byte slice;
-  - `HeaderError`, `HeaderErrorKind`, `ALL_PARSE_REJECTION_KINDS`, and
-    `ALL_REJECTION_KINDS`.
+  - `HeaderError`, `HeaderErrorKind` (with exhaustive `is_parse_rejection`),
+    and the single exhaustive `ALL_REJECTION_KINDS` table.
 
 ## Header rejection table
 
@@ -98,16 +98,17 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   verify canonical headers, reordered keys with RFC 8259 whitespace and valid
   `\uXXXX` escapes, multi-line reader positioning at byte 0 of line 2, exact
   4096-byte acceptance and 4097-byte rejection across single-slice and small
-  chunked `BufReader` boundaries, and deterministic rejection for every entry
-  in `ALL_REJECTION_KINDS` (all 22 rejection kinds, including all five
+  chunked `BufReader` boundaries, compile-time and unit-test exhaustiveness and
+  uniqueness of `ALL_REJECTION_KINDS`, and deterministic rejection for every
+  entry in `ALL_REJECTION_KINDS` (all 22 rejection kinds, including all five
   `WhitelistMismatch` fields and Unicode-escaped duplicate keys).
 - **Deterministic fixed-seed fuzz tests**
   (`crates/krino-check/tests/header_fuzz.rs`): executes 16,384 deterministic
   iterations from a fixed `SplitMix64` seed combining raw random bytes,
   mutated valid headers, and structured grammar/schema/whitelist mutations;
   asserts zero panics, asserts every accepted header equals
-  `ExportHeader::expected()`, and asserts every single kind in
-  `ALL_PARSE_REJECTION_KINDS` is hit at least once.
+  `ExportHeader::expected()`, and asserts every parse/whitelist kind in
+  `ALL_REJECTION_KINDS` (`kind.is_parse_rejection()`) is hit at least once.
 - **Pinned-toolchain `leanexport` integration test**
   (`crates/krino-check/tests/leanexport_header.rs`): marked
   `#[ignore = "requires pinned Lean toolchain"]`, compiles a minimal Lean

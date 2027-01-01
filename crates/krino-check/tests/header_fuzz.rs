@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use krino_check::header::{
-    ALL_PARSE_REJECTION_KINDS, HeaderErrorKind, MAX_HEADER_LINE_BYTES, parse_and_verify_header_line,
+    ALL_REJECTION_KINDS, HeaderErrorKind, MAX_HEADER_LINE_BYTES, parse_and_verify_header_line,
 };
 use krino_check::whitelist::{
     EXPORTER_NAME, EXPORTER_VERSION, ExportHeader, FORMAT_VERSION, LEAN_GITHASH, LEAN_VERSION,
@@ -356,7 +356,11 @@ fn deterministic_header_fuzz_covers_all_parse_rejection_kinds() {
     }
 
     assert!(accepted > 0, "expected at least one accepted valid sample");
-    for &kind in ALL_PARSE_REJECTION_KINDS {
+    for kind in ALL_REJECTION_KINDS
+        .iter()
+        .copied()
+        .filter(|k| k.is_parse_rejection())
+    {
         let count = hits.get(&kind).copied().unwrap_or(0);
         assert!(
             count >= 1,

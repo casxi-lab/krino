@@ -1,7 +1,7 @@
 [package]
 name = "krino-check"
 version = "0.1.0-dev.1"
-description = "Trusted export whitelist, validation, and sealing kernel for krino"
+description = "Trusted export first-line header parser and whitelist verifier for krino"
 edition = "2024"
 license = "MIT"
 publish = false

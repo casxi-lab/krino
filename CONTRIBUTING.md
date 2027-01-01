@@ -61,11 +61,11 @@ runs these steps in order and stops at the first one that fails:
    status and output for every file of `corpus/core/`, and every package in
    `crates/` declaring `#[ignore = "requires pinned Lean toolchain"]` passes
    its ignored Lean integration tests when run per package with
-   `KRINO_LEAN_TOOLCHAIN_DIR` pointing at the unpacked verified package and
-   `KRINO_REQUIRE_LEAN_TOOLCHAIN=1` (requiring at least one discovered package
-   and at least one passed test per package, recording both per-package
-   `crates_lean_tests_<pkg>` facts and total `crates_lean_tests` in the
-   receipt). The step downloads the release package, about 660 MB, to
+   `KRINO_LEAN_TOOLCHAIN_DIR` pointing at the unpacked verified package
+   (requiring at least one discovered package and each package's passing
+   ignored test count to be at least its declared count, recording both
+   per-package `crates_lean_tests_<pkg>` facts and total `crates_lean_tests` in
+   the receipt). The step downloads the release package, about 660 MB, to
    `target/lean/`, compares its digest, unpacks it, which takes about 4 GB, and
    compares the digests of the programs that `toolchain/lean.toml` lists. The
    package runs on 64-bit Arm Linux only, so on another computer this last step

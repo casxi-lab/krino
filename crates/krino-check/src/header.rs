@@ -78,30 +78,69 @@ impl fmt::Display for HeaderErrorKind {
     }
 }
 
-/// Every non-I/O parse and whitelist rejection kind.
-pub const ALL_PARSE_REJECTION_KINDS: &[HeaderErrorKind] = &[
-    HeaderErrorKind::EmptyInput,
-    HeaderErrorKind::LineTooLong,
-    HeaderErrorKind::MissingNewline,
-    HeaderErrorKind::CarriageReturn,
-    HeaderErrorKind::InvalidUtf8,
-    HeaderErrorKind::EmptyLine,
-    HeaderErrorKind::MalformedJson,
-    HeaderErrorKind::InvalidEscape,
-    HeaderErrorKind::LoneSurrogate,
-    HeaderErrorKind::NestingTooDeep,
-    HeaderErrorKind::TrailingContent,
-    HeaderErrorKind::NotAnObject,
-    HeaderErrorKind::DuplicateKey,
-    HeaderErrorKind::UnknownKey,
-    HeaderErrorKind::MissingKey,
-    HeaderErrorKind::InvalidFieldType,
-    HeaderErrorKind::WhitelistMismatch(HeaderField::ExporterName),
-    HeaderErrorKind::WhitelistMismatch(HeaderField::ExporterVersion),
-    HeaderErrorKind::WhitelistMismatch(HeaderField::FormatVersion),
-    HeaderErrorKind::WhitelistMismatch(HeaderField::LeanVersion),
-    HeaderErrorKind::WhitelistMismatch(HeaderField::LeanGithash),
-];
+impl HeaderErrorKind {
+    /// Returns `true` for parse, schema, and whitelist rejections produced from
+    /// in-memory bytes (every rejection kind except [`HeaderErrorKind::IoError`]).
+    pub const fn is_parse_rejection(self) -> bool {
+        match self {
+            HeaderErrorKind::IoError => false,
+            HeaderErrorKind::EmptyInput
+            | HeaderErrorKind::LineTooLong
+            | HeaderErrorKind::MissingNewline
+            | HeaderErrorKind::CarriageReturn
+            | HeaderErrorKind::InvalidUtf8
+            | HeaderErrorKind::EmptyLine
+            | HeaderErrorKind::MalformedJson
+            | HeaderErrorKind::InvalidEscape
+            | HeaderErrorKind::LoneSurrogate
+            | HeaderErrorKind::NestingTooDeep
+            | HeaderErrorKind::TrailingContent
+            | HeaderErrorKind::NotAnObject
+            | HeaderErrorKind::DuplicateKey
+            | HeaderErrorKind::UnknownKey
+            | HeaderErrorKind::MissingKey
+            | HeaderErrorKind::InvalidFieldType
+            | HeaderErrorKind::WhitelistMismatch(
+                HeaderField::ExporterName
+                | HeaderField::ExporterVersion
+                | HeaderField::FormatVersion
+                | HeaderField::LeanVersion
+                | HeaderField::LeanGithash,
+            ) => true,
+        }
+    }
+
+    /// Canonical dense index of this rejection kind in [`ALL_REJECTION_KINDS`].
+    const fn slot(self) -> usize {
+        match self {
+            HeaderErrorKind::IoError => 0,
+            HeaderErrorKind::EmptyInput => 1,
+            HeaderErrorKind::LineTooLong => 2,
+            HeaderErrorKind::MissingNewline => 3,
+            HeaderErrorKind::CarriageReturn => 4,
+            HeaderErrorKind::InvalidUtf8 => 5,
+            HeaderErrorKind::EmptyLine => 6,
+            HeaderErrorKind::MalformedJson => 7,
+            HeaderErrorKind::InvalidEscape => 8,
+            HeaderErrorKind::LoneSurrogate => 9,
+            HeaderErrorKind::NestingTooDeep => 10,
+            HeaderErrorKind::TrailingContent => 11,
+            HeaderErrorKind::NotAnObject => 12,
+            HeaderErrorKind::DuplicateKey => 13,
+            HeaderErrorKind::UnknownKey => 14,
+            HeaderErrorKind::MissingKey => 15,
+            HeaderErrorKind::InvalidFieldType => 16,
+            HeaderErrorKind::WhitelistMismatch(HeaderField::ExporterName) => 17,
+            HeaderErrorKind::WhitelistMismatch(HeaderField::ExporterVersion) => 18,
+            HeaderErrorKind::WhitelistMismatch(HeaderField::FormatVersion) => 19,
+            HeaderErrorKind::WhitelistMismatch(HeaderField::LeanVersion) => 20,
+            HeaderErrorKind::WhitelistMismatch(HeaderField::LeanGithash) => 21,
+        }
+    }
+}
+
+/// Total number of distinct [`HeaderErrorKind`] values.
+const REJECTION_KIND_COUNT: usize = 22;
 
 /// Every header rejection kind, including I/O failures.
 pub const ALL_REJECTION_KINDS: &[HeaderErrorKind] = &[
@@ -128,6 +167,15 @@ pub const ALL_REJECTION_KINDS: &[HeaderErrorKind] = &[
     HeaderErrorKind::WhitelistMismatch(HeaderField::LeanVersion),
     HeaderErrorKind::WhitelistMismatch(HeaderField::LeanGithash),
 ];
+
+const _: () = {
+    assert!(ALL_REJECTION_KINDS.len() == REJECTION_KIND_COUNT);
+    let mut index = 0;
+    while index < ALL_REJECTION_KINDS.len() {
+        assert!(ALL_REJECTION_KINDS[index].slot() == index);
+        index += 1;
+    }
+};
 
 /// Error returned when reading, parsing, or verifying an export header fails.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -234,7 +282,7 @@ fn read_bounded_first_line<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, Header
         if line.len() == MAX_HEADER_LINE_BYTES {
             loop {
                 match reader.fill_buf() {
-                    Ok(next) if next.is_empty() => {
+                    Ok([]) => {
                         return Err(HeaderError::new(
                             HeaderErrorKind::MissingNewline,
                             "export header reached EOF without a trailing newline",
@@ -870,9 +918,35 @@ mod tests {
     }
 
     #[test]
+    fn rejection_kind_table_is_exhaustive_and_unique() {
+        assert_eq!(ALL_REJECTION_KINDS.len(), REJECTION_KIND_COUNT);
+        let mut seen = BTreeSet::new();
+        for (index, &kind) in ALL_REJECTION_KINDS.iter().enumerate() {
+            assert_eq!(kind.slot(), index);
+            assert_eq!(ALL_REJECTION_KINDS[kind.slot()], kind);
+            assert!(seen.insert(kind), "duplicate rejection kind {kind:?}");
+        }
+        assert!(!HeaderErrorKind::IoError.is_parse_rejection());
+        assert_eq!(
+            ALL_REJECTION_KINDS
+                .iter()
+                .filter(|kind| kind.is_parse_rejection())
+                .count(),
+            REJECTION_KIND_COUNT - 1
+        );
+    }
+
+    #[test]
     fn rejects_every_error_kind_deterministically() {
         let valid = canonical_header();
         let mut covered: BTreeSet<HeaderErrorKind> = BTreeSet::new();
+
+        // IoError via FailingReader.
+        let mut failing = BufReader::new(FailingReader);
+        let io_err = read_and_verify_header(&mut failing).unwrap_err();
+        assert_eq!(io_err.kind(), HeaderErrorKind::IoError);
+        covered.insert(io_err.kind());
+
         let mut check_err = |input: &[u8], expected: HeaderErrorKind| {
             let err = parse_and_verify_header_line(input).unwrap_err();
             assert_eq!(
@@ -883,12 +957,6 @@ mod tests {
             );
             covered.insert(err.kind());
         };
-
-        // IoError via FailingReader.
-        let mut failing = BufReader::new(FailingReader);
-        let io_err = read_and_verify_header(&mut failing).unwrap_err();
-        assert_eq!(io_err.kind(), HeaderErrorKind::IoError);
-        covered.insert(io_err.kind());
 
         // EmptyInput
         check_err(b"", HeaderErrorKind::EmptyInput);
