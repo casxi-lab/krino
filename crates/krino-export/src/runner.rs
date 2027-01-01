@@ -273,27 +273,34 @@ fn run_worker_job<C: JobClock>(
             )));
         }
     };
-    if unconsumed && layer.terminal(job_id).is_none() {
-        layer.cancel(job_id, CancelReason::UserStop);
-        loop {
-            layer.tick_clock();
-            layer.poll_backend();
-            if layer.terminal(job_id).is_some() {
-                break;
+    if unconsumed {
+        // Drain any synchronously queued pre-launch failure (for example, an
+        // OutputPipeline construction failure inside `HostBackend::submit` before
+        // invoking the resolver) so it is reported as `JobFailed` rather than
+        // misclassified as an unwired `ExportDispatch`.
+        layer.poll_backend();
+        if layer.terminal(job_id).is_none() {
+            layer.cancel(job_id, CancelReason::UserStop);
+            loop {
+                layer.tick_clock();
+                layer.poll_backend();
+                if layer.terminal(job_id).is_some() {
+                    break;
+                }
+                let _ = layer.wait_one_event();
             }
-            let _ = layer.wait_one_event();
+            let _ = layer.take_terminal(job_id);
+            let rec = drain_job_record(layer, job_id);
+            let mut msg = "ExportDispatch was not consumed by HostBackend resolver".to_owned();
+            if rec.is_none() {
+                msg.push_str(&format!(
+                    "; worker process was not confirmed stopped before cleanup of '{}'",
+                    handoff_dir.path().display()
+                ));
+            }
+            let note = cleanup_err(&mut handoff_dir);
+            return Err(ExportRunError::InvalidRequest(append_note(msg, note)));
         }
-        let _ = layer.take_terminal(job_id);
-        let rec = drain_job_record(layer, job_id);
-        let mut msg = "ExportDispatch was not consumed by HostBackend resolver".to_owned();
-        if rec.is_none() {
-            msg.push_str(&format!(
-                "; worker process was not confirmed stopped before cleanup of '{}'",
-                handoff_dir.path().display()
-            ));
-        }
-        let note = cleanup_err(&mut handoff_dir);
-        return Err(ExportRunError::InvalidRequest(append_note(msg, note)));
     }
 
     let mut cancel_sent = false;
@@ -313,7 +320,11 @@ fn run_worker_job<C: JobClock>(
     let terminal = layer
         .take_terminal(job_id)
         .expect("terminal state present after loop");
-    let host_record = drain_job_record(layer, job_id);
+    let host_record = if unconsumed {
+        layer.backend_mut().take_record(job_id)
+    } else {
+        drain_job_record(layer, job_id)
+    };
     let final_path = handoff_dir.path().join(output_filename);
 
     if !matches!(
@@ -321,18 +332,19 @@ fn run_worker_job<C: JobClock>(
         TerminalState::Completed(CompletedOutcome::Succeeded(CompletionKind::Standard))
     ) {
         let leaked_final = fs::symlink_metadata(&final_path).is_ok();
-        let unconfirmed_stop = host_record.is_none().then(|| {
-            format!(
+        let stop_note = if unconsumed {
+            Some("job failed before worker launch".to_owned())
+        } else if host_record.is_none() {
+            Some(format!(
                 "worker process was not confirmed stopped before cleanup of '{}'",
                 handoff_dir.path().display()
-            )
-        });
+            ))
+        } else {
+            None
+        };
         let clean_note = cleanup_err(&mut handoff_dir);
         let diag = append_note(
-            append_note(
-                extract_bounded_diagnostics(host_record.as_ref()),
-                unconfirmed_stop,
-            ),
+            append_note(extract_bounded_diagnostics(host_record.as_ref()), stop_note),
             clean_note,
         );
         if leaked_final {
