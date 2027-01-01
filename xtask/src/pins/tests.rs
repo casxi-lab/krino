@@ -39,6 +39,12 @@ pub const LEAN_VERSION: &str = "4.37.1";
 pub const LEAN_GITHASH: &str = "0123456789abcdef0123456789abcdef01234567";
 "#;
 
+const CHECKER_PINS_RS: &str = r#"pub const CON_RON_COMMIT: &str = "89abcdef0123456789abcdef0123456789abcdef";
+pub const CON_RON_SHA256: &str = "4444444444444444444444444444444444444444444444444444444444444444";
+pub const LEANCHECKER_PARANOID_SHA256: &str =
+    "5555555555555555555555555555555555555555555555555555555555555555";
+"#;
+
 const BASE: &str = r#"repository = "https://github.com/leanprover/lean4"
 tag = "v4.37.1"
 commit = "0123456789abcdef0123456789abcdef01234567"
@@ -79,6 +85,7 @@ impl Fixture {
             (UPSTREAM, BASE.to_string()),
             (PATCHES, LIST.to_string()),
             (WHITELIST, WHITELIST_RS.to_string()),
+            (CHECKER_PINS, CHECKER_PINS_RS.to_string()),
             (
                 "engine/patches/0001-event-loop.patch",
                 patch(&["src/runtime/libuv.cpp", "src/Initialize.lean"]),
@@ -189,7 +196,7 @@ fn no_patch_at_all_passes() {
 
 #[test]
 fn a_missing_file_is_refused() {
-    for path in [LOCK, UPSTREAM, PATCHES, WHITELIST] {
+    for path in [LOCK, UPSTREAM, PATCHES, WHITELIST, CHECKER_PINS] {
         let mut fixture = Fixture::new().without(path);
         if path == PATCHES {
             fixture = fixture
@@ -310,6 +317,7 @@ fn a_digest_that_is_not_complete_is_refused() {
     ] {
         Fixture::new()
             .change(LOCK, commit, other)
+            .change(CHECKER_PINS, commit, other)
             .fails(&["toolchain/lean.toml:8: must be 40 hexadecimal digits in lower case"]);
     }
     for (digit, line) in [
@@ -326,11 +334,13 @@ fn a_digest_that_is_not_complete_is_refused() {
     ] {
         let digest = digit.to_string().repeat(64);
         for other in [&digest[1..], &format!("{digest}0")] {
-            Fixture::new()
-                .change(LOCK, &digest, other)
-                .fails(&[&format!(
-                    "toolchain/lean.toml:{line}: must be 64 hexadecimal digits in lower case"
-                )]);
+            let mut fixture = Fixture::new().change(LOCK, &digest, other);
+            if matches!(digit, '4' | '5') {
+                fixture = fixture.change(CHECKER_PINS, &digest, other);
+            }
+            fixture.fails(&[&format!(
+                "toolchain/lean.toml:{line}: must be 64 hexadecimal digits in lower case"
+            )]);
         }
     }
     let mut fixture = Fixture::new();
@@ -443,6 +453,69 @@ fn a_missing_duplicate_or_malformed_whitelist_constant_is_refused() {
         )
         .fails(&[
             "crates/krino-check/src/whitelist.rs:4: LEAN_VERSION: must be a plain string literal",
+        ]);
+}
+
+#[test]
+fn a_mismatched_checker_pin_constant_is_refused() {
+    for (line, const_name, from, to, expected) in [
+        (
+            1,
+            "CON_RON_COMMIT",
+            "89abcdef0123456789abcdef0123456789abcdef",
+            "0000000000000000000000000000000000000000",
+            "89abcdef0123456789abcdef0123456789abcdef",
+        ),
+        (
+            2,
+            "CON_RON_SHA256",
+            "4444444444444444444444444444444444444444444444444444444444444444",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "4444444444444444444444444444444444444444444444444444444444444444",
+        ),
+        (
+            3,
+            "LEANCHECKER_PARANOID_SHA256",
+            "5555555555555555555555555555555555555555555555555555555555555555",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "5555555555555555555555555555555555555555555555555555555555555555",
+        ),
+    ] {
+        Fixture::new()
+            .change(CHECKER_PINS, from, to)
+            .fails(&[&format!(
+                "crates/krino-check/src/checker.rs:{line}: {const_name}: must be {expected:?}, matching toolchain/lean.toml"
+            )]);
+    }
+}
+
+#[test]
+fn a_missing_duplicate_or_malformed_checker_pin_constant_is_refused() {
+    Fixture::new()
+        .change(
+            CHECKER_PINS,
+            "pub const CON_RON_COMMIT: &str = \"89abcdef0123456789abcdef0123456789abcdef\";\n",
+            "",
+        )
+        .fails(&["crates/krino-check/src/checker.rs: is missing `pub const CON_RON_COMMIT: &str`"]);
+    Fixture::new()
+        .file(
+            CHECKER_PINS,
+            &format!(
+                "{CHECKER_PINS_RS}pub const CON_RON_SHA256: &str = \"4444444444444444444444444444444444444444444444444444444444444444\";\n"
+            ),
+        )
+        .fails(&[
+            "crates/krino-check/src/checker.rs:5: CON_RON_SHA256: defined more than once",
+        ]);
+    Fixture::new()
+        .change(
+            CHECKER_PINS,
+            "\"5555555555555555555555555555555555555555555555555555555555555555\";",
+            "OTHER;",
+        )
+        .fails(&[
+            "crates/krino-check/src/checker.rs:3: LEANCHECKER_PARANOID_SHA256: must be a plain string literal",
         ]);
 }
 
