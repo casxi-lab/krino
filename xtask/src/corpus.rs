@@ -445,8 +445,540 @@ pub fn run(root: &Path, facts: &mut Facts) -> Result<(), String> {
     facts.push(("files".to_string(), cases.len().to_string()));
     compare(&cases, &|name| run_lean(&lean, &dir, name), &mut problems);
     problems.result()?;
+    run_checker_behavior_probe(root, &package.dir)?;
     run_crates_lean_tests(root, &tree, &package.dir, facts)
 }
+
+fn run_checker_behavior_probe(root: &Path, package_dir: &Path) -> Result<(), String> {
+    let work_dir = root.join("target").join("checker-probe-work");
+    let status = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(CHECKER_PROBE_SCRIPT)
+        .arg(package_dir)
+        .arg(root)
+        .arg(&work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|error| format!("cannot run python3 checker probe: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("checker behavior probe exited with {status}"))
+    }
+}
+
+const CHECKER_PROBE_SCRIPT: &str = r####"
+import hashlib, json, os, resource, shutil, signal, subprocess, sys, threading, time
+from pathlib import Path
+
+pkg = Path(sys.argv[1]).resolve()
+repo = Path(sys.argv[2]).resolve()
+work = Path(sys.argv[3]).resolve()
+if work.exists():
+    shutil.rmtree(work)
+work.mkdir(parents=True)
+
+lean = pkg / "bin" / "lean"
+leanexport = pkg / "bin" / "leanexport"
+con_ron = pkg / "bin" / "con-ron"
+paranoid = pkg / "bin" / "leanchecker-paranoid"
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def clip(data: bytes, limit: int = 1200) -> str:
+    text = data.decode("utf-8", errors="replace")
+    if len(text) <= limit:
+        return repr(text)
+    half = limit // 2
+    return repr(text[:half]) + f" ...<{len(text) - 2*half} omitted>... " + repr(text[-half:])
+
+def _drain(stream, cap: int, out_list: list):
+    buf = bytearray()
+    while True:
+        chunk = stream.read(8192)
+        if not chunk:
+            break
+        if len(buf) < cap:
+            buf.extend(chunk[: cap - len(buf)])
+    out_list.append(bytes(buf))
+
+def run_wait4(cmd, cwd=None, env=None, timeout=120, preexec_fn=None):
+    t0 = time.monotonic()
+    p = subprocess.Popen(
+        [str(c) for c in cmd],
+        cwd=str(cwd) if cwd else None,
+        env=env if env is not None else {},
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        preexec_fn=preexec_fn,
+    )
+    out_box, err_box = [], []
+    t_out = threading.Thread(target=_drain, args=(p.stdout, 65536, out_box), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(p.stderr, 65536, err_box), daemon=True)
+    t_out.start()
+    t_err.start()
+    timed_out = [False]
+    def on_timeout():
+        timed_out[0] = True
+        try:
+            os.kill(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    timer = threading.Timer(timeout, on_timeout)
+    timer.start()
+    try:
+        _, status, rusage = os.wait4(p.pid, 0)
+    finally:
+        timer.cancel()
+    p.returncode = -os.WTERMSIG(status) if os.WIFSIGNALED(status) else os.WEXITSTATUS(status)
+    t_out.join(timeout=5)
+    t_err.join(timeout=5)
+    p.stdout.close()
+    p.stderr.close()
+    dt_ms = (time.monotonic() - t0) * 1000.0
+    sig = os.WTERMSIG(status) if os.WIFSIGNALED(status) else None
+    code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else None
+    return {
+        "code": code,
+        "sig": sig,
+        "timed_out": timed_out[0],
+        "dt_ms": round(dt_ms, 2),
+        "rss_kib": rusage.ru_maxrss,
+        "stdout": out_box[0] if out_box else b"",
+        "stderr": err_box[0] if err_box else b"",
+    }
+
+def show(label: str, r: dict):
+    print(
+        f"  [{label}] code={r['code']} sig={r['sig']} to={r['timed_out']} "
+        f"ms={r['dt_ms']} rss_kib={r['rss_kib']} "
+        f"out={clip(r['stdout'])} err={clip(r['stderr'])}",
+        flush=True,
+    )
+
+SCOPE_WRAPPER = """cg=$(sed -n 's/^0:://p' /proc/self/cgroup)
+sf="$1"; shift
+(echo 500 > /proc/self/oom_score_adj 2>/dev/null || true; exec /usr/bin/env -i -- "$@") &
+wpid=$!
+wait "$wpid"
+rc=$?
+sig=""
+if [ "$rc" -gt 128 ] && [ "$rc" -le 192 ]; then sig=$(kill -l "$rc" 2>/dev/null || true); fi
+oom=$(awk '$1=="oom_kill"{print $2}' "/sys/fs/cgroup$cg/memory.events" 2>/dev/null || echo -1)
+peak=$(cat "/sys/fs/cgroup$cg/memory.peak" 2>/dev/null || echo -1)
+printf 'rc=%s\\nsig=%s\\noom_kill=%s\\nmemory_peak=%s\\ncg=%s\\n' "$rc" "$sig" "$oom" "$peak" "$cg" > "$sf.done"
+exit "$rc"
+"""
+
+scope_seq = [0]
+def run_in_scope(label: str, mem_max_bytes: int, env_pairs: list, prog_and_args: list, cwd: Path, timeout: int = 120):
+    scope_seq[0] += 1
+    unit = f"krino-probe-{os.getpid()}-{scope_seq[0]}.scope"
+    sf = work / f"scope-{scope_seq[0]}"
+    cmd = [
+        "systemd-run", "--user", "--scope", "--quiet",
+        f"--unit={unit}",
+        "-p", "Delegate=yes",
+        "-p", "MemoryAccounting=yes",
+        "-p", f"MemoryMax={mem_max_bytes}",
+        "-p", "MemorySwapMax=0",
+        "--", "/bin/sh", "-c", SCOPE_WRAPPER, "_", str(sf),
+    ] + list(env_pairs) + [str(x) for x in prog_and_args]
+    host_env = dict(os.environ)
+    host_env.pop("LD_PRELOAD", None)
+    host_env.pop("LD_LIBRARY_PATH", None)
+    r = run_wait4(cmd, cwd=cwd, env=host_env, timeout=timeout)
+    done_path = Path(f"{sf}.done")
+    meta = {}
+    if done_path.is_file():
+        for line in done_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                meta[k] = v
+    print(
+        f"  [scope:{label}] mem_max={mem_max_bytes} code={r['code']} sig={r['sig']} to={r['timed_out']} "
+        f"ms={r['dt_ms']} done_rc={meta.get('rc')} done_sig={meta.get('sig')} "
+        f"oom_kill={meta.get('oom_kill')} peak_bytes={meta.get('memory_peak')} "
+        f"out={clip(r['stdout'])} err={clip(r['stderr'])}",
+        flush=True,
+    )
+    return r, meta
+
+def compile_and_export(tag: str, module: str, source: str, targets: list, abort_on_panic: bool = True):
+    d = work / f"exp_{tag}"
+    d.mkdir(parents=True, exist_ok=True)
+    lean_f = f"{module}.lean"
+    olean_f = f"{module}.olean"
+    (d / lean_f).write_text(source, encoding="utf-8")
+    rc = run_wait4([lean, "-o", olean_f, lean_f], cwd=d, env={})
+    if rc["code"] != 0:
+        show(f"compile-fail:{tag}", rc)
+        raise RuntimeError(f"lean failed for {tag}")
+    exp_env = {"LEAN_SYSROOT": str(pkg), "LEAN_PATH": str(d), "TMPDIR": str(d)}
+    if abort_on_panic:
+        exp_env["LEAN_ABORT_ON_PANIC"] = "1"
+    args = [leanexport, module, "--"] + list(targets)
+    re = run_wait4(args, cwd=d, env=exp_env)
+    out_path = d / f"{tag}.ndjson"
+    out_path.write_bytes(re["stdout"])
+    return out_path, re
+
+print("================ CHECKER BEHAVIOR PROBE START ================", flush=True)
+print(f"cpu_count={os.cpu_count()}", flush=True)
+for line in Path("/proc/meminfo").read_text().splitlines()[:3]:
+    print(" ", line, flush=True)
+
+print("\n--- SECTION 1: BINARIES AND DYNAMIC LIBRARIES ---", flush=True)
+for name, binp in [("con-ron", con_ron), ("leanchecker-paranoid", paranoid)]:
+    print(f"  binary={name} size={binp.stat().st_size} sha256={sha256_file(binp)}", flush=True)
+    for tool, targs in [("ldd", ["ldd", str(binp)]), ("readelf", ["readelf", "-d", str(binp)])]:
+        if shutil.which(tool):
+            r = run_wait4(targs, env={"PATH": "/usr/bin:/bin"})
+            print(f"  [{name}:{tool}] code={r['code']}\n{r['stdout'].decode('utf-8', 'replace').rstrip()}", flush=True)
+            if r["stderr"]:
+                print(f"  [{name}:{tool}:stderr] {clip(r['stderr'])}", flush=True)
+
+print("\n--- SECTION 2: EMPTY EXPORTS, HELP, CLI AND NONEXISTENT TARGETS ---", flush=True)
+scratch = work / "scratch"
+scratch.mkdir()
+base_env = {"TMPDIR": str(scratch), "LEAN_NUM_THREADS": "1"}
+
+empty_f = work / "empty.ndjson"
+empty_f.write_bytes(b"")
+
+meta_line = (
+    '{"meta":{"exporter":{"name":"lean4export","version":"3.1.0"},'
+    '"format":{"version":"3.1.0"},'
+    '"lean":{"version":"4.37.1","githash":"6be762c4573d467cf3159beda61a8e74cc269a36"}}}\n'
+)
+hdr_only_f = work / "header_only.ndjson"
+hdr_only_f.write_text(meta_line, encoding="utf-8")
+
+ind_src = (repo / "corpus" / "core" / "induction.lean").read_text(encoding="utf-8")
+ind_path, _ = compile_and_export("induction_probe", "InductionProbe", ind_src, ["total_append"])
+
+# Nonexistent target passed to leanexport without and with LEAN_ABORT_ON_PANIC=1
+notgt_noabort_path, notgt_noabort_re = compile_and_export(
+    "notgt_noabort", "NoTgtA", ind_src, ["NoSuchTheorem"], abort_on_panic=False
+)
+show("leanexport-notgt-noabort", notgt_noabort_re)
+print(f"  [notgt-noabort-bytes] len={notgt_noabort_path.stat().st_size} content={clip(notgt_noabort_path.read_bytes())}", flush=True)
+
+notgt_abort_path, notgt_abort_re = compile_and_export(
+    "notgt_abort", "NoTgtB", ind_src, ["NoSuchTheorem"], abort_on_panic=True
+)
+show("leanexport-notgt-abort", notgt_abort_re)
+print(f"  [notgt-abort-bytes] len={notgt_abort_path.stat().st_size} content={clip(notgt_abort_path.read_bytes())}", flush=True)
+
+missing_f = work / "does_not_exist.ndjson"
+dir_f = work / "some_dir"
+dir_f.mkdir()
+fifo_f = work / "some_fifo"
+os.mkfifo(fifo_f)
+
+cli_cases = [
+    ("con-ron:empty-file", [con_ron, "--jobs=1", "--", empty_f]),
+    ("paranoid:empty-file", [paranoid, "--from-export", empty_f]),
+    ("con-ron:header-only", [con_ron, "--jobs=1", "--", hdr_only_f]),
+    ("paranoid:header-only", [paranoid, "--from-export", hdr_only_f]),
+    ("con-ron:notgt-noabort-export", [con_ron, "--jobs=1", "--", notgt_noabort_path]),
+    ("paranoid:notgt-noabort-export", [paranoid, "--from-export", notgt_noabort_path]),
+    ("con-ron:help", [con_ron, "--help"]),
+    ("paranoid:help", [paranoid, "--help"]),
+    ("paranoid:from-export-help", [paranoid, "--from-export", "--help"]),
+    ("con-ron:no-args", [con_ron]),
+    ("paranoid:from-export-no-file", [paranoid, "--from-export"]),
+    ("con-ron:missing-file", [con_ron, "--jobs=1", "--", missing_f]),
+    ("paranoid:missing-file", [paranoid, "--from-export", missing_f]),
+    ("con-ron:dir", [con_ron, "--jobs=1", "--", dir_f]),
+    ("paranoid:dir", [paranoid, "--from-export", dir_f]),
+    ("con-ron:fifo", [con_ron, "--jobs=1", "--", fifo_f]),
+    ("paranoid:fifo-3s", [paranoid, "--from-export", fifo_f]),
+    ("con-ron:unknown-flag", [con_ron, "--bogus", "--", ind_path]),
+    ("paranoid:unknown-flag", [paranoid, "--from-export", "--bogus", ind_path]),
+    ("con-ron:empty-env", [con_ron, "--jobs=1", "--", ind_path]),
+    ("paranoid:empty-env", [paranoid, "--from-export", ind_path]),
+]
+for label, cmd in cli_cases:
+    env = {} if label.endswith("empty-env") else base_env
+    to = 3 if "fifo" in label else 30
+    show(label, run_wait4(cmd, cwd=scratch, env=env, timeout=to))
+
+print("\n--- SECTION 3: FULL EXIT CODE TABLE AND QUOT POST-CHECK ---", flush=True)
+# 3a. Corrupted proof term (valid 3.1.0 schema & closure, wrong type in thm.value)
+triv_path, _ = compile_and_export("triv_ok", "TrivOk", "theorem bad_proof : 1 = 1 := rfl\n", ["bad_proof"])
+triv_lines = triv_path.read_text(encoding="utf-8").splitlines()
+mut_lines = []
+sort0_ie = None
+mutated_thm = 0
+for line in triv_lines:
+    obj = json.loads(line)
+    if "ie" in obj and obj.get("sort") == 0 and sort0_ie is None:
+        sort0_ie = obj["ie"]
+    if "thm" in obj:
+        assert sort0_ie is not None, "expected sort 0 before thm"
+        obj["thm"]["value"] = sort0_ie
+        mutated_thm += 1
+        mut_lines.append(json.dumps(obj, separators=(",", ":")))
+    else:
+        mut_lines.append(line)
+assert mutated_thm == 1
+bad_proof_f = work / "bad_proof.ndjson"
+bad_proof_f.write_text("\n".join(mut_lines) + "\n", encoding="utf-8")
+
+# 3b. Custom axiom
+custom_ax_path, _ = compile_and_export(
+    "custom_ax", "CustomAx",
+    "axiom my_custom_ax : False\ntheorem uses_custom : False := my_custom_ax\n",
+    ["uses_custom"],
+)
+
+# 3c. native_decide
+native_path, _ = compile_and_export(
+    "native_dec", "NativeDec",
+    "theorem uses_native : 2 + 2 = 4 := by native_decide\n",
+    ["uses_native"],
+)
+
+# 3d. sorryAx
+unfin_src = (repo / "corpus" / "core" / "unfinished.lean").read_text(encoding="utf-8")
+sorry_path, _ = compile_and_export("sorry_case", "SorryCase", unfin_src, ["later"])
+
+# 3e. Malformed formats
+bad_json_f = work / "bad_json.ndjson"
+bad_json_f.write_text(meta_line + "{not valid json\n", encoding="utf-8")
+
+no_meta_f = work / "no_meta.ndjson"
+no_meta_f.write_text('{"in":1,"str":{"pre":0,"str":"A"}}\n', encoding="utf-8")
+
+bad_utf8_f = work / "bad_utf8.ndjson"
+bad_utf8_f.write_bytes(meta_line.encode("utf-8") + b'{"in":1,"str":{"pre":0,"str":"\xff"}}\n')
+
+bad_surrogate_f = work / "bad_surrogate.ndjson"
+bad_surrogate_f.write_text(meta_line + '{"in":1,"str":{"pre":0,"str":"\\uD800"}}\n', encoding="utf-8")
+
+# 3f. Quotient post-check tamper on quotient.lean -> Difference.shift
+quot_src = (repo / "corpus" / "core" / "quotient.lean").read_text(encoding="utf-8")
+quot_path, _ = compile_and_export("quot_ok", "QuotOk", quot_src, ["Difference.shift"])
+q_lines = quot_path.read_text(encoding="utf-8").splitlines()
+parents = {}
+quot_mk_nid = None
+q_sort0_ie = None
+q_mut_lines = []
+q_mut_cnt = 0
+for line in q_lines:
+    obj = json.loads(line)
+    if "in" in obj and "str" in obj:
+        nid = obj["in"]
+        parents[nid] = (obj["str"]["pre"], obj["str"]["str"])
+        # Reconstruct full name
+        segs, cur = [], nid
+        while cur != 0 and cur in parents:
+            p, s = parents[cur]
+            segs.append(s)
+            cur = p
+        segs.reverse()
+        if segs == ["Quot", "mk"]:
+            quot_mk_nid = nid
+    if "ie" in obj and obj.get("sort") == 0 and q_sort0_ie is None:
+        q_sort0_ie = obj["ie"]
+    if "quot" in obj and quot_mk_nid is not None and obj["quot"]["name"] == quot_mk_nid:
+        assert q_sort0_ie is not None
+        obj["quot"]["levelParams"] = []
+        obj["quot"]["type"] = q_sort0_ie
+        q_mut_cnt += 1
+        q_mut_lines.append(json.dumps(obj, separators=(",", ":")))
+    else:
+        q_mut_lines.append(line)
+assert q_mut_cnt == 1, f"expected 1 Quot.mk mutation, got {q_mut_cnt}"
+bad_quot_f = work / "bad_quot.ndjson"
+bad_quot_f.write_text("\n".join(q_mut_lines) + "\n", encoding="utf-8")
+
+exit_cases = [
+    ("accepted", ind_path),
+    ("rejected-bad-proof", bad_proof_f),
+    ("custom-axiom", custom_ax_path),
+    ("native-decide", native_path),
+    ("sorry-ax", sorry_path),
+    ("malformed-json", bad_json_f),
+    ("malformed-no-meta", no_meta_f),
+    ("malformed-bad-utf8", bad_utf8_f),
+    ("malformed-lone-surrogate", bad_surrogate_f),
+    ("quot-postcheck-tamper", bad_quot_f),
+]
+for label, fpath in exit_cases:
+    show(f"con-ron:{label}", run_wait4([con_ron, "--jobs=1", "--", fpath], cwd=scratch, env=base_env))
+    show(f"paranoid:{label}", run_wait4([paranoid, "--from-export", fpath], cwd=scratch, env=base_env))
+
+# 3g. Signal termination on a kernel-reduction theorem
+slow_src = """def work : Nat -> Nat -> Nat
+  | 0, k => k
+  | n + 1, k => work n (k + 1) + work n (k + 2)
+set_option maxHeartbeats 2000000 in
+theorem slow_thm : work 15 0 = 737280 := rfl
+"""
+try:
+    slow_path, _ = compile_and_export("slow_sig", "SlowSig", slow_src, ["slow_thm"])
+    for sig_name, sig_num in [("SIGTERM", signal.SIGTERM), ("SIGKILL", signal.SIGKILL)]:
+        for cname, cmd in [
+            ("con-ron", [con_ron, "--jobs=1", "--", slow_path]),
+            ("paranoid", [paranoid, "--from-export", slow_path]),
+        ]:
+            t0 = time.monotonic()
+            p = subprocess.Popen([str(c) for c in cmd], cwd=str(scratch), env=base_env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            time.sleep(0.03)
+            try:
+                os.kill(p.pid, sig_num)
+            except ProcessLookupError:
+                pass
+            _, st, ru = os.wait4(p.pid, 0)
+            out_b = p.stdout.read(4096)
+            err_b = p.stderr.read(4096)
+            p.stdout.close(); p.stderr.close()
+            code = os.WEXITSTATUS(st) if os.WIFEXITED(st) else None
+            sig = os.WTERMSIG(st) if os.WIFSIGNALED(st) else None
+            print(
+                f"  [signal:{cname}:{sig_name}] code={code} sig={sig} ms={round((time.monotonic()-t0)*1000,2)} "
+                f"out={clip(out_b)} err={clip(err_b)}",
+                flush=True,
+            )
+except Exception as exc:
+    print(f"  [signal-probe-error] {exc}", flush=True)
+
+print("\n--- SECTION 4: OOM AND RLIMIT_AS BEHAVIOR ---", flush=True)
+num_src = (repo / "corpus" / "core" / "numbers.lean").read_text(encoding="utf-8")
+num_both_path, _ = compile_and_export("numbers_both", "NumbersBoth", num_src, ["factors_of_mersenne_67", "remainder"])
+
+# Check systemd-run --user memory delegation
+probe_env_pairs = [f"TMPDIR={scratch}", "LEAN_NUM_THREADS=1"]
+for mem_mib in [4, 8, 16, 32, 64]:
+    mem_bytes = mem_mib * 1024 * 1024
+    run_in_scope(f"con-ron-oom-{mem_mib}M", mem_bytes, probe_env_pairs, [con_ron, "--jobs=1", "--", num_both_path], scratch, timeout=60)
+    run_in_scope(f"paranoid-oom-{mem_mib}M", mem_bytes, probe_env_pairs, [paranoid, "--from-export", num_both_path], scratch, timeout=60)
+
+# Worker + child checker OOM test inside cgroup v2 scope: check if parent worker survives to write result file
+WORKER_OOM_PY = """import os, subprocess, sys
+out_path = sys.argv[1]
+child_adj = sys.argv[2]
+cmd = sys.argv[3:]
+def bump_adj():
+    if child_adj != "none":
+        try:
+            with open("/proc/self/oom_score_adj", "w") as f:
+                f.write(child_adj)
+        except OSError:
+            pass
+p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=bump_adj)
+out, err = p.communicate()
+cg = ""
+for l in open("/proc/self/cgroup"):
+    if l.startswith("0::"):
+        cg = l[3:].strip()
+peak = open(f"/sys/fs/cgroup{cg}/memory.peak").read().strip() if cg else "-1"
+oom = "-1"
+if cg:
+    for l in open(f"/sys/fs/cgroup{cg}/memory.events"):
+        if l.startswith("oom_kill "):
+            oom = l.split()[1]
+with open(out_path, "w") as f:
+    f.write(f"worker_survived=1 child_rc={p.returncode} peak={peak} oom={oom} out_len={len(out)} err_len={len(err)}\\n")
+print(f"worker_survived=1 child_rc={p.returncode} peak={peak} oom={oom}")
+"""
+worker_oom_script = work / "worker_oom.py"
+worker_oom_script.write_text(WORKER_OOM_PY, encoding="utf-8")
+print("\n--- SECTION 4b: WORKER+CHILD OOM SURVIVAL IN CGROUP V2 ---", flush=True)
+for cname, ccmd in [
+    ("con-ron", [con_ron, "--jobs=1", "--", num_both_path]),
+    ("paranoid", [paranoid, "--from-export", num_both_path]),
+]:
+    for mem_mib in [8, 16, 32]:
+        for adj in ["none", "900"]:
+            res_f = work / f"wres_{cname}_{mem_mib}_{adj}.txt"
+            if res_f.exists():
+                res_f.unlink()
+            run_in_scope(
+                f"worker-oom:{cname}:{mem_mib}M:adj={adj}",
+                mem_mib * 1024 * 1024,
+                probe_env_pairs,
+                [sys.executable, "-I", str(worker_oom_script), str(res_f), adj] + [str(x) for x in ccmd],
+                scratch,
+                timeout=60,
+            )
+            if res_f.is_file():
+                print(f"    result_file={res_f.read_text().strip()}", flush=True)
+            else:
+                print("    result_file=ABSENT", flush=True)
+
+# Compare RLIMIT_AS on con-ron (demonstrating 1 GiB virtual stack reservation vs cgroup MemoryMax)
+for as_mib in [256, 512, 2048]:
+    def set_as(limit=as_mib * 1024 * 1024):
+        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+    show(f"con-ron:rlimit_as={as_mib}M:jobs=1", run_wait4([con_ron, "--jobs=1", "--", ind_path], cwd=scratch, env=base_env, preexec_fn=set_as))
+
+print("\n--- SECTION 5: 7 FROZEN THEOREMS + JOBS=1,2,4 + /usr/bin/time -v vs memory.peak ---", flush=True)
+has_gnu_time = Path("/usr/bin/time").is_file()
+print(f"  has_usr_bin_time={has_gnu_time}", flush=True)
+def run_gnu_time(label: str, cmd: list):
+    if not has_gnu_time:
+        return
+    r = run_wait4(["/usr/bin/time", "-v"] + [str(x) for x in cmd], cwd=scratch, env=base_env)
+    rss_line = ""
+    for line in r["stderr"].decode("utf-8", errors="replace").splitlines():
+        if "Maximum resident set size" in line or "Elapsed (wall clock)" in line:
+            rss_line += line.strip() + " | "
+    print(f"  [time-v:{label}] code={r['code']} {rss_line.rstrip(' | ')}", flush=True)
+
+frozen = [
+    ("case-induction", "induction", "IndM", ["total_append"]),
+    ("case-indexed", "indexed", "IdxM", ["Vec.length_toList"]),
+    ("case-quotient-equiv", "quotient", "QuotM1", ["Same.equivalence"]),
+    ("case-quotient-shift", "quotient", "QuotM2", ["Difference.shift"]),
+    ("case-numbers-mersenne", "numbers", "NumM1", ["factors_of_mersenne_67"]),
+    ("case-numbers-rem", "numbers", "NumM2", ["remainder"]),
+    ("case-recursion", "recursion", "RecM", ["euclid_zero"]),
+    ("file-quotient", "quotient", "QuotAll", ["Same.equivalence", "Difference.shift"]),
+    ("file-numbers", "numbers", "NumAll", ["factors_of_mersenne_67", "remainder"]),
+]
+largest_path = None
+largest_bytes = 0
+for cid, stem, mod, tgts in frozen:
+    src = (repo / "corpus" / "core" / f"{stem}.lean").read_text(encoding="utf-8")
+    epath, _ = compile_and_export(cid.replace("-", "_"), mod, src, tgts)
+    ebytes = epath.stat().st_size
+    elines = epath.read_bytes().count(b"\n")
+    if ebytes > largest_bytes:
+        largest_bytes = ebytes
+        largest_path = (cid, epath)
+    print(f"  === {cid} ({stem}.lean {tgts}) bytes={ebytes} lines={elines} ===", flush=True)
+    for jobs in [1, 2, 4]:
+        env_j = {"TMPDIR": str(scratch), "LEAN_NUM_THREADS": str(jobs)}
+        show(f"{cid}:con-ron:j={jobs}", run_wait4([con_ron, f"--jobs={jobs}", "--", epath], cwd=scratch, env=env_j))
+    show(f"{cid}:paranoid", run_wait4([paranoid, "--from-export", epath], cwd=scratch, env=base_env))
+    run_gnu_time(f"{cid}:con-ron:j=1", [con_ron, "--jobs=1", "--", epath])
+    run_gnu_time(f"{cid}:paranoid", [paranoid, "--from-export", epath])
+    run_in_scope(f"{cid}:con-ron:j=1:256M", 256 * 1024 * 1024, probe_env_pairs, [con_ron, "--jobs=1", "--", epath], scratch)
+    run_in_scope(f"{cid}:paranoid:256M", 256 * 1024 * 1024, probe_env_pairs, [paranoid, "--from-export", epath], scratch)
+
+if largest_path is not None:
+    lcid, lpath = largest_path
+    print(f"\n--- SECTION 6: CON-RON JOBS=1,2,4 UNDER CGROUP MEMORYMAX ON LARGEST ({lcid}) ---", flush=True)
+    for mem_mib in [128, 256, 512]:
+        for jobs in [1, 2, 4]:
+            ep = [f"TMPDIR={scratch}", f"LEAN_NUM_THREADS={jobs}"]
+            run_in_scope(f"largest:con-ron:j={jobs}:{mem_mib}M", mem_mib * 1024 * 1024, ep, [con_ron, f"--jobs={jobs}", "--", lpath], scratch)
+
+print("================ CHECKER BEHAVIOR PROBE END ================", flush=True)
+"####;
 
 #[cfg(test)]
 mod tests {
