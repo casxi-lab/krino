@@ -384,7 +384,7 @@ fn pinned_corpus_exports_validate_seal_open_check_oracle_and_reverify() {
     .unwrap_err();
     assert_eq!(err_nat.kind(), ExportErrorKind::UndeclaredConstant);
     assert!(
-        err_nat.message().starts_with("id ") || err_nat.message() == "literal dep undeclared",
+        err_nat.message().starts_with("id "),
         "unexpected Nat rejection detail: {:?}",
         err_nat.message()
     );
