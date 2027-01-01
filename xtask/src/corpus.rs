@@ -627,9 +627,47 @@ def compile_and_export(tag: str, module: str, source: str, targets: list, abort_
     if abort_on_panic:
         exp_env["LEAN_ABORT_ON_PANIC"] = "1"
     args = [leanexport, module, "--"] + list(targets)
-    re = run_wait4(args, cwd=d, env=exp_env)
     out_path = d / f"{tag}.ndjson"
-    out_path.write_bytes(re["stdout"])
+    t0 = time.monotonic()
+    with open(out_path, "wb") as out_f:
+        p = subprocess.Popen(
+            [str(c) for c in args],
+            cwd=str(d),
+            env=exp_env,
+            stdin=subprocess.DEVNULL,
+            stdout=out_f,
+            stderr=subprocess.PIPE,
+        )
+        err_box = []
+        t_err = threading.Thread(target=_drain, args=(p.stderr, 65536, err_box), daemon=True)
+        t_err.start()
+        timed_out = [False]
+        def on_timeout():
+            timed_out[0] = True
+            try:
+                os.kill(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        timer = threading.Timer(120, on_timeout)
+        timer.start()
+        try:
+            _, status, rusage = os.wait4(p.pid, 0)
+        finally:
+            timer.cancel()
+        t_err.join(timeout=5)
+        p.stderr.close()
+    dt_ms = (time.monotonic() - t0) * 1000.0
+    sig = os.WTERMSIG(status) if os.WIFSIGNALED(status) else None
+    code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else None
+    re = {
+        "code": code,
+        "sig": sig,
+        "timed_out": timed_out[0],
+        "dt_ms": round(dt_ms, 2),
+        "rss_kib": rusage.ru_maxrss,
+        "stdout": out_path.read_bytes()[:4096],
+        "stderr": err_box[0] if err_box else b"",
+    }
     return out_path, re
 
 print("================ CHECKER BEHAVIOR PROBE START ================", flush=True)
@@ -718,20 +756,33 @@ print("\n--- SECTION 3: FULL EXIT CODE TABLE AND QUOT POST-CHECK ---", flush=Tru
 triv_path, _ = compile_and_export("triv_ok", "TrivOk", "theorem bad_proof : 1 = 1 := rfl\n", ["bad_proof"])
 triv_lines = triv_path.read_text(encoding="utf-8").splitlines()
 mut_lines = []
+t_parents = {}
+bad_proof_nid = None
 sort0_ie = None
 mutated_thm = 0
 for line in triv_lines:
     obj = json.loads(line)
+    if "in" in obj and "str" in obj:
+        nid = obj["in"]
+        t_parents[nid] = (obj["str"]["pre"], obj["str"]["str"])
+        segs, cur = [], nid
+        while cur != 0 and cur in t_parents:
+            p_id, s_val = t_parents[cur]
+            segs.append(s_val)
+            cur = p_id
+        segs.reverse()
+        if segs == ["bad_proof"]:
+            bad_proof_nid = nid
     if "ie" in obj and obj.get("sort") == 0 and sort0_ie is None:
         sort0_ie = obj["ie"]
-    if "thm" in obj:
+    if "thm" in obj and bad_proof_nid is not None and obj["thm"]["name"] == bad_proof_nid:
         assert sort0_ie is not None, "expected sort 0 before thm"
         obj["thm"]["value"] = sort0_ie
         mutated_thm += 1
         mut_lines.append(json.dumps(obj, separators=(",", ":")))
     else:
         mut_lines.append(line)
-assert mutated_thm == 1
+assert mutated_thm == 1, f"expected 1 bad_proof thm mutation, got {mutated_thm}"
 bad_proof_f = work / "bad_proof.ndjson"
 bad_proof_f.write_text("\n".join(mut_lines) + "\n", encoding="utf-8")
 
