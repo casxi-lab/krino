@@ -171,6 +171,11 @@ pub enum BuildError {
         source: io::Error,
         artifacts_written: Vec<PathBuf>,
     },
+    RestrictedCheckCleanupFailed {
+        path: PathBuf,
+        source: io::Error,
+        record: Box<crate::restricted::RestrictedCheckRecord>,
+    },
     Io(io::Error),
     #[cfg(target_os = "linux")]
     Host(krino_job::HostError),
@@ -211,6 +216,11 @@ impl fmt::Display for BuildError {
                 "clean elaboration scratch '{}': {source} (artifacts_written={})",
                 path.display(),
                 artifacts_written.len()
+            ),
+            Self::RestrictedCheckCleanupFailed { path, source, .. } => write!(
+                f,
+                "clean restricted-check scratch '{}': {source}",
+                path.display()
             ),
             Self::Io(e) => write!(f, "build I/O: {e}"),
             #[cfg(target_os = "linux")]

@@ -34,10 +34,10 @@ specification entries rather than claiming interception.
 
 | ID | Category | Name | What executes | Blocked by revoking ExecRight | Restricted-mode disposition | Current host enforcement |
 | --- | --- | --- | --- | --- | --- | --- |
-| `run_native` | `closed_entry` | Native binary execution | Compiled native ELF executable launched via RunMode::NativeCompiled | `no` — RunRoleConfig has no ExecRight field; gated by RunAdmissionPolicy | `refused` — Unconditionally refused with ExitReason::LaunchRefused before spawn | Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, and `run_host`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes` and `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch` |
-| `run_interpreted` | `closed_entry` | Interpreted Lean execution | Lean IR interpreter via Lean.runMain (InterpretedRunMain) or lean --run (InterpretedSource), plus pre-interpretation elaboration via elaborate_unit_for_interpret | `no` — RunRoleConfig has no ExecRight field; gated by RunAdmissionPolicy and HostRunOptions::restricted_mode | `refused` — Runs refused with ExitReason::LaunchRefused; elaborate_unit_for_interpret refused with BuildError::RestrictedModeRefused | Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, `run_host`, and `elaborate_unit_for_interpret`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes` and `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch` |
-| `native_compile` | `closed_entry` | Native host compilation | Host lean, leanc -c, and leanc link compilation pipeline producing native ELF binaries via compile_host | `no` — Toolchain binaries run under ExecRight::None; does not execute newly built output | `refused` — Refused before scratch creation or process spawn with CompileOutcome::RestrictedModeRefused | Refused by `compile_host` and `check_prestart_exec_right`; tested by `restricted_mode_refuses_compile_and_plugin_requests_without_launching` |
-| `plugins_cli_flag` | `closed_entry` | Lean CLI plugin flag (--plugin) | Dynamic native plugin loaded into lean via --plugin (CompileRequest::requires_plugin_exec) | `yes` — Short-circuits to Completed(NeedsExecRight) when ExecRight::None | `refused` — Unconditionally refused with CompileOutcome::RestrictedModeRefused even when ExecRight::Workspace is granted | Gated by `check_prestart_exec_right` and `compile_host`; tested by `needs_exec_right_prestart_short_circuits_with_zero_launches` and `restricted_mode_refuses_compile_and_plugin_requests_without_launching` |
+| `run_native` | `closed_entry` | Native binary execution | Compiled native ELF executable launched via RunMode::NativeCompiled | `no` — RunRoleConfig has no ExecRight field; gated by RunAdmissionPolicy | `refused` — Unconditionally refused with ExitReason::LaunchRefused before spawn | Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, and `run_host`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes`, `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch`, and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch` |
+| `run_interpreted` | `closed_entry` | Interpreted Lean execution | Lean IR interpreter via Lean.runMain (InterpretedRunMain) or lean --run (InterpretedSource), plus pre-interpretation elaboration via elaborate_unit_for_interpret | `no` — RunRoleConfig has no ExecRight field; gated by RunAdmissionPolicy and HostRunOptions::restricted_mode | `refused` — Runs refused with ExitReason::LaunchRefused; elaborate_unit_for_interpret refused with BuildError::RestrictedModeRefused | Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, `run_host`, and `elaborate_unit_for_interpret`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes`, `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch`, and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch` |
+| `native_compile` | `closed_entry` | Native host compilation | Host lean, leanc -c, and leanc link compilation pipeline producing native ELF binaries via compile_host | `no` — Toolchain binaries run under ExecRight::None; does not execute newly built output | `refused` — Refused before scratch creation or process spawn with CompileOutcome::RestrictedModeRefused | Refused by `compile_host` and `check_prestart_exec_right`; tested by `restricted_mode_refuses_compile_and_plugin_requests_without_launching` and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch` |
+| `plugins_cli_flag` | `closed_entry` | Lean CLI plugin flag (--plugin) | Dynamic native plugin loaded into lean via --plugin (CompileRequest::requires_plugin_exec) | `yes` — Short-circuits to Completed(NeedsExecRight) when ExecRight::None | `refused` — Unconditionally refused with CompileOutcome::RestrictedModeRefused even when ExecRight::Workspace is granted | Gated by `check_prestart_exec_right` and `compile_host`; tested by `needs_exec_right_prestart_short_circuits_with_zero_launches`, `restricted_mode_refuses_compile_and_plugin_requests_without_launching`, and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch` |
 | `plugins_load_dynlib` | `closed_entry` | Dynamic library loading (--load-dynlib) | Arbitrary shared library loaded into lean via --load-dynlib | `yes` — Requires ExecRight::Workspace when exposed; forbidden in check workers | `refused` — Refused unconditionally in restricted mode once exposed | not exposed in krino yet (specification / planned entry only) |
 | `plugins_precompile_modules` | `closed_entry` | Lake precompiled modules (precompileModules) | Native shared objects compiled and loaded during module elaboration via Lake precompileModules | `yes` — Requires ExecRight::Workspace when Lake builds are implemented | `refused` — Refused unconditionally in restricted mode once Lake support is added | not exposed in krino yet (specification / planned entry only) |
 | `lake_scripts` | `closed_entry` | Lake executables and scripts | lake exe, lake script run, and Lake build scripts invoking workspace code or subprocesses | `yes` — Requires ExecRight::Workspace when krino-lake is implemented | `refused` — Refused unconditionally in restricted mode once krino-lake is added | not exposed in krino yet (specification / planned entry only) |
@@ -72,9 +72,12 @@ specification entries rather than claiming interception.
   carries no execution-right field. Program execution admission is governed by
   `RunAdmissionPolicy { allow_native_run, restricted_mode }` in `krino-build`'s
   admission layer (not a third `ExecRight` tier): it defaults to denying native
-  execution (`allow_native_run = false`) and unconditionally denies all native
-  and interpreted runs with `ExitReason::LaunchRefused` when
-  `req.admission.restricted_mode || opts.restricted_mode` is `true`. Likewise,
+  execution (`allow_native_run = false`). A host run in `prepare_run_command`
+  or `run_host` is treated as restricted if **either**
+  `req.admission.restricted_mode` **or** `opts.restricted_mode` is `true`,
+  unconditionally refusing both native and interpreted runs with
+  `ExitReason::LaunchRefused` before creating scratch or spawning any process
+  (even when `allow_native_run` is `true`). Likewise,
   `elaborate_unit_for_interpret` refuses with
   `BuildError::RestrictedModeRefused` when `opts.restricted_mode` is `true` so
   callers cannot pre-elaborate modules to bypass restricted-mode checks.
@@ -100,10 +103,13 @@ variables, each role receives only its whitelisted entries:
 ## Auxiliary pre-elaboration syntax check
 
 To provide fast, structured diagnostics when top-level evaluation commands
-appear in a restricted document without executing them, `krino-build` specifies
-an auxiliary pre-elaboration syntax check built directly on Lean 4.37.1's
-parser (`Parser.parseHeader`, `Elab.processHeader`, and `Parser.parseCommand`)
-before invoking `Command.elabCommandTopLevel`:
+appear in a restricted document without executing them, `krino-build`
+implements an auxiliary pre-elaboration syntax check in
+[restricted_check.lean](../../../crates/krino-build/lean/restricted_check.lean)
+and `check_restricted_syntax_host` in
+[restricted.rs](../../../crates/krino-build/src/restricted.rs), built directly
+on Lean 4.37.1's parser (`Parser.parseHeader`, `Elab.processHeader`, and
+`Parser.parseCommand`) before invoking `Command.elabCommandTopLevel`:
 
 - **Skipped quotation `SyntaxNodeKind`s (6 exact kinds).** Syntax quotations do
   not execute commands when parsed; the AST walker stops without descending
@@ -138,23 +144,34 @@ before invoking `Command.elabCommandTopLevel`:
   [restricted.rs](../../../crates/krino-build/src/restricted.rs) maps every
   LF-normalized `(start, end)` byte offset back to a validated raw-file
   `Utf8ByteRange` (`start..end`) on UTF-8 character boundaries.
-- **Skip-and-continue and `MessageLog` accumulation.** When a parsed command
-  contains a disallowed evaluation node, the checker records a structured
-  diagnostic, skips `Command.elabCommandTopLevel` for that command, and
-  continues parsing and elaborating subsequent commands. Non-skipped commands
-  run with a fresh per-command `MessageLog` whose messages are accumulated into
-  an outer `MessageLog` so Lean's per-command log reset does not discard
-  earlier warnings or errors.
+- **Skip-and-continue, `MessageLog` accumulation, and async snapshots.** When
+  a parsed command contains a disallowed evaluation node, the checker records a
+  structured diagnostic, skips `Command.elabCommandTopLevel` for that command,
+  and continues parsing and elaborating subsequent commands. Non-skipped
+  commands run with a fresh per-command `MessageLog` whose messages — together
+  with diagnostics drained from `Command.State.snapshotTasks` under
+  `Elab.async` — are accumulated into an outer `MessageLog` (and
+  `snapshotTasks` cleared between commands) so neither Lean's per-command log
+  reset nor asynchronous proof elaboration can silently drop warnings or
+  errors.
 - **Top-level status visibility.** When one or more disallowed commands are
   skipped and all remaining commands elaborate cleanly, the checker reports a
   dedicated top-level `CompletedWithSkipped` status rather than failing the job
   or hiding the skipped commands inside a plain success status.
-- **Non-stdout scratch report file.** The Lean helper writes its structured
-  JSON report to a dedicated path inside the private `0o700` scratch directory
-  using `IO.FS.Mode.writeNew` (`O_WRONLY | O_CREAT | O_TRUNC | O_EXCL`), never
-  to stdout, and the host driver reads it via bounded non-symlink regular-file
-  I/O only after confirmed backend teardown (`ProcessTreeConfirmed` or
-  `ProcessGroupOnly`).
+- **Non-stdout scratch report file and strict report validation.** The Lean
+  helper writes its structured JSON report to a dedicated path inside the
+  private `0o700` scratch directory using `IO.FS.Mode.writeNew`
+  (`O_WRONLY | O_CREAT | O_TRUNC | O_EXCL`), never to stdout, and the host
+  driver reads it via `read_and_parse_restricted_report` (bounded non-symlink
+  regular-file I/O) only after confirmed backend teardown
+  (`ProcessTreeConfirmed` or `ProcessGroupOnly`). While in-process user
+  elaboration code could still rewrite the report file to valid JSON claiming
+  zero skips (because the syntax check is auxiliary and not a security
+  boundary), any missing, symlinked, oversized, non-UTF-8, unparseable,
+  out-of-range, or internally inconsistent report file (including any mismatch
+  between `skipped_commands` and the distinct `command_index` count in
+  `skipped_diagnostics`, or non-monotonic `command_index` values) is rejected
+  as an error and **never** treated as `RestrictedCheckStatus::Clean`.
 
 ## Running tests
 
@@ -165,4 +182,20 @@ allowance):
 
 ```sh
 cargo test --manifest-path crates/Cargo.toml --locked -p krino-build --test restricted_mode
+```
+
+Linux restricted-mode admission tests (zero toolchain needed, in
+[host_restricted_lean.rs](../../../crates/krino-build/tests/host_restricted_lean.rs)):
+
+```sh
+cargo test --manifest-path crates/Cargo.toml --locked -p krino-build --test host_restricted_lean
+```
+
+Pinned-toolchain Linux integration tests (`KRINO_LEAN_TOOLCHAIN_DIR` set to an
+unpacked pinned Lean 4.37.1 directory):
+
+```sh
+KRINO_LEAN_TOOLCHAIN_DIR=/path/to/lean-4.37.1 \
+  cargo test --manifest-path crates/Cargo.toml --locked -p krino-build \
+    --test host_restricted_lean -- --ignored --nocapture
 ```

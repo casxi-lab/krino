@@ -10,7 +10,7 @@
       "exec_right_note": "RunRoleConfig has no ExecRight field; gated by RunAdmissionPolicy",
       "restricted_mode_disposition": "refused",
       "disposition_note": "Unconditionally refused with ExitReason::LaunchRefused before spawn",
-      "enforced_by": "Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, and `run_host`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes` and `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch`"
+      "enforced_by": "Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, and `run_host`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes`, `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch`, and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch`"
     },
     {
       "id": "run_interpreted",
@@ -21,7 +21,7 @@
       "exec_right_note": "RunRoleConfig has no ExecRight field; gated by RunAdmissionPolicy and HostRunOptions::restricted_mode",
       "restricted_mode_disposition": "refused",
       "disposition_note": "Runs refused with ExitReason::LaunchRefused; elaborate_unit_for_interpret refused with BuildError::RestrictedModeRefused",
-      "enforced_by": "Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, `run_host`, and `elaborate_unit_for_interpret`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes` and `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch`"
+      "enforced_by": "Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, `run_host`, and `elaborate_unit_for_interpret`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes`, `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch`, and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch`"
     },
     {
       "id": "native_compile",
@@ -32,7 +32,7 @@
       "exec_right_note": "Toolchain binaries run under ExecRight::None; does not execute newly built output",
       "restricted_mode_disposition": "refused",
       "disposition_note": "Refused before scratch creation or process spawn with CompileOutcome::RestrictedModeRefused",
-      "enforced_by": "Refused by `compile_host` and `check_prestart_exec_right`; tested by `restricted_mode_refuses_compile_and_plugin_requests_without_launching`"
+      "enforced_by": "Refused by `compile_host` and `check_prestart_exec_right`; tested by `restricted_mode_refuses_compile_and_plugin_requests_without_launching` and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch`"
     },
     {
       "id": "plugins_cli_flag",
@@ -43,7 +43,7 @@
       "exec_right_note": "Short-circuits to Completed(NeedsExecRight) when ExecRight::None",
       "restricted_mode_disposition": "refused",
       "disposition_note": "Unconditionally refused with CompileOutcome::RestrictedModeRefused even when ExecRight::Workspace is granted",
-      "enforced_by": "Gated by `check_prestart_exec_right` and `compile_host`; tested by `needs_exec_right_prestart_short_circuits_with_zero_launches` and `restricted_mode_refuses_compile_and_plugin_requests_without_launching`"
+      "enforced_by": "Gated by `check_prestart_exec_right` and `compile_host`; tested by `needs_exec_right_prestart_short_circuits_with_zero_launches`, `restricted_mode_refuses_compile_and_plugin_requests_without_launching`, and `compile_host_and_elaborate_and_run_refuse_in_restricted_mode_without_scratch`"
     },
     {
       "id": "plugins_load_dynlib",

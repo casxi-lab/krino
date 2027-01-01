@@ -681,23 +681,23 @@ fn validate_host_run_options(opts: &HostRunOptions) -> Result<(), BuildError> {
 }
 
 #[cfg(target_os = "linux")]
-struct ScratchGuard(Option<PathBuf>);
+pub(crate) struct ScratchGuard(Option<PathBuf>);
 
 #[cfg(target_os = "linux")]
 impl ScratchGuard {
-    fn new(dir: PathBuf) -> Self {
+    pub(crate) fn new(dir: PathBuf) -> Self {
         Self(Some(dir))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.0.as_deref().expect("active scratch dir")
     }
 
-    fn disarm(mut self) -> PathBuf {
+    pub(crate) fn disarm(mut self) -> PathBuf {
         self.0.take().expect("active scratch dir")
     }
 
-    fn cleanup_now(mut self, prior: Option<&BuildError>) -> Result<(), BuildError> {
+    pub(crate) fn cleanup_now(mut self, prior: Option<&BuildError>) -> Result<(), BuildError> {
         let Some(dir) = self.0.take() else {
             return Ok(());
         };
@@ -724,7 +724,10 @@ impl Drop for ScratchGuard {
 }
 
 #[cfg(target_os = "linux")]
-fn make_run_scratch(parent_opt: Option<&Path>, tag: &str) -> Result<PathBuf, BuildError> {
+pub(crate) fn make_run_scratch(
+    parent_opt: Option<&Path>,
+    tag: &str,
+) -> Result<PathBuf, BuildError> {
     let tmp = std::env::temp_dir();
     let parent = parent_opt.unwrap_or(&tmp);
     let ns = SystemTime::now()
@@ -1268,7 +1271,7 @@ fn attach_rollback_errors(err: BuildError, rollback_errs: Vec<String>) -> BuildE
 }
 
 #[cfg(target_os = "linux")]
-fn attach_shutdown_err(err: BuildError, shutdown_err: Option<String>) -> BuildError {
+pub(crate) fn attach_shutdown_err(err: BuildError, shutdown_err: Option<String>) -> BuildError {
     let Some(detail) = shutdown_err else {
         return err;
     };
