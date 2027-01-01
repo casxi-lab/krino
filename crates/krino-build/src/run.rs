@@ -18,25 +18,26 @@ use crate::panic::{PanicCount, PanicPolicy};
 
 /// Fixed 16-line Lean 4.37.1 driver executing a pre-elaborated module's `main`
 /// via `Lean.runMain` without re-elaborating user `.lean` source files.
-pub const RUN_MAIN_DRIVER_SOURCE: &str = "\
-module\n\
-\n\
-public import Lean\n\
-import all Lean.Shell\n\
-\n\
-public unsafe def main (args : List String) : IO UInt32 := do\n\
-  match args with\n\
-  | modStr :: rest =>\n\
-    let userArgs := match rest with\n\
-      | \"--\" :: tail => tail\n\
-      | other => other\n\
-    if let some root ← IO.getEnv \"LEAN_SYSROOT\" then\n\
-      Lean.initSearchPath root\n\
-    Lean.enableInitializersExecution\n\
-    let env ← Lean.importModules #[{ module := modStr.toName }] {} (loadExts := true)\n\
-    Lean.runMain env {} userArgs\n\
-  | [] =>\n\
-    return 2\n";
+pub const RUN_MAIN_DRIVER_SOURCE: &str = concat!(
+    "module\n",
+    "\n",
+    "public import Lean\n",
+    "import all Lean.Shell\n",
+    "\n",
+    "public unsafe def main (args : List String) : IO UInt32 := do\n",
+    "  match args with\n",
+    "  | modStr :: rest =>\n",
+    "    let userArgs := match rest with\n",
+    "      | \"--\" :: tail => tail\n",
+    "      | other => other\n",
+    "    if let some root ← IO.getEnv \"LEAN_SYSROOT\" then\n",
+    "      Lean.initSearchPath root\n",
+    "    Lean.enableInitializersExecution\n",
+    "    let env ← Lean.importModules #[{ module := modStr.toName }] {} (loadExts := true)\n",
+    "    Lean.runMain env {} userArgs\n",
+    "  | [] =>\n",
+    "    return 2\n",
+);
 
 /// Caller-supplied admission policy governing whether program runs may launch.
 ///

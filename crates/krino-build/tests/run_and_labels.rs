@@ -14,9 +14,9 @@ use krino_build::{
     ArtifactFormat, ArtifactIdentity, BUILD_MANIFEST_SCHEMA, BuildError, CompileDiagnostic,
     CompileErrorClass, CompileOutcome, CompileRecord, CompileSeverity, CompileStage, ExitReason,
     LEAN_PANIC_PREFIXES, PanicCount, PanicPolicy, PinnedToolchain, ProgramDigests,
-    RunAdmissionPolicy, RunMode, RunRecord, RunRequest, RunStage, SourceEntry, StageRecord,
-    ToolchainIdentity, build_run_env, classify_exit_reason, lean_panic_prefix_vecs, sha256_hex,
-    validate_module_name, validate_run_request,
+    RUN_MAIN_DRIVER_SOURCE, RunAdmissionPolicy, RunMode, RunRecord, RunRequest, RunStage,
+    SourceEntry, StageRecord, ToolchainIdentity, build_run_env, classify_exit_reason,
+    lean_panic_prefix_vecs, sha256_hex, validate_module_name, validate_run_request,
 };
 use krino_job::{
     BackendEvent, BoundedStreamBuffer, BudgetKind, CancelDetail, CancelReason, CompletedOutcome,
@@ -519,6 +519,15 @@ fn admission_policy_matrix_env_whitelist_and_panic_prefixes() {
     assert!(validate_module_name("Mod_Private.Sub1").is_ok());
 
     tc_dir.cleanup().expect("cleanup");
+
+    // Verify RUN_MAIN_DRIVER_SOURCE preserves exact Lean indentation.
+    assert!(
+        RUN_MAIN_DRIVER_SOURCE.starts_with("module\n\npublic import Lean\nimport all Lean.Shell\n")
+    );
+    assert!(RUN_MAIN_DRIVER_SOURCE.contains("\n  match args with\n"));
+    assert!(RUN_MAIN_DRIVER_SOURCE.contains("\n      | \"--\" :: tail => tail\n"));
+    assert!(RUN_MAIN_DRIVER_SOURCE.contains("\n      Lean.initSearchPath root\n"));
+    assert!(RUN_MAIN_DRIVER_SOURCE.ends_with("\n  | [] =>\n    return 2\n"));
 
     // Exact 5 Lean 4.37.1 panic prefixes.
     assert_eq!(LEAN_PANIC_PREFIXES.len(), 5);

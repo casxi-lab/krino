@@ -261,16 +261,17 @@ fn wrap_spec_with_shell(spec: &mut HostCommandSpec, script: &str, extra_prefix: 
 
 const SIGABRT: i32 = 6;
 
-const SPIN_LEAN_SRC: &str = "\
-partial def spin : IO Unit := do\n\
-  IO.sleep 20\n\
-  spin\n\
-\n\
-def main (args : List String) : IO Unit := do\n\
-  if let ready :: _ := args then\n\
-    let p : System.FilePath := ready\n\
-    IO.FS.writeFile p \"ready\\n\"\n\
-  spin\n";
+const SPIN_LEAN_SRC: &str = concat!(
+    "partial def spin : IO Unit := do\n",
+    "  IO.sleep 20\n",
+    "  spin\n",
+    "\n",
+    "def main (args : List String) : IO Unit := do\n",
+    "  if let ready :: _ := args then\n",
+    "    let p : System.FilePath := ready\n",
+    "    IO.FS.writeFile p \"ready\\n\"\n",
+    "  spin\n",
+);
 
 #[test]
 #[ignore = "requires pinned Lean toolchain"]
