@@ -120,7 +120,13 @@ fn extract_bounded_diagnostics(
     {
         if let Some(note) = rec.teardown_note.as_deref() {
             push_line(&mut combined, format!("teardown: {note}").as_bytes());
-        } else if let ScratchCleanup::CleanupFailed { path, error } = &rec.scratch_cleanup {
+        }
+        if let ScratchCleanup::CleanupFailed { path, error } = &rec.scratch_cleanup
+            && !rec
+                .teardown_note
+                .as_deref()
+                .is_some_and(|n| n.contains("scratch cleanup failed"))
+        {
             push_line(
                 &mut combined,
                 format!("teardown: scratch cleanup failed for '{path}': {error}").as_bytes(),
@@ -740,6 +746,11 @@ mod tests {
             diag_failed.contains("teardown: scratch cleanup failed for 'work-scratch-1'"),
             "expected cleanup failure note in {diag_failed:?}"
         );
+        assert_eq!(
+            diag_failed.matches("scratch cleanup failed").count(),
+            1,
+            "existing cleanup failure note must not be duplicated: {diag_failed:?}"
+        );
 
         // Defensive fallback: CleanupFailed with teardown_note == None still reports path & error.
         let mut failed_no_note = base_record();
@@ -754,6 +765,31 @@ mod tests {
             diag_fallback
                 .contains("teardown: scratch cleanup failed for 'work-scratch-2': device busy"),
             "expected fallback cleanup failure detail in {diag_fallback:?}"
+        );
+
+        // When teardown_note carries unrelated text (e.g. spawn failure), CleanupFailed still
+        // appends the cleanup path and error without dropping the original note.
+        let mut failed_other_note = base_record();
+        failed_other_note.teardown_scope = TeardownScope::ProcessTreeConfirmed;
+        failed_other_note.scratch_cleanup = ScratchCleanup::CleanupFailed {
+            path: "work-scratch-3".to_owned(),
+            error: "read-only fs".to_owned(),
+        };
+        failed_other_note.teardown_note = Some("worker spawn failed: ENOENT".to_owned());
+        let diag_both = extract_bounded_diagnostics(Some(&failed_other_note), false);
+        assert!(
+            diag_both.contains("teardown: worker spawn failed: ENOENT"),
+            "original teardown note missing in {diag_both:?}"
+        );
+        assert!(
+            diag_both
+                .contains("teardown: scratch cleanup failed for 'work-scratch-3': read-only fs"),
+            "appended cleanup failure missing in {diag_both:?}"
+        );
+        assert_eq!(
+            diag_both.matches("scratch cleanup failed").count(),
+            1,
+            "expected single cleanup failure note in {diag_both:?}"
         );
     }
 }

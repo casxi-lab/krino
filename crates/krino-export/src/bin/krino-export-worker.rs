@@ -611,12 +611,12 @@ mod tests {
 
     #[test]
     fn drain_bounded_keeps_head_marker_and_tail_when_lossy_utf8_expands_past_cap() {
-        // Raw bytes stay below cap (100), so `truncated` is false during read,
-        // yet invalid 0xFF bytes expand 3x to U+FFFD and exceed cap.
+        // Raw bytes stay within cap - MARKER.len() (86 bytes for cap = 100), so `truncated`
+        // is false during read, yet invalid 0xFF bytes expand 3x to U+FFFD and exceed cap.
         let mut raw = b"HEAD_START:".to_vec();
         raw.extend(std::iter::repeat_n(0xFFu8, 40));
         raw.extend_from_slice(b":TAIL_END");
-        assert!(raw.len() <= 80);
+        assert!(raw.len() <= 86);
 
         let out = drain_bounded(Cursor::new(&raw), 100);
         assert!(out.len() <= 100, "output {} exceeded cap 100", out.len());
@@ -641,7 +641,48 @@ mod tests {
                 "cap={cap}: output len {} exceeded cap",
                 out.len()
             );
-            assert!(std::str::from_utf8(&out).is_ok(), "cap={cap}: invalid utf8");
+            let s = std::str::from_utf8(&out).expect("valid utf8");
+            if cap == 14 {
+                assert_eq!(s, "\n...[omitted]\n", "cap=14 must emit exact marker");
+            } else if cap < 14 {
+                assert!(
+                    "abc".starts_with(&s[..s.len().min(3)]),
+                    "cap={cap}: expected head prefix, got {s:?}"
+                );
+            }
+        }
+
+        // Exact raw-length boundary around cap - 14 (verbatim) vs cap - 13 (omission marker).
+        let cap = 40usize;
+        let exact_fit = "a".repeat(cap - 14);
+        assert_eq!(
+            drain_bounded(Cursor::new(exact_fit.as_bytes()), cap),
+            exact_fit.as_bytes()
+        );
+        let one_over = "a".repeat(cap - 13);
+        let out_over = drain_bounded(Cursor::new(one_over.as_bytes()), cap);
+        assert!(out_over.len() <= cap);
+        assert!(
+            std::str::from_utf8(&out_over)
+                .unwrap()
+                .contains("\n...[omitted]\n"),
+            "expected omission marker at cap - 13"
+        );
+
+        // Real multi-byte UTF-8 (3-byte and 4-byte scalars) straddling head_cap/tail_cap boundaries.
+        let mut mb = "A".to_owned();
+        for _ in 0..40 {
+            mb.push_str("\u{20AC}\u{1F389}");
+        }
+        mb.push('Z');
+        for mb_cap in [15usize, 18, 21, 25, 31, 40] {
+            let out = drain_bounded(Cursor::new(mb.as_bytes()), mb_cap);
+            assert!(out.len() <= mb_cap, "mb_cap={mb_cap}: len={}", out.len());
+            let s = std::str::from_utf8(&out).expect("valid utf8 across multibyte boundary");
+            assert!(
+                s.contains("\n...[omitted]\n"),
+                "mb_cap={mb_cap}: missing marker in {s:?}"
+            );
         }
 
         // Large flood drains to EOF and retains head + marker + tail within cap.
