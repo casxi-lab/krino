@@ -64,6 +64,7 @@ pub struct CompileRequest {
     pub source_bytes: Vec<u8>,
     pub requires_plugin_exec: bool,
     pub exec_right: ExecRight,
+    pub restricted_mode: bool,
     pub budget: JobBudget,
     pub size_limits: SizeLimits,
     pub output_artifact_path: PathBuf,
@@ -81,6 +82,7 @@ impl CompileRequest {
             source_bytes,
             requires_plugin_exec: false,
             exec_right: ExecRight::None,
+            restricted_mode: false,
             budget,
             size_limits: SizeLimits::default(),
             output_artifact_path: output_artifact_path.into(),
@@ -92,6 +94,10 @@ impl CompileRequest {
     }
     pub const fn with_exec_right(mut self, r: ExecRight) -> Self {
         self.exec_right = r;
+        self
+    }
+    pub const fn with_restricted_mode(mut self, restricted: bool) -> Self {
+        self.restricted_mode = restricted;
         self
     }
     pub const fn with_size_limits(mut self, l: SizeLimits) -> Self {
@@ -127,6 +133,9 @@ pub enum CompileOutcome {
     NeedsExecRight {
         stages: Vec<StageRecord>,
     },
+    RestrictedModeRefused {
+        reason: String,
+    },
     SizeLimitExceeded {
         stage: CompileStage,
         actual_bytes: u64,
@@ -145,6 +154,7 @@ pub enum BuildError {
     Toolchain(String),
     Manifest(ManifestError),
     LaunchRefused(Box<crate::run::RunRecord>),
+    RestrictedModeRefused(String),
     CleanupFailed {
         path: PathBuf,
         source: io::Error,
@@ -178,6 +188,7 @@ impl fmt::Display for BuildError {
                 }
                 other => write!(f, "launch refused: {other:?}"),
             },
+            Self::RestrictedModeRefused(m) => write!(f, "restricted mode refused: {m}"),
             Self::CleanupFailed {
                 path,
                 source,
@@ -256,10 +267,10 @@ pub fn validate_compile_request(req: &CompileRequest) -> Result<String, BuildErr
     if std::str::from_utf8(&req.source_bytes).is_err() {
         return Err(bad_req("source_bytes must be valid UTF-8"));
     }
-    if req.requires_plugin_exec && req.exec_right == ExecRight::Workspace {
+    req.budget.validate().map_err(bad_req)?;
+    if !req.restricted_mode && req.requires_plugin_exec && req.exec_right == ExecRight::Workspace {
         return Err(bad_req("plugin compilation is not supported yet"));
     }
-    req.budget.validate().map_err(bad_req)?;
     Ok(stem)
 }
 
@@ -477,13 +488,19 @@ impl PinnedToolchain {
     }
 }
 
-/// Checks pre-start compile execution rights through [`JobLayer`].
+/// Checks pre-start compile execution rights and restricted-mode admission
+/// through [`JobLayer`].
 pub fn check_prestart_exec_right<B: JobBackend, C: JobClock>(
     layer: &mut JobLayer<B, C>,
     session: SessionId,
     request: &CompileRequest,
 ) -> Result<Option<CompileOutcome>, BuildError> {
     validate_compile_request(request)?;
+    if request.restricted_mode {
+        return Ok(Some(CompileOutcome::RestrictedModeRefused {
+            reason: "native compilation and plugins are disabled in restricted mode".to_owned(),
+        }));
+    }
     let rc = request.compile_role_config();
     if !rc.needs_exec_right_before_start() {
         return Ok(None);
@@ -603,6 +620,11 @@ pub fn compile_host<C: JobClock + 'static>(
     let stem = validate_compile_request(req)?;
     if tc.dir().to_str().is_none() {
         return Err(bad_req("toolchain directory path must be valid UTF-8"));
+    }
+    if req.restricted_mode {
+        return Ok(CompileOutcome::RestrictedModeRefused {
+            reason: "native compilation and plugins are disabled in restricted mode".to_owned(),
+        });
     }
 
     let tmp = std::env::temp_dir();

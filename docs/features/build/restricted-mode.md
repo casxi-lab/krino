@@ -1,0 +1,168 @@
+# Restricted mode
+
+`krino-build` defines a machine-readable restricted-mode entry inventory,
+pre-launch admission guards for compilation and program execution, and an
+auxiliary pre-elaboration syntax check for Lean 4.37.1 source units on the
+64-bit Arm Linux host bench (`ubuntu-24.04-arm`).
+
+## Host honesty boundary
+
+Restricted mode on the host development bench is at verification level **A0**:
+
+- All host executions run via `krino_job::HostBackend` and record
+  `ExecutionMode::HostSimulated`.
+- Host restricted-mode admission guards make **no** operating-system or
+  hardware isolation claims; on the device, krepi enforces execution
+  restrictions at every service boundary.
+- The auxiliary pre-elaboration syntax check is **not a security boundary**.
+  During elaboration on the host, Lean executes elaboration-time code
+  (`run_tac`, `by_elab`, `include_str`, `native_decide`, `bv_decide`,
+  `initialize`, `builtin_initialize`, and user-defined tactics and macros) in
+  the same Lean process with the host user's permissions. A user macro can
+  expand to `#eval` after syntax inspection, and elaboration-time code runs as
+  the same OS user and can tamper with files inside the scratch directory,
+  including in-scratch report files.
+
+## Entry inventory
+
+The table below matches
+[restricted-entries.json](../../../crates/krino-build/data/restricted-entries.json)
+(`schema: "krino.restricted-entries/0"`) 1-to-1 and is verified by automated
+tests in [restricted_mode.rs](../../../crates/krino-build/tests/restricted_mode.rs).
+Entries that are not yet exposed in krino are explicitly marked as planned
+specification entries rather than claiming interception.
+
+| ID | Category | Name | What executes | Blocked by revoking ExecRight | Restricted-mode disposition | Current host enforcement |
+| --- | --- | --- | --- | --- | --- | --- |
+| `run_native` | `closed_entry` | Native binary execution | Compiled native ELF executable launched via RunMode::NativeCompiled | `no` — RunRoleConfig has no ExecRight field; gated by RunAdmissionPolicy | `refused` — Unconditionally refused with ExitReason::LaunchRefused before spawn | Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, and `run_host`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes` and `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch` |
+| `run_interpreted` | `closed_entry` | Interpreted Lean execution | Lean IR interpreter via Lean.runMain (InterpretedRunMain) or lean --run (InterpretedSource), plus pre-interpretation elaboration via elaborate_unit_for_interpret | `no` — RunRoleConfig has no ExecRight field; gated by RunAdmissionPolicy and HostRunOptions::restricted_mode | `refused` — Runs refused with ExitReason::LaunchRefused; elaborate_unit_for_interpret refused with BuildError::RestrictedModeRefused | Refused by `RunAdmissionPolicy::check_mode`, `prepare_run_command`, `run_host`, and `elaborate_unit_for_interpret`; tested by `admission_policy_matrix_env_whitelist_and_panic_prefixes` and `prepare_run_command_enforces_admission_and_absolute_paths_without_scratch` |
+| `native_compile` | `closed_entry` | Native host compilation | Host lean, leanc -c, and leanc link compilation pipeline producing native ELF binaries via compile_host | `no` — Toolchain binaries run under ExecRight::None; does not execute newly built output | `refused` — Refused before scratch creation or process spawn with CompileOutcome::RestrictedModeRefused | Refused by `compile_host` and `check_prestart_exec_right`; tested by `restricted_mode_refuses_compile_and_plugin_requests_without_launching` |
+| `plugins_cli_flag` | `closed_entry` | Lean CLI plugin flag (--plugin) | Dynamic native plugin loaded into lean via --plugin (CompileRequest::requires_plugin_exec) | `yes` — Short-circuits to Completed(NeedsExecRight) when ExecRight::None | `refused` — Unconditionally refused with CompileOutcome::RestrictedModeRefused even when ExecRight::Workspace is granted | Gated by `check_prestart_exec_right` and `compile_host`; tested by `needs_exec_right_prestart_short_circuits_with_zero_launches` and `restricted_mode_refuses_compile_and_plugin_requests_without_launching` |
+| `plugins_load_dynlib` | `closed_entry` | Dynamic library loading (--load-dynlib) | Arbitrary shared library loaded into lean via --load-dynlib | `yes` — Requires ExecRight::Workspace when exposed; forbidden in check workers | `refused` — Refused unconditionally in restricted mode once exposed | not exposed in krino yet (specification / planned entry only) |
+| `plugins_precompile_modules` | `closed_entry` | Lake precompiled modules (precompileModules) | Native shared objects compiled and loaded during module elaboration via Lake precompileModules | `yes` — Requires ExecRight::Workspace when Lake builds are implemented | `refused` — Refused unconditionally in restricted mode once Lake support is added | not exposed in krino yet (specification / planned entry only) |
+| `lake_scripts` | `closed_entry` | Lake executables and scripts | lake exe, lake script run, and Lake build scripts invoking workspace code or subprocesses | `yes` — Requires ExecRight::Workspace when krino-lake is implemented | `refused` — Refused unconditionally in restricted mode once krino-lake is added | not exposed in krino yet (specification / planned entry only) |
+| `check_job` | `allowed_entry` | Independent proof checking | Restricted proof checker verifying sealed proof exports under WorkerRole::Check / CheckRoleConfig | `no` — CheckRoleConfig has no execution-right field and always enforces strict_clean_env | `allowed` — Remains enabled in restricted mode without granting any program execution right | Enforced by `CheckRoleConfig`, `validate_role_declaration`, and `validate_clean_check_launch`; tested by `check_role_remains_allowed_without_exec_right` |
+| `elab_run_tac` | `unclosable_elaboration` | Elaboration tactic execution (run_tac) | Tactic-monad metaprogramming executed inside lean during proof elaboration | `no` — Runs inside lean under ExecRight::None without OS isolation on host | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_by_elab` | `unclosable_elaboration` | Elaboration term metaprogramming (by_elab) | Term-elaborator metaprogramming executed inside lean during elaboration | `no` — Runs inside lean under ExecRight::None without OS isolation on host | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_include_str` | `unclosable_elaboration` | Compile-time file read (include_str) | Reads host files relative to source path during term elaboration (Lean 4.37.1 src/Lean/Elab/BuiltinTerm.lean:432,437-446) | `no` — Runs inside lean under ExecRight::None with the host process user's filesystem access | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_native_decide` | `unclosable_elaboration` | Native decision procedure (native_decide) | Compiles and evaluates decidable propositions in-process during elaboration via Lean.ofReduceBool | `no` — Runs inside lean under ExecRight::None; independent checking flags Lean.ofReduceBool separately | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_bv_decide` | `unclosable_elaboration` | Bit-vector decision procedure (bv_decide) | Runs bit-blasting and SAT-solver tactic code during elaboration | `no` — Runs inside lean under ExecRight::None without OS isolation on host | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_initialize` | `unclosable_elaboration` | Module initializer (initialize) | Executes user IO initializer hooks when elaborating or importing modules | `no` — Runs inside lean under ExecRight::None when initializers are enabled | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_builtin_initialize` | `unclosable_elaboration` | Builtin module initializer (builtin_initialize) | Executes builtin IO initializer hooks during elaboration or import | `no` — Runs inside lean under ExecRight::None when initializers are enabled | `unclosable_declared` — Honestly declared unclosable during host elaboration | unclosable during host elaboration (honestly declared; not intercepted) |
+| `elab_user_tactics_macros` | `unclosable_elaboration` | User-defined tactics and macros | Arbitrary Lean metaprograms during elaboration, including macros expanding to #eval after syntax inspection | `no` — Runs inside lean under ExecRight::None and bypasses pre-elaboration syntax checks | `unclosable_declared` — Honestly declared unclosable during host elaboration; proves syntax check is auxiliary only | unclosable during host elaboration (honestly declared; not intercepted) |
+
+## Execution-right placement and environment whitelist
+
+### Execution rights vs. run admission
+
+- **Compile workers (`CompileRoleConfig`).** Document proof units default to
+  `CompileRoleConfig::document_default()` (`ExecRight::None`). Invoking
+  read-only toolchain binaries (`lean`, `leanc`, `clang`, `ld.lld`) writes
+  build outputs inside private scratch without executing newly built user code.
+  Loading dynamic workspace extensions (`--plugin`, `--load-dynlib`,
+  `precompileModules`) requires `ExecRight::Workspace`: when ungranted
+  (`ExecRight::None`), jobs short-circuit to `Completed(NeedsExecRight)` before
+  launch. In restricted mode (`CompileRequest::restricted_mode == true`),
+  `compile_host` and `check_prestart_exec_right` unconditionally refuse both
+  native compilation and plugin requests with
+  `CompileOutcome::RestrictedModeRefused` before creating scratch or spawning
+  any process, even when `ExecRight::Workspace` is granted.
+- **Run workers (`RunRoleConfig`) and `RunAdmissionPolicy`.** The two-tier
+  `ExecRight` enum belongs strictly to `CompileRoleConfig`. `RunRoleConfig`
+  carries no execution-right field. Program execution admission is governed by
+  `RunAdmissionPolicy { allow_native_run, restricted_mode }` in `krino-build`'s
+  admission layer (not a third `ExecRight` tier): it defaults to denying native
+  execution (`allow_native_run = false`) and unconditionally denies all native
+  and interpreted runs with `ExitReason::LaunchRefused` when
+  `req.admission.restricted_mode || opts.restricted_mode` is `true`. Likewise,
+  `elaborate_unit_for_interpret` refuses with
+  `BuildError::RestrictedModeRefused` when `opts.restricted_mode` is `true` so
+  callers cannot pre-elaborate modules to bypass restricted-mode checks.
+- **Check workers (`CheckRoleConfig`).** `CheckRoleConfig` omits any
+  execution-right field or setter, always enforces `strict_clean_env`, and
+  remains allowed in restricted mode.
+
+### Strict three-role environment whitelist
+
+`krino_job::HostBackend` unconditionally strips the inherited host environment
+for all three worker roles (`Compile`, `Run`, `Check`) and injects four
+protected variables after any caller `extra_env`: `PATH=/usr/bin:/bin`,
+`TMPDIR`, `LEAN_NUM_THREADS`, and `KRINO_REPORT_FILE`. Beyond those four
+variables, each role receives only its whitelisted entries:
+
+| Worker role / mode | Protected base variables | Whitelisted extra variables |
+| --- | --- | --- |
+| `Compile` (`compile_host`, `elaborate_unit_for_interpret`, restricted syntax check) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | `LEAN_SYSROOT`, optional `LEAN_PATH` (single-unit builds pass only `LEAN_SYSROOT`) |
+| `Run` — native (`RunMode::NativeCompiled`) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | `LEAN_BACKTRACE=0`, optional `LEAN_ABORT_ON_PANIC=1` (`PanicPolicy::Terminate`), optional `LEAN_STACK_SIZE_KB` (strictly omits `LEAN_SYSROOT` and `LEAN_PATH`) |
+| `Run` — interpreted (`InterpretedRunMain`, `InterpretedSource`) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | `LEAN_BACKTRACE=0`, optional `LEAN_ABORT_ON_PANIC=1`, optional `LEAN_STACK_SIZE_KB`, `LEAN_SYSROOT`, `LEAN_PATH` (optional for `InterpretedSource`) |
+| `Check` (`WorkerRole::Check`) | `PATH=/usr/bin:/bin`, `TMPDIR`, `LEAN_NUM_THREADS`, `KRINO_REPORT_FILE` | No `LD_*`, no `LEAN_*` (other than protected `LEAN_NUM_THREADS`), and no `.olean` tokens in arguments, environment, or working directory |
+
+## Auxiliary pre-elaboration syntax check
+
+To provide fast, structured diagnostics when top-level evaluation commands
+appear in a restricted document without executing them, `krino-build` specifies
+an auxiliary pre-elaboration syntax check built directly on Lean 4.37.1's
+parser (`Parser.parseHeader`, `Elab.processHeader`, and `Parser.parseCommand`)
+before invoking `Command.elabCommandTopLevel`:
+
+- **Skipped quotation `SyntaxNodeKind`s (6 exact kinds).** Syntax quotations do
+  not execute commands when parsed; the AST walker stops without descending
+  into any node whose `SyntaxNodeKind` is one of:
+  - `Lean.Parser.Term.quot`
+  - `Lean.Parser.Term.precheckedQuot`
+  - `Lean.Parser.Command.quot`
+  - `Lean.Parser.Term.dynamicQuot`
+  - `Lean.Parser.Tactic.quot`
+  - `Lean.Parser.Tactic.quotSeq`
+- **Rejected evaluation command `SyntaxNodeKind`s (7 exact kinds).** Any
+  top-level command AST containing one of the following kinds outside skipped
+  quotations is skipped before `Command.elabCommandTopLevel`:
+  - `Lean.Parser.Command.eval` (`#eval`)
+  - `Lean.Parser.Command.evalBang` (`#eval!`)
+  - `Lean.Parser.Command.guardCmd` (`#guard`)
+  - `Lean.runCmd` (`run_cmd`)
+  - `Lean.runElab` (`run_elab`)
+  - `Lean.runMeta` (`run_meta`)
+  - `Lean.testExternCmd` (`test_extern`)
+- **Genuine wrapper commands vs. scoping commands.** The recursive AST walk
+  descends into genuine wrapper commands including `... in`
+  (`Lean.Parser.Command.in`), `#guard_msgs in` (`Lean.guardMsgsCmd`), `#time`
+  (`Lean.Parser.timeCmd`), and `mutual ... end` (`Lean.Parser.Command.mutual`).
+  Scoping commands such as `section ... end` and `namespace ... end` are parsed
+  by Lean as separate top-level commands rather than AST wrappers around their
+  body commands, so evaluation commands inside them are encountered directly as
+  top-level commands.
+- **CRLF raw UTF-8 byte-range mapping.** Lean's `Parser.mkInputContext`
+  normalizes `\r\n` to `\n` via `crlfToLf` while preserving line and column
+  positions. `LfToRawByteMap::from_raw_bytes` in
+  [restricted.rs](../../../crates/krino-build/src/restricted.rs) maps every
+  LF-normalized `(start, end)` byte offset back to a validated raw-file
+  `Utf8ByteRange` (`start..end`) on UTF-8 character boundaries.
+- **Skip-and-continue and `MessageLog` accumulation.** When a parsed command
+  contains a disallowed evaluation node, the checker records a structured
+  diagnostic, skips `Command.elabCommandTopLevel` for that command, and
+  continues parsing and elaborating subsequent commands. Non-skipped commands
+  run with a fresh per-command `MessageLog` whose messages are accumulated into
+  an outer `MessageLog` so Lean's per-command log reset does not discard
+  earlier warnings or errors.
+- **Top-level status visibility.** When one or more disallowed commands are
+  skipped and all remaining commands elaborate cleanly, the checker reports a
+  dedicated top-level `CompletedWithSkipped` status rather than failing the job
+  or hiding the skipped commands inside a plain success status.
+- **Non-stdout scratch report file.** The Lean helper writes its structured
+  JSON report to a dedicated path inside the private `0o700` scratch directory
+  using `IO.FS.Mode.writeNew` (`O_WRONLY | O_CREAT | O_TRUNC | O_EXCL`), never
+  to stdout, and the host driver reads it via bounded non-symlink regular-file
+  I/O only after confirmed backend teardown (`ProcessTreeConfirmed` or
+  `ProcessGroupOnly`).
+
+## Running tests
+
+Portable restricted-mode tests (inventory JSON-vs-Markdown 1-to-1 parity,
+`enforced_by` symbol existence verification, `LfToRawByteMap` CRLF/UTF-8
+coverage, compile/plugin restricted-mode refusal, and `CheckRoleConfig`
+allowance):
+
+```sh
+cargo test --manifest-path crates/Cargo.toml --locked -p krino-build --test restricted_mode
+```

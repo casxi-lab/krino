@@ -635,6 +635,18 @@ pub struct HostRunOptions {
     pub max_binary_bytes: u64,
     /// Upper byte ceiling per module artifact when elaborating for interpreted runs.
     pub max_interpret_artifact_bytes: u64,
+    /// When `true`, unconditionally refuses program runs and pre-interpretation elaboration.
+    pub restricted_mode: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl HostRunOptions {
+    /// Sets whether restricted mode is active for host runs and
+    /// pre-interpretation elaboration.
+    pub const fn with_restricted_mode(mut self, restricted: bool) -> Self {
+        self.restricted_mode = restricted;
+        self
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -648,6 +660,7 @@ impl Default for HostRunOptions {
             output_limits: OutputLimits::new(s, 256, 4096, 64, 4096, 100),
             max_binary_bytes: DEFAULT_MAX_RUN_BINARY_BYTES,
             max_interpret_artifact_bytes: crate::compile::DEFAULT_MAX_ARTIFACT_BYTES,
+            restricted_mode: false,
         }
     }
 }
@@ -853,7 +866,10 @@ pub fn prepare_run_command(
     req: &RunRequest,
     opts: &HostRunOptions,
 ) -> Result<PreparedHostRun, BuildError> {
-    if let Err(reason) = req.admission.check_mode(&req.mode) {
+    let effective_admission = req
+        .admission
+        .with_restricted_mode(req.admission.restricted_mode || opts.restricted_mode);
+    if let Err(reason) = effective_admission.check_mode(&req.mode) {
         return Err(BuildError::LaunchRefused(Box::new(
             RunRecord::launch_refused(req, reason),
         )));
@@ -1175,7 +1191,10 @@ pub fn run_host<C: JobClock + 'static>(
     opts: &HostRunOptions,
     clock: C,
 ) -> Result<RunRecord, BuildError> {
-    if let Err(reason) = req.admission.check_mode(&req.mode) {
+    let effective_admission = req
+        .admission
+        .with_restricted_mode(req.admission.restricted_mode || opts.restricted_mode);
+    if let Err(reason) = effective_admission.check_mode(&req.mode) {
         return Ok(RunRecord::launch_refused(req, reason));
     }
     let (backend, slot) = create_run_backend(&clock, opts)?;
@@ -1346,6 +1365,11 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
     opts: &HostRunOptions,
     clock: C,
 ) -> Result<Vec<PathBuf>, BuildError> {
+    if opts.restricted_mode {
+        return Err(BuildError::RestrictedModeRefused(
+            "elaboration for interpreted execution is disabled in restricted mode".to_owned(),
+        ));
+    }
     validate_module_name(module_name)?;
     if !tc.dir().is_absolute() {
         return Err(bad_run_req("toolchain directory path must be absolute"));
