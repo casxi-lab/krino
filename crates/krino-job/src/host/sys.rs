@@ -357,18 +357,24 @@ pub fn current_uid() -> u32 {
     }
 }
 
-/// Computes the desired `RLIMIT_CORE` byte ceiling for spawned workers.
+/// Computes the desired `RLIMIT_CORE` byte ceiling and optional caveat for
+/// spawned workers.
 ///
 /// When `/proc/sys/kernel/core_pattern` starts with `|` (piped core handler)
-/// and the parent process hard `RLIMIT_CORE` is at least 1 byte, returns `1`
-/// to trigger Linux's `fs/coredump.c` pipe-abort fast path without invoking
-/// userspace core handlers. Otherwise returns `0`.
-pub fn desired_no_core_rlimit() -> u64 {
+/// and the parent process hard `RLIMIT_CORE` is at least 1 byte, returns
+/// `(1, None)` to trigger Linux's `fs/coredump.c` pipe-abort fast path without
+/// invoking userspace core handlers. If `core_pattern` is piped while parent
+/// hard `RLIMIT_CORE == 0`, returns `(0, Some(caveat))` because Linux still
+/// invokes the piped handler under `RLIMIT_CORE = 0` and the child cannot raise
+/// its hard limit to `1`. Otherwise returns `(0, None)`.
+pub fn desired_no_core_rlimit() -> (u64, Option<&'static str>) {
+    const PIPED_ZERO_CAVEAT: &str = "piped core_pattern with parent hard RLIMIT_CORE=0 cannot raise limit to 1; \
+         Linux still invokes the piped core handler, so no-core-file is not guaranteed";
     let piped = fs::read_to_string("/proc/sys/kernel/core_pattern")
         .map(|s| s.starts_with('|'))
         .unwrap_or(false);
     if !piped {
-        return 0;
+        return (0, None);
     }
     // SAFETY: `libc::rlimit` is a plain C POD struct valid when zeroed.
     #[allow(unsafe_code)]
@@ -376,7 +382,11 @@ pub fn desired_no_core_rlimit() -> u64 {
     // SAFETY: `RLIMIT_CORE` is valid and `&mut lim` points to writable stack storage.
     #[allow(unsafe_code)]
     let rc = unsafe { libc::getrlimit(libc::RLIMIT_CORE, &mut lim) };
-    if rc == 0 && lim.rlim_max >= 1 { 1 } else { 0 }
+    if rc == 0 && lim.rlim_max >= 1 {
+        (1, None)
+    } else {
+        (0, Some(PIPED_ZERO_CAVEAT))
+    }
 }
 
 /// Installs an async-signal-safe `pre_exec` hook setting both soft and hard

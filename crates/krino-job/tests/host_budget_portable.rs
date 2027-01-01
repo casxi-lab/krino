@@ -177,6 +177,7 @@ fn memory_enforcement_display_and_host_job_record_are_honest() {
     assert_eq!(record.handoff_report, None);
     assert_eq!(record.termination_signal, None);
     assert_eq!(record.core_dumped, None);
+    assert_eq!(record.core_dump_caveat, None);
     assert_eq!(MAX_INITIAL_STDIN_BYTES, 1_048_576);
     assert!(record.stop_timeline.is_monotonic());
 }

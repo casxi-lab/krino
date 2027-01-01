@@ -772,32 +772,35 @@ fn prepare_initial_stdin_file(
         .mode(0o600)
         .custom_flags(sys::O_NOFOLLOW_FLAG)
         .open(&path)?;
-    if let Err(err) = writer.write_all(bytes) {
+    let reopened = (|| -> io::Result<fs::File> {
+        writer.write_all(bytes)?;
         drop(writer);
-        let _ = fs::remove_file(&path);
-        return Err(err);
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "initial stdin path is not a regular file",
+            ));
+        }
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(sys::O_NOFOLLOW_FLAG)
+            .open(&path)?;
+        if !reader.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "reopened initial stdin is not a regular file",
+            ));
+        }
+        Ok(reader)
+    })();
+    match reopened {
+        Ok(reader) => Ok((path, reader)),
+        Err(err) => {
+            let _ = fs::remove_file(&path);
+            Err(err)
+        }
     }
-    drop(writer);
-    let meta = fs::symlink_metadata(&path)?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        let _ = fs::remove_file(&path);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "initial stdin path is not a regular file",
-        ));
-    }
-    let reader = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(sys::O_NOFOLLOW_FLAG)
-        .open(&path)?;
-    if !reader.metadata()?.is_file() {
-        let _ = fs::remove_file(&path);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "reopened initial stdin is not a regular file",
-        ));
-    }
-    Ok((path, reader))
 }
 
 /// Linux host [`JobBackend`] running single- and multi-stage structured
@@ -815,6 +818,7 @@ pub struct HostBackend {
     proc_cgroup_override: Option<String>,
     self_cgroup: String,
     core_rlimit_bytes: u64,
+    core_dump_caveat: Option<&'static str>,
     runtime_dir: PathBuf,
     runtime_dir_cleanup_error: Option<String>,
     channel: OutputChannel,
@@ -864,6 +868,7 @@ impl HostBackend {
         if !uses_cgroup_v2 {
             sys::enable_child_subreaper()?;
         }
+        let (core_rlimit_bytes, core_dump_caveat) = sys::desired_no_core_rlimit();
         Ok(Self {
             clock,
             config,
@@ -878,7 +883,8 @@ impl HostBackend {
             } else {
                 String::new()
             },
-            core_rlimit_bytes: sys::desired_no_core_rlimit(),
+            core_rlimit_bytes,
+            core_dump_caveat,
             runtime_dir: create_private_runtime_dir()?,
             runtime_dir_cleanup_error: None,
             channel: OutputChannel::new(config.channel_max_chunks, config.channel_max_bytes),
@@ -917,6 +923,12 @@ impl HostBackend {
     /// Returns the `RLIMIT_CORE` byte ceiling applied to every spawned worker.
     pub const fn core_rlimit_bytes(&self) -> u64 {
         self.core_rlimit_bytes
+    }
+
+    /// Returns a caveat when piped `core_pattern` and parent hard
+    /// `RLIMIT_CORE == 0` prevent bypassing the userspace core handler.
+    pub const fn core_dump_suppression_caveat(&self) -> Option<&'static str> {
+        self.core_dump_caveat
     }
 
     /// Returns any error observed while removing the backend's `runtime_dir`
@@ -1364,6 +1376,7 @@ impl HostBackend {
             }
             rec.termination_signal = termination_signal;
             rec.core_dumped = core_dumped;
+            rec.core_dump_caveat = self.core_dump_caveat.map(str::to_owned);
             (rec.stdout_snapshot, rec.stderr_snapshot) = (Some(out_s), Some(err_s));
             rec.output_summary = Some(summary.clone());
         }
@@ -1883,10 +1896,11 @@ impl JobBackend for HostBackend {
             Some(bytes) => {
                 match prepare_initial_stdin_file(&self.runtime_dir, request.id, seq, bytes) {
                     Ok((path, file)) => (Some(path), Some(file)),
-                    Err(_) => {
+                    Err(err) => {
                         let cleanup = scratch::cleanup_job_scratch(&scratch_dir, true);
                         if let Some(rec) = self.records.get_mut(&request.id) {
                             rec.scratch_cleanup = cleanup;
+                            rec.teardown_note = Some(format!("initial stdin setup failed: {err}"));
                         }
                         return self.emit_internal_error(request.id);
                     }
@@ -1901,15 +1915,19 @@ impl JobBackend for HostBackend {
             &env,
             (seq, &scratch_dir, &report_path, stdin_file),
         );
-        let Ok(mut child) = cmd.spawn() else {
-            if let Some(p) = &stdin_path {
-                let _ = fs::remove_file(p);
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                if let Some(p) = &stdin_path {
+                    let _ = fs::remove_file(p);
+                }
+                let cleanup = scratch::cleanup_job_scratch(&scratch_dir, true);
+                if let Some(rec) = self.records.get_mut(&request.id) {
+                    rec.scratch_cleanup = cleanup;
+                    rec.teardown_note = Some(format!("worker spawn failed: {err}"));
+                }
+                return self.emit_internal_error(request.id);
             }
-            let cleanup = scratch::cleanup_job_scratch(&scratch_dir, true);
-            if let Some(rec) = self.records.get_mut(&request.id) {
-                rec.scratch_cleanup = cleanup;
-            }
-            return self.emit_internal_error(request.id);
         };
         let pid = child.id();
         let Ok(launcher_pidfd) = sys::PidFd::open(pid) else {

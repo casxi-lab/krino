@@ -279,6 +279,8 @@ pub struct HostJobRecord {
     pub termination_signal: Option<i32>,
     /// Whether `WCOREDUMP` reported a core dump (fallback `waitpid` only; `None` in cgroup wrapper mode).
     pub core_dumped: Option<bool>,
+    /// Non-`None` when piped `core_pattern` and parent hard `RLIMIT_CORE == 0` prevent pipe bypass.
+    pub core_dump_caveat: Option<String>,
 }
 
 impl HostJobRecord {
@@ -304,6 +306,7 @@ impl HostJobRecord {
             handoff_report: None,
             termination_signal: None,
             core_dumped: None,
+            core_dump_caveat: None,
         }
     }
 }

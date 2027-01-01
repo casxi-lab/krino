@@ -483,16 +483,22 @@ supports single- and multi-stage structured workers alongside three-stage
     `termination_signal: Some(N)` under the cgroup shell wrapper versus
     `SemanticError::NonZeroExit(128 + N)` with `termination_signal: None` under
     direct fallback `waitpid` (`WIFEXITED` / `WIFSIGNALED`, which also reports
-    `core_dumped: Some(WCOREDUMP(status))`). Missing `.done` metadata or
-    `ECHILD` on a known launcher PID always maps to
+    `core_dumped: Some(WCOREDUMP(status))`). Similarly, if a target executable
+    is missing, non-executable, or lacks its dynamic loader when invoked, the
+    cgroup wrapper (`exec /usr/bin/env -i -- "$@"`) exits with POSIX status
+    `126` or `127` (`SemanticError::NonZeroExit(126 | 127)`), whereas fallback
+    direct `Command::spawn` fails with `FailureReason::InternalError` and
+    records the OS `io::Error` in `HostJobRecord::teardown_note`. Missing
+    `.done` metadata or `ECHILD` on a known launcher PID always maps to
     `FailureReason::InternalError`, never `CompletedOk`.
-  - **Bounded initial stdin, no-core-dump `RLIMIT_CORE`, and `HostMonotonicClock`.**
+  - **Bounded initial stdin, core-dump suppression (`RLIMIT_CORE`) and piped
+    `core_pattern` caveat, and `HostMonotonicClock`.**
     `HostCommandSpec::with_initial_stdin` optionally delivers up to
     `MAX_INITIAL_STDIN_BYTES` (`1_048_576` B / 1 MiB) of initial standard input
     through a private `0o600` regular file (`create_new`, `O_NOFOLLOW`,
-    reopened read-only and cleaned up after exit or spawn failure); oversized
-    payloads are rejected before creating scratch or spawning. Inside the
-    cgroup scope wrapper, `exec 3<&0` preserves stdin across the background
+    reopened read-only and cleaned up on any error, spawn failure, or exit);
+    oversized payloads are rejected before creating scratch or spawning. Inside
+    the cgroup scope wrapper, `exec 3<&0` preserves stdin across the background
     subshell (`(...) <&3 3<&- &`) before closing fd 3 in the parent shell, and
     default `initial_stdin: None` (`Stdio::null()`) still yields immediate EOF
     in both cgroup and fallback modes. For every spawned worker in both modes,
@@ -501,12 +507,18 @@ supports single- and multi-stage structured workers alongside three-stage
     `/proc/sys/kernel/core_pattern` starts with `|` (piped core handler) and
     the parent hard `RLIMIT_CORE` is at least 1 byte, the limit is set to `1`
     byte to trigger Linux's `fs/coredump.c` pipe-abort fast path without
-    invoking userspace core handlers; otherwise it is set to `0` (if the parent
-    hard limit is already `0` under a piped `core_pattern`, the child cannot
-    raise `RLIMIT_CORE` to `1` and stays at `0`). Outside the pure core,
-    `HostMonotonicClock` in [budget.rs](../../../crates/krino-job/src/host/budget.rs)
-    implements `JobClock` over `std::time::Instant` with a shared origin across
-    `fork()` for real-time host runners.
+    invoking userspace core handlers; otherwise it is set to `0`. Under a piped
+    `core_pattern`, Linux still invokes the userspace core handler when
+    `RLIMIT_CORE == 0` (only `1` short-circuits it), so if the parent hard
+    limit is already `0`, the child cannot raise `RLIMIT_CORE` to `1`,
+    no-core-file is **not** guaranteed, core dumps may still be written by the
+    handler, `SIGABRT` teardown may be slower, and
+    `HostBackend::core_dump_suppression_caveat()` /
+    `HostJobRecord::core_dump_caveat` surfaces that condition explicitly.
+    Outside the pure core, `HostMonotonicClock` in
+    [budget.rs](../../../crates/krino-job/src/host/budget.rs) implements
+    `JobClock` over `std::time::Instant` with a shared origin across `fork()`
+    for real-time host runners.
   - Forced termination writes `1` to `cgroup.kill` (retrying transient errors
     and falling back to the direct worker/launcher `pidfd`s with `teardown_note`
     if retries are exhausted), atomically killing the wrapper, worker, and any

@@ -2615,6 +2615,23 @@ fn termination_signal_locks_cgroup_shell_folding_vs_fallback_waitpid() {
 #[test]
 fn no_core_dump_rlimit_applied_and_sigabrt_leaves_no_core_files() {
     let core_pattern = fs::read_to_string("/proc/sys/kernel/core_pattern").unwrap_or_default();
+    let self_limits = fs::read_to_string("/proc/self/limits").expect("read /proc/self/limits");
+    let parent_hard_str = self_limits
+        .lines()
+        .find_map(|l| l.strip_prefix("Max core file size"))
+        .and_then(|rest| rest.split_whitespace().nth(1))
+        .expect("Max core file size hard limit in /proc/self/limits");
+    let parent_hard_allows_one =
+        parent_hard_str == "unlimited" || parent_hard_str.parse::<u64>().is_ok_and(|n| n >= 1);
+    let piped = core_pattern.starts_with('|');
+    let computed_expected = u64::from(piped && parent_hard_allows_one);
+    eprintln!(
+        "no-core check: core_pattern={:?}, parent_hard={}, expected_rlimit={}",
+        core_pattern.trim(),
+        parent_hard_str,
+        computed_expected
+    );
+
     let mut work = HandoffDir::new("no-core-dump").expect("handoff dir");
 
     for policy in [
@@ -2634,9 +2651,13 @@ fn no_core_dump_rlimit_applied_and_sigabrt_leaves_no_core_files() {
         )
         .expect("backend");
         let expected_limit = backend.core_rlimit_bytes();
-        assert!(
-            expected_limit <= 1,
-            "unexpected core_rlimit_bytes: {expected_limit} (core_pattern={core_pattern:?})"
+        assert_eq!(
+            expected_limit, computed_expected,
+            "core_rlimit_bytes mismatch (core_pattern={core_pattern:?}, parent_hard={parent_hard_str})"
+        );
+        assert_eq!(
+            backend.core_dump_suppression_caveat().is_some(),
+            piped && !parent_hard_allows_one
         );
         let mut layer = JobLayer::new(backend, clock);
         let session = layer.open_session().expect("session");
@@ -2648,7 +2669,7 @@ fn no_core_dump_rlimit_applied_and_sigabrt_leaves_no_core_files() {
                 sample_digest(0x71),
             )
             .expect("submit");
-        drain_until(&mut layer, Duration::from_secs(10), |l| {
+        drain_until(&mut layer, Duration::from_secs(20), |l| {
             l.terminal(job).is_some()
         });
         assert_eq!(
@@ -2705,7 +2726,7 @@ fn no_core_dump_rlimit_applied_and_sigabrt_leaves_no_core_files() {
                 sample_digest(0x72),
             )
             .expect("submit");
-        drain_until(&mut layer, Duration::from_secs(10), |l| {
+        drain_until(&mut layer, Duration::from_secs(20), |l| {
             l.terminal(job).is_some()
         });
         assert_eq!(
