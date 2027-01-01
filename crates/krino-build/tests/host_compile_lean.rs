@@ -17,7 +17,8 @@ use krino_build::{
     ProgramDigests, SizeLimits, compile_host, parse_json_lenient, sha256_hex,
 };
 use krino_job::{
-    CgroupPolicy, ExecRight, HandoffDir, JobBudget, ManualClock, OutputLimits, StreamLimit,
+    CgroupPolicy, ExecRight, FailureReason, HandoffDir, JobBudget, ManualClock, OutputLimits,
+    StreamLimit, TerminalState,
 };
 
 struct LeanPins {
@@ -362,6 +363,68 @@ fn compile_host_surfaces_cleanup_failed_when_scratch_parent_locked() {
         other => panic!("expected CleanupFailed preserving CompileError, got {other:?}"),
     }
     drop(restore);
+    work.cleanup().expect("cleanup work");
+    tc_dir.cleanup().expect("cleanup tc");
+}
+
+#[test]
+fn compile_host_returns_stopped_when_worker_killed_by_signal() {
+    let mut tc_dir = HandoffDir::new("mock-tc-signal-kill").expect("mock tc");
+    let bin_dir = tc_dir.path().join("bin");
+    let inc_dir = tc_dir.path().join("include").join("lean");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    fs::create_dir_all(&inc_dir).expect("mkdir inc");
+
+    let lean_script = b"#!/bin/sh\nkill -9 $$\n";
+    fs::write(bin_dir.join("lean"), lean_script).expect("write lean");
+    fs::set_permissions(bin_dir.join("lean"), fs::Permissions::from_mode(0o755))
+        .expect("chmod lean");
+    for prog in ["leanc", "clang", "ld.lld"] {
+        fs::write(bin_dir.join(prog), format!("stub-{prog}\n")).expect("write stub");
+    }
+    let cfg_text = "#define LEAN_IS_STAGE0 0\n";
+    fs::write(inc_dir.join("config.h"), cfg_text).expect("write config.h");
+    let expected = ProgramDigests {
+        lean: sha256_hex(lean_script),
+        leanc: sha256_hex(b"stub-leanc\n"),
+        clang: sha256_hex(b"stub-clang\n"),
+        ld_lld: sha256_hex(b"stub-ld.lld\n"),
+    };
+    let tc = PinnedToolchain::load(
+        tc_dir.path(),
+        "4.37.1",
+        "0".repeat(40),
+        Vec::new(),
+        "a".repeat(64),
+        &expected,
+        &sha256_hex(cfg_text.as_bytes()),
+    )
+    .expect("load mock tc");
+
+    let mut work = HandoffDir::new("compile-signal-kill").expect("work");
+    let out = work.path().join("out_bin");
+    let req = CompileRequest::new(
+        "a.lean",
+        b"def main : IO Unit := pure ()\n".to_vec(),
+        JobBudget::new(1, 500),
+        &out,
+    );
+    let opts = HostCompileOptions {
+        cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
+        ..HostCompileOptions::default()
+    };
+    match compile_host(&tc, &req, &opts, ManualClock::new(0)).expect("compile_host result") {
+        CompileOutcome::Stopped { terminal, stages } => {
+            assert!(!terminal.is_succeeded());
+            assert_eq!(terminal, TerminalState::Failed(FailureReason::WorkerCrash));
+            assert_eq!(stages.len(), 1);
+            assert!(!stages[0].succeeded);
+            assert!(stages[0].exit_code.is_none());
+        }
+        other => panic!("expected CompileOutcome::Stopped, got {other:?}"),
+    }
+    assert!(!out.exists());
+
     work.cleanup().expect("cleanup work");
     tc_dir.cleanup().expect("cleanup tc");
 }
