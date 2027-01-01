@@ -9,10 +9,12 @@ enforces `#![forbid(unsafe_code)]` across its library and tests.
 
 This document describes host native compilation in `crates/krino-build/`.
 Managed native and interpreted execution are described in
-[Host program execution](host-run.md), and artifact formats and semantic
+[Host program execution](host-run.md), artifact formats and semantic
 declarations are summarized in
-[Artifact formats and semantics](artifact-semantics.md); restricted-mode entry
-inventories and pre-elaboration syntax checks are planned follow-up work.
+[Artifact formats and semantics](artifact-semantics.md), and the
+restricted-mode entry inventory, admission guards, and auxiliary
+pre-elaboration syntax check are described in
+[Restricted mode](restricted-mode.md).
 
 ## Purpose and host honesty boundary
 
@@ -60,8 +62,8 @@ Semantic declarations:
 
 1. **No portable bytecode.** Lean has no portable, stable bytecode format.
 2. **Interpreted execution is not compiling.** Interpreting Lean code (for
-   example `lean --run`) is not called compiling; managed interpreted execution
-   is deferred to the follow-up execution module.
+   example `Lean.runMain` or `lean --run`) is not called compiling; see
+   [Host program execution](host-run.md) for managed interpreted execution.
 3. **Compiling is not checking a proof.** Compiled code is not protected by
    proof checking: a successful build or a program returning `true` never
    counts as a checked proof.
@@ -177,12 +179,18 @@ Pipeline invariants and operational limits:
   `include_str` with the host user's permissions without OS or hardware
   isolation. Files read at elaboration time via `include_str` are not tracked
   in `ArtifactIdentity::sources`.
-- **Execution rights (`ExecRight`) and unsupported plugins.** Requests that
-  require workspace plugin execution (`with_requires_plugin_exec(true)`) with
-  `ExecRight::None` short-circuit through `check_prestart_exec_right` and
-  `JobLayer` to `CompileOutcome::NeedsExecRight` before launching any process.
-  Requests with `with_requires_plugin_exec(true)` and `ExecRight::Workspace`
-  currently fail validation with
+- **Execution rights (`ExecRight`), restricted mode, and unsupported plugins.**
+  Requests that require workspace plugin execution
+  (`with_requires_plugin_exec(true)`) with `ExecRight::None` short-circuit
+  through `check_prestart_exec_right` and `JobLayer` to
+  `CompileOutcome::NeedsExecRight` before launching any process. When
+  `CompileRequest::restricted_mode` is `true`, both native compilation and
+  plugin requests are unconditionally refused before scratch creation or
+  process launch with `CompileOutcome::RestrictedModeRefused` even when
+  `ExecRight::Workspace` is granted; see [Restricted mode](restricted-mode.md).
+  When `restricted_mode` is `false`, requests with
+  `with_requires_plugin_exec(true)` and `ExecRight::Workspace` currently fail
+  validation with
   `BuildError::InvalidRequest("plugin compilation is not supported yet")`,
   because workspace plugins are not yet implemented for single-unit host
   compilation.

@@ -138,9 +138,14 @@ carries no execution-right field):
   compiled execution is denied by default (`ExitReason::LaunchRefused` before
   any process spawns), while interpreted runs are permitted unless
   `restricted_mode` is `true`.
-- When `restricted_mode` is `true`, both native and interpreted runs are
-  unconditionally refused with `ExitReason::LaunchRefused`, even if
-  `allow_native_run` is `true`.
+- A run in `prepare_run_command` or `run_host` is restricted if **either**
+  `req.admission.restricted_mode` **or** `opts.restricted_mode` is `true`:
+  both native and interpreted runs are unconditionally refused with
+  `ExitReason::LaunchRefused` before scratch creation or process spawn, even
+  if `allow_native_run` is `true`. Likewise, `elaborate_unit_for_interpret`
+  refuses with `BuildError::RestrictedModeRefused` when `opts.restricted_mode`
+  is `true`; see [Restricted mode](restricted-mode.md) for the full entry
+  inventory and auxiliary pre-elaboration syntax check.
 - On host, admission checks declare, validate, and refuse launches inside
   `krino-build`; they do not claim OS-level confinement.
 

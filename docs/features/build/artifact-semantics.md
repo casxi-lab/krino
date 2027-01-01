@@ -73,5 +73,7 @@ unsupported:
    distribution or device pre-installation compliance claims here.
 
 See [Host native compilation](host-compile.md) for the compilation pipeline and
-manifest format, and [Host program execution](host-run.md) for managed native
-and interpreted execution.
+manifest format, [Host program execution](host-run.md) for managed native and
+interpreted execution, and [Restricted mode](restricted-mode.md) for the
+restricted-mode entry inventory, admission guards, and auxiliary
+pre-elaboration syntax check.
