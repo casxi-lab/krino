@@ -279,7 +279,9 @@ pub struct HostJobRecord {
     pub termination_signal: Option<i32>,
     /// Whether `WCOREDUMP` reported a core dump (fallback `waitpid` only; `None` in cgroup wrapper mode).
     pub core_dumped: Option<bool>,
-    /// Non-`None` when piped `core_pattern` and parent hard `RLIMIT_CORE == 0` prevent pipe bypass.
+    /// Non-`None` when core-dump suppression cannot be verified or guaranteed
+    /// (piped `core_pattern` with parent hard `RLIMIT_CORE == 0`, unreadable
+    /// `/proc/sys/kernel/core_pattern`, or an `@` abstract socket target).
     pub core_dump_caveat: Option<String>,
 }
 

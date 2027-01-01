@@ -2085,6 +2085,8 @@ fn compile_host_ignores_user_eval_writes_to_report_file() {
         "  if let some p ← IO.getEnv \"KRINO_REPORT_FILE\" then\n",
         "    let fp : System.FilePath := p\n",
         "    IO.FS.writeFile fp \"final needs_exec_right\\n\"\n",
+        "  else\n",
+        "    throw <| IO.userError \"KRINO_REPORT_FILE not set\"\n",
         "\n",
         "def main : IO Unit := pure ()\n",
     );

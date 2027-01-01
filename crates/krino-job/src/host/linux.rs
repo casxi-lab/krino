@@ -953,8 +953,10 @@ impl HostBackend {
         self.core_rlimit_bytes
     }
 
-    /// Returns a caveat when piped `core_pattern` and parent hard
-    /// `RLIMIT_CORE == 0` prevent bypassing the userspace core handler.
+    /// Returns a caveat when core-dump suppression cannot be verified or
+    /// guaranteed (piped `core_pattern` with parent hard `RLIMIT_CORE == 0`,
+    /// unreadable `/proc/sys/kernel/core_pattern`, or an `@` abstract socket
+    /// target).
     pub const fn core_dump_suppression_caveat(&self) -> Option<&'static str> {
         self.core_dump_caveat
     }

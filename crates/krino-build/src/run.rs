@@ -17,8 +17,9 @@ use krino_job::{
 use crate::compile::{BuildError, PinnedToolchain, validate_compile_source_path};
 use crate::panic::{PanicCount, PanicPolicy};
 
-/// Fixed 16-line Lean 4.37.1 driver executing a pre-elaborated module's `main`
-/// via `Lean.runMain` without re-elaborating user `.lean` source files.
+/// Fixed module driver (16 non-empty lines) for Lean 4.37.1 executing a
+/// pre-elaborated module's `main` via `Lean.runMain` without re-elaborating
+/// user `.lean` source files.
 pub const RUN_MAIN_DRIVER_SOURCE: &str = concat!(
     "module\n",
     "\n",
@@ -361,7 +362,9 @@ pub struct RunRecord {
     pub panic_count: PanicCount,
     pub termination_signal: Option<i32>,
     pub core_dumped: Option<bool>,
-    /// Non-`None` when piped `core_pattern` and parent hard `RLIMIT_CORE == 0` prevent pipe bypass.
+    /// Non-`None` when core-dump suppression cannot be verified or guaranteed
+    /// (piped `core_pattern` with parent hard `RLIMIT_CORE == 0`, unreadable
+    /// `/proc/sys/kernel/core_pattern`, or an `@` abstract socket target).
     pub core_dump_caveat: Option<String>,
     pub stdout: Option<StreamSnapshot>,
     pub stderr: Option<StreamSnapshot>,
@@ -1048,12 +1051,14 @@ pub fn submit_run_job<C: JobClock>(
     Ok(Ok(pending))
 }
 
-/// Finalizes a terminal [`PendingHostRun`] into a [`RunRecord`] and removes
-/// any private run scratch directory.
+/// Finalizes a terminal, settled [`PendingHostRun`] into a [`RunRecord`] and
+/// removes any private run scratch directory.
 ///
-/// Calling this before the job reaches a terminal state returns
+/// Calling this before the job reaches a terminal state or before
+/// `layer.backend().is_job_settled(pending.job_id)` returns `true` returns
 /// [`BuildError::InvalidRequest`] without mutating `pending` or removing its
-/// active scratch directory. Calling it again after finalization also returns
+/// active scratch directory; callers driving `JobLayer` directly must poll
+/// until both conditions hold. Calling it again after finalization also returns
 /// [`BuildError::InvalidRequest`]. If scratch removal fails after completion,
 /// returns [`BuildError::RunCleanupFailed`] carrying the completed
 /// [`RunRecord`] so callers do not lose execution results.
@@ -1244,6 +1249,23 @@ fn attach_rollback_errors(err: BuildError, rollback_errs: Vec<String>) -> BuildE
 }
 
 #[cfg(target_os = "linux")]
+fn attach_shutdown_err(err: BuildError, shutdown_err: Option<String>) -> BuildError {
+    let Some(detail) = shutdown_err else {
+        return err;
+    };
+    match err {
+        BuildError::InvalidRequest(msg) => {
+            BuildError::InvalidRequest(format!("{msg} (shutdown: {detail})"))
+        }
+        BuildError::Io(io_err) => BuildError::Io(io::Error::new(
+            io_err.kind(),
+            format!("{io_err} (shutdown: {detail})"),
+        )),
+        other => BuildError::Io(io::Error::other(format!("{other} (shutdown: {detail})"))),
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn copy_regular_file_bounded_create_new(
     src: &Path,
     dst: &Path,
@@ -1309,9 +1331,11 @@ fn copy_regular_file_bounded_create_new(
 ///
 /// Rejects relative paths, pre-existing output artifacts (regular files,
 /// directories, or symlinks for any module artifact extension), symlinks in
-/// scratch, and artifacts exceeding `opts.max_interpret_artifact_bytes`,
-/// rolling back partial copies on error and preserving written artifact paths
-/// via [`BuildError::ElaborateCleanupFailed`] if cleanup fails after output.
+/// scratch, unconfirmed backend teardown (refusing to copy artifacts unless
+/// teardown is `ProcessTreeConfirmed` or `ProcessGroupOnly`), and artifacts
+/// exceeding `opts.max_interpret_artifact_bytes`, rolling back partial copies
+/// on error and preserving written artifact paths via
+/// [`BuildError::ElaborateCleanupFailed`] if cleanup fails after output.
 #[cfg(target_os = "linux")]
 pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
     tc: &PinnedToolchain,
@@ -1456,58 +1480,66 @@ pub fn elaborate_unit_for_interpret<C: JobClock + 'static>(
             return Err(bad_run_req(msg));
         }
 
-        let scope = rec.as_ref().map(|r| r.teardown_scope);
-        if !matches!(
-            scope,
-            Some(TeardownScope::ProcessTreeConfirmed | TeardownScope::ProcessGroupOnly)
-        ) {
-            return Err(bad_run_req(format!(
-                "elaborate_unit_for_interpret teardown was not confirmed ({scope:?})"
-            )));
-        }
+        let copy_res = (|| -> Result<Vec<PathBuf>, BuildError> {
+            let scope = rec.as_ref().map(|r| r.teardown_scope);
+            if !matches!(
+                scope,
+                Some(TeardownScope::ProcessTreeConfirmed | TeardownScope::ProcessGroupOnly)
+            ) {
+                return Err(bad_run_req(format!(
+                    "elaborate_unit_for_interpret teardown was not confirmed ({scope:?})"
+                )));
+            }
 
-        let mut copied = Vec::new();
-        for ext in MODULE_ARTIFACT_EXTS {
-            let src = scratch.join(format!("{rel}{ext}"));
-            let meta = match fs::symlink_metadata(&src) {
-                Ok(m) => m,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => {
+            let mut copied = Vec::new();
+            for ext in MODULE_ARTIFACT_EXTS {
+                let src = scratch.join(format!("{rel}{ext}"));
+                let meta = match fs::symlink_metadata(&src) {
+                    Ok(m) => m,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => {
+                        let rb = rollback_copied_artifacts(&copied);
+                        return Err(attach_rollback_errors(BuildError::Io(e), rb));
+                    }
+                };
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    let rb = rollback_copied_artifacts(&copied);
+                    return Err(attach_rollback_errors(
+                        bad_run_req(format!(
+                            "elaboration artifact '{}' is not a regular file",
+                            src.display()
+                        )),
+                        rb,
+                    ));
+                }
+                let dst = output_dir.join(format!("{rel}{ext}"));
+                if let Some(p) = dst.parent()
+                    && let Err(e) = fs::create_dir_all(p)
+                {
                     let rb = rollback_copied_artifacts(&copied);
                     return Err(attach_rollback_errors(BuildError::Io(e), rb));
                 }
-            };
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                let rb = rollback_copied_artifacts(&copied);
-                return Err(attach_rollback_errors(
-                    bad_run_req(format!(
-                        "elaboration artifact '{}' is not a regular file",
-                        src.display()
-                    )),
-                    rb,
-                ));
+                if let Err(err) = copy_regular_file_bounded_create_new(
+                    &src,
+                    &dst,
+                    opts.max_interpret_artifact_bytes,
+                ) {
+                    let rb = rollback_copied_artifacts(&copied);
+                    return Err(attach_rollback_errors(err, rb));
+                }
+                copied.push(dst);
             }
-            let dst = output_dir.join(format!("{rel}{ext}"));
-            if let Some(p) = dst.parent()
-                && let Err(e) = fs::create_dir_all(p)
-            {
-                let rb = rollback_copied_artifacts(&copied);
-                return Err(attach_rollback_errors(BuildError::Io(e), rb));
+            if copied.is_empty() {
+                return Err(bad_run_req(format!(
+                    "elaboration of '{module_name}' produced no module artifacts"
+                )));
             }
-            if let Err(err) =
-                copy_regular_file_bounded_create_new(&src, &dst, opts.max_interpret_artifact_bytes)
-            {
-                let rb = rollback_copied_artifacts(&copied);
-                return Err(attach_rollback_errors(err, rb));
-            }
-            copied.push(dst);
+            Ok(copied)
+        })();
+        match copy_res {
+            Ok(copied) => Ok((copied, shutdown_err)),
+            Err(err) => Err(attach_shutdown_err(err, shutdown_err)),
         }
-        if copied.is_empty() {
-            return Err(bad_run_req(format!(
-                "elaboration of '{module_name}' produced no module artifacts"
-            )));
-        }
-        Ok((copied, shutdown_err))
     })();
 
     match res {
