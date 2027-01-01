@@ -301,7 +301,9 @@ fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, Stri
             let code_attr_ignore =
                 ((code.contains("#[") || code.contains("#![") || code.contains("cfg_attr("))
                     && has_ignore_ident(code))
-                    || code.contains("ignore =")
+                    || code
+                        .strip_prefix("ignore")
+                        .is_some_and(|rest| rest.trim_start().starts_with('='))
                     || code.trim_end_matches(',') == "ignore";
             if !raw_attr_ignore && !code_attr_ignore {
                 continue;
