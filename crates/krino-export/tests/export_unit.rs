@@ -1968,7 +1968,7 @@ mod linux_host_mock_tests {
             .unwrap_err();
             match err_e {
                 ExportRunError::ElaborationFailed { side, diagnostics } => {
-                    assert_eq!(side, ExportSide::Statement);
+                    assert_eq!(side, ExportSide::SpanExtraction);
                     assert!(diagnostics.len() <= MAX_ELAB_DIAGNOSTICS_BYTES);
                     assert!(
                         diagnostics.contains("DUAL_FLOOD_EXTRACT_STDERR_FINAL_LINE"),
