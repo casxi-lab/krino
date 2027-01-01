@@ -86,7 +86,6 @@ fn fixed_argv_builders_never_include_forbidden_flags_and_forward_budget() {
             "3",
             "--memory",
             "512",
-            "-DmaxHeartbeats=250000",
             "--run",
             "extract.lean",
             "Demo",
@@ -96,6 +95,12 @@ fn fixed_argv_builders_never_include_forbidden_flags_and_forward_budget() {
             "--",
             "Demo.t1",
         ]
+    );
+    assert!(
+        !extract_args
+            .iter()
+            .any(|a| a.starts_with("-DmaxHeartbeats")),
+        "extract helper should not cap its own lean --run with user maxHeartbeats"
     );
     let default_hb_args = build_lean_extract_args(
         "extract.lean",
@@ -127,14 +132,22 @@ fn fixed_argv_builders_never_include_forbidden_flags_and_forward_budget() {
         assert!(!export_args.iter().any(|a| a.starts_with(bad)));
     }
 
-    // Small hard memory limit clamps up to 1 MiB.
+    // Small memory limit clamps up to 1 MiB; soft-only budget falls back to soft limit (aligned with krino-job).
     let tiny = JobBudget::new(1, 1_000_000_000).with_memory_limits(None, Some(64 * 1024));
     assert_eq!(budget_memory_mb(&tiny), Some(1));
+    let soft_only =
+        JobBudget::new(1, 1_000_000_000).with_memory_limits(Some(256 * 1024 * 1024), None);
+    assert_eq!(budget_memory_mb(&soft_only), Some(256));
 }
 
 #[test]
 fn validates_module_and_target_names_rejecting_dash_prefixes_and_malformed_inputs() {
     validate_module_name("Demo_1").unwrap();
+    let dash_err = validate_module_name("-Demo").unwrap_err();
+    assert!(
+        dash_err.to_string().contains("must not start with '-'"),
+        "{dash_err}"
+    );
     for bad_mod in [
         "", "-Demo", "--plugin", "Demo.Sub", "Demo/Sub", "1Demo", "Demo bad",
     ] {
@@ -209,6 +222,38 @@ fn verifies_toolchain_binary_digests_and_rejects_mismatches_or_missing_files() {
         missing_root.verify_digests(),
         Err(ExportRunError::ToolchainMissing(_))
     ));
+
+    // Non-directory root (regular file) rejected.
+    let file_root = tmp.path().join("not-a-dir");
+    fs::write(&file_root, b"x").unwrap();
+    let mut file_tc = tc.clone();
+    file_tc.root = file_root;
+    assert!(matches!(
+        file_tc.verify_digests(),
+        Err(ExportRunError::ToolchainMissing(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let link_root = tmp.path().join("link-tc");
+        symlink(&root, &link_root).unwrap();
+        let mut sym_root_tc = tc.clone();
+        sym_root_tc.root = link_root;
+        assert!(matches!(
+            sym_root_tc.verify_digests(),
+            Err(ExportRunError::ToolchainMissing(_))
+        ));
+
+        let link_lean = tmp.path().join("link-lean");
+        symlink(&lean, &link_lean).unwrap();
+        let mut sym_lean_tc = tc.clone();
+        sym_lean_tc.lean = link_lean;
+        assert!(matches!(
+            sym_lean_tc.verify_digests(),
+            Err(ExportRunError::ToolchainMissing(_))
+        ));
+    }
 }
 
 #[test]
@@ -237,13 +282,20 @@ fn parses_untrusted_span_json_strictly_and_enforces_exact_target_bijection() {
         ]
     );
 
-    // Extra unexpected theorem rejected.
+    // Extra unexpected theorem rejected (both surplus count AND same-count wrong name).
     let extra = format!(
         "{{\"theorems\":[{{\"name\":\"a\",\"start\":{a_start},\"end\":{a_end}}},{{\"name\":\"b\",\"start\":{b_start},\"end\":{b_end}}}]}}"
     );
     assert!(matches!(
         parse_and_verify_extracted_spans(extra.as_bytes(), &["a"], src),
         Err(ExportRunError::SpanExtractionFailed(_))
+    ));
+    let same_len_wrong = format!(
+        "{{\"theorems\":[{{\"name\":\"a\",\"start\":{a_start},\"end\":{a_end}}},{{\"name\":\"c\",\"start\":{b_start},\"end\":{b_end}}}]}}"
+    );
+    assert!(matches!(
+        parse_and_verify_extracted_spans(same_len_wrong.as_bytes(), &["a", "b"], src),
+        Err(ExportRunError::SpanExtractionFailed(ref m)) if m.contains("unexpected theorem")
     ));
 
     // Missing target rejected.
@@ -263,18 +315,30 @@ fn parses_untrusted_span_json_strictly_and_enforces_exact_target_bijection() {
         Err(ExportRunError::SpanExtractionFailed(_))
     ));
 
-    // Unknown key, wrong field type, duplicate JSON key, CR, oversized, and invalid span rejected.
+    // Unknown key (with valid theorems), wrong field/number types, duplicate JSON key, CR, oversized valid JSON, and invalid UTF-8 rejected.
+    let valid_one =
+        format!("{{\"theorems\":[{{\"name\":\"a\",\"start\":{a_start},\"end\":{a_end}}}]}}");
+    let oversized_valid = format!("{valid_one}{}", " ".repeat(MAX_SPAN_REPORT_BYTES));
     for bad in [
-        "{\"theorems\":[],\"extra\":1}".to_owned(),
+        format!(
+            "{{\"theorems\":[{{\"name\":\"a\",\"start\":{a_start},\"end\":{a_end}}}],\"extra\":1}}"
+        ),
         format!(
             "{{\"theorems\":[{{\"name\":\"a\",\"start\":{a_start},\"end\":{a_end},\"x\":1}}]}}"
         ),
         format!("{{\"theorems\":[{{\"name\":\"a\",\"start\":\"{a_start}\",\"end\":{a_end}}}]}}"),
+        format!("{{\"theorems\":[{{\"name\":\"a\",\"start\":01,\"end\":{a_end}}}]}}"),
+        format!("{{\"theorems\":[{{\"name\":\"a\",\"start\":-1,\"end\":{a_end}}}]}}"),
+        format!("{{\"theorems\":[{{\"name\":\"a\",\"start\":1.0,\"end\":{a_end}}}]}}"),
+        format!("{{\"theorems\":[{{\"name\":\"a\",\"start\":1e1,\"end\":{a_end}}}]}}"),
+        format!(
+            "{{\"theorems\":[{{\"name\":\"a\",\"start\":18446744073709551616,\"end\":{a_end}}}]}}"
+        ),
         format!(
             "{{\"theorems\":[{{\"name\":\"a\",\"name\":\"a\",\"start\":{a_start},\"end\":{a_end}}}]}}"
         ),
-        format!("{{\"theorems\":[{{\"name\":\"a\",\"start\":{a_start},\"end\":{a_end}}}]}}\r\n"),
-        " ".repeat(MAX_SPAN_REPORT_BYTES + 1),
+        format!("{valid_one}\r\n"),
+        oversized_valid,
     ] {
         assert!(
             matches!(
@@ -285,6 +349,10 @@ fn parses_untrusted_span_json_strictly_and_enforces_exact_target_bijection() {
             &bad[..bad.len().min(80)]
         );
     }
+    assert!(matches!(
+        parse_and_verify_extracted_spans(&[0xFF, b'\n'], &["a"], src),
+        Err(ExportRunError::SpanExtractionFailed(_))
+    ));
 
     // Invalid span bounds delegate to RewriteFailed.
     let oob = "{\"theorems\":[{\"name\":\"a\",\"start\":17,\"end\":9999}]}";
@@ -328,6 +396,14 @@ fn read_handoff_file_checked_enforces_size_non_olean_and_no_follow() {
         Err(ExportRunError::IoError(_))
     ));
 
+    // Directory rejected.
+    let sub_dir = tmp.path().join("a-dir");
+    fs::create_dir(&sub_dir).unwrap();
+    assert!(matches!(
+        read_handoff_file_checked(&sub_dir, None, 64),
+        Err(ExportRunError::IoError(_))
+    ));
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -335,6 +411,18 @@ fn read_handoff_file_checked_enforces_size_non_olean_and_no_follow() {
         symlink(&ok, &link).unwrap();
         assert!(matches!(
             read_handoff_file_checked(&link, Some(6), 64),
+            Err(ExportRunError::IoError(_))
+        ));
+
+        // Real OS FIFO must fail immediately via O_NONBLOCK without blocking.
+        let fifo = tmp.path().join("pipe.ndjson");
+        let mk = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("spawn mkfifo");
+        assert!(mk.success(), "mkfifo failed");
+        assert!(matches!(
+            read_handoff_file_checked(&fifo, None, 64),
             Err(ExportRunError::IoError(_))
         ));
     }
@@ -348,13 +436,95 @@ fn read_handoff_file_checked_enforces_size_non_olean_and_no_follow() {
 #[test]
 fn worker_binary_rejects_unknown_or_malformed_cli_flags() {
     let worker = PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker"));
-    for args in [
-        &[][..],
-        &["unknown-mode"][..],
-        &["compile-and-export", "--plugin", "evil.so", "--", "T"][..],
-        &["compile-and-export", "--export-unsafe", "1", "--", "T"][..],
-        &["extract-spans", "--unknown-flag", "x", "--", "T"][..],
-    ] {
+    let base_valid = |extra: &[&str]| -> Vec<String> {
+        let mut v: Vec<String> = vec![
+            "compile-and-export",
+            "--toolchain-root",
+            "tc",
+            "--lean",
+            "tc-lean",
+            "--leanexport",
+            "tc-leanexport",
+            "--module",
+            "DemoMod",
+            "--source",
+            "s.lean",
+            "--handoff-dir",
+            "handoff",
+            "--output-file",
+            "proof.ndjson",
+            "--max-export-bytes",
+            "1024",
+            "--parallelism",
+            "1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        v.extend(extra.iter().map(|s| (*s).to_owned()));
+        v.push("--".to_owned());
+        v.push("Demo".to_owned());
+        v
+    };
+    let replace_flag = |flag: &str, val: &str| -> Vec<String> {
+        let mut v = base_valid(&[]);
+        let idx = v.iter().position(|x| x == flag).unwrap();
+        v[idx + 1] = val.to_owned();
+        v
+    };
+
+    let cases: Vec<Vec<String>> = vec![
+        vec![],
+        vec!["unknown-mode".to_owned()],
+        vec![
+            "compile-and-export".to_owned(),
+            "--plugin".to_owned(),
+            "evil.so".to_owned(),
+            "--".to_owned(),
+            "T".to_owned(),
+        ],
+        base_valid(&["--extra-flag", "1"]),
+        base_valid(&["--export-unsafe", "1"]),
+        base_valid(&["--module", "DemoMod"]),
+        base_valid(&["--memory-mb", "0"]),
+        vec!["compile-and-export".to_owned(), "--module".to_owned()],
+        vec![
+            "compile-and-export".to_owned(),
+            "--toolchain-root".to_owned(),
+            "tc".to_owned(),
+            "--lean".to_owned(),
+            "tc-lean".to_owned(),
+            "--leanexport".to_owned(),
+            "tc-leanexport".to_owned(),
+            "--module".to_owned(),
+            "DemoMod".to_owned(),
+            "--source".to_owned(),
+            "s.lean".to_owned(),
+            "--handoff-dir".to_owned(),
+            "handoff".to_owned(),
+            "--output-file".to_owned(),
+            "proof.ndjson".to_owned(),
+            "--max-export-bytes".to_owned(),
+            "1024".to_owned(),
+            "--parallelism".to_owned(),
+            "1".to_owned(),
+        ],
+        replace_flag("--module", "-bad"),
+        replace_flag("--output-file", ".hidden"),
+        replace_flag("--output-file", "bad name"),
+        replace_flag("--output-file", "a\nb"),
+        replace_flag("--output-file", "a/b"),
+        replace_flag("--max-export-bytes", "0"),
+        replace_flag("--parallelism", "0"),
+        vec![
+            "extract-spans".to_owned(),
+            "--unknown-flag".to_owned(),
+            "x".to_owned(),
+            "--".to_owned(),
+            "T".to_owned(),
+        ],
+    ];
+    for args in &cases {
         let out = Command::new(&worker)
             .args(args)
             .output()
@@ -362,7 +532,26 @@ fn worker_binary_rejects_unknown_or_malformed_cli_flags() {
         assert_eq!(
             out.status.code(),
             Some(WORKER_EXIT_USAGE),
-            "expected usage exit 64 for {args:?}, got {:?}",
+            "expected usage exit 64 for {args:?}, got {:?} stderr={:?}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        let bad_utf8 = OsString::from_vec(vec![b'x', 0xFF]);
+        let out = Command::new(&worker)
+            .arg("compile-and-export")
+            .arg(bad_utf8)
+            .output()
+            .expect("spawn worker with non-UTF-8 arg");
+        assert_eq!(
+            out.status.code(),
+            Some(WORKER_EXIT_USAGE),
+            "non-UTF-8 CLI arg must exit 64 (not panic 101), got {:?}",
             out.status
         );
     }
@@ -652,31 +841,131 @@ mod linux_host_mock_tests {
         handoff.close().unwrap();
 
         let fake_path_str = fake_path_dir.to_string_lossy();
+        let parse_records = |log: &str| -> Vec<std::collections::BTreeMap<String, String>> {
+            log.split("---\n")
+                .filter(|chunk| !chunk.trim().is_empty())
+                .map(|chunk| {
+                    chunk
+                        .lines()
+                        .filter_map(|l| l.split_once('='))
+                        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+                        .collect()
+                })
+                .collect()
+        };
+        let tc_root_str = tc_root.to_string_lossy().into_owned();
+
         let lean_logged = fs::read_to_string(&lean_log).unwrap();
-        assert!(lean_logged.contains("-j 2 --memory 512 -DmaxHeartbeats=200000"));
-        assert!(lean_logged.contains("200000 -- Demo"));
-        assert!(lean_logged.contains("LEAN_ABORT_ON_PANIC=1"));
-        assert!(lean_logged.contains("ENV_PATH=UNSET"), "{lean_logged}");
+        assert!(!lean_logged.contains("/poisoned/"), "{lean_logged}");
+        assert!(!lean_logged.contains("secret-host-value"), "{lean_logged}");
         assert!(
             !lean_logged.contains(fake_path_str.as_ref()),
             "{lean_logged}"
         );
-        assert!(lean_logged.contains("KRINO_HOST_MARKER=UNSET"));
-        assert!(!lean_logged.contains("TMPDIR=/tmp\n"));
-        // Every lean invocation starts in a clean dir with 0 pre-existing .olean files.
-        assert_eq!(lean_logged.matches("HAS_PROOF_OLEAN=0").count(), 3);
+        let lean_recs = parse_records(&lean_logged);
+        assert_eq!(lean_recs.len(), 3, "expected 3 lean records: {lean_logged}");
+        let mut lean_tmpdirs = std::collections::BTreeSet::new();
+        for (i, rec) in lean_recs.iter().enumerate() {
+            assert_eq!(
+                rec.get("LEAN_SYSROOT").map(String::as_str),
+                Some(tc_root_str.as_str()),
+                "rec {i}: {rec:?}"
+            );
+            let tmpdir = rec.get("TMPDIR").expect("TMPDIR present");
+            assert!(!tmpdir.is_empty() && tmpdir != "/tmp", "rec {i}: {rec:?}");
+            assert_eq!(
+                rec.get("LEAN_PATH"),
+                Some(tmpdir),
+                "rec {i}: LEAN_PATH must equal TMPDIR: {rec:?}"
+            );
+            assert_eq!(
+                rec.get("ENV_PATH").map(String::as_str),
+                Some("UNSET"),
+                "rec {i}: {rec:?}"
+            );
+            assert_eq!(
+                rec.get("KRINO_HOST_MARKER").map(String::as_str),
+                Some("UNSET"),
+                "rec {i}: {rec:?}"
+            );
+            assert_eq!(
+                rec.get("LEAN_ABORT_ON_PANIC").map(String::as_str),
+                Some("1"),
+                "rec {i}: {rec:?}"
+            );
+            assert_eq!(
+                rec.get("HAS_PROOF_OLEAN").map(String::as_str),
+                Some("0"),
+                "rec {i}: {rec:?}"
+            );
+            lean_tmpdirs.insert(tmpdir.clone());
+        }
+        assert_eq!(
+            lean_tmpdirs.len(),
+            3,
+            "all 3 lean jobs must use distinct TMPDIRs: {lean_recs:?}"
+        );
+        assert!(lean_recs[0]["ARGV"].contains("-j 2 --memory 512 -DmaxHeartbeats=200000"));
+        assert!(lean_recs[1]["ARGV"].contains("--run krino-extract-proof-spans.lean"));
+        assert!(lean_recs[1]["ARGV"].contains("200000 -- Demo"));
+        assert!(!lean_recs[1]["ARGV"].contains("-DmaxHeartbeats=200000"));
+        assert!(lean_recs[2]["ARGV"].contains("-j 2 --memory 512 -DmaxHeartbeats=200000"));
         assert!(
             dispatch.is_empty(),
             "single-slot dispatch must be empty after run"
         );
 
         let exp_logged = fs::read_to_string(&export_log).unwrap();
-        assert!(exp_logged.contains("LEAN_NUM_THREADS=2"));
-        assert!(exp_logged.contains("LEAN_ABORT_ON_PANIC=1"));
-        assert!(exp_logged.contains("ENV_PATH=UNSET"), "{exp_logged}");
+        assert!(!exp_logged.contains("/poisoned/"), "{exp_logged}");
+        assert!(!exp_logged.contains("secret-host-value"), "{exp_logged}");
         assert!(!exp_logged.contains(fake_path_str.as_ref()), "{exp_logged}");
-        assert!(exp_logged.contains("KRINO_HOST_MARKER=UNSET"));
-        assert_eq!(exp_logged.matches("ARGV=DemoMod -- Demo").count(), 2);
+        let exp_recs = parse_records(&exp_logged);
+        assert_eq!(
+            exp_recs.len(),
+            2,
+            "expected 2 leanexport records: {exp_logged}"
+        );
+        for (i, rec) in exp_recs.iter().enumerate() {
+            assert_eq!(
+                rec.get("LEAN_SYSROOT").map(String::as_str),
+                Some(tc_root_str.as_str()),
+                "exp {i}: {rec:?}"
+            );
+            let tmpdir = rec.get("TMPDIR").expect("TMPDIR present");
+            assert_eq!(
+                rec.get("LEAN_PATH"),
+                Some(tmpdir),
+                "exp {i}: LEAN_PATH must equal TMPDIR: {rec:?}"
+            );
+            assert_eq!(
+                rec.get("ENV_PATH").map(String::as_str),
+                Some("UNSET"),
+                "exp {i}: {rec:?}"
+            );
+            assert_eq!(
+                rec.get("KRINO_HOST_MARKER").map(String::as_str),
+                Some("UNSET"),
+                "exp {i}: {rec:?}"
+            );
+            assert_eq!(
+                rec.get("LEAN_ABORT_ON_PANIC").map(String::as_str),
+                Some("1"),
+                "exp {i}: {rec:?}"
+            );
+            assert_eq!(
+                rec.get("LEAN_NUM_THREADS").map(String::as_str),
+                Some("2"),
+                "exp {i}: {rec:?}"
+            );
+            assert_eq!(
+                rec.get("ARGV").map(String::as_str),
+                Some("DemoMod -- Demo"),
+                "exp {i}: {rec:?}"
+            );
+        }
+        assert_eq!(exp_recs[0]["TMPDIR"], lean_recs[0]["TMPDIR"]);
+        assert_eq!(exp_recs[1]["TMPDIR"], lean_recs[2]["TMPDIR"]);
+        assert_ne!(exp_recs[0]["TMPDIR"], exp_recs[1]["TMPDIR"]);
     }
 
     #[test]
@@ -693,9 +982,13 @@ mod linux_host_mock_tests {
         write_exec_script(
             &fail_lean,
             "#!/bin/sh\n\
-             echo 'stderr noise line' >&2\n\
-             echo 'DemoMod.lean:1:0: error: type mismatch on stdout'\n\
-             head -c 262144 /dev/zero | tr '\\0' 'z'\n\
+             i=0\n\
+             while [ \"$i\" -lt 800 ]; do\n\
+               printf 'warning-%04d: αβγδεζηθικλμνξοπρστυφχψω\\n' \"$i\"\n\
+               i=$((i + 1))\n\
+             done\n\
+             echo 'DemoMod.lean:99:0: error: trailing error after flood'\n\
+             echo 'stderr marker after flood' >&2\n\
              exit 1\n",
         );
         let span_exit3_lean = tc_root.join("lean-span-exit3");
@@ -869,8 +1162,12 @@ mod linux_host_mock_tests {
                     assert_eq!(side, ExportSide::Proof);
                     assert!(diagnostics.len() <= MAX_ELAB_DIAGNOSTICS_BYTES);
                     assert!(
-                        diagnostics.contains("type mismatch on stdout"),
-                        "stdout error must not be dropped when stderr is non-empty: {diagnostics:?}"
+                        diagnostics.contains("trailing error after flood"),
+                        "trailing stdout error must survive >24 KiB UTF-8 warning flood: {diagnostics:?}"
+                    );
+                    assert!(
+                        diagnostics.contains("stderr marker after flood"),
+                        "stderr line must survive stdout flood: {diagnostics:?}"
                     );
                 }
                 other => panic!("expected ElaborationFailed, got {other:?}"),
@@ -1042,7 +1339,7 @@ mod linux_host_mock_tests {
                 Versions::new(1, 1, 1),
                 &tc,
                 &ExportOptions {
-                    budget: JobBudget::new(1, 50_000_000),
+                    budget: JobBudget::new(1, 50_000_000).with_time_limit_ns(Some(3_000_000_000)),
                     limits: ExportLimits::default(),
                     worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
                 },
@@ -1110,6 +1407,401 @@ mod linux_host_mock_tests {
                 dispatch.is_empty(),
                 "dispatch slot must be cleared even when submit_single fails before resolver"
             );
+        }
+
+        // 8. Module named `krino_extract_proof_spans` must NEVER overwrite the embedded helper script.
+        {
+            let (mut layer, dispatch, _handoffs) = make_layer_with_handoff_recorder();
+            let session = layer.open_session().unwrap();
+            let check_script_lean = tc_root.join("lean-check-script-name");
+            write_exec_script(
+                &check_script_lean,
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 is_run=0\n\
+                 prev=\"\"\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$a\" = \"--run\" ]; then is_run=1; fi\n\
+                   if [ \"$prev\" = \"-o\" ]; then olean=\"$a\"; fi\n\
+                   prev=\"$a\"\n\
+                 done\n\
+                 if [ \"$is_run\" = \"1\" ]; then\n\
+                   while [ \"$#\" -gt 0 ]; do\n\
+                     if [ \"$1\" = \"--run\" ]; then shift; script=\"$1\"; shift 3; out_json=\"$1\"; break; fi\n\
+                     shift\n\
+                   done\n\
+                   test \"$script\" = \"krino-extract-proof-spans.lean\"\n\
+                   first=$(head -n 1 \"$script\")\n\
+                   test \"$first\" = \"import Lean\"\n\
+                   printf '{\"theorems\":[{\"name\":\"Demo\",\"start\":20,\"end\":30}]}\\n' > \"$out_json\"\n\
+                   exit 0\n\
+                 fi\n\
+                 printf 'o' > \"$olean\"\n",
+            );
+            let tc = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: check_script_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&check_script_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let out_dir = tmp.path().join("out-collision-mod");
+            let outcome = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+                },
+                &ExportRequest {
+                    module_name: "krino_extract_proof_spans",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &out_dir,
+                    statement_mode: StatementSideMode::RewriteToSorry,
+                },
+                &cancel,
+            )
+            .expect("module named krino_extract_proof_spans must not clobber helper script");
+            assert!(outcome.statement.is_some());
+        }
+
+        // 9. `export_and_seal` rejects CRLF source and toolchain digest mismatch before launching jobs.
+        {
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
+            let session = layer.open_session().unwrap();
+            let tc = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: ok_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&ok_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let opts = ExportOptions {
+                budget: JobBudget::new(1, 500_000_000),
+                limits: ExportLimits::default(),
+                worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+            };
+            let cr_err = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc,
+                &opts,
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: b"theorem Demo : True := trivial\r\n",
+                    targets: &["Demo"],
+                    output_dir: &tmp.path().join("out-cr"),
+                    statement_mode: StatementSideMode::ProofOnly,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(matches!(cr_err, ExportRunError::InvalidRequest(_)));
+
+            let mut bad_tc = tc.clone();
+            bad_tc.expected_leanexport_sha256 = krino_check::sha256::Digest::new([0xAA; 32]);
+            let dig_err = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &bad_tc,
+                &opts,
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &tmp.path().join("out-bad-dig"),
+                    statement_mode: StatementSideMode::ProofOnly,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                dig_err,
+                ExportRunError::ToolchainDigestMismatch {
+                    binary: "leanexport",
+                    ..
+                }
+            ));
+            assert!(handoffs.lock().unwrap().is_empty());
+        }
+
+        // 10. Non-success worker leaving final artifact behind is explicitly flagged and cleaned up.
+        {
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
+            let session = layer.open_session().unwrap();
+            let leaky_worker = tc_root.join("worker-leaky");
+            write_exec_script(
+                &leaky_worker,
+                "#!/bin/sh\n\
+                 hdir=\"\"\n\
+                 ofile=\"\"\n\
+                 while [ \"$#\" -gt 0 ]; do\n\
+                   case \"$1\" in\n\
+                     --handoff-dir) hdir=\"$2\"; shift 2 ;;\n\
+                     --output-file) ofile=\"$2\"; shift 2 ;;\n\
+                     *) shift ;;\n\
+                   esac\n\
+                 done\n\
+                 printf 'leaked\\n' > \"$hdir/$ofile\"\n\
+                 exit 1\n",
+            );
+            let tc = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: ok_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&ok_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let err = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: leaky_worker,
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &tmp.path().join("out-leaked"),
+                    statement_mode: StatementSideMode::ProofOnly,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ExportRunError::JobFailed { ref detail, .. } if detail.contains("unexpected final artifact")),
+                "expected leaked final artifact error, got {err:?}"
+            );
+            assert_all_handoffs_removed(&handoffs);
+        }
+
+        // 11. Empty span report written by extractor is rejected by worker size check.
+        {
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
+            let session = layer.open_session().unwrap();
+            let empty_span_lean = tc_root.join("lean-empty-span");
+            write_exec_script(
+                &empty_span_lean,
+                "#!/bin/sh\n\
+                 is_run=0\n\
+                 prev=\"\"\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$a\" = \"--run\" ]; then is_run=1; fi\n\
+                   if [ \"$prev\" = \"-o\" ]; then olean=\"$a\"; fi\n\
+                   prev=\"$a\"\n\
+                 done\n\
+                 if [ \"$is_run\" = \"1\" ]; then\n\
+                   while [ \"$#\" -gt 0 ]; do\n\
+                     if [ \"$1\" = \"--run\" ]; then shift 4; out_json=\"$1\"; break; fi\n\
+                     shift\n\
+                   done\n\
+                   : > \"$out_json\"\n\
+                   exit 0\n\
+                 fi\n\
+                 printf 'o' > \"$olean\"\n",
+            );
+            let tc = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: empty_span_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&empty_span_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let err = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &tmp.path().join("out-empty-span"),
+                    statement_mode: StatementSideMode::RewriteToSorry,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ExportRunError::SpanExtractionFailed(ref m) if m.contains("out of bounds")),
+                "expected worker size bound rejection for empty span report, got {err:?}"
+            );
+            assert_all_handoffs_removed(&handoffs);
+        }
+
+        // 12. Pre-cancelled run launches zero jobs; statement-side cancel aborts statement job cleanly.
+        {
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
+            let session = layer.open_session().unwrap();
+            let tc = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: ok_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&ok_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let already_cancelled = AtomicBool::new(true);
+            let err = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &tmp.path().join("out-precancel"),
+                    statement_mode: StatementSideMode::RewriteToSorry,
+                },
+                &already_cancelled,
+            )
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                ExportRunError::JobFailed {
+                    side: ExportSide::Proof,
+                    terminal: TerminalState::Cancelled(_),
+                    ..
+                }
+            ));
+            assert!(handoffs.lock().unwrap().is_empty());
+
+            // Statement-side cancel: sleep on statement compile (source contains `sorry`) while cancel triggers.
+            let slow_stmt_lean = tc_root.join("lean-slow-stmt");
+            write_exec_script(
+                &slow_stmt_lean,
+                "#!/bin/sh\n\
+                 is_run=0\n\
+                 prev=\"\"\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$a\" = \"--run\" ]; then is_run=1; fi\n\
+                   if [ \"$prev\" = \"-o\" ]; then olean=\"$a\"; fi\n\
+                   prev=\"$a\"\n\
+                 done\n\
+                 if [ \"$is_run\" = \"1\" ]; then\n\
+                   while [ \"$#\" -gt 0 ]; do\n\
+                     if [ \"$1\" = \"--run\" ]; then shift 4; out_json=\"$1\"; break; fi\n\
+                     shift\n\
+                   done\n\
+                   printf '{\"theorems\":[{\"name\":\"Demo\",\"start\":20,\"end\":30}]}\\n' > \"$out_json\"\n\
+                   exit 0\n\
+                 fi\n\
+                 if grep -q 'sorry' DemoMod.lean; then sleep 30; fi\n\
+                 printf 'o' > \"$olean\"\n",
+            );
+            let tc_stmt = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: slow_stmt_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&slow_stmt_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let stmt_cancel = Arc::new(AtomicBool::new(false));
+            let trig = stmt_cancel.clone();
+            let h = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(250));
+                trig.store(true, Ordering::Release);
+            });
+            let stmt_err = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 2),
+                &tc_stmt,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 50_000_000).with_time_limit_ns(Some(3_000_000_000)),
+                    limits: ExportLimits::default(),
+                    worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &tmp.path().join("out-stmt-cancel"),
+                    statement_mode: StatementSideMode::RewriteToSorry,
+                },
+                &stmt_cancel,
+            )
+            .unwrap_err();
+            h.join().unwrap();
+            assert!(
+                matches!(
+                    stmt_err,
+                    ExportRunError::JobFailed {
+                        side: ExportSide::Statement,
+                        terminal: TerminalState::Cancelled(_),
+                        ..
+                    }
+                ),
+                "expected statement-side Cancelled, got {stmt_err:?}"
+            );
+            assert_all_handoffs_removed(&handoffs);
+        }
+
+        // 13. Passing an ExportDispatch not wired to HostBackend fails explicitly with InvalidRequest.
+        {
+            let (mut layer, _wired_dispatch, _handoffs) = make_layer_with_handoff_recorder();
+            let unwired_dispatch = ExportDispatch::new();
+            let session = layer.open_session().unwrap();
+            let tc = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: ok_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&ok_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let err = export_and_seal(
+                &mut layer,
+                &unwired_dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &tmp.path().join("out-unwired"),
+                    statement_mode: StatementSideMode::ProofOnly,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ExportRunError::InvalidRequest(ref m) if m.contains("ExportDispatch")),
+                "expected InvalidRequest for unwired ExportDispatch, got {err:?}"
+            );
+            assert!(unwired_dispatch.is_empty());
         }
     }
 }

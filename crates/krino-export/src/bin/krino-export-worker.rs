@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use krino_export::{
@@ -48,14 +48,11 @@ fn write_report(line: &str) -> io::Result<()> {
 }
 
 fn validate_single_filename(name: &str) -> Result<(), String> {
-    let mut comps = Path::new(name).components();
     if name.is_empty()
         || name.starts_with('.')
-        || name.contains(['/', '\\', '\0'])
-        || !matches!(
-            (comps.next(), comps.next()),
-            (Some(Component::Normal(_)), None)
-        )
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
         return Err(format!("invalid output filename {name:?}"));
     }
@@ -63,24 +60,54 @@ fn validate_single_filename(name: &str) -> Result<(), String> {
 }
 
 /// Drains `reader` completely until EOF (preventing child SIGPIPE), retaining
-/// at most `cap` bytes in memory and discarding any excess.
+/// both head and tail slices within `cap` bytes so trailing diagnostics survive floods.
 fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut kept = Vec::new();
+    let marker = b"\n...[omitted]\n";
+    let head_cap = cap / 2;
+    let tail_cap = cap.saturating_sub(head_cap).saturating_sub(marker.len());
+    let mut head = Vec::new();
+    let mut tail = Vec::new();
+    let mut truncated = false;
     let mut buf = [0u8; 8192];
     loop {
         match reader.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                if kept.len() < cap {
-                    let take = (cap - kept.len()).min(n);
-                    kept.extend_from_slice(&buf[..take]);
+                let mut slice = &buf[..n];
+                if head.len() < head_cap {
+                    let take = (head_cap - head.len()).min(slice.len());
+                    head.extend_from_slice(&slice[..take]);
+                    slice = &slice[take..];
+                }
+                if !slice.is_empty() {
+                    if tail_cap == 0 {
+                        truncated = true;
+                    } else if slice.len() >= tail_cap {
+                        truncated = true;
+                        tail.clear();
+                        tail.extend_from_slice(&slice[slice.len() - tail_cap..]);
+                    } else {
+                        let overflow = tail
+                            .len()
+                            .saturating_add(slice.len())
+                            .saturating_sub(tail_cap);
+                        if overflow > 0 {
+                            truncated = true;
+                            tail.drain(..overflow);
+                        }
+                        tail.extend_from_slice(slice);
+                    }
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
     }
-    kept
+    if truncated {
+        head.extend_from_slice(marker);
+    }
+    head.extend_from_slice(&tail);
+    head
 }
 
 /// Runs `cmd` while draining both stdout and stderr completely to EOF with a
@@ -292,7 +319,7 @@ fn run_compile_and_export(args: &[String]) -> ExitCode {
     let compile_args = build_lean_compile_args(&olean_file, &lean_file, &cfg.budget);
     let mut compile_cmd = clean_command(&cfg.lean_bin, &compile_args, &scratch, &cfg.tc_root);
     let (compile_status, compile_diag) =
-        match run_command_bounded(&mut compile_cmd, MAX_ELAB_DIAGNOSTICS_BYTES) {
+        match run_command_bounded(&mut compile_cmd, (MAX_ELAB_DIAGNOSTICS_BYTES - 1) / 2) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("failed to spawn lean: {e}");
@@ -437,7 +464,7 @@ fn run_extract_spans(args: &[String]) -> ExitCode {
             return exit_code(1);
         }
     };
-    let script_file = "krino_extract_proof_spans.lean";
+    let script_file = "krino-extract-proof-spans.lean";
     let lean_file = format!("{}.lean", cfg.module);
     if let Err(e) = fs::write(scratch.join(script_file), EXTRACT_PROOF_SPANS_LEAN)
         .and_then(|()| fs::copy(&cfg.source_src, scratch.join(&lean_file)).map(|_| ()))
@@ -460,7 +487,7 @@ fn run_extract_spans(args: &[String]) -> ExitCode {
         &cfg.budget,
     );
     let mut cmd = clean_command(&cfg.lean_bin, &extract_args, &scratch, &cfg.tc_root);
-    let (status, diag) = match run_command_bounded(&mut cmd, MAX_ELAB_DIAGNOSTICS_BYTES) {
+    let (status, diag) = match run_command_bounded(&mut cmd, (MAX_ELAB_DIAGNOSTICS_BYTES - 1) / 2) {
         Ok(v) => v,
         Err(e) => {
             let _ = fs::remove_file(&tmp_path);
@@ -507,7 +534,16 @@ fn run_extract_spans(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
+    let mut args = Vec::new();
+    for raw in env::args_os().skip(1) {
+        match raw.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                eprintln!("krino-export-worker usage error: non-UTF-8 argument");
+                return exit_code(WORKER_EXIT_USAGE);
+            }
+        }
+    }
     let Some((mode, rest)) = args.split_first() else {
         eprintln!("usage: krino-export-worker <compile-and-export|extract-spans> ...");
         return exit_code(WORKER_EXIT_USAGE);

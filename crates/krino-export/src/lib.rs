@@ -303,10 +303,12 @@ pub fn validate_export_targets(targets: &[&str]) -> Result<(), ExportRunError> {
     Ok(())
 }
 
-/// Converts a hard memory byte budget into the MiB integer expected by `lean --memory` (minimum 1 MiB).
+/// Converts a memory byte budget (preferring hard over soft, matching `krino-job`)
+/// into the MiB integer expected by `lean --memory` (minimum 1 MiB).
 pub fn budget_memory_mb(budget: &JobBudget) -> Option<u64> {
     budget
         .memory_hard_bytes
+        .or(budget.memory_soft_bytes)
         .map(|bytes| (bytes / (1024 * 1024)).max(1))
 }
 
@@ -332,6 +334,8 @@ pub fn build_lean_compile_args(
 }
 
 /// Fixed argv passed to `lean` when running the embedded span-extraction script.
+/// User source `maxHeartbeats` is forwarded as a positional argument rather than
+/// `-DmaxHeartbeats` on `lean --run` itself so tight budgets do not abort the helper script.
 pub fn build_lean_extract_args(
     script_file: &str,
     module_name: &str,
@@ -344,9 +348,6 @@ pub fn build_lean_extract_args(
     if let Some(mb) = budget_memory_mb(budget) {
         args.push("--memory".to_owned());
         args.push(mb.to_string());
-    }
-    if let Some(hb) = budget.max_heartbeats {
-        args.push(format!("-DmaxHeartbeats={hb}"));
     }
     args.push("--run".to_owned());
     args.push(script_file.to_owned());

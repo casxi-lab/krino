@@ -91,7 +91,7 @@
   local `.githooks/commit-msg` hook. Preserve history. Do not create remotes,
   tags or releases without authorization.
 - The krino packages live in the Cargo workspace in `crates/` (including
-  `krino-check` and `krino-job`), alongside the repository-task workspace in
+  `krino-check`, `krino-job`, and `krino-export`), alongside the repository-task workspace in
   `xtask/`. CI runs `cargo xtask check` on every pull request to `main` and
   every push to `main`, covering both workspaces, and its result decides: do
   not run it locally first. When it fails, fix the change from the log, and

@@ -106,8 +106,9 @@ def main (args : List String) : IO UInt32 := do
       IO.eprintln (← msg.toString)
     return 2
 
+  let mut allMessages := messages
   let mut pState := parserState
-  let mut cmdState := Command.mkState env messages userOpts
+  let mut cmdState := Command.mkState env MessageLog.empty userOpts
   let mut extracted : Array (String × Nat × Nat) := #[]
 
   repeat do
@@ -119,54 +120,57 @@ def main (args : List String) : IO UInt32 := do
       openDecls := scope.openDecls
     }
     let cmdPos := pState.pos
-    let (cmd, nextPState, nextMessages) :=
-      Parser.parseCommand inputCtx pmctx pState cmdState.messages
+    let (cmd, nextPState, parseMessages) :=
+      Parser.parseCommand inputCtx pmctx pState MessageLog.empty
     pState := nextPState
-    cmdState := { cmdState with messages := nextMessages }
+    let parseHasErr := parseMessages.hasErrors
+    allMessages := allMessages ++ parseMessages
     if Parser.isTerminalCommand cmd then
       break
 
     let currNs := cmdState.scopes.head!.currNamespace
+    let cmdStateIn := { cmdState with messages := MessageLog.empty }
     match (← EIO.toIO' <| ((elabCommandTopLevel cmd).run {
       cmdPos := cmdPos
       fileName := srcPath
       fileMap := inputCtx.fileMap
       snap? := none
       cancelTk? := none
-    }).run cmdState) with
+    }).run cmdStateIn) with
     | Except.error e =>
       IO.eprintln (← e.toMessageData.toString)
       return 2
     | Except.ok (_, nextCmdState) =>
-      cmdState := nextCmdState
-
-    if !cmdState.messages.hasErrors then
-      for declNode in collectDeclNodes cmd do
-        if declNode.getNumArgs >= 2 then
-          let mods := declNode[0]
-          let inner := declNode[1]
-          if inner.getKind == ``Lean.Parser.Command.theorem && inner.getNumArgs >= 4 then
-            let declId := inner[1]
-            let declVal := inner[3]
-            let rawId := declId[0].getId
-            let isPriv := hasPrivateModifier mods
-            let fullName := resolveDeclName cmdState.env currNs rawId isPriv
-            let fullStr := fullName.toString
-            if targets.contains fullStr then
-              match cmdState.env.find? fullName with
-              | some (ConstantInfo.thmInfo _) =>
-                match declVal.getPos? (canonicalOnly := true), declVal.getTailPos? (canonicalOnly := true) with
-                | some sPos, some ePos =>
-                  extracted := extracted.push (fullStr, sPos.byteIdx, ePos.byteIdx)
-                | _, _ =>
-                  IO.eprintln s!"theorem {fullStr} has no canonical proof-body span"
+      let elabHasErr := nextCmdState.messages.hasErrors
+      allMessages := allMessages ++ nextCmdState.messages
+      cmdState := { nextCmdState with messages := MessageLog.empty }
+      if !parseHasErr && !elabHasErr then
+        for declNode in collectDeclNodes cmd do
+          if declNode.getNumArgs >= 2 then
+            let mods := declNode[0]
+            let inner := declNode[1]
+            if inner.getKind == ``Lean.Parser.Command.theorem && inner.getNumArgs >= 4 then
+              let declId := inner[1]
+              let declVal := inner[3]
+              let rawId := declId[0].getId
+              let isPriv := hasPrivateModifier mods
+              let fullName := resolveDeclName cmdState.env currNs rawId isPriv
+              let fullStr := fullName.toString
+              if targets.contains fullStr then
+                match cmdState.env.find? fullName with
+                | some (ConstantInfo.thmInfo _) =>
+                  match declVal.getPos? (canonicalOnly := true), declVal.getTailPos? (canonicalOnly := true) with
+                  | some sPos, some ePos =>
+                    extracted := extracted.push (fullStr, sPos.byteIdx, ePos.byteIdx)
+                  | _, _ =>
+                    IO.eprintln s!"theorem {fullStr} has no canonical proof-body span"
+                    return 3
+                | _ =>
+                  IO.eprintln s!"resolved theorem {fullStr} missing as thmInfo in environment"
                   return 3
-              | _ =>
-                IO.eprintln s!"resolved theorem {fullStr} missing as thmInfo in environment"
-                return 3
 
-  if cmdState.messages.hasErrors then
-    for msg in cmdState.messages.toList do
+  if allMessages.hasErrors then
+    for msg in allMessages.toList do
       IO.eprintln (← msg.toString)
     return 2
 

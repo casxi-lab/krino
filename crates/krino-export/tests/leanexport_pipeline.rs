@@ -213,12 +213,12 @@ fn pinned_corpus_export_determinism_same_olean_and_clean_rebuilds() {
             fs::create_dir(&dir_short).unwrap();
             fs::create_dir(&dir_long).unwrap();
 
-            let compile_in = |dir: &Path| {
+            let compile_in = |dir: &Path, threads: &str| {
                 let lean_file = format!("{module}.lean");
                 let olean_file = format!("{module}.olean");
                 fs::write(dir.join(&lean_file), &source).unwrap();
                 let out = Command::new(&tc.lean)
-                    .args(["-j", "1", "-o", &olean_file, &lean_file])
+                    .args(["-j", threads, "-o", &olean_file, &lean_file])
                     .current_dir(dir)
                     .env_clear()
                     .env("LEAN_SYSROOT", &tc.root)
@@ -234,7 +234,7 @@ fn pinned_corpus_export_determinism_same_olean_and_clean_rebuilds() {
                     String::from_utf8_lossy(&out.stderr)
                 );
             };
-            let export_in = |dir: &Path| -> Vec<u8> {
+            let export_in = |dir: &Path, threads: &str| -> Vec<u8> {
                 let mut args = vec![module, "--"];
                 args.extend_from_slice(targets);
                 let out = Command::new(&tc.leanexport)
@@ -244,7 +244,7 @@ fn pinned_corpus_export_determinism_same_olean_and_clean_rebuilds() {
                     .env("LEAN_SYSROOT", &tc.root)
                     .env("LEAN_PATH", dir)
                     .env("LEAN_ABORT_ON_PANIC", "1")
-                    .env("LEAN_NUM_THREADS", "1")
+                    .env("LEAN_NUM_THREADS", threads)
                     .env("TMPDIR", dir)
                     .stdin(Stdio::null())
                     .output()
@@ -257,20 +257,32 @@ fn pinned_corpus_export_determinism_same_olean_and_clean_rebuilds() {
                 out.stdout
             };
 
-            compile_in(&dir_short);
-            let same_1 = export_in(&dir_short);
-            let same_2 = export_in(&dir_short);
+            compile_in(&dir_short, "1");
+            let same_1 = export_in(&dir_short, "1");
+            let same_2 = export_in(&dir_short, "1");
             assert_eq!(
                 same_1, same_2,
                 "{stem}: repeated leanexport on identical .olean differed"
             );
 
-            compile_in(&dir_long);
-            let rebuild = export_in(&dir_long);
+            compile_in(&dir_long, "1");
+            let rebuild = export_in(&dir_long, "1");
             assert_eq!(
                 same_1, rebuild,
                 "{stem}: leanexport differed between clean rebuilds in different-length paths"
             );
+
+            // Also verify multi-threaded (`-j 2`, `LEAN_NUM_THREADS=2`) rebuild matches byte-for-byte.
+            if matches!(stem, "induction" | "numbers") {
+                let dir_mt = tmp.path().join(format!("mt2-{stem}"));
+                fs::create_dir(&dir_mt).unwrap();
+                compile_in(&dir_mt, "2");
+                let mt_export = export_in(&dir_mt, "2");
+                assert_eq!(
+                    same_1, mt_export,
+                    "{stem}: multi-threaded (-j 2, LEAN_NUM_THREADS=2) export differed from single-threaded"
+                );
+            }
         }
     }
 }
@@ -356,6 +368,75 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
             assert_eq!(
                 outcome.bundle.manifest.compile_job_id,
                 outcome.proof.compile_job_id.get()
+            );
+
+            let expected_rewritten = match stem {
+                "induction" => concat!(
+                    "/-! A proof by induction, with `simp` and `omega`. -/\n\n",
+                    "def total : List Nat → Nat\n",
+                    "  | [] => 0\n",
+                    "  | x :: xs => x + total xs\n\n",
+                    "theorem total_append (xs ys : List Nat) : total (xs ++ ys) = total xs + total ys := sorry\n\n",
+                    "#check total_append\n",
+                ),
+                "indexed" => concat!(
+                    "/-! An inductive type with an index: the type of a vector holds its length. -/\n\n",
+                    "inductive Vec (α : Type) : Nat → Type where\n",
+                    "  | nil : Vec α 0\n",
+                    "  | cons {n : Nat} : α → Vec α n → Vec α (n + 1)\n\n",
+                    "namespace Vec\n\n",
+                    "/-- The type leaves out the case of an empty vector. -/\n",
+                    "def head {α : Type} {n : Nat} : Vec α (n + 1) → α\n",
+                    "  | cons a _ => a\n\n",
+                    "def toList {α : Type} {n : Nat} : Vec α n → List α\n",
+                    "  | nil => []\n",
+                    "  | cons a v => a :: toList v\n\n",
+                    "theorem length_toList {α : Type} {n : Nat} : (v : Vec α n) → (toList v).length = n\n",
+                    "  := sorry\n\n",
+                    "end Vec\n\n",
+                    "#eval Vec.head (Vec.cons 7 Vec.nil)\n",
+                    "#print axioms Vec.length_toList\n",
+                ),
+                "quotient" => concat!(
+                    "/-! Integers as a quotient of pairs of natural numbers, and the axioms that a\n",
+                    "proof about them uses. -/\n\n",
+                    "/-- `a` and `b` stand for the same difference. -/\n",
+                    "def Same (a b : Nat × Nat) : Prop :=\n",
+                    "  a.1 + b.2 = b.1 + a.2\n\n",
+                    "theorem Same.equivalence : Equivalence Same := sorry\n\n",
+                    "def Difference : Type :=\n",
+                    "  Quot Same\n\n",
+                    "def Difference.mk (m n : Nat) : Difference :=\n",
+                    "  Quot.mk Same (m, n)\n\n",
+                    "theorem Difference.shift (m n k : Nat) : mk (m + k) (n + k) = mk m n := sorry\n\n",
+                    "#print axioms Difference.shift\n",
+                ),
+                "numbers" => concat!(
+                    "/-! Statements about large numbers, which the kernel decides by computing. -/\n\n",
+                    "theorem factors_of_mersenne_67 : 2 ^ 67 - 1 = 193707721 * 761838257287 := sorry\n\n",
+                    "theorem remainder : 3 ^ 200 % 1000000007 = 136318165 := sorry\n\n",
+                    "#print axioms factors_of_mersenne_67\n",
+                    "#print axioms remainder\n",
+                ),
+                "recursion" => concat!(
+                    "/-! A function that ends because a number gets smaller, not because of the\n",
+                    "structure of its argument. -/\n\n",
+                    "def euclid (a b : Nat) : Nat :=\n",
+                    "  if h : b = 0 then a\n",
+                    "  else\n",
+                    "    have := Nat.mod_lt a (Nat.pos_of_ne_zero h)\n",
+                    "    euclid b (a % b)\n",
+                    "termination_by b\n\n",
+                    "theorem euclid_zero (a : Nat) : euclid a 0 = a := sorry\n\n",
+                    "#eval euclid 1071 462\n",
+                    "#print axioms euclid_zero\n",
+                ),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                outcome.statement_source.as_deref(),
+                Some(expected_rewritten.as_bytes()),
+                "{stem}: rewritten statement source must match exact expected declVal replacement"
             );
 
             let handoff = open_for_check(
@@ -460,6 +541,48 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
             syntax_outcome.rewrite_spans.as_ref().map(Vec::len),
             Some(syntax_targets.len())
         );
+        let expected_syntax_rewritten = concat!(
+            "-- αβγ UTF-8 boundary check\n",
+            "private theorem hidden_add (n : Nat) : n + 0 = n := sorry\n",
+            "\n",
+            "theorem with_where (n : Nat) : n + 0 = n := sorry\n",
+            "\n",
+            "theorem with_termination (n : Nat) : n = n := sorry\n",
+            "\n",
+            "structure PairEq (a b : Nat) : Prop where\n",
+            "  left : a = a\n",
+            "  right : b = b\n",
+            "\n",
+            "theorem with_where_struct (a b : Nat) : PairEq a b := sorry\n",
+            "\n",
+            "theorem with_eqns : ∀ n : Nat, n = n\n",
+            "  := sorry\n",
+            "\n",
+            "mutual\n",
+            "  theorem mut_left : 0 = 0 := sorry\n",
+            "  theorem mut_right : 1 = 1 := sorry\n",
+            "end\n",
+            "\n",
+            "namespace OpenHelper\n",
+            "  def idNat (n : Nat) : Nat := n\n",
+            "end OpenHelper\n",
+            "\n",
+            "open OpenHelper in\n",
+            "theorem with_open_in (n : Nat) : idNat n = n := sorry\n",
+            "\n",
+            "set_option autoImplicit false in\n",
+            "theorem with_set_option_in (n : Nat) : n = n := sorry\n",
+        );
+        assert_eq!(
+            syntax_outcome.statement_source.as_deref(),
+            Some(expected_syntax_rewritten.as_bytes()),
+            "syntax fixtures rewritten statement source must replace every full declVal byte-for-byte"
+        );
+        assert_ne!(
+            syntax_outcome.proof.sha256,
+            syntax_outcome.statement.as_ref().unwrap().sha256,
+            "syntax fixtures statement-side export must differ from proof-side export"
+        );
         let syntax_handoff = open_for_check(
             &syntax_outcome.bundle.manifest_path,
             &syntax_out_dir,
@@ -520,6 +643,85 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
         hb_handoff.reverify_after_check().unwrap();
         hb_handoff.close().unwrap();
 
+        // 2c. Direct span-extractor negative tests proving earlier command errors are accumulated
+        //     across commands (never cleared by a later valid theorem) and exit with status 2:
+        //     (i) command 1 has an elaboration error while command 2 is a valid target theorem;
+        //     (ii) `hb_src` run with default maxHeartbeats (200000 != 345678) exits with status 2.
+        let direct_dir = tmp.path().join("direct-span-neg");
+        fs::create_dir(&direct_dir).unwrap();
+        let script_path = direct_dir.join("krino-extract-proof-spans.lean");
+        fs::write(&script_path, krino_export::EXTRACT_PROOF_SPANS_LEAN).unwrap();
+
+        let earlier_err_src = "def broken : Nat := \"bad\"\ntheorem ok_after : True := trivial\n";
+        let earlier_err_path = direct_dir.join("EarlierErr.lean");
+        let earlier_out = direct_dir.join("earlier-spans.json");
+        fs::write(&earlier_err_path, earlier_err_src).unwrap();
+        let out_earlier = Command::new(&tc.lean)
+            .args([
+                "-j",
+                "1",
+                "--run",
+                "krino-extract-proof-spans.lean",
+                "EarlierErr",
+                "EarlierErr.lean",
+                "earlier-spans.json",
+                "default",
+                "--",
+                "ok_after",
+            ])
+            .current_dir(&direct_dir)
+            .env_clear()
+            .env("LEAN_SYSROOT", &tc.root)
+            .env("LEAN_PATH", &direct_dir)
+            .env("LEAN_ABORT_ON_PANIC", "1")
+            .env("TMPDIR", &direct_dir)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run span extractor on earlier-command error");
+        assert_eq!(
+            out_earlier.status.code(),
+            Some(krino_export::WORKER_EXIT_ELAB_ERROR),
+            "earlier command error must survive later valid theorem and exit 2; stderr={:?}",
+            String::from_utf8_lossy(&out_earlier.stderr)
+        );
+        assert!(
+            !earlier_out.exists(),
+            "span output file must not be created on elaboration error"
+        );
+
+        let hb_neg_path = direct_dir.join("HbNeg.lean");
+        let hb_neg_out = direct_dir.join("hb-neg-spans.json");
+        fs::write(&hb_neg_path, hb_src).unwrap();
+        let out_hb_neg = Command::new(&tc.lean)
+            .args([
+                "-j",
+                "1",
+                "--run",
+                "krino-extract-proof-spans.lean",
+                "HbNeg",
+                "HbNeg.lean",
+                "hb-neg-spans.json",
+                "default",
+                "--",
+                "hb_checked",
+            ])
+            .current_dir(&direct_dir)
+            .env_clear()
+            .env("LEAN_SYSROOT", &tc.root)
+            .env("LEAN_PATH", &direct_dir)
+            .env("LEAN_ABORT_ON_PANIC", "1")
+            .env("TMPDIR", &direct_dir)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run span extractor on mismatched maxHeartbeats");
+        assert_eq!(
+            out_hb_neg.status.code(),
+            Some(krino_export::WORKER_EXIT_ELAB_ERROR),
+            "mismatched maxHeartbeats in earlier run_cmd must fail span extraction with exit 2; stderr={:?}",
+            String::from_utf8_lossy(&out_hb_neg.stderr)
+        );
+        assert!(!hb_neg_out.exists());
+
         // 3. Empirical leanexport behavior on numeric name segments & invalid/missing names:
         //    - `_private.SyntaxCov.0.hidden_add` contains real numeric segment `0` and exports cleanly
         //      (already verified above).
@@ -544,6 +746,26 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
             .output()
             .expect("compile EdgeNames");
         assert!(comp.status.success());
+
+        // Positive control in the same directory: valid constant `ok` exports cleanly with status 0.
+        let pos_out = Command::new(&tc.leanexport)
+            .args(["EdgeNames", "--", "ok"])
+            .current_dir(&edge_dir)
+            .env_clear()
+            .env("LEAN_SYSROOT", &tc.root)
+            .env("LEAN_PATH", &edge_dir)
+            .env("LEAN_ABORT_ON_PANIC", "1")
+            .env("LEAN_NUM_THREADS", "1")
+            .env("TMPDIR", &edge_dir)
+            .stdin(Stdio::null())
+            .output()
+            .expect("run leanexport positive control");
+        assert!(
+            pos_out.status.success() && !pos_out.stdout.is_empty(),
+            "positive control `ok` must export cleanly: status={:?} stderr={:?}",
+            pos_out.status,
+            String::from_utf8_lossy(&pos_out.stderr)
+        );
 
         for bad_name in ["EdgeNames.123", "NoSuchConstant", "Edge..Bad"] {
             let out = Command::new(&tc.leanexport)

@@ -175,8 +175,21 @@ fn rejects_all_rewrite_error_kinds_and_covers_exhaustive_list() {
         RewriteErrorKind::UnexpectedDiff
     );
 
-    assert_eq!(
-        seen,
-        ALL_REWRITE_ERROR_KINDS.into_iter().collect::<BTreeSet<_>>()
-    );
+    let exhaustive_tag = |k: RewriteErrorKind| -> &'static str {
+        match k {
+            RewriteErrorKind::InvalidUtf8 => "InvalidUtf8",
+            RewriteErrorKind::CarriageReturn => "CarriageReturn",
+            RewriteErrorKind::EmptySpans => "EmptySpans",
+            RewriteErrorKind::InvalidSpan => "InvalidSpan",
+            RewriteErrorKind::UnsortedOrOverlappingSpans => "UnsortedOrOverlappingSpans",
+            RewriteErrorKind::NonCharBoundary => "NonCharBoundary",
+            RewriteErrorKind::UnexpectedDiff => "UnexpectedDiff",
+        }
+    };
+    let all_set: BTreeSet<_> = ALL_REWRITE_ERROR_KINDS.into_iter().collect();
+    assert_eq!(all_set.len(), ALL_REWRITE_ERROR_KINDS.len());
+    for &k in &ALL_REWRITE_ERROR_KINDS {
+        assert!(!exhaustive_tag(k).is_empty());
+    }
+    assert_eq!(seen, all_set);
 }

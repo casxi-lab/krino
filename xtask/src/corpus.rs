@@ -296,10 +296,14 @@ fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, Stri
                 continue;
             }
             let code = strip_line_comment(trimmed).trim();
-            if !(((code.contains("#[") || code.contains("#![")) && has_ignore_ident(code))
-                || code.contains("ignore = \"")
-                || code.trim_end_matches(',') == "ignore")
-            {
+            let raw_attr_ignore =
+                (trimmed.contains("#[") || trimmed.contains("#![")) && has_ignore_ident(trimmed);
+            let code_attr_ignore =
+                ((code.contains("#[") || code.contains("#![") || code.contains("cfg_attr("))
+                    && has_ignore_ident(code))
+                    || code.contains("ignore = \"")
+                    || code.trim_end_matches(',') == "ignore";
+            if !raw_attr_ignore && !code_attr_ignore {
                 continue;
             }
             if trimmed != LEAN_TOOLCHAIN_IGNORE_ATTR {
@@ -750,6 +754,22 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
                 "#[test]\n#[ignore = \"requires pinned Lean toolchain\"] // trailing comment\nfn trailing_comment() {}\n",
                 2,
             ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    cfg_attr(target_arch = \"aarch64\", ignore)\n)]\nfn nested_cfg_attr() {}\n",
+                4,
+            ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore = \"other\",\n)]\nfn standalone_ignore_reason() {}\n",
+                4,
+            ),
+            (
+                "#[test]\n#[cfg_attr(foo = \"a//b\", ignore)]\nfn slash_in_string() {}\n",
+                2,
+            ),
+            (
+                "#[test]\n#[cfg_attr(feature = r#\"a\"//b\"#, ignore)]\nfn raw_string_attr() {}\n",
+                2,
+            ),
         ] {
             let bad = Tree::from_files(&[
                 (
@@ -797,6 +817,22 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             "{under}"
         );
         assert!(check_package_lean_test_count("krino-z", 1, 0).is_err());
+
+        // Direct unit tests for strip_line_comment string & escape handling.
+        assert_eq!(strip_line_comment("ignore, // trailing"), "ignore, ");
+        assert_eq!(
+            strip_line_comment("let s = \"a//b\"; // tail"),
+            "let s = \"a//b\"; "
+        );
+        assert_eq!(
+            strip_line_comment("let s = \"a\\\"//b\"; // tail"),
+            "let s = \"a\\\"//b\"; "
+        );
+        assert_eq!(
+            strip_line_comment("let s = \"a\\\\\"; // tail"),
+            "let s = \"a\\\\\"; "
+        );
+        assert_eq!(strip_line_comment("let s = \"\\"), "let s = \"\\");
     }
 
     #[test]

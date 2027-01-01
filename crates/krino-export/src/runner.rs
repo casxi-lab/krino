@@ -16,10 +16,10 @@ use krino_check::rewrite::{rewrite_proof_spans_to_sorry, validate_rewrite_spans}
 use krino_check::seal::{SealBundleRequest, seal_export_bundle};
 use krino_check::sha256::sha256;
 use krino_job::{
-    BackendJobRequest, CancelReason, CompileRoleConfig, CompletedOutcome, CompletionKind,
-    FinalReportKind, HandoffDir, HostBackend, HostCommandSpec, HostJobRecord, JobClock, JobId,
-    JobLayer, JobSpec, SemanticError, SessionId, SnapshotDigest, TerminalState, Versions,
-    WorkerRoleConfig,
+    BackendJobRequest, CancelDetail, CancelReason, CompileRoleConfig, CompletedOutcome,
+    CompletionKind, FinalReportKind, HandoffDir, HostBackend, HostCommandSpec, HostJobRecord,
+    JobClock, JobId, JobLayer, JobSpec, SemanticError, SessionId, SnapshotDigest, TerminalState,
+    Versions, WorkerRoleConfig,
 };
 
 use crate::{
@@ -59,9 +59,6 @@ impl ExportDispatch {
     fn take(&self) -> Option<HostCommandSpec> {
         self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
-    fn clear(&self) {
-        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
 }
 
 /// Builds a [`HostBackend`] command resolver backed by `dispatch`.
@@ -98,20 +95,77 @@ fn extract_bounded_diagnostics(rec: Option<&HostJobRecord>) -> String {
         return String::new();
     };
     let mut combined = Vec::new();
+    let push_line = |buf: &mut Vec<u8>, bytes: &[u8]| {
+        if !bytes.is_empty() {
+            if !buf.is_empty() && !buf.ends_with(b"\n") {
+                buf.push(b'\n');
+            }
+            buf.extend_from_slice(bytes);
+        }
+    };
+    if let Some(pe) = rec
+        .handoff_report
+        .as_ref()
+        .and_then(|h| h.protocol_error.as_deref())
+    {
+        push_line(&mut combined, format!("protocol_error: {pe}").as_bytes());
+    }
+    if let Some(note) = rec.teardown_note.as_deref() {
+        push_line(&mut combined, format!("teardown: {note}").as_bytes());
+    }
     for snap in [&rec.stderr_snapshot, &rec.stdout_snapshot]
         .into_iter()
         .flatten()
     {
-        for part in [snap.head.as_bytes(), snap.tail.as_bytes()] {
-            if !part.is_empty() {
-                if !combined.is_empty() && !combined.ends_with(b"\n") {
-                    combined.push(b'\n');
-                }
-                combined.extend_from_slice(part);
-            }
-        }
+        push_line(&mut combined, snap.head.as_bytes());
+        push_line(&mut combined, snap.tail.as_bytes());
     }
     bound_diagnostics(&combined)
+}
+
+fn check_cancelled(cancel: &AtomicBool, side: ExportSide) -> Result<(), ExportRunError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(ExportRunError::JobFailed {
+            side,
+            terminal: TerminalState::Cancelled(CancelDetail {
+                reason: CancelReason::UserStop,
+                forced: false,
+                budget_note: None,
+            }),
+            detail: "cancelled by caller".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn drain_job_record<C: JobClock>(
+    layer: &mut JobLayer<HostBackend, C>,
+    job_id: JobId,
+) -> Option<HostJobRecord> {
+    for _ in 0..500 {
+        if let Some(rec) = layer.backend_mut().take_record(job_id) {
+            return Some(rec);
+        }
+        layer.tick_clock();
+        layer.poll_backend();
+        let _ = layer.wait_one_event();
+    }
+    layer.backend_mut().take_record(job_id)
+}
+
+fn cleanup_err(handoff_dir: &mut HandoffDir) -> Option<String> {
+    handoff_dir
+        .cleanup()
+        .err()
+        .map(|e| format!("handoff cleanup failed: {e}"))
+}
+
+fn append_note(base: String, note: Option<String>) -> String {
+    match note {
+        Some(n) if base.is_empty() => n,
+        Some(n) => format!("{base}\n{n}"),
+        None => base,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -208,16 +262,39 @@ fn run_worker_job<C: JobClock>(
     );
     // Always clear the single dispatch slot immediately after `submit_single` returns so an
     // early error inside `HostBackend::submit` before calling the resolver never leaks a stale spec.
-    dispatch.clear();
+    let unconsumed = dispatch.take().is_some();
     let job_id = match submit_res {
         Ok(id) => id,
         Err(e) => {
-            let _ = handoff_dir.cleanup();
-            return Err(ExportRunError::IoError(format!(
-                "submit {side} job failed: {e}"
+            let note = cleanup_err(&mut handoff_dir);
+            return Err(ExportRunError::IoError(append_note(
+                format!("submit {side} job failed: {e}"),
+                note,
             )));
         }
     };
+    if unconsumed && layer.terminal(job_id).is_none() {
+        layer.cancel(job_id, CancelReason::UserStop);
+        loop {
+            layer.tick_clock();
+            layer.poll_backend();
+            if layer.terminal(job_id).is_some() {
+                break;
+            }
+            let _ = layer.wait_one_event();
+        }
+        let _ = layer.take_terminal(job_id);
+        let rec = drain_job_record(layer, job_id);
+        let mut msg = "ExportDispatch was not consumed by HostBackend resolver".to_owned();
+        if rec.is_none() {
+            msg.push_str(&format!(
+                "; worker process was not confirmed stopped before cleanup of '{}'",
+                handoff_dir.path().display()
+            ));
+        }
+        let note = cleanup_err(&mut handoff_dir);
+        return Err(ExportRunError::InvalidRequest(append_note(msg, note)));
+    }
 
     let mut cancel_sent = false;
     loop {
@@ -236,7 +313,7 @@ fn run_worker_job<C: JobClock>(
     let terminal = layer
         .take_terminal(job_id)
         .expect("terminal state present after loop");
-    let host_record = layer.backend_mut().take_record(job_id);
+    let host_record = drain_job_record(layer, job_id);
     let final_path = handoff_dir.path().join(output_filename);
 
     if !matches!(
@@ -244,8 +321,20 @@ fn run_worker_job<C: JobClock>(
         TerminalState::Completed(CompletedOutcome::Succeeded(CompletionKind::Standard))
     ) {
         let leaked_final = fs::symlink_metadata(&final_path).is_ok();
-        let _ = handoff_dir.cleanup();
-        let diag = extract_bounded_diagnostics(host_record.as_ref());
+        let unconfirmed_stop = host_record.is_none().then(|| {
+            format!(
+                "worker process was not confirmed stopped before cleanup of '{}'",
+                handoff_dir.path().display()
+            )
+        });
+        let clean_note = cleanup_err(&mut handoff_dir);
+        let diag = append_note(
+            append_note(
+                extract_bounded_diagnostics(host_record.as_ref()),
+                unconfirmed_stop,
+            ),
+            clean_note,
+        );
         if leaked_final {
             return Err(ExportRunError::JobFailed {
                 side,
@@ -283,38 +372,45 @@ fn run_worker_job<C: JobClock>(
     }
 
     let Some(rec) = host_record else {
-        let _ = handoff_dir.cleanup();
-        return Err(ExportRunError::IoError(format!(
-            "missing HostJobRecord for completed {side} job {job_id}"
+        let note = cleanup_err(&mut handoff_dir);
+        return Err(ExportRunError::IoError(append_note(
+            format!("missing HostJobRecord for completed {side} job {job_id}"),
+            note,
         )));
     };
     let Some(hr) = rec.handoff_report.as_ref() else {
-        let _ = handoff_dir.cleanup();
-        return Err(ExportRunError::IoError(format!(
-            "missing HandoffReport for completed {side} job {job_id}"
+        let note = cleanup_err(&mut handoff_dir);
+        return Err(ExportRunError::IoError(append_note(
+            format!("missing HandoffReport for completed {side} job {job_id}"),
+            note,
         )));
     };
     if hr.final_kind != Some(FinalReportKind::Ok) {
-        let _ = handoff_dir.cleanup();
-        return Err(ExportRunError::IoError(format!(
-            "completed {side} job {job_id} had unexpected final_kind {:?}",
-            hr.final_kind
+        let note = cleanup_err(&mut handoff_dir);
+        return Err(ExportRunError::IoError(append_note(
+            format!(
+                "completed {side} job {job_id} had unexpected final_kind {:?}",
+                hr.final_kind
+            ),
+            note,
         )));
     }
     let (Some(rel), Some(reported_size)) = (hr.export_relpath.as_deref(), hr.export_size) else {
-        let _ = handoff_dir.cleanup();
-        return Err(ExportRunError::IoError(format!(
-            "completed {side} job {job_id} omitted export path or size in sideband report"
+        let note = cleanup_err(&mut handoff_dir);
+        return Err(ExportRunError::IoError(append_note(
+            format!("completed {side} job {job_id} omitted export path or size in sideband report"),
+            note,
         )));
     };
     if rel != output_filename {
-        let _ = handoff_dir.cleanup();
-        return Err(ExportRunError::IoError(format!(
-            "completed {side} job {job_id} reported '{rel}', expected '{output_filename}'"
+        let note = cleanup_err(&mut handoff_dir);
+        return Err(ExportRunError::IoError(append_note(
+            format!("completed {side} job {job_id} reported '{rel}', expected '{output_filename}'"),
+            note,
         )));
     }
     if reported_size > max_artifact_bytes {
-        let _ = handoff_dir.cleanup();
+        let _ = cleanup_err(&mut handoff_dir);
         return Err(ExportRunError::ExportOversized {
             side,
             max_bytes: max_artifact_bytes,
@@ -322,9 +418,13 @@ fn run_worker_job<C: JobClock>(
     }
 
     let bytes_res = read_handoff_file_checked(&final_path, Some(reported_size), max_artifact_bytes);
-    let _ = handoff_dir.cleanup();
+    let clean_note = cleanup_err(&mut handoff_dir);
+    let bytes = bytes_res?;
+    if let Some(note) = clean_note {
+        return Err(ExportRunError::IoError(note));
+    }
     Ok(WorkerJobOutput {
-        bytes: bytes_res?,
+        bytes,
         job_id,
         host_record: rec,
     })
@@ -375,6 +475,7 @@ pub fn export_and_seal<C: JobClock>(
     toolchain.verify_digests()?;
 
     // 1. Proof-side compile + export job.
+    check_cancelled(cancel, ExportSide::Proof)?;
     let proof_job = run_worker_job(
         layer,
         dispatch,
@@ -417,6 +518,7 @@ pub fn export_and_seal<C: JobClock>(
     let mut statement_source = None;
 
     if request.statement_mode == StatementSideMode::RewriteToSorry {
+        check_cancelled(cancel, ExportSide::SpanExtraction)?;
         let span_job = run_worker_job(
             layer,
             dispatch,
@@ -449,6 +551,7 @@ pub fn export_and_seal<C: JobClock>(
         validate_rewrite_spans(request.source, &spans).map_err(ExportRunError::RewriteFailed)?;
         let rewritten = rewrite_proof_spans_to_sorry(request.source, &spans)
             .map_err(ExportRunError::RewriteFailed)?;
+        check_cancelled(cancel, ExportSide::Statement)?;
 
         let stmt_job = run_worker_job(
             layer,
@@ -491,6 +594,12 @@ pub fn export_and_seal<C: JobClock>(
     }
 
     // 3. Seal proof (and optional statement) into one canonical krino.seal/0 manifest.
+    let final_side = if request.statement_mode == StatementSideMode::RewriteToSorry {
+        ExportSide::Statement
+    } else {
+        ExportSide::Proof
+    };
+    check_cancelled(cancel, final_side)?;
     let stmt_pair = statement_job_out
         .as_ref()
         .map(|(j, _)| ("statement.ndjson", j.bytes.as_slice()));

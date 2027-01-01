@@ -28,6 +28,7 @@ use krino_check::whitelist::{
 
 const BODY_FUZZ_SEED: u64 = 0x4B52_494E_4F5F_4244;
 const BODY_FUZZ_ITERATIONS: usize = 4_096;
+const MIN_RANDOM_BODY_SAMPLES: usize = 2_500;
 const SEAL_FUZZ_SEED: u64 = 0x4B52_494E_4F5F_534C;
 const SEAL_FUZZ_RANDOM_ITERATIONS: usize = 256;
 
@@ -121,38 +122,145 @@ fn pinned_header_line() -> String {
     )
 }
 
-fn valid_export_template(variant: usize) -> Vec<u8> {
+fn full_22_kind_template() -> Vec<u8> {
     let hdr = pinned_header_line();
-    match variant % 3 {
-        0 => format!(
-            "{hdr}\
-             {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
-             {{\"ie\":0,\"sort\":0}}\n\
-             {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n"
-        )
-        .into_bytes(),
-        1 => format!(
-            "{hdr}\
-             {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"Nat\"}}}}\n\
-             {{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
-             {{\"ie\":0,\"sort\":0}}\n\
-             {{\"ie\":1,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-             {{\"ie\":2,\"natVal\":\"7\"}}\n\
-             {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n\
-             {{\"def\":{{\"name\":2,\"levelParams\":[],\"type\":1,\"value\":2,\"hints\":\"opaque\",\"safety\":\"safe\",\"all\":[2]}}}}\n"
-        )
-        .into_bytes(),
-        _ => format!(
-            "{hdr}\
-             {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"P\"}}}}\n\
-             {{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
-             {{\"il\":1,\"succ\":0}}\n\
-             {{\"ie\":0,\"sort\":1}}\n\
-             {{\"ie\":1,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-             {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n\
-             {{\"thm\":{{\"name\":2,\"levelParams\":[],\"type\":1,\"value\":1,\"all\":[2]}}}}\n"
-        )
-        .into_bytes(),
+    let lines = [
+        hdr.trim_end(),
+        r#"{"in":1,"str":{"pre":0,"str":"u"}}"#,
+        r#"{"in":2,"str":{"pre":0,"str":"Nat"}}"#,
+        r#"{"in":3,"str":{"pre":2,"str":"zero"}}"#,
+        r#"{"in":4,"str":{"pre":2,"str":"rec"}}"#,
+        r#"{"in":5,"str":{"pre":0,"str":"Char"}}"#,
+        r#"{"in":6,"str":{"pre":5,"str":"ofNat"}}"#,
+        r#"{"in":7,"str":{"pre":0,"str":"String"}}"#,
+        r#"{"in":8,"str":{"pre":7,"str":"ofList"}}"#,
+        r#"{"in":9,"str":{"pre":0,"str":"Quot"}}"#,
+        r#"{"in":10,"str":{"pre":9,"str":"mk"}}"#,
+        r#"{"in":11,"str":{"pre":9,"str":"lift"}}"#,
+        r#"{"in":12,"str":{"pre":9,"str":"ind"}}"#,
+        r#"{"in":13,"str":{"pre":0,"str":"Ax"}}"#,
+        r#"{"in":14,"str":{"pre":0,"str":"Def1"}}"#,
+        r#"{"in":15,"str":{"pre":0,"str":"Def2"}}"#,
+        r#"{"in":16,"str":{"pre":0,"str":"Def3"}}"#,
+        r#"{"in":17,"str":{"pre":0,"str":"Opq"}}"#,
+        r#"{"in":18,"str":{"pre":0,"str":"_private"}}"#,
+        r#"{"in":19,"str":{"pre":18,"str":"M"}}"#,
+        r#"{"in":20,"num":{"pre":19,"i":0}}"#,
+        r#"{"in":21,"str":{"pre":20,"str":"Thm"}}"#,
+        r#"{"in":22,"str":{"pre":0,"str":"Box"}}"#,
+        r#"{"in":23,"str":{"pre":22,"str":"mk"}}"#,
+        r#"{"il":1,"succ":0}"#,
+        r#"{"il":2,"param":1}"#,
+        r#"{"il":3,"max":[1,2]}"#,
+        r#"{"il":4,"imax":[0,2]}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"ie":1,"sort":1}"#,
+        r#"{"ie":2,"bvar":0}"#,
+        r#"{"ie":3,"const":{"name":2,"us":[]}}"#,
+        r#"{"ie":4,"const":{"name":3,"us":[]}}"#,
+        r#"{"ie":5,"app":{"fn":3,"arg":4}}"#,
+        r#"{"ie":6,"lam":{"name":0,"type":0,"body":2,"binderInfo":"default"}}"#,
+        r#"{"ie":7,"forallE":{"name":1,"type":1,"body":0,"binderInfo":"implicit"}}"#,
+        r#"{"ie":8,"forallE":{"name":0,"type":0,"body":0,"binderInfo":"strictImplicit"}}"#,
+        r#"{"ie":9,"lam":{"name":1,"type":0,"body":2,"binderInfo":"instImplicit"}}"#,
+        r#"{"ie":10,"letE":{"name":0,"type":0,"value":2,"body":2,"nondep":false}}"#,
+        r#"{"ie":11,"letE":{"name":1,"type":0,"value":2,"body":2,"nondep":true}}"#,
+        r#"{"ie":12,"natVal":"0"}"#,
+        r#"{"ie":13,"natVal":"147573952589676412927"}"#,
+        r#"{"ie":14,"strVal":"hello"}"#,
+        r#"{"ie":15,"const":{"name":22,"us":[2]}}"#,
+        r#"{"ie":16,"proj":{"typeName":22,"idx":0,"struct":2}}"#,
+        r#"{"inductive":{"types":[{"name":2,"levelParams":[],"type":1,"numParams":0,"numIndices":0,"all":[2],"ctors":[3],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":3,"levelParams":[],"type":3,"induct":2,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}],"recs":[{"name":4,"levelParams":[1],"type":5,"all":[2],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{"ctor":3,"nfields":0,"rhs":4}],"k":false,"isUnsafe":false}]}}"#,
+        r#"{"inductive":{"types":[{"name":22,"levelParams":[1],"type":1,"numParams":0,"numIndices":0,"all":[22],"ctors":[23],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":23,"levelParams":[1],"type":15,"induct":22,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}],"recs":[]}}"#,
+        r#"{"axiom":{"name":6,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+        r#"{"axiom":{"name":8,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+        r#"{"quot":{"name":9,"levelParams":[1],"type":0,"kind":"type"}}"#,
+        r#"{"quot":{"name":10,"levelParams":[1],"type":0,"kind":"ctor"}}"#,
+        r#"{"quot":{"name":11,"levelParams":[1],"type":0,"kind":"lift"}}"#,
+        r#"{"quot":{"name":12,"levelParams":[1],"type":0,"kind":"ind"}}"#,
+        r#"{"axiom":{"name":13,"levelParams":[],"type":7,"isUnsafe":false}}"#,
+        r#"{"def":{"name":14,"levelParams":[],"type":0,"value":12,"hints":"opaque","safety":"safe","all":[14,15]}}"#,
+        r#"{"def":{"name":15,"levelParams":[],"type":0,"value":13,"hints":"abbrev","safety":"safe","all":[14,15]}}"#,
+        r#"{"def":{"name":16,"levelParams":[],"type":0,"value":14,"hints":{"regular":42},"safety":"safe","all":[16]}}"#,
+        r#"{"opaque":{"name":17,"levelParams":[],"type":0,"value":16,"all":[17],"isUnsafe":false}}"#,
+        r#"{"thm":{"name":21,"levelParams":[1],"type":8,"value":10,"all":[21]}}"#,
+    ];
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out.into_bytes()
+}
+
+const ALL_BODY_RECORD_MARKERS: &[&str] = &[
+    "\"str\":",
+    "\"num\":",
+    "\"succ\":",
+    "\"max\":",
+    "\"imax\":",
+    "\"param\":",
+    "\"sort\":",
+    "\"bvar\":",
+    "\"const\":",
+    "\"app\":",
+    "\"lam\":",
+    "\"forallE\":",
+    "\"letE\":",
+    "\"natVal\":",
+    "\"strVal\":",
+    "\"proj\":",
+    "\"inductive\":",
+    "\"quot\":",
+    "\"axiom\":",
+    "\"def\":",
+    "\"opaque\":",
+    "\"thm\":",
+];
+
+fn valid_export_template(variant: usize) -> (Vec<u8>, Vec<&'static str>) {
+    let hdr = pinned_header_line();
+    match variant % 6 {
+        0 => (
+            format!(
+                "{hdr}\
+                 {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
+                 {{\"ie\":0,\"sort\":0}}\n\
+                 {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n"
+            )
+            .into_bytes(),
+            vec!["T"],
+        ),
+        1 => (
+            format!(
+                "{hdr}\
+                 {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"Nat\"}}}}\n\
+                 {{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
+                 {{\"ie\":0,\"sort\":0}}\n\
+                 {{\"ie\":1,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
+                 {{\"ie\":2,\"natVal\":\"7\"}}\n\
+                 {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n\
+                 {{\"def\":{{\"name\":2,\"levelParams\":[],\"type\":1,\"value\":2,\"hints\":\"opaque\",\"safety\":\"safe\",\"all\":[2]}}}}\n"
+            )
+            .into_bytes(),
+            vec!["T"],
+        ),
+        2 => (
+            format!(
+                "{hdr}\
+                 {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"P\"}}}}\n\
+                 {{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
+                 {{\"il\":1,\"succ\":0}}\n\
+                 {{\"ie\":0,\"sort\":1}}\n\
+                 {{\"ie\":1,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
+                 {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n\
+                 {{\"thm\":{{\"name\":2,\"levelParams\":[],\"type\":1,\"value\":1,\"all\":[2]}}}}\n"
+            )
+            .into_bytes(),
+            vec!["T"],
+        ),
+        // Weight the full 22-record template heavily (50% of picks).
+        _ => (
+            full_22_kind_template(),
+            vec!["_private.M.0.Thm", "Def3", "Opq"],
+        ),
     }
 }
 
@@ -170,52 +278,154 @@ fn assert_independent_export_framing(raw: &[u8], expected_lines: u64, expected_b
     }
 }
 
-fn mutate_export_sample(rng: &mut SplitMix64) -> (Vec<u8>, Vec<&'static str>, ExportLimits) {
-    let hdr = pinned_header_line();
-    let default_lim = ExportLimits {
-        max_line_bytes: 2048,
-        max_total_bytes: 8192,
-    };
-    let mut base = valid_export_template(rng.next_usize(3));
-    let bucket = rng.next_usize(24);
-    match bucket {
-        0 => (base, vec!["T"], default_lim),
+fn mutate_body_randomly(rng: &mut SplitMix64, base: Vec<u8>) -> Vec<u8> {
+    let nl = base.iter().position(|&b| b == b'\n').unwrap_or(0);
+    if nl + 1 >= base.len() {
+        return base;
+    }
+    let header = &base[..=nl];
+    let body = &base[nl + 1..];
+    match rng.next_usize(6) {
+        0 => {
+            // Random 1..=4 bit flips strictly inside the body.
+            let mut out = base;
+            let flips = 1 + rng.next_usize(4);
+            for _ in 0..flips {
+                let pos = nl + 1 + rng.next_usize(out.len() - nl - 1);
+                out[pos] ^= 1u8 << rng.next_usize(8);
+            }
+            out
+        }
         1 => {
-            // Completely random bytes (bounded length).
-            let len = rng.next_usize(512);
-            let bytes = (0..len).map(|_| rng.next_byte()).collect();
-            (bytes, vec!["T"], default_lim)
+            // Truncate at a random byte offset inside the body.
+            let mut out = base;
+            let cut = nl + 1 + rng.next_usize(out.len() - nl - 1);
+            out.truncate(cut);
+            out
         }
         2 => {
-            // Random single or multi-byte flip in body.
-            let nl = base.iter().position(|&b| b == b'\n').unwrap_or(0);
-            if nl + 1 < base.len() {
-                let flips = 1 + rng.next_usize(3);
-                for _ in 0..flips {
-                    let pos = nl + 1 + rng.next_usize(base.len() - nl - 1);
-                    base[pos] ^= 1u8 << rng.next_usize(8);
+            // Line-level structural mutation: delete, duplicate, or swap body lines.
+            let mut lines: Vec<&[u8]> = body
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+                .collect();
+            if !lines.is_empty() {
+                match rng.next_usize(3) {
+                    0 => {
+                        let idx = rng.next_usize(lines.len());
+                        lines.remove(idx);
+                    }
+                    1 => {
+                        let idx = rng.next_usize(lines.len());
+                        let dup = lines[idx];
+                        let dst = rng.next_usize(lines.len() + 1);
+                        lines.insert(dst, dup);
+                    }
+                    _ if lines.len() >= 2 => {
+                        let a = rng.next_usize(lines.len());
+                        let b = rng.next_usize(lines.len());
+                        lines.swap(a, b);
+                    }
+                    _ => {}
                 }
             }
-            (base, vec!["T"], default_lim)
+            let mut out = header.to_vec();
+            for line in lines {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+            }
+            out
         }
         3 => {
-            // Truncate at random position.
-            let cut = rng.next_usize(base.len().max(1));
-            base.truncate(cut);
-            (base, vec!["T"], default_lim)
+            // Mutate ASCII digits inside body lines (perturb indices, counts, or literals).
+            let mut out = base;
+            let digit_positions: Vec<usize> = (nl + 1..out.len())
+                .filter(|&i| out[i].is_ascii_digit())
+                .collect();
+            if !digit_positions.is_empty() {
+                let edits = 1 + rng.next_usize(3);
+                for _ in 0..edits {
+                    let pos = digit_positions[rng.next_usize(digit_positions.len())];
+                    out[pos] = b'0' + (rng.next_usize(10) as u8);
+                }
+            }
+            out
         }
-        4 => (base, vec![], default_lim),
-        5 => (base, vec!["Bad\x07Name"], default_lim),
-        6 => (base, vec!["T", "T"], default_lim),
-        7 => (
+        4 => {
+            // Splice random bytes into a random body position.
+            let mut out = base;
+            let pos = nl + 1 + rng.next_usize(out.len() - nl - 1);
+            let n = 1 + rng.next_usize(8);
+            for _ in 0..n {
+                out.insert(pos, rng.next_byte());
+            }
+            out
+        }
+        _ => {
+            // Keep a random prefix of valid body lines, then append random bytes + LF.
+            let lines: Vec<&[u8]> = body
+                .split(|&b| b == b'\n')
+                .filter(|l| !l.is_empty())
+                .collect();
+            let keep = rng.next_usize(lines.len() + 1);
+            let mut out = header.to_vec();
+            for line in &lines[..keep] {
+                out.extend_from_slice(line);
+                out.push(b'\n');
+            }
+            let tail_len = 1 + rng.next_usize(96);
+            for _ in 0..tail_len {
+                out.push(rng.next_byte());
+            }
+            out.push(b'\n');
+            out
+        }
+    }
+}
+
+fn mutate_export_sample(
+    rng: &mut SplitMix64,
+    targeted_idx: &mut usize,
+) -> (Vec<u8>, Vec<&'static str>, ExportLimits, bool) {
+    let hdr = pinned_header_line();
+    let default_lim = ExportLimits {
+        max_line_bytes: 4096,
+        max_total_bytes: 16384,
+    };
+    let (mut base, targets) = valid_export_template(rng.next_usize(6));
+    let roll = rng.next_usize(100);
+    // 72% of iterations perform genuine random body-reaching mutations on valid templates
+    // (weighted 50% toward the full 22-record template); 4% exercise untouched valid templates;
+    // 24% cover arbitrary raw bytes and all structured/header rejection probes.
+    if roll < 4 {
+        return (base, targets, default_lim, false);
+    }
+    if roll < 76 {
+        let mutated = mutate_body_randomly(rng, base);
+        return (mutated, targets, default_lim, true);
+    }
+    if roll < 80 {
+        // Completely random bytes (bounded length).
+        let len = rng.next_usize(512);
+        let bytes = (0..len).map(|_| rng.next_byte()).collect();
+        return (bytes, vec!["T"], default_lim, false);
+    }
+    let probe = *targeted_idx % 50;
+    *targeted_idx += 1;
+    match probe {
+        0 => (base, vec![], default_lim, false),
+        1 => (base, vec!["Bad\x07Name"], default_lim, false),
+        2 => (base, vec!["T", "T"], default_lim, false),
+        3 => (
             base,
-            vec!["T"],
+            targets,
             ExportLimits {
                 max_line_bytes: 2048,
                 max_total_bytes: (hdr.len() + 10) as u64,
             },
+            false,
         ),
-        8 => {
+        4 => {
             let long_line = format!(
                 "{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{}\"}}}}\n",
                 "a".repeat(256)
@@ -227,128 +437,255 @@ fn mutate_export_sample(rng: &mut SplitMix64) -> (Vec<u8>, Vec<&'static str>, Ex
                     max_line_bytes: 128,
                     max_total_bytes: 8192,
                 },
+                false,
             )
         }
-        9 => {
+        5 => {
             base.pop(); // strip trailing LF
-            (base, vec!["T"], default_lim)
+            (base, targets, default_lim, false)
         }
-        10 => {
+        6 => {
             let nl = base.iter().position(|&b| b == b'\n').unwrap();
             base.insert(nl + 2, b'\r');
-            (base, vec!["T"], default_lim)
+            (base, targets, default_lim, false)
         }
-        11 => {
+        7 => {
             let nl = base.iter().position(|&b| b == b'\n').unwrap();
             base.insert(nl + 2, 0xFF);
-            (base, vec!["T"], default_lim)
+            (base, targets, default_lim, false)
         }
-        12 => {
-            let s = format!("{hdr}   \n");
-            (s.into_bytes(), vec!["T"], default_lim)
-        }
-        13 => {
-            let s = format!("{hdr}{{not json}}\n");
-            (s.into_bytes(), vec!["T"], default_lim)
-        }
-        14 => {
-            let s = format!("{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"\\q\"}}}}\n");
-            (s.into_bytes(), vec!["T"], default_lim)
-        }
-        15 => {
-            let s = format!("{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"\\uD800\"}}}}\n");
-            (s.into_bytes(), vec!["T"], default_lim)
-        }
-        16 => {
-            let deep = format!("{hdr}{}{}\n", "[".repeat(40), "]".repeat(40));
-            (deep.into_bytes(), vec!["T"], default_lim)
-        }
-        17 => {
-            let s = format!("{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"T\"}}}} {{}}\n");
-            (s.into_bytes(), vec!["T"], default_lim)
-        }
-        18 => {
-            let s = format!("{hdr}[1,2,3]\n");
-            (s.into_bytes(), vec!["T"], default_lim)
-        }
-        19 => {
-            let s = format!("{hdr}{{\"in\":1,\"in\":1}}\n");
-            (s.into_bytes(), vec!["T"], default_lim)
-        }
-        20 => {
-            let s = format!("{hdr}{hdr}");
-            (s.into_bytes(), vec!["T"], default_lim)
-        }
-        21 => {
-            let s = format!("{hdr}{{\"unknownRecord\":1}}\n");
-            (s.into_bytes(), vec!["T"], default_lim)
-        }
-        22 => {
-            // Structured schema/closure/safety/index/target mutations.
-            let sub = rng.next_usize(9);
-            let s = match sub {
-                0 => format!("{hdr}{{\"in\":1,\"str\":123}}\n"),
-                1 => format!(
-                    "{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"A\"}}}}\n\
-                     {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"B\"}}}}\n"
-                ),
-                2 => format!("{hdr}{{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"A\"}}}}\n"),
-                3 => format!("{hdr}{{\"ie\":0,\"sort\":99}}\n"),
-                4 => {
-                    format!("{hdr}{{\"ie\":0,\"sort\":0}}\n{{\"ie\":1,\"mdata\":{{\"expr\":0}}}}\n")
-                }
-                5 => format!(
-                    "{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
-                     {{\"ie\":0,\"sort\":0}}\n\
-                     {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":true}}}}\n"
-                ),
-                6 => format!(
-                    "{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
-                     {{\"ie\":0,\"sort\":0}}\n\
-                     {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n\
-                     {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n"
-                ),
-                7 => format!(
-                    "{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"U\"}}}}\n\
-                     {{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
-                     {{\"ie\":0,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
-                     {{\"axiom\":{{\"name\":2,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n"
-                ),
-                _ => format!("{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n"),
-            };
-            (s.into_bytes(), vec!["T"], default_lim)
-        }
-        _ => {
-            // Valid export with missing target OR header mutations covering all HeaderErrorKinds.
-            let h = rng.next_usize(22);
-            if h == 0 {
-                return (base, vec!["OtherTarget"], default_lim);
-            }
-            let bad_hdr = match h {
-                1 => Vec::new(),
-                2 => format!("{}\n", " ".repeat(4096)).into_bytes(),
-                3 => b"{\"meta\":{}}".to_vec(),
-                4 => format!("{}\r\n", hdr.trim_end()).into_bytes(),
-                5 => vec![0xFF, b'\n'],
-                6 => b"   \t\n".to_vec(),
-                7 => b"{bad}\n".to_vec(),
-                8 => b"{\"meta\":\"\\x\"}\n".to_vec(),
-                9 => b"{\"meta\":\"\\uD800\"}\n".to_vec(),
-                10 => format!("{}{}\n", "[".repeat(12), "]".repeat(12)).into_bytes(),
-                11 => format!("{} {{}}\n", hdr.trim_end()).into_bytes(),
-                12 => b"[]\n".to_vec(),
-                13 => b"{\"meta\":{},\"meta\":{}}\n".to_vec(),
-                14 => b"{\"other\":1}\n".to_vec(),
-                15 => b"{\"meta\":{}}\n".to_vec(),
-                16 => b"{\"meta\":{\"exporter\":{\"name\":1,\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"version\":\"4.37.1\",\"githash\":\"abc\"}}}\n".to_vec(),
-                17 => hdr.replace(EXPORTER_NAME, "wrong").into_bytes(),
-                18 => hdr.replace(&format!("\"version\":\"{EXPORTER_VERSION}\""), "\"version\":\"9.9.9\"").into_bytes(),
-                19 => hdr.replace("\"format\":{\"version\":\"3.1.0\"}", "\"format\":{\"version\":\"3.2.0\"}").into_bytes(),
-                20 => hdr.replace(LEAN_VERSION, "4.0.0").into_bytes(),
-                _ => hdr.replace(LEAN_GITHASH, "0000000000000000000000000000000000000000").into_bytes(),
-            };
-            (bad_hdr, vec!["T"], default_lim)
-        }
+        8 => (
+            format!("{hdr}   \n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        9 => (
+            format!("{hdr}{{not json}}\n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        10 => (
+            format!("{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"\\q\"}}}}\n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        11 => (
+            format!("{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"\\uD800\"}}}}\n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        12 => (
+            format!("{hdr}{}{}\n", "[".repeat(40), "]".repeat(40)).into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        13 => (
+            format!("{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"T\"}}}} {{}}\n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        14 => (
+            format!("{hdr}[1,2,3]\n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        15 => (
+            format!("{hdr}{{\"in\":1,\"in\":1}}\n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        16 => (
+            format!("{hdr}{hdr}").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        17 => (
+            format!("{hdr}{{\"unknownRecord\":1}}\n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        18 => (
+            format!("{hdr}{{\"in\":1,\"str\":123}}\n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        19 => (
+            format!(
+                "{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"A\"}}}}\n\
+                 {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"B\"}}}}\n"
+            )
+            .into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        20 => (
+            format!("{hdr}{{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"A\"}}}}\n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        21 => (
+            format!("{hdr}{{\"ie\":0,\"sort\":99}}\n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        22 => (
+            format!("{hdr}{{\"ie\":0,\"sort\":0}}\n{{\"ie\":1,\"mdata\":{{\"expr\":0}}}}\n")
+                .into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        23 => (
+            format!(
+                "{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
+                 {{\"ie\":0,\"sort\":0}}\n\
+                 {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":true}}}}\n"
+            )
+            .into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        24 => (
+            format!(
+                "{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
+                 {{\"ie\":0,\"sort\":0}}\n\
+                 {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n\
+                 {{\"axiom\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n"
+            )
+            .into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        25 => (
+            format!(
+                "{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"U\"}}}}\n\
+                 {{\"in\":2,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n\
+                 {{\"ie\":0,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
+                 {{\"axiom\":{{\"name\":2,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}}}\n"
+            )
+            .into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        26 => (
+            format!("{hdr}{{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"T\"}}}}\n").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        27 => (base, vec!["OtherTarget"], default_lim, false),
+        28 => (Vec::new(), vec!["T"], default_lim, false),
+        29 => (
+            format!("{}\n", " ".repeat(4096)).into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        30 => (b"{\"meta\":{}}".to_vec(), vec!["T"], default_lim, false),
+        31 => (
+            format!("{}\r\n", hdr.trim_end()).into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        32 => (vec![0xFF, b'\n'], vec!["T"], default_lim, false),
+        33 => (b"   \t\n".to_vec(), vec!["T"], default_lim, false),
+        34 => (b"{bad}\n".to_vec(), vec!["T"], default_lim, false),
+        35 => (
+            b"{\"meta\":\"\\x\"}\n".to_vec(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        36 => (
+            b"{\"meta\":\"\\uD800\"}\n".to_vec(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        37 => (
+            format!("{}{}\n", "[".repeat(12), "]".repeat(12)).into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        38 => (
+            format!("{} {{}}\n", hdr.trim_end()).into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        39 => (b"[]\n".to_vec(), vec!["T"], default_lim, false),
+        40 => (
+            b"{\"meta\":{},\"meta\":{}}\n".to_vec(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        41 => (b"{\"other\":1}\n".to_vec(), vec!["T"], default_lim, false),
+        42 => (b"{\"meta\":{}}\n".to_vec(), vec!["T"], default_lim, false),
+        43 => (
+            b"{\"meta\":{\"exporter\":{\"name\":1,\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"},\"lean\":{\"version\":\"4.37.1\",\"githash\":\"abc\"}}}\n".to_vec(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        44 => (
+            hdr.replace(EXPORTER_NAME, "wrong").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        45 => (
+            hdr.replace(
+                &format!("\"version\":\"{EXPORTER_VERSION}\""),
+                "\"version\":\"9.9.9\"",
+            )
+            .into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        46 => (
+            hdr.replace(
+                "\"format\":{\"version\":\"3.1.0\"}",
+                "\"format\":{\"version\":\"3.2.0\"}",
+            )
+            .into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        47 => (
+            hdr.replace(LEAN_VERSION, "4.0.0").into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
+        _ => (
+            hdr.replace(LEAN_GITHASH, "0000000000000000000000000000000000000000")
+                .into_bytes(),
+            vec!["T"],
+            default_lim,
+            false,
+        ),
     }
 }
 
@@ -356,7 +693,10 @@ fn mutate_export_sample(rng: &mut SplitMix64) -> (Vec<u8>, Vec<&'static str>, Ex
 fn fuzz_export_body_stream_deterministic_and_hits_all_rejection_kinds() {
     let mut rng = SplitMix64::new(BODY_FUZZ_SEED);
     let mut counts: BTreeMap<ExportErrorKind, usize> = BTreeMap::new();
+    let mut marker_hits: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut accepted = 0usize;
+    let mut random_body_samples = 0usize;
+    let mut targeted_idx = 0usize;
 
     // Exercise IoError on both line 1 (header) and line 2 (body).
     let mut fail_hdr = FailingReader {
@@ -380,7 +720,17 @@ fn fuzz_export_body_stream_deterministic_and_hits_all_rejection_kinds() {
     *counts.entry(e_body.kind()).or_insert(0) += 1;
 
     for _ in 0..BODY_FUZZ_ITERATIONS {
-        let (sample, targets, limits) = mutate_export_sample(&mut rng);
+        let (sample, targets, limits, is_random_body) =
+            mutate_export_sample(&mut rng, &mut targeted_idx);
+        if is_random_body {
+            random_body_samples += 1;
+            let text = String::from_utf8_lossy(&sample);
+            for &marker in ALL_BODY_RECORD_MARKERS {
+                if text.contains(marker) {
+                    *marker_hits.entry(marker).or_insert(0) += 1;
+                }
+            }
+        }
         let mut reader = BufReader::new(Cursor::new(sample.as_slice()));
         match validate_export_stream(&mut reader, &targets, limits) {
             Ok(v) => {
@@ -397,6 +747,17 @@ fn fuzz_export_body_stream_deterministic_and_hits_all_rejection_kinds() {
     }
 
     assert!(accepted > 0, "expected valid templates to be accepted");
+    assert!(
+        random_body_samples >= MIN_RANDOM_BODY_SAMPLES,
+        "expected >= {MIN_RANDOM_BODY_SAMPLES} randomized body samples, got {random_body_samples}"
+    );
+    for &marker in ALL_BODY_RECORD_MARKERS {
+        let hits = marker_hits.get(marker).copied().unwrap_or(0);
+        assert!(
+            hits > 0,
+            "randomized body fuzz never exercised record marker {marker} (hits={marker_hits:?})"
+        );
+    }
     for &kind in ALL_EXPORT_ERROR_KINDS {
         let hits = counts.get(&kind).copied().unwrap_or(0);
         assert!(
@@ -428,8 +789,8 @@ fn seal_tag(k: SealErrorKind) -> &'static str {
 fn fuzz_seal_bundle_single_byte_tampering_and_hits_all_rejection_kinds() {
     let mut rng = SplitMix64::new(SEAL_FUZZ_SEED);
     let tmp = TempDir::new("krino-seal-fuzz");
-    let proof_bytes = valid_export_template(0);
-    let stmt_bytes = valid_export_template(2);
+    let (proof_bytes, _) = valid_export_template(0);
+    let (stmt_bytes, _) = valid_export_template(2);
     let handoff_dir = tmp.path().join("handoff");
     let priv_parent = tmp.path().join("private");
     fs::create_dir(&priv_parent).unwrap();
@@ -730,11 +1091,21 @@ fn fuzz_seal_bundle_single_byte_tampering_and_hits_all_rejection_kinds() {
     }
 }
 
+/// Analytical estimate of requested heap bytes for a parsed `JsonValue` AST
+/// (excluding allocator metadata and transient parser stack frames).
+///
+/// Accounts for Rust std `BTreeMap` leaf nodes (capacity `2*B - 1 = 11`
+/// `(String, JsonValue)` entries plus header per non-empty node, ~632 B on
+/// 64-bit targets) without double-counting child `JsonValue` slots already
+/// owned inside `Vec` or `BTreeMap` node buffers.
 fn estimate_json_value_bytes(val: &JsonValue) -> usize {
+    const BTREE_LEAF_CAP: usize = 11;
+    const BTREE_LEAF_BYTES: usize =
+        BTREE_LEAF_CAP * (size_of::<String>() + size_of::<JsonValue>()) + 16;
+
     let mut stack = vec![val];
-    let mut total = 0usize;
+    let mut total = size_of::<JsonValue>();
     while let Some(v) = stack.pop() {
-        total += size_of::<JsonValue>();
         match v {
             JsonValue::Null | JsonValue::Bool(_) => {}
             JsonValue::Number(s) | JsonValue::String(s) => {
@@ -747,10 +1118,18 @@ fn estimate_json_value_bytes(val: &JsonValue) -> usize {
                 }
             }
             JsonValue::Object(map) => {
-                // Estimate BTreeMap node overhead alongside owned key String capacities.
-                for (k, child) in map {
-                    total += size_of::<String>() + k.capacity() + 64;
-                    stack.push(child);
+                if !map.is_empty() {
+                    let leaf_nodes = map.len().div_ceil(BTREE_LEAF_CAP);
+                    let internal_nodes = if leaf_nodes > 1 {
+                        leaf_nodes.div_ceil(BTREE_LEAF_CAP)
+                    } else {
+                        0
+                    };
+                    total += (leaf_nodes + internal_nodes) * BTREE_LEAF_BYTES;
+                    for (k, child) in map {
+                        total += k.capacity();
+                        stack.push(child);
+                    }
                 }
             }
         }
@@ -771,7 +1150,7 @@ fn profile_single_line_json_memory_bound() {
         long_str_line.len()
     );
 
-    // 2. Dense small-element array line (~128 KiB of `,0` elements = ~65,536 numbers).
+    // 2. Dense flat integer array line (~128 KiB of `,0` elements; each `0` has heap cap 1).
     let mut dense_arr = String::from("{\"a\":[0");
     for _ in 0..65_535 {
         dense_arr.push_str(",0");
@@ -779,19 +1158,42 @@ fn profile_single_line_json_memory_bound() {
     dense_arr.push_str("]}");
     let v_arr = parse_json_line(&dense_arr, 32).expect("parse dense array line");
     let est_arr = estimate_json_value_bytes(&v_arr);
-    // Each 2-byte `,0` becomes a `JsonValue::Number(String)` (~32B enum + ~8B heap cap + Vec slot).
     assert!(
-        est_arr <= dense_arr.len() * 64,
-        "dense array AST estimate {est_arr} exceeded 64x input {}",
-        dense_arr.len()
-    );
-    assert!(
-        est_arr >= dense_arr.len() * 8,
-        "sanity check: dense array AST estimate {est_arr} unexpectedly small for {}",
+        est_arr <= dense_arr.len() * 32,
+        "dense flat array AST estimate {est_arr} exceeded 32x input {}",
         dense_arr.len()
     );
 
-    // 3. Dense object-key line (~64 KiB of short unique keys).
+    // 3. Dense nested array `,[[0]]` (~64 KiB) and 30-deep nested array (~64 KiB, within depth 32).
+    let mut nested_arr = String::from("{\"a\":[[[0]]");
+    for _ in 0..10_000 {
+        nested_arr.push_str(",[[0]]");
+    }
+    nested_arr.push_str("]}");
+    let v_narr = parse_json_line(&nested_arr, 32).expect("parse nested array line");
+    let est_narr = estimate_json_value_bytes(&v_narr);
+    assert!(
+        est_narr <= nested_arr.len() * 64,
+        "nested array AST estimate {est_narr} exceeded 64x input {}",
+        nested_arr.len()
+    );
+
+    let unit_deep_arr = format!("{}{}{}", "[".repeat(29), "0", "]".repeat(29));
+    let mut deep_arr = format!("{{\"a\":[{unit_deep_arr}");
+    for _ in 0..1_000 {
+        deep_arr.push(',');
+        deep_arr.push_str(&unit_deep_arr);
+    }
+    deep_arr.push_str("]}");
+    let v_darr = parse_json_line(&deep_arr, 32).expect("parse 30-deep nested array");
+    let est_darr = estimate_json_value_bytes(&v_darr);
+    assert!(
+        est_darr <= deep_arr.len() * 80,
+        "30-deep nested array AST estimate {est_darr} exceeded 80x input {}",
+        deep_arr.len()
+    );
+
+    // 4. Dense single flat object (~64 KiB of short unique keys).
     let mut dense_obj = String::from("{");
     for i in 0..4_096 {
         if i > 0 {
@@ -803,8 +1205,48 @@ fn profile_single_line_json_memory_bound() {
     let v_obj = parse_json_line(&dense_obj, 32).expect("parse dense object line");
     let est_obj = estimate_json_value_bytes(&v_obj);
     assert!(
-        est_obj <= dense_obj.len() * 32,
-        "dense object AST estimate {est_obj} exceeded 32x input {}",
+        est_obj <= dense_obj.len() * 16,
+        "dense single object AST estimate {est_obj} exceeded 16x input {}",
         dense_obj.len()
+    );
+
+    // 5. Worst-case tiny non-empty objects `,{"":0}` (~64 KiB) and 30-deep nested objects (~64 KiB):
+    //    each 1-key BTreeMap allocates a full 11-entry leaf node (~632 B on 64-bit).
+    let mut tiny_objs = String::from("{\"a\":[{\"\":0}");
+    for _ in 0..9_000 {
+        tiny_objs.push_str(",{\"\":0}");
+    }
+    tiny_objs.push_str("]}");
+    let v_tiny = parse_json_line(&tiny_objs, 32).expect("parse tiny objects line");
+    let est_tiny = estimate_json_value_bytes(&v_tiny);
+    assert!(
+        est_tiny <= tiny_objs.len() * 128,
+        "tiny objects AST estimate {est_tiny} exceeded 128x input {}",
+        tiny_objs.len()
+    );
+    assert!(
+        est_tiny >= tiny_objs.len() * 64,
+        "sanity check: tiny objects AST estimate {est_tiny} unexpectedly low for {}",
+        tiny_objs.len()
+    );
+
+    let unit_deep_obj = format!("{}{}{}", "{\"\":".repeat(29), "0", "}".repeat(29));
+    let mut deep_objs = format!("{{\"a\":[{unit_deep_obj}");
+    for _ in 0..400 {
+        deep_objs.push(',');
+        deep_objs.push_str(&unit_deep_obj);
+    }
+    deep_objs.push_str("]}");
+    let v_dobj = parse_json_line(&deep_objs, 32).expect("parse 30-deep nested objects");
+    let est_dobj = estimate_json_value_bytes(&v_dobj);
+    assert!(
+        est_dobj <= deep_objs.len() * 136,
+        "30-deep nested objects AST estimate {est_dobj} exceeded 136x input {}",
+        deep_objs.len()
+    );
+    assert!(
+        est_dobj >= deep_objs.len() * 96,
+        "sanity check: 30-deep nested objects AST estimate {est_dobj} unexpectedly low for {}",
+        deep_objs.len()
     );
 }
