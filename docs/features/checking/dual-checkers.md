@@ -264,6 +264,21 @@ through `krino-job`'s `WorkerRole::Check` jobs using the dedicated
   committed conclusions, and `commit_gate(P)` is called and verified
   (`EventOutcome::Applied`, committed terminal state, exact single entry in
   `committed_conclusions()`) strictly when `synthesis.is_accepted()` holds.
+  If `commit_gate(P)` fails to apply, synthesis degrades fail-closed to
+  `Error` (recording the gate-failure reason in `con_ron.diagnostic_notes`,
+  even when `con_ron.exit_code` is `Some(0)`). Whenever the runner converges an
+  uncommitted composite parent `P` (pre-submission failure of child 1, bad
+  child 1 or child 2 result file, post-check reverification failure,
+  post-child-2 cancellation, or commit-gate failure), it cancels `P` with
+  `CancelReason::SessionClosed` as a fixed placeholder reason: that placeholder
+  does **not** mean the caller's session was closed, and callers must read the
+  actual cause from the `CheckRunOutcome` variant, `SynthesisResult`, and
+  per-checker `diagnostic_notes`. Dedicating a fresh `SessionId` per checking
+  run is the caller's responsibility (`run_dual_check` submits directly under
+  `request.session`). In each `CheckerRunRecord`, `pinned_revision` records the
+  compiled pinned upstream revision requested by the binary spec; whether the
+  binary actually passed two-stage SHA-256 verification is reported solely by
+  `verified_binary_sha256`.
 - **Non-cgroup fallback mode caveats.** Under non-cgroup process-group
   fallback mode, two host boundaries apply: (1) memory budgets are **not
   enforced** — `krino-job` records `MemoryEnforcement::UnenforcedNoCgroup`
@@ -309,12 +324,14 @@ Empirical measurements on the hosted `ubuntu-24.04-arm` runner (4 vCPU,
 
 `peak_memory_bytes` is read from the worker's dedicated `krino-job-*.scope`
 cgroup v2 `memory.peak` file when running under cgroup v2 (`None` in fallback
-mode or outside a dedicated scope). Note two measurement caveats: first,
-`memory.peak` covers the entire worker scope and therefore **includes
-`krino-check-worker`'s own memory footprint** alongside the checker process
-rather than the checker alone; second, Linux cgroup `memory.peak` may exclude
-already-cached clean file pages that appear in process RSS (illustrated by
-`21.1 MiB` cgroup peak vs. `31.9 MiB` RSS for `leanchecker-paranoid`), so it
+mode or outside a dedicated scope). When a cgroup OOM kills the entire scope,
+`krino-check-worker` may be terminated before writing its result file, so
+`peak_memory_bytes` may also be `None` on OOM-killed runs. Note two measurement
+caveats: first, `memory.peak` covers the entire worker scope and therefore
+**includes `krino-check-worker`'s own memory footprint** alongside the checker
+process rather than the checker alone; second, Linux cgroup `memory.peak` may
+exclude already-cached clean file pages that appear in process RSS (illustrated
+by `21.1 MiB` cgroup peak vs. `31.9 MiB` RSS for `leanchecker-paranoid`), so it
 must be interpreted as a cgroup-local diagnostic metric rather than a direct
 standalone device RSS requirement.
 

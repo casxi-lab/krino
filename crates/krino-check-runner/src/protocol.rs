@@ -27,6 +27,8 @@ use crate::budget::MAX_WORKER_RESULT_BYTES;
 pub const WORKER_RESULT_SCHEMA: &str = "krino.check-worker-result/0";
 /// Maximum JSON container nesting depth permitted when parsing a result file.
 pub const WORKER_RESULT_JSON_DEPTH: usize = 4;
+/// Maximum UTF-8 byte length kept for `pre_exec_error` or `spawn_error` notes.
+pub const MAX_ERROR_NOTE_BYTES: usize = 4 * 1024;
 /// Maximum bounded retry count inside `krino-check-worker` on `ETXTBSY`.
 pub const MAX_ETXTBSY_RETRIES: u32 = 8;
 /// Base backoff step in milliseconds between `ETXTBSY` spawn retries.
@@ -100,6 +102,46 @@ where
                 on_retry(retries);
             }
             Err(err) => return Err((err, retries)),
+        }
+    }
+}
+/// Failure returned by [`retry_verified_spawn`].
+#[derive(Debug)]
+pub enum VerifiedSpawnError<E> {
+    /// Pre-spawn verification failed before `attempt` (0-indexed); `spawn` was not called.
+    VerifyFailed { attempt: u32, error: E },
+    /// `spawn` failed after `retries` bounded `ETXTBSY` retries.
+    SpawnFailed { error: io::Error, retries: u32 },
+}
+
+/// Verifies before the initial `spawn` (`attempt == 0`) and before every
+/// bounded `ETXTBSY` retry (`attempt == 1..=max_retries`).
+///
+/// If `verify(attempt)` returns `Err(error)`, spawning aborts immediately
+/// without calling `spawn` for that attempt.
+pub fn retry_verified_spawn<T, E>(
+    max_retries: u32,
+    mut on_retry: impl FnMut(u32),
+    mut verify: impl FnMut(u32) -> Result<(), E>,
+    mut spawn: impl FnMut() -> io::Result<T>,
+) -> Result<T, VerifiedSpawnError<E>> {
+    let mut attempt = 0u32;
+    loop {
+        if let Err(error) = verify(attempt) {
+            return Err(VerifiedSpawnError::VerifyFailed { attempt, error });
+        }
+        match spawn() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_etxtbsy(&err) && attempt < max_retries => {
+                attempt += 1;
+                on_retry(attempt);
+            }
+            Err(error) => {
+                return Err(VerifiedSpawnError::SpawnFailed {
+                    error,
+                    retries: attempt,
+                });
+            }
         }
     }
 }
@@ -206,12 +248,24 @@ impl WorkerResultFile {
         }
     }
 
-    /// Trims `stderr` then `stdout` in a single pass by exact JSON-escaped byte
-    /// budget when escaping causes the encoded payload to exceed `max_bytes`.
+    /// Caps `pre_exec_error` and `spawn_error` to [`MAX_ERROR_NOTE_BYTES`]
+    /// UTF-8 bytes and then trims `stderr` followed by `stdout` in a single
+    /// pass by exact JSON-escaped byte budget when the encoded payload exceeds
+    /// `max_bytes`.
+    ///
     /// For `con-ron` exit-0 runs reporting zero declarations, preserves a
     /// `con-ron: accepted 0 declarations` line so downstream classification
-    /// retains `zero_declarations` fidelity.
+    /// retains `zero_declarations` fidelity. If fixed metadata (such as an
+    /// oversized `argv`) still causes the encoded JSON to exceed `max_bytes`,
+    /// [`read_and_validate_worker_result`] rejects the file fail-closed with
+    /// [`ResultFileReadError::TooLarge`].
     pub fn fit_within_byte_limit(&mut self, max_bytes: usize) {
+        if let Some(err) = self.pre_exec_error.as_mut() {
+            truncate_utf8_bytes(err, MAX_ERROR_NOTE_BYTES);
+        }
+        if let Some(err) = self.spawn_error.as_mut() {
+            truncate_utf8_bytes(err, MAX_ERROR_NOTE_BYTES);
+        }
         let preserve_zero_decl = self.checker == CheckerKind::ConRon
             && self.exit_code == Some(0)
             && con_ron_reports_zero_declarations(&self.stdout);
@@ -589,6 +643,28 @@ pub fn reclassify_paranoid_outcome(
         ParanoidOutcome::Accepted,
         |s, _| classify_leanchecker_paranoid(s),
     )
+}
+const ERROR_NOTE_TRUNC_SUFFIX: &str = "...[truncated]";
+
+fn truncate_utf8_bytes(text: &mut String, max_bytes: usize) {
+    if text.len() <= max_bytes {
+        return;
+    }
+    let suffix = if max_bytes >= ERROR_NOTE_TRUNC_SUFFIX.len() {
+        ERROR_NOTE_TRUNC_SUFFIX
+    } else {
+        ""
+    };
+    let prefix_cap = max_bytes - suffix.len();
+    let mut cut = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if idx + ch.len_utf8() > prefix_cap {
+            break;
+        }
+        cut = idx + ch.len_utf8();
+    }
+    text.truncate(cut);
+    text.push_str(suffix);
 }
 const fn json_char_escaped_len(ch: char) -> usize {
     match ch {

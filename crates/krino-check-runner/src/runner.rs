@@ -19,7 +19,8 @@ use krino_check::sha256::Digest;
 use krino_job::{
     BackendJobRequest, CancelDetail, CancelReason, CheckRoleConfig, EventOutcome, HandoffDir,
     HostBackend, HostCommandSpec, HostJobRecord, JobBackend, JobBudget, JobClock, JobId, JobLayer,
-    JobSpec, SessionId, SnapshotDigest, TerminalState, Versions, WorkerRole, WorkerRoleConfig,
+    JobSpec, ScratchCleanup, SessionId, SnapshotDigest, TeardownScope, TerminalState, Versions,
+    WorkerRole, WorkerRoleConfig,
 };
 
 use crate::budget::{CheckerBudget, DEFAULT_GRACE_PERIOD_NS};
@@ -133,6 +134,48 @@ fn cleanup_suffix(errs: &[String]) -> String {
         format!("; {}", errs.join("; "))
     }
 }
+fn collect_job_cleanup_errors(host_record: Option<&HostJobRecord>) -> Vec<String> {
+    let Some(rec) = host_record else {
+        return vec!["host job record absent after terminal state; teardown status unknown".into()];
+    };
+    let mut errs = Vec::new();
+    let started = rec.stdout_snapshot.is_some()
+        || rec.stderr_snapshot.is_some()
+        || rec.output_summary.is_some()
+        || rec.stop_timeline.killed;
+    if started && rec.teardown_scope == TeardownScope::Unconfirmed {
+        let msg = match rec.teardown_note.as_deref() {
+            Some(note) if !note.is_empty() => format!("unconfirmed job teardown: {note}"),
+            _ => "unconfirmed job teardown".to_owned(),
+        };
+        errs.push(msg);
+    }
+    match &rec.scratch_cleanup {
+        ScratchCleanup::CleanupFailed { path, error } => {
+            errs.push(format!("job scratch cleanup failed ({path}): {error}"));
+        }
+        ScratchCleanup::RetainedUnconfirmedTeardown { path } => {
+            errs.push(format!(
+                "job scratch retained after unconfirmed teardown ({path})"
+            ));
+        }
+        ScratchCleanup::Cleaned | ScratchCleanup::Pending => {}
+    }
+    errs
+}
+fn append_cleanup_to_err(err: CheckRunnerError, errs: &[String]) -> CheckRunnerError {
+    if errs.is_empty() {
+        return err;
+    }
+    let sfx = cleanup_suffix(errs);
+    match err {
+        CheckRunnerError::InvalidConfig(m) => CheckRunnerError::InvalidConfig(format!("{m}{sfx}")),
+        CheckRunnerError::UnwiredDispatch(m) => {
+            CheckRunnerError::UnwiredDispatch(format!("{m}{sfx}"))
+        }
+        CheckRunnerError::JobLayerError(m) => CheckRunnerError::JobLayerError(format!("{m}{sfx}")),
+    }
+}
 fn drain_job_record<C: JobClock>(
     layer: &mut JobLayer<HostBackend, C>,
     id: JobId,
@@ -147,9 +190,15 @@ fn drain_job_record<C: JobClock>(
     }
     layer.backend_mut().take_record(id)
 }
-fn cancel_parent_if_active<B: JobBackend, C: JobClock>(layer: &mut JobLayer<B, C>, parent: JobId) {
+fn cancel_parent_if_active<B: JobBackend, C: JobClock>(
+    layer: &mut JobLayer<B, C>,
+    parent: JobId,
+) -> bool {
     if layer.terminal(parent).is_none() {
         layer.cancel(parent, CancelReason::SessionClosed);
+        true
+    } else {
+        false
     }
 }
 fn try_commit_accepted_parent<B: JobBackend, C: JobClock>(
@@ -431,8 +480,10 @@ fn run_one_checker_job<C: JobClock>(
             layer.poll_backend();
             let _ = layer.wait_one_event();
         }
-        let _ = (layer.take_terminal(job_id), drain_job_record(layer, job_id));
-        let ce = cleanup_pair(Some(&mut prep.handoff_dir), Some(prep.staged));
+        let _ = layer.take_terminal(job_id);
+        let unwired_rec = drain_job_record(layer, job_id);
+        let mut ce = cleanup_pair(Some(&mut prep.handoff_dir), Some(prep.staged));
+        ce.extend(collect_job_cleanup_errors(unwired_rec.as_ref()));
         let sfx = cleanup_suffix(&ce);
         return Err(CheckRunnerError::UnwiredDispatch(format!(
             "CheckDispatch not consumed{sfx}"
@@ -470,7 +521,8 @@ fn run_one_checker_job<C: JobClock>(
     let elapsed_ns = layer.clock_mut().now_ns().saturating_sub(start_ns);
     let parsed =
         read_and_validate_worker_result(&prep.result_path, input.checker, prep.proof_sha256);
-    let cleanup_errors = cleanup_pair(Some(&mut prep.handoff_dir), Some(prep.staged));
+    let mut cleanup_errors = cleanup_pair(Some(&mut prep.handoff_dir), Some(prep.staged));
+    cleanup_errors.extend(collect_job_cleanup_errors(host_record.as_ref()));
 
     if let TerminalState::Cancelled(detail) = terminal {
         return Ok(OneCheckerOutcome::Cancelled {
@@ -491,17 +543,19 @@ fn run_one_checker_job<C: JobClock>(
     rec.job_id = Some(job_id);
     rec.terminal_state = Some(terminal);
 
-    let verdict = match input.checker {
+    let (verdict, has_discrepancy) = match input.checker {
         CheckerKind::ConRon => {
             let r = reclassify_con_ron_outcome(terminal, hr, sha, &rec.argv, parsed.as_ref());
+            let disc = r.discrepancy.is_some();
             rec.zero_declarations = r.zero_declarations;
             rec.diagnostic_notes.extend(r.discrepancy);
-            SingleCheckerVerdict::ConRon(r.outcome)
+            (SingleCheckerVerdict::ConRon(r.outcome), disc)
         }
         CheckerKind::LeanCheckerParanoid => {
             let r = reclassify_paranoid_outcome(terminal, hr, sha, &rec.argv, parsed.as_ref());
+            let disc = r.discrepancy.is_some();
             rec.diagnostic_notes.extend(r.discrepancy);
-            SingleCheckerVerdict::LeanCheckerParanoid(r.outcome)
+            (SingleCheckerVerdict::LeanCheckerParanoid(r.outcome), disc)
         }
     };
     if let Some(note) = host_record
@@ -513,14 +567,17 @@ fn run_one_checker_job<C: JobClock>(
     rec.diagnostic_notes.extend(cleanup_errors.iter().cloned());
     rec.cleanup_errors = cleanup_errors;
 
+    let is_exhausted = matches!(terminal, TerminalState::ResourceExhausted(_));
     match parsed {
         Ok(rf) => {
-            if rf.pre_exec_error.is_none() {
+            if !is_exhausted && !has_discrepancy && rf.pre_exec_error.is_none() {
                 rec.verified_binary_sha256 = Some(staged_digest);
             }
             rec.diagnostic_notes.extend(rf.pre_exec_error);
             rec.diagnostic_notes.extend(rf.spawn_error);
-            (rec.exit_code, rec.signal) = (rf.exit_code, rf.signal);
+            if !is_exhausted {
+                (rec.exit_code, rec.signal) = (rf.exit_code, rf.signal);
+            }
             (rec.stdout, rec.stdout_truncated) = (rf.stdout, rf.stdout_truncated);
             (rec.stderr, rec.stderr_truncated) = (rf.stderr, rf.stderr_truncated);
             rec.resource_usage.worker_elapsed_ms = Some(rf.elapsed_ms);
@@ -600,6 +657,9 @@ pub fn run_dual_check<C: JobClock>(
 }
 
 /// Variant of [`run_dual_check`] accepting a per-poll hook for injected-clock tests.
+///
+/// `on_poll` is intended for advancing an injected clock and observing job
+/// state; cooperative cancellation should be triggered via `cancel`.
 pub fn run_dual_check_with_hook<C: JobClock>(
     layer: &mut JobLayer<HostBackend, C>,
     dispatch: &CheckDispatch,
@@ -658,17 +718,23 @@ pub fn run_dual_check_with_hook<C: JobClock>(
         SingleCheckerVerdict::ConRon(o) => o,
         SingleCheckerVerdict::LeanCheckerParanoid(_) => ConRonOutcome::Error,
     };
+    let mut runner_cancelled_parent = false;
     let par_parent = if cr_out == ConRonOutcome::Accepted {
         Some(parent_id)
     } else {
         if term.is_none_or(TerminalState::is_succeeded) {
-            cancel_parent_if_active(layer, parent_id);
+            runner_cancelled_parent |= cancel_parent_if_active(layer, parent_id);
         }
         None
     };
     if cancel.load(Ordering::Acquire) {
         cancel_parent_if_active(layer, parent_id);
         return Ok(dual_cancelled(user_cancel(), cr_rec.cleanup_errors));
+    }
+    if !runner_cancelled_parent
+        && let Some(TerminalState::Cancelled(detail)) = layer.terminal(parent_id)
+    {
+        return Ok(dual_cancelled(detail, cr_rec.cleanup_errors));
     }
 
     // 2. Run `leanchecker-paranoid` serially as child 2 of `P` or standalone leaf.
@@ -679,16 +745,19 @@ pub fn run_dual_check_with_hook<C: JobClock>(
         request.options.budgets.leanchecker_paranoid,
     );
     let (verdict, _, par_rec) =
-        match run_dual_side(layer, dispatch, &par_in, parent_id, cancel, &mut on_poll)? {
-            Ok(v) => v,
-            Err((d, ce)) => return Ok(dual_cancelled(d, merge_cleanup(cr_rec.cleanup_errors, ce))),
+        match run_dual_side(layer, dispatch, &par_in, parent_id, cancel, &mut on_poll) {
+            Ok(Ok(v)) => v,
+            Ok(Err((d, ce))) => {
+                return Ok(dual_cancelled(d, merge_cleanup(cr_rec.cleanup_errors, ce)));
+            }
+            Err(err) => return Err(append_cleanup_to_err(err, &cr_rec.cleanup_errors)),
         };
     let par_out = match verdict {
         SingleCheckerVerdict::LeanCheckerParanoid(o) => o,
         SingleCheckerVerdict::ConRon(_) => ParanoidOutcome::Error,
     };
     if par_parent.is_some() && par_out != ParanoidOutcome::Accepted {
-        cancel_parent_if_active(layer, parent_id);
+        runner_cancelled_parent |= cancel_parent_if_active(layer, parent_id);
     }
 
     // 3. Re-verify the sealed handoff before synthesizing or committing `P`.
@@ -703,6 +772,12 @@ pub fn run_dual_check_with_hook<C: JobClock>(
             },
             Ok(()) => dual_cancelled(user_cancel(), cleanup_errors),
         });
+    }
+    if !runner_cancelled_parent
+        && let Some(TerminalState::Cancelled(detail)) = layer.terminal(parent_id)
+    {
+        let cleanup_errors = merge_cleanup(cr_rec.cleanup_errors, par_rec.cleanup_errors);
+        return Ok(dual_cancelled(detail, cleanup_errors));
     }
 
     // 4. Synthesize via `krino-check` and commit `P` strictly when accepted.
@@ -735,6 +810,9 @@ pub fn run_single_checker<C: JobClock>(
 }
 
 /// Variant of [`run_single_checker`] accepting a per-poll hook for injected-clock tests.
+///
+/// `on_poll` is intended for advancing an injected clock and observing job
+/// state; cooperative cancellation should be triggered via `cancel`.
 pub fn run_single_checker_with_hook<C: JobClock>(
     layer: &mut JobLayer<HostBackend, C>,
     dispatch: &CheckDispatch,
@@ -796,7 +874,95 @@ pub fn run_single_checker_with_hook<C: JobClock>(
 mod tests {
     use super::*;
     use krino_check::checker::CombinedVerdict;
-    use krino_job::{ControllableBackend, ManualClock};
+    use krino_job::{ControllableBackend, ManualClock, MemoryEnforcement, WorkerBudgetEnv};
+
+    fn sample_host_record(
+        teardown_scope: TeardownScope,
+        teardown_note: Option<&str>,
+        scratch_cleanup: ScratchCleanup,
+    ) -> HostJobRecord {
+        let env = WorkerBudgetEnv::from_budget(&JobBudget::new(1, DEFAULT_GRACE_PERIOD_NS))
+            .expect("valid budget");
+        let mut rec = HostJobRecord::new(
+            JobId::new(1).expect("nonzero job id"),
+            MemoryEnforcement::UnenforcedNoCgroup {
+                reason: "test fallback".to_owned(),
+            },
+            env,
+        );
+        rec.teardown_scope = teardown_scope;
+        rec.teardown_note = teardown_note.map(str::to_owned);
+        rec.scratch_cleanup = scratch_cleanup;
+        rec
+    }
+
+    #[test]
+    fn collect_job_cleanup_errors_matrix() {
+        // 1. Confirmed cgroup process-tree teardown + cleaned scratch -> empty.
+        let mut confirmed = sample_host_record(
+            TeardownScope::ProcessTreeConfirmed,
+            None,
+            ScratchCleanup::Cleaned,
+        );
+        confirmed.stop_timeline.killed = false;
+        assert!(collect_job_cleanup_errors(Some(&confirmed)).is_empty());
+
+        // 2. Fallback normal teardown with FALLBACK_CLOSED_STDIO_NOTE -> empty.
+        let mut normal_fallback = sample_host_record(
+            TeardownScope::ProcessGroupOnly,
+            Some("fallback mode: process group closed stdio"),
+            ScratchCleanup::Cleaned,
+        );
+        normal_fallback.stop_timeline.killed = true;
+        assert!(collect_job_cleanup_errors(Some(&normal_fallback)).is_empty());
+
+        // 3. Started job (killed == true) + Unconfirmed teardown -> reported.
+        let mut started_unconfirmed = sample_host_record(
+            TeardownScope::Unconfirmed,
+            Some("cgroup.kill failed"),
+            ScratchCleanup::Cleaned,
+        );
+        started_unconfirmed.stop_timeline.killed = true;
+        let errs = collect_job_cleanup_errors(Some(&started_unconfirmed));
+        assert_eq!(errs, ["unconfirmed job teardown: cgroup.kill failed"]);
+
+        // 4. Never-started default record (no snapshots/summary, killed == false,
+        //    Unconfirmed, Pending) -> empty (no false-positive leak warning).
+        let unstarted_default =
+            sample_host_record(TeardownScope::Unconfirmed, None, ScratchCleanup::Pending);
+        assert!(collect_job_cleanup_errors(Some(&unstarted_default)).is_empty());
+
+        // 5. Both scratch failure variants reported even when job never started.
+        let failed_scratch = sample_host_record(
+            TeardownScope::Unconfirmed,
+            None,
+            ScratchCleanup::CleanupFailed {
+                path: "scratch-b".to_owned(),
+                error: "permission denied".to_owned(),
+            },
+        );
+        let errs = collect_job_cleanup_errors(Some(&failed_scratch));
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("scratch cleanup failed"));
+        assert!(errs[0].contains("permission denied"));
+
+        let retained_scratch = sample_host_record(
+            TeardownScope::Unconfirmed,
+            None,
+            ScratchCleanup::RetainedUnconfirmedTeardown {
+                path: "scratch-a".to_owned(),
+            },
+        );
+        let errs = collect_job_cleanup_errors(Some(&retained_scratch));
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].contains("retained after unconfirmed teardown"));
+
+        // 6. Absent HostJobRecord -> reports missing record / unknown teardown status.
+        let missing = collect_job_cleanup_errors(None);
+        assert_eq!(missing.len(), 1);
+        assert!(missing[0].contains("absent"));
+        assert!(missing[0].contains("unknown"));
+    }
 
     #[test]
     fn commit_gate_failure_degrades_accepted_synthesis_to_error() {

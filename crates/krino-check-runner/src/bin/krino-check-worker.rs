@@ -206,21 +206,9 @@ fn run_worker(cfg: WorkerConfig) -> ExitCode {
         }
     };
 
-    // Pre-exec second digest check immediately before spawning the checker.
-    if let Err(err) = verify_binary_digest(
-        &cfg.staged_binary,
-        cfg.expected_sha256,
-        MAX_CHECKER_BINARY_BYTES,
-    ) {
-        return fail(
-            argv,
-            Some(format!("pre-exec binary verification failed: {err}")),
-            None,
-        );
-    }
-
     // Share the worker's process group/session so fallback teardown kills both.
-    let mut cmd = Command::new(cfg.staged_binary);
+    let staged_binary = cfg.staged_binary;
+    let mut cmd = Command::new(&staged_binary);
     cmd.args(&argv)
         .env_clear()
         .stdin(Stdio::null())
@@ -235,21 +223,40 @@ fn run_worker(cfg: WorkerConfig) -> ExitCode {
         cmd.env("LEAN_NUM_THREADS", "1");
     }
 
-    let mut child = match retry_on_etxtbsy(
+    // Re-verify the staged binary digest immediately before the initial spawn
+    // and before every bounded ETXTBSY retry.
+    let mut child = match retry_verified_spawn(
         MAX_ETXTBSY_RETRIES,
         |attempt| {
             thread::sleep(Duration::from_millis(
                 u64::from(attempt).saturating_mul(ETXTBSY_RETRY_STEP_MS),
             ))
         },
+        |_| {
+            verify_binary_digest(
+                &staged_binary,
+                cfg.expected_sha256,
+                MAX_CHECKER_BINARY_BYTES,
+            )
+            .map(|_| ())
+        },
         || cmd.spawn(),
     ) {
         Ok(c) => c,
-        Err((err, retries)) => {
-            let msg = if is_etxtbsy(&err) {
-                format!("ETXTBSY retries exhausted after {retries} retries: {err}")
+        Err(VerifiedSpawnError::VerifyFailed { attempt, error }) => {
+            return fail(
+                argv,
+                Some(format!(
+                    "pre-exec binary verification failed on attempt {attempt}: {error}"
+                )),
+                None,
+            );
+        }
+        Err(VerifiedSpawnError::SpawnFailed { error, retries }) => {
+            let msg = if is_etxtbsy(&error) {
+                format!("ETXTBSY retries exhausted after {retries} retries: {error}")
             } else {
-                format!("failed to spawn checker: {err}")
+                format!("failed to spawn checker: {error}")
             };
             return fail(argv, None, Some(msg));
         }
@@ -258,8 +265,37 @@ fn run_worker(cfg: WorkerConfig) -> ExitCode {
     let stdout = child.stdout.take().expect("piped stdout");
     let stderr = child.stderr.take().expect("piped stderr");
     let (out_cap, err_cap) = (cfg.stdout_cap, cfg.stderr_cap);
-    let out_thread = thread::spawn(move || drain_stream_bounded_to_eof(stdout, out_cap));
-    let err_thread = thread::spawn(move || drain_stream_bounded_to_eof(stderr, err_cap));
+    let out_thread = match thread::Builder::new()
+        .name("krino-check-stdout".to_owned())
+        .spawn(move || drain_stream_bounded_to_eof(stdout, out_cap))
+    {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return fail(
+                argv,
+                None,
+                Some(format!("failed to spawn stdout reader thread: {err}")),
+            );
+        }
+    };
+    let err_thread = match thread::Builder::new()
+        .name("krino-check-stderr".to_owned())
+        .spawn(move || drain_stream_bounded_to_eof(stderr, err_cap))
+    {
+        Ok(h) => h,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_thread.join();
+            return fail(
+                argv,
+                None,
+                Some(format!("failed to spawn stderr reader thread: {err}")),
+            );
+        }
+    };
 
     let wait_res = child.wait();
     let mut pipe_err: Option<String> = None;

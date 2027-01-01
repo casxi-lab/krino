@@ -27,7 +27,8 @@ use krino_check_runner::{
 };
 use krino_job::{
     CancelReason, CgroupPolicy, HandoffDir, HostBackend, HostBackendConfig, HostCommandSpec,
-    JobClock, JobLayer, JobPhase, ManualClock, REPORT_FILE_ENV, TerminalState, Versions,
+    JobClock, JobLayer, JobPhase, ManualClock, MemoryEnforcement, REPORT_FILE_ENV, SessionPort,
+    TerminalState, Versions,
 };
 
 // Serialize subprocess tests in this binary: concurrent fork()/exec() across
@@ -117,6 +118,26 @@ fn make_layer(
     };
     let backend = HostBackend::new(clock.fork(), cfg, make_check_resolver(&dispatch))
         .expect("create HostBackend");
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("open session");
+    (layer, dispatch, session)
+}
+
+fn make_cgroup_layer(
+    clock: ManualClock,
+) -> (
+    JobLayer<HostBackend, ManualClock>,
+    CheckDispatch,
+    krino_job::SessionId,
+) {
+    let dispatch = CheckDispatch::new();
+    let cfg = HostBackendConfig {
+        cgroup_policy: CgroupPolicy::RequireSystemdUserScope,
+        ..HostBackendConfig::default()
+    };
+    let backend = HostBackend::new(clock.fork(), cfg, make_check_resolver(&dispatch)).expect(
+        "CgroupPolicy::RequireSystemdUserScope requires unprivileged systemd-run --user memory delegation",
+    );
     let mut layer = JobLayer::new(backend, clock);
     let session = layer.open_session().expect("open session");
     (layer, dispatch, session)
@@ -648,6 +669,7 @@ fn serial_non_overlap_across_accept_reject_decline_error_oom_and_bad_result() {
                exit 99\n\
              fi\n\
              echo 'START:{name}' >> '{}'\n\
+             /bin/sleep 0.05\n\
              echo 'END:{name}' >> '{}'\n\
              /bin/rmdir '{}'\n\
              exit {exit_code}\n",
@@ -764,9 +786,25 @@ fn serial_non_overlap_across_accept_reject_decline_error_oom_and_bad_result() {
             &dir.path().join("par-re"),
             &format!(
                 "#!/bin/sh\n\
+                 if [ -f '{}' ]; then\n\
+                   pid=$(/bin/cat '{}')\n\
+                   if [ -n \"$pid\" ] && kill -0 \"$pid\" 2>/dev/null && [ -r \"/proc/$pid/stat\" ]; then\n\
+                     stat_line=$(/bin/cat \"/proc/$pid/stat\" 2>/dev/null || true)\n\
+                     rest=\"${{stat_line##*) }}\"\n\
+                     state=\"${{rest%% *}}\"\n\
+                     if [ -n \"$state\" ] && [ \"$state\" != 'Z' ] && [ \"$state\" != 'X' ]; then\n\
+                       echo 'OVERLAP_DETECTED' >> '{}'\n\
+                       exit 99\n\
+                     fi\n\
+                   fi\n\
+                 fi\n\
                  echo 'START:paranoid' >> '{}'\n\
+                 /bin/sleep 0.05\n\
                  echo 'END:paranoid' >> '{}'\n\
                  exit 0\n",
+                pid_file.display(),
+                pid_file.display(),
+                log.display(),
                 log.display(),
                 log.display()
             ),
@@ -790,6 +828,7 @@ fn serial_non_overlap_across_accept_reject_decline_error_oom_and_bad_result() {
             binaries: &binaries,
             options: &options,
         };
+        let poll_started = Instant::now();
         let mut timed_out = false;
         let mut grace_fired = false;
         let out = run_dual_check_with_hook(
@@ -798,6 +837,10 @@ fn serial_non_overlap_across_accept_reject_decline_error_oom_and_bad_result() {
             &req,
             &AtomicBool::new(false),
             |l, checker, job_id| {
+                assert!(
+                    poll_started.elapsed() < Duration::from_secs(30),
+                    "timeout serial_non_overlap poll exceeded 30s"
+                );
                 if checker != CheckerKind::ConRon {
                     return;
                 }
@@ -1204,6 +1247,7 @@ fn resource_exhausted_without_and_with_result_file_maps_to_resource_exhausted() 
             binaries: &binaries,
             options: &options,
         };
+        let poll_started = Instant::now();
         let (mut t1, mut g1) = (false, false);
         let out = run_dual_check_with_hook(
             &mut layer,
@@ -1211,6 +1255,10 @@ fn resource_exhausted_without_and_with_result_file_maps_to_resource_exhausted() 
             &req,
             &AtomicBool::new(false),
             |l, checker, jid| {
+                assert!(
+                    poll_started.elapsed() < Duration::from_secs(30),
+                    "resource_exhausted case 1 poll exceeded 30s"
+                );
                 if checker != CheckerKind::ConRon {
                     return;
                 }
@@ -1286,6 +1334,7 @@ fn resource_exhausted_without_and_with_result_file_maps_to_resource_exhausted() 
             binaries: &binaries,
             options: &options,
         };
+        let poll_started = Instant::now();
         let (mut t2, mut g2) = (false, false);
         let out = run_dual_check_with_hook(
             &mut layer,
@@ -1293,6 +1342,10 @@ fn resource_exhausted_without_and_with_result_file_maps_to_resource_exhausted() 
             &req,
             &AtomicBool::new(false),
             |l, checker, jid| {
+                assert!(
+                    poll_started.elapsed() < Duration::from_secs(30),
+                    "resource_exhausted case 2 poll exceeded 30s"
+                );
                 if checker != CheckerKind::LeanCheckerParanoid {
                     return;
                 }
@@ -1321,6 +1374,9 @@ fn resource_exhausted_without_and_with_result_file_maps_to_resource_exhausted() 
             report.synthesis.verdict(),
             CombinedVerdict::ResourceExhausted
         );
+        assert!(report.leanchecker_paranoid.exit_code.is_none());
+        assert!(report.leanchecker_paranoid.signal.is_none());
+        assert!(report.leanchecker_paranoid.verified_binary_sha256.is_none());
         assert_eq!(report.leanchecker_paranoid.stdout, "diag-preserved");
         assert_eq!(
             report.leanchecker_paranoid.resource_usage.peak_memory_bytes,
@@ -1448,6 +1504,10 @@ fn job_failed_and_contradictory_or_oversized_result_file_map_to_error() {
         assert_eq!(
             report.con_ron.argv, expected_cr_argv,
             "{label} must preserve trusted frozen argv"
+        );
+        assert!(
+            report.con_ron.verified_binary_sha256.is_none(),
+            "{label} discrepancy/failure must not claim verified_binary_sha256"
         );
         assert!(!report.conclusion_committed);
         assert!(layer.committed_conclusions().is_empty());
@@ -1666,12 +1726,23 @@ fn timeout_kills_live_checker_process_tree_via_injected_clock() {
     let mut dir = test_handoff_dir("live-timeout");
     let handoff = make_sealed_handoff(dir.path());
     let pid_file = dir.path().join("live-checker.pid");
+    let child_pid_file = dir.path().join("live-sleep.pid");
 
-    // Checker ignores SIGTERM so forced teardown via grace expiry is exercised.
+    // Checker ignores SIGTERM and spawns a child `/bin/sleep` so forced teardown
+    // via grace expiry is verified on both the shell and its descendant.
     let cr_hang = write_fake_checker(
         &dir.path().join("cr-hang"),
         &format!(
-            "#!/bin/sh\ntrap '' TERM\necho $$ > '{}.tmp' && /bin/mv '{}.tmp' '{}'\n/bin/sleep 60\n",
+            "#!/bin/sh\n\
+             trap '' TERM\n\
+             /bin/sleep 60 &\n\
+             child_pid=$!\n\
+             echo \"$child_pid\" > '{}.tmp' && /bin/mv '{}.tmp' '{}'\n\
+             echo $$ > '{}.tmp' && /bin/mv '{}.tmp' '{}'\n\
+             wait \"$child_pid\"\n",
+            child_pid_file.display(),
+            child_pid_file.display(),
+            child_pid_file.display(),
             pid_file.display(),
             pid_file.display(),
             pid_file.display()
@@ -1699,7 +1770,9 @@ fn timeout_kills_live_checker_process_tree_via_injected_clock() {
         options: &options,
     };
 
+    let poll_started = Instant::now();
     let mut live_pid: Option<u32> = None;
+    let mut child_pid: Option<u32> = None;
     let mut deadline_advanced = false;
     let mut grace_advanced = false;
     let out = run_dual_check_with_hook(
@@ -1708,18 +1781,29 @@ fn timeout_kills_live_checker_process_tree_via_injected_clock() {
         &req,
         &AtomicBool::new(false),
         |l, checker, jid| {
+            assert!(
+                poll_started.elapsed() < Duration::from_secs(30),
+                "timeout_kills_live_checker_process_tree poll exceeded 30s"
+            );
             if checker != CheckerKind::ConRon {
                 return;
             }
             if live_pid.is_none()
                 && let Ok(text) = fs::read_to_string(&pid_file)
                 && let Ok(pid) = text.trim().parse::<u32>()
+                && let Ok(ctext) = fs::read_to_string(&child_pid_file)
+                && let Ok(cpid) = ctext.trim().parse::<u32>()
             {
                 assert!(
                     is_pid_alive(pid),
                     "checker {pid} must be alive before timeout"
                 );
+                assert!(
+                    is_pid_alive(cpid),
+                    "checker sleep child {cpid} must be alive before timeout"
+                );
                 live_pid = Some(pid);
+                child_pid = Some(cpid);
             }
             if live_pid.is_some() && !deadline_advanced {
                 clock.advance_ns(2_000);
@@ -1735,17 +1819,22 @@ fn timeout_kills_live_checker_process_tree_via_injected_clock() {
     )
     .expect("timeout run");
 
-    let krino_check_runner::CheckRunOutcome::Synthesized(report) = out else {
+    let CheckRunOutcome::Synthesized(report) = out else {
         panic!("expected Synthesized, got {out:?}");
     };
     let pid = live_pid.expect("live checker PID recorded");
+    let cpid = child_pid.expect("live sleep child PID recorded");
     let wait_until = Instant::now() + Duration::from_secs(2);
-    while is_pid_alive(pid) && Instant::now() < wait_until {
+    while (is_pid_alive(pid) || is_pid_alive(cpid)) && Instant::now() < wait_until {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
         !is_pid_alive(pid),
         "live checker pid {pid} survived timeout teardown"
+    );
+    assert!(
+        !is_pid_alive(cpid),
+        "live sleep child pid {cpid} survived timeout teardown"
     );
     assert_eq!(report.synthesis.con_ron(), ConRonOutcome::ResourceExhausted);
     assert_eq!(
@@ -1770,12 +1859,22 @@ fn mid_run_cancel_kills_live_checker_and_never_launches_second_checker() {
     let mut dir = test_handoff_dir("live-cancel");
     let handoff = make_sealed_handoff(dir.path());
     let pid_file = dir.path().join("cancel-checker.pid");
+    let child_pid_file = dir.path().join("cancel-sleep.pid");
     let par_marker = dir.path().join("paranoid.launched");
 
     let cr_hang = write_fake_checker(
         &dir.path().join("cr-hang"),
         &format!(
-            "#!/bin/sh\ntrap '' TERM\necho $$ > '{}.tmp' && /bin/mv '{}.tmp' '{}'\n/bin/sleep 60\n",
+            "#!/bin/sh\n\
+             trap '' TERM\n\
+             /bin/sleep 60 &\n\
+             child_pid=$!\n\
+             echo \"$child_pid\" > '{}.tmp' && /bin/mv '{}.tmp' '{}'\n\
+             echo $$ > '{}.tmp' && /bin/mv '{}.tmp' '{}'\n\
+             wait \"$child_pid\"\n",
+            child_pid_file.display(),
+            child_pid_file.display(),
+            child_pid_file.display(),
             pid_file.display(),
             pid_file.display(),
             pid_file.display()
@@ -1805,22 +1904,35 @@ fn mid_run_cancel_kills_live_checker_and_never_launches_second_checker() {
         options: &options,
     };
     let cancel = AtomicBool::new(false);
+    let poll_started = Instant::now();
     let mut live_pid: Option<u32> = None;
+    let mut child_pid: Option<u32> = None;
     let mut grace_advanced = false;
 
     let out = run_dual_check_with_hook(&mut layer, &dispatch, &req, &cancel, |l, checker, jid| {
+        assert!(
+            poll_started.elapsed() < Duration::from_secs(30),
+            "mid_run_cancel poll exceeded 30s"
+        );
         if checker != CheckerKind::ConRon {
             return;
         }
         if live_pid.is_none()
             && let Ok(text) = fs::read_to_string(&pid_file)
             && let Ok(pid) = text.trim().parse::<u32>()
+            && let Ok(ctext) = fs::read_to_string(&child_pid_file)
+            && let Ok(cpid) = ctext.trim().parse::<u32>()
         {
             assert!(
                 is_pid_alive(pid),
                 "checker {pid} must be alive before cancel"
             );
+            assert!(
+                is_pid_alive(cpid),
+                "checker sleep child {cpid} must be alive before cancel"
+            );
             live_pid = Some(pid);
+            child_pid = Some(cpid);
             cancel.store(true, Ordering::Release);
         } else if live_pid.is_some()
             && !grace_advanced
@@ -1840,13 +1952,18 @@ fn mid_run_cancel_kills_live_checker_and_never_launches_second_checker() {
         "expected Cancelled, got {out:?}"
     );
     let pid = live_pid.expect("live checker PID recorded");
+    let cpid = child_pid.expect("live sleep child PID recorded");
     let wait_until = Instant::now() + Duration::from_secs(2);
-    while is_pid_alive(pid) && Instant::now() < wait_until {
+    while (is_pid_alive(pid) || is_pid_alive(cpid)) && Instant::now() < wait_until {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(
         !is_pid_alive(pid),
         "live checker pid {pid} survived mid-run cancel teardown"
+    );
+    assert!(
+        !is_pid_alive(cpid),
+        "live sleep child pid {cpid} survived mid-run cancel teardown"
     );
     assert!(
         !par_marker.exists(),
@@ -2061,6 +2178,353 @@ fn unwired_dispatch_cancels_parent_and_returns_error() {
         "checking parent must be cancelled on unwired dispatch, got {:?}",
         layer.terminal(parent_id)
     );
+    assert!(layer.shutdown().is_empty());
+
+    handoff.close().expect("close handoff");
+    dir.cleanup().expect("cleanup");
+}
+
+#[test]
+fn exit_zero_with_rejects_stdout_still_accepts_and_commits() {
+    let _guard = lock_subprocess_tests();
+    let mut dir = test_handoff_dir("exit0-rejects-stdout");
+    let handoff = make_sealed_handoff(dir.path());
+    let cr_ok = write_fake_checker(
+        &dir.path().join("cr-exit0-rejects"),
+        "#!/bin/sh\necho 'con-ron: accepted 1 declarations in 1ms'\necho 'note: rejects nothing on exit 0'\nexit 0\n",
+    );
+    let par_ok = write_fake_checker(
+        &dir.path().join("par-exit0-rejects"),
+        "#!/bin/sh\necho 'Quotient post-check rejects text ignored on exit 0'\nexit 0\n",
+    );
+
+    let (mut layer, dispatch, session) = make_layer(ManualClock::new(0));
+    let options = make_options(dir.path(), real_worker_bin());
+    let binaries = CheckerBinaries {
+        con_ron: cr_ok,
+        leanchecker_paranoid: par_ok,
+    };
+    let req = CheckRunRequest {
+        session,
+        versions: Versions::new(1, 0, 0),
+        handoff: &handoff,
+        binaries: &binaries,
+        options: &options,
+    };
+    let out = run_dual_check(&mut layer, &dispatch, &req, &AtomicBool::new(false)).expect("run");
+    let CheckRunOutcome::Synthesized(report) = out else {
+        panic!("expected Synthesized, got {out:?}");
+    };
+    assert_eq!(report.synthesis.con_ron(), ConRonOutcome::Accepted);
+    assert_eq!(
+        report.synthesis.leanchecker_paranoid(),
+        ParanoidOutcome::Accepted
+    );
+    assert_eq!(report.synthesis.verdict(), CombinedVerdict::Accepted);
+    assert!(report.synthesis.is_accepted());
+    assert!(report.conclusion_committed);
+    assert_eq!(layer.committed_conclusions(), &[report.parent_job_id]);
+    assert!(layer.shutdown().is_empty());
+
+    handoff.close().expect("close handoff");
+    dir.cleanup().expect("cleanup");
+}
+
+#[test]
+fn cancel_between_checkers_never_launches_second_checker() {
+    let _guard = lock_subprocess_tests();
+    let mut dir = test_handoff_dir("cancel-between");
+    let handoff = make_sealed_handoff(dir.path());
+    let par_marker = dir.path().join("par.launched");
+    let cr_ok = write_fake_checker(&dir.path().join("cr-ok"), "#!/bin/sh\nexit 0\n");
+    let par_mark = write_fake_checker(
+        &dir.path().join("par-mark"),
+        &format!("#!/bin/sh\necho hit > '{}'\nexit 0\n", par_marker.display()),
+    );
+
+    // 1. Child 1 accepted cleanly; cancel flips at child 1 terminal -> Cancelled, 0 launches of child 2.
+    {
+        let _ = fs::remove_file(&par_marker);
+        let (mut layer, dispatch, session) = make_layer(ManualClock::new(0));
+        let options = make_options(dir.path(), real_worker_bin());
+        let binaries = CheckerBinaries {
+            con_ron: cr_ok.clone(),
+            leanchecker_paranoid: par_mark.clone(),
+        };
+        let req = CheckRunRequest {
+            session,
+            versions: Versions::new(1, 0, 0),
+            handoff: &handoff,
+            binaries: &binaries,
+            options: &options,
+        };
+        let cancel = AtomicBool::new(false);
+        let out =
+            run_dual_check_with_hook(&mut layer, &dispatch, &req, &cancel, |l, checker, jid| {
+                if checker == CheckerKind::ConRon && l.terminal(jid).is_some() {
+                    cancel.store(true, Ordering::Release);
+                }
+            })
+            .expect("cancel after child 1 accepted");
+        assert!(matches!(
+            &out,
+            CheckRunOutcome::Cancelled { cleanup_errors, .. } if cleanup_errors.is_empty()
+        ));
+        assert!(!par_marker.exists(), "second checker must never launch");
+        assert!(layer.committed_conclusions().is_empty());
+        assert!(layer.shutdown().is_empty());
+    }
+
+    // 2. Child 1 succeeded at job layer with missing result.json (converging P);
+    //    cancel flips at child 1 terminal -> Cancelled, 0 launches of child 2.
+    {
+        let _ = fs::remove_file(&par_marker);
+        let wrapper = write_wrapper_script(
+            &dir.path().join("omit-c1-result.sh"),
+            &format!(
+                "#!/bin/sh\n\
+                 checker=''\nproof_sha=''\nprev=''\n\
+                 for a in \"$@\"; do\n\
+                   if [ \"$prev\" = '--checker' ]; then checker=\"$a\"; fi\n\
+                   if [ \"$prev\" = '--proof-sha256' ]; then proof_sha=\"$a\"; fi\n\
+                   prev=\"$a\"\n\
+                 done\n\
+                 if [ \"$checker\" = 'con-ron' ]; then\n\
+                   printf 'final check_accepted digest=%s\\n' \"$proof_sha\" > \"$KRINO_REPORT_FILE\"\n\
+                   exit 0\n\
+                 fi\n\
+                 exec '{}' \"$@\"\n",
+                real_worker_bin().display()
+            ),
+        );
+        let (mut layer, dispatch, session) = make_layer(ManualClock::new(0));
+        let options = make_options(dir.path(), wrapper);
+        let binaries = CheckerBinaries {
+            con_ron: cr_ok,
+            leanchecker_paranoid: par_mark,
+        };
+        let req = CheckRunRequest {
+            session,
+            versions: Versions::new(1, 0, 0),
+            handoff: &handoff,
+            binaries: &binaries,
+            options: &options,
+        };
+        let cancel = AtomicBool::new(false);
+        let out =
+            run_dual_check_with_hook(&mut layer, &dispatch, &req, &cancel, |l, checker, jid| {
+                if checker == CheckerKind::ConRon && l.terminal(jid).is_some() {
+                    cancel.store(true, Ordering::Release);
+                }
+            })
+            .expect("cancel after child 1 bad result");
+        assert!(matches!(
+            &out,
+            CheckRunOutcome::Cancelled { cleanup_errors, .. } if cleanup_errors.is_empty()
+        ));
+        assert!(!par_marker.exists(), "second checker must never launch");
+        assert!(layer.committed_conclusions().is_empty());
+        assert!(layer.shutdown().is_empty());
+    }
+
+    handoff.close().expect("close handoff");
+    dir.cleanup().expect("cleanup");
+}
+
+#[test]
+fn external_parent_cancel_returns_cancelled() {
+    let _guard = lock_subprocess_tests();
+    let mut dir = test_handoff_dir("external-session-cancel");
+    let handoff = make_sealed_handoff(dir.path());
+    let par_marker = dir.path().join("par.launched");
+    let cr_ok = write_fake_checker(&dir.path().join("cr-ok"), "#!/bin/sh\nexit 0\n");
+    let par_mark = write_fake_checker(
+        &dir.path().join("par-mark"),
+        &format!("#!/bin/sh\necho hit > '{}'\nexit 0\n", par_marker.display()),
+    );
+    let par_ok = write_fake_checker(&dir.path().join("par-ok"), "#!/bin/sh\nexit 0\n");
+
+    // 1. External `cancel_session` invoked via hook at child 1 terminal returns
+    //    `CheckRunOutcome::Cancelled` without submitting child 2.
+    {
+        let (mut layer, dispatch, session) = make_layer(ManualClock::new(0));
+        let options = make_options(dir.path(), real_worker_bin());
+        let binaries = CheckerBinaries {
+            con_ron: cr_ok.clone(),
+            leanchecker_paranoid: par_mark,
+        };
+        let req = CheckRunRequest {
+            session,
+            versions: Versions::new(1, 0, 0),
+            handoff: &handoff,
+            binaries: &binaries,
+            options: &options,
+        };
+        let cancel = AtomicBool::new(false);
+        let out =
+            run_dual_check_with_hook(&mut layer, &dispatch, &req, &cancel, |l, checker, jid| {
+                if checker == CheckerKind::ConRon && l.terminal(jid).is_some() {
+                    l.cancel_session(session);
+                }
+            })
+            .expect("hook cancel_session after child 1");
+        assert!(matches!(
+            &out,
+            CheckRunOutcome::Cancelled { detail, cleanup_errors }
+                if detail.reason == CancelReason::SessionClosed && cleanup_errors.is_empty()
+        ));
+        assert!(!par_marker.exists(), "second checker must never launch");
+        assert!(layer.committed_conclusions().is_empty());
+        assert!(layer.shutdown().is_empty());
+    }
+
+    // 2. External `cancel_session` invoked via hook at child 2 terminal returns
+    //    `CheckRunOutcome::Cancelled` instead of failing commit_gate as Error.
+    {
+        let (mut layer, dispatch, session) = make_layer(ManualClock::new(0));
+        let options = make_options(dir.path(), real_worker_bin());
+        let binaries = CheckerBinaries {
+            con_ron: cr_ok,
+            leanchecker_paranoid: par_ok,
+        };
+        let req = CheckRunRequest {
+            session,
+            versions: Versions::new(1, 0, 0),
+            handoff: &handoff,
+            binaries: &binaries,
+            options: &options,
+        };
+        let cancel = AtomicBool::new(false);
+        let out =
+            run_dual_check_with_hook(&mut layer, &dispatch, &req, &cancel, |l, checker, jid| {
+                if checker == CheckerKind::LeanCheckerParanoid && l.terminal(jid).is_some() {
+                    l.cancel_session(session);
+                }
+            })
+            .expect("hook cancel_session after child 2");
+        assert!(matches!(
+            &out,
+            CheckRunOutcome::Cancelled { detail, cleanup_errors }
+                if detail.reason == CancelReason::SessionClosed && cleanup_errors.is_empty()
+        ));
+        assert!(layer.committed_conclusions().is_empty());
+        assert!(layer.shutdown().is_empty());
+    }
+
+    handoff.close().expect("close handoff");
+    dir.cleanup().expect("cleanup");
+}
+
+#[test]
+fn cgroup_v2_dual_accept_records_peak_memory_and_commits() {
+    let _guard = lock_subprocess_tests();
+    let mut dir = test_handoff_dir("cgroup-v2-accept");
+    let handoff = make_sealed_handoff(dir.path());
+    let cr_ok = write_fake_checker(&dir.path().join("cr-ok"), "#!/bin/sh\nexit 0\n");
+    let par_ok = write_fake_checker(&dir.path().join("par-ok"), "#!/bin/sh\nexit 0\n");
+
+    let (mut layer, dispatch, session) = make_cgroup_layer(ManualClock::new(0));
+    let options = make_options(dir.path(), real_worker_bin());
+    let binaries = CheckerBinaries {
+        con_ron: cr_ok,
+        leanchecker_paranoid: par_ok,
+    };
+    let req = CheckRunRequest {
+        session,
+        versions: Versions::new(1, 0, 0),
+        handoff: &handoff,
+        binaries: &binaries,
+        options: &options,
+    };
+    let out =
+        run_dual_check(&mut layer, &dispatch, &req, &AtomicBool::new(false)).expect("cgroup run");
+    let CheckRunOutcome::Synthesized(report) = out else {
+        panic!("expected Synthesized, got {out:?}");
+    };
+    assert_eq!(report.synthesis.verdict(), CombinedVerdict::Accepted);
+    assert!(report.conclusion_committed);
+    assert_eq!(layer.committed_conclusions(), &[report.parent_job_id]);
+    for rec in [&report.con_ron, &report.leanchecker_paranoid] {
+        assert!(
+            matches!(
+                rec.host_record.as_ref().map(|r| &r.memory_enforcement),
+                Some(MemoryEnforcement::CgroupV2 { .. })
+            ),
+            "expected CgroupV2 enforcement, got {:?}",
+            rec.host_record.as_ref().map(|r| &r.memory_enforcement)
+        );
+        assert!(
+            rec.resource_usage.peak_memory_bytes.is_some_and(|n| n > 0),
+            "expected positive cgroup v2 memory.peak, got {:?}",
+            rec.resource_usage.peak_memory_bytes
+        );
+        assert!(rec.cleanup_errors.is_empty());
+    }
+    assert!(layer.shutdown().is_empty());
+
+    handoff.close().expect("close handoff");
+    dir.cleanup().expect("cleanup");
+}
+
+#[test]
+fn cgroup_v2_hard_memory_limit_oom_maps_to_resource_exhausted_and_runs_second_checker() {
+    let _guard = lock_subprocess_tests();
+    let mut dir = test_handoff_dir("cgroup-v2-oom");
+    let handoff = make_sealed_handoff(dir.path());
+    let hard_limit = 32 * 1024 * 1024;
+    // Allocate and touch 128 MiB in 4 MiB chunks (looping until OOM-killed) so
+    // the worker + interpreter start cleanly under 32 MiB and the checker
+    // reliably trips cgroup v2 MemoryMax.
+    let cr_oom = write_fake_checker(
+        &dir.path().join("cr-oom"),
+        "#!/bin/sh\nexec /usr/bin/python3 -c 'chunks = []\nwhile True:\n    for _ in range(32):\n        b = bytearray(4 * 1024 * 1024)\n        b[::4096] = b\"x\" * (len(b) // 4096)\n        chunks.append(b)\n'\n",
+    );
+    let par_ok = write_fake_checker(&dir.path().join("par-ok"), "#!/bin/sh\nexit 0\n");
+
+    let (mut layer, dispatch, session) = make_cgroup_layer(ManualClock::new(0));
+    let mut options = make_options(dir.path(), real_worker_bin());
+    options.budgets.con_ron = options
+        .budgets
+        .con_ron
+        .with_memory_limits(None, Some(hard_limit));
+    options.budgets.leanchecker_paranoid = options
+        .budgets
+        .leanchecker_paranoid
+        .with_memory_limits(None, Some(128 * 1024 * 1024));
+    let binaries = CheckerBinaries {
+        con_ron: cr_oom,
+        leanchecker_paranoid: par_ok,
+    };
+    let req = CheckRunRequest {
+        session,
+        versions: Versions::new(1, 0, 0),
+        handoff: &handoff,
+        binaries: &binaries,
+        options: &options,
+    };
+    let out =
+        run_dual_check(&mut layer, &dispatch, &req, &AtomicBool::new(false)).expect("cgroup oom");
+    let CheckRunOutcome::Synthesized(report) = out else {
+        panic!("expected Synthesized, got {out:?}");
+    };
+    assert_eq!(report.synthesis.con_ron(), ConRonOutcome::ResourceExhausted);
+    assert!(matches!(
+        report.con_ron.host_record.as_ref().map(|r| &r.memory_enforcement),
+        Some(MemoryEnforcement::CgroupV2 { soft_bytes: None, hard_bytes }) if *hard_bytes == hard_limit
+    ));
+    assert!(report.con_ron.exit_code.is_none());
+    assert!(report.con_ron.verified_binary_sha256.is_none());
+    assert_eq!(
+        report.synthesis.leanchecker_paranoid(),
+        ParanoidOutcome::Accepted
+    );
+    assert_eq!(
+        report.synthesis.verdict(),
+        CombinedVerdict::ResourceExhausted
+    );
+    assert!(report.synthesis.retryable_with_larger_budget());
+    assert!(!report.conclusion_committed);
+    assert!(layer.committed_conclusions().is_empty());
     assert!(layer.shutdown().is_empty());
 
     handoff.close().expect("close handoff");

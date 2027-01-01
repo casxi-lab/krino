@@ -18,12 +18,13 @@ use krino_check::sha256::{Digest, sha256};
 use krino_check_runner::{
     CON_RON_DEFAULT_JOBS, CON_RON_DEFAULT_MEMORY_HARD_BYTES, CON_RON_DEFAULT_MEMORY_SOFT_BYTES,
     CheckerBudget, CheckerBudgetError, DEFAULT_GRACE_PERIOD_NS, DEFAULT_STREAM_CAP_BYTES,
-    DEFAULT_TIME_LIMIT_NS, DualCheckBudgets, MAX_ETXTBSY_RETRIES, MAX_WORKER_RESULT_BYTES,
-    PARANOID_DEFAULT_MEMORY_HARD_BYTES, PARANOID_DEFAULT_MEMORY_SOFT_BYTES,
-    PARANOID_DEFAULT_THREADS, ResultFileReadError, WORKER_EXIT_NON_ACCEPTED, WORKER_EXIT_USAGE,
-    WORKER_RESULT_SCHEMA, WorkerResultFile, drain_stream_bounded_to_eof, is_etxtbsy,
-    read_and_validate_worker_result, reclassify_con_ron_outcome, reclassify_paranoid_outcome,
-    retry_on_etxtbsy, temp_result_path, write_result_file_atomic,
+    DEFAULT_TIME_LIMIT_NS, DualCheckBudgets, MAX_ERROR_NOTE_BYTES, MAX_ETXTBSY_RETRIES,
+    MAX_WORKER_RESULT_BYTES, PARANOID_DEFAULT_MEMORY_HARD_BYTES,
+    PARANOID_DEFAULT_MEMORY_SOFT_BYTES, PARANOID_DEFAULT_THREADS, ResultFileReadError,
+    VerifiedSpawnError, WORKER_EXIT_NON_ACCEPTED, WORKER_EXIT_USAGE, WORKER_RESULT_SCHEMA,
+    WorkerResultFile, drain_stream_bounded_to_eof, is_etxtbsy, read_and_validate_worker_result,
+    reclassify_con_ron_outcome, reclassify_paranoid_outcome, retry_on_etxtbsy,
+    retry_verified_spawn, temp_result_path, write_result_file_atomic,
 };
 use krino_job::{
     BudgetKind, CancelDetail, CancelReason, CompletedOutcome, CompletionKind, ExhaustionDetail,
@@ -211,7 +212,7 @@ fn worker_result_json_roundtrip_and_strict_rejections() {
     assert!(WorkerResultFile::from_json_str(&escaped.to_json_string()).is_ok());
 
     // Zero-declaration defense line survives exact escaped-byte truncation on con-ron exit 0.
-    let mut zero_escaped = rf;
+    let mut zero_escaped = rf.clone();
     zero_escaped.stdout = format!(
         "{}\ncon-ron: accepted 0 declarations in 1ms\n",
         "\u{0001}".repeat(40_000)
@@ -221,6 +222,76 @@ fn worker_result_json_roundtrip_and_strict_rejections() {
     assert!(zero_escaped.stdout_truncated);
     assert!(con_ron_reports_zero_declarations(&zero_escaped.stdout));
     assert!(WorkerResultFile::from_json_str(&zero_escaped.to_json_string()).is_ok());
+
+    // Oversized pre_exec_error / spawn_error notes are capped at MAX_ERROR_NOTE_BYTES
+    // on UTF-8 boundaries with explicit "...[truncated]" marker.
+    let long_err = "é".repeat(MAX_ERROR_NOTE_BYTES);
+    let mut pre_err_rf = WorkerResultFile::launch_error(
+        CheckerKind::ConRon,
+        digest,
+        vec!["--verified".to_owned(), "/abs/proof.ndjson".to_owned()],
+        Some(long_err.clone()),
+        None,
+        None,
+        1,
+    );
+    pre_err_rf.fit_within_byte_limit(MAX_WORKER_RESULT_BYTES);
+    assert!(
+        pre_err_rf
+            .pre_exec_error
+            .as_deref()
+            .is_some_and(|s| s.len() <= MAX_ERROR_NOTE_BYTES && s.ends_with("...[truncated]"))
+    );
+    assert!(WorkerResultFile::from_json_str(&pre_err_rf.to_json_string()).is_ok());
+
+    let mut spawn_err_rf = WorkerResultFile::launch_error(
+        CheckerKind::ConRon,
+        digest,
+        vec!["--verified".to_owned(), "/abs/proof.ndjson".to_owned()],
+        None,
+        Some(long_err),
+        None,
+        1,
+    );
+    spawn_err_rf.fit_within_byte_limit(MAX_WORKER_RESULT_BYTES);
+    assert!(
+        spawn_err_rf
+            .spawn_error
+            .as_deref()
+            .is_some_and(|s| s.len() <= MAX_ERROR_NOTE_BYTES && s.ends_with("...[truncated]"))
+    );
+    assert!(WorkerResultFile::from_json_str(&spawn_err_rf.to_json_string()).is_ok());
+
+    // Oversized fixed argv still exceeds MAX_WORKER_RESULT_BYTES after trimming
+    // and is rejected fail-closed by read_and_validate_worker_result as TooLarge.
+    let mut dir = test_handoff_dir("oversized-argv");
+    let mut huge_argv = rf;
+    huge_argv.argv = vec!["a".repeat(MAX_WORKER_RESULT_BYTES + 1024)];
+    huge_argv.fit_within_byte_limit(MAX_WORKER_RESULT_BYTES);
+    let huge_path = dir.path().join("huge-argv.json");
+    write_result_file_atomic(&huge_path, &huge_argv).expect("write huge argv");
+    assert_eq!(
+        read_and_validate_worker_result(&huge_path, CheckerKind::ConRon, digest),
+        Err(ResultFileReadError::TooLarge {
+            max_bytes: MAX_WORKER_RESULT_BYTES,
+        })
+    );
+    dir.cleanup().expect("cleanup");
+
+    // Table-driven JSON parser rejections: duplicate keys, trailing data, deep nesting.
+    let dup_key = format!("{{\"schema\":\"a\",{}", &raw[1..]);
+    let trailing = format!("{raw} trailing");
+    let deep_nest = r#"{"a":[[[[[[1]]]]]]}"#;
+    for (label, bad_json) in [
+        ("duplicate_key", dup_key.as_str()),
+        ("trailing_data", trailing.as_str()),
+        ("excessive_depth", deep_nest),
+    ] {
+        assert!(
+            WorkerResultFile::from_json_str(bad_json).is_err(),
+            "{label} must be rejected"
+        );
+    }
 }
 
 #[test]
@@ -374,6 +445,44 @@ fn retry_on_etxtbsy_bounds_retries_and_short_circuits_other_errors() {
     .expect_err("immediate failure");
     assert_eq!(err.kind(), io::ErrorKind::NotFound);
     assert_eq!(retries, 0);
+}
+
+#[test]
+fn retry_verified_spawn_re_verifies_before_every_etxtbsy_retry() {
+    // Attempt 0 verifies OK and hits ETXTBSY; attempt 1 verification fails ->
+    // aborts immediately without invoking spawn a second time.
+    let mut verify_attempts = Vec::new();
+    let mut slept = Vec::new();
+    let mut spawn_calls = 0u32;
+    let res: Result<(), VerifiedSpawnError<&str>> = retry_verified_spawn(
+        MAX_ETXTBSY_RETRIES,
+        |n| slept.push(n),
+        |attempt| {
+            verify_attempts.push(attempt);
+            if attempt == 0 {
+                Ok(())
+            } else {
+                Err("digest changed during ETXTBSY window")
+            }
+        },
+        || {
+            spawn_calls += 1;
+            Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+        },
+    );
+    assert!(matches!(
+        res,
+        Err(VerifiedSpawnError::VerifyFailed {
+            attempt: 1,
+            error: "digest changed during ETXTBSY window"
+        })
+    ));
+    assert_eq!(verify_attempts, [0, 1]);
+    assert_eq!(slept, [1]);
+    assert_eq!(
+        spawn_calls, 1,
+        "spawn must not be called after failed re-verify"
+    );
 }
 
 #[test]
@@ -601,6 +710,118 @@ fn worker_cli_rejects_bad_arguments_with_usage_exit() {
         .expect("run worker");
     assert_eq!(out.status.code(), Some(WORKER_EXIT_USAGE));
 
+    // Table-driven CLI negative cases: duplicate flag, missing value, empty path,
+    // invalid digest, --jobs 0, and stream cap exceeding 64 KiB.
+    let res_str = dir.path().join("res.json").to_string_lossy().into_owned();
+    let over_cap = (DEFAULT_STREAM_CAP_BYTES + 1).to_string();
+    let upper_digest = "A".repeat(64);
+    let bad_arg_cases: [(&str, &[&str]); 7] = [
+        (
+            "duplicate_flag",
+            &["--checker", "con-ron", "--checker", "con-ron"],
+        ),
+        ("missing_value", &["--checker"]),
+        (
+            "empty_proof_path",
+            &[
+                "--checker",
+                "con-ron",
+                "--staged-binary",
+                "/bin/true",
+                "--expected-sha256",
+                &digest,
+                "--proof",
+                "",
+                "--proof-sha256",
+                &digest,
+                "--result-file",
+                &res_str,
+            ],
+        ),
+        (
+            "uppercase_digest",
+            &[
+                "--checker",
+                "con-ron",
+                "--staged-binary",
+                "/bin/true",
+                "--expected-sha256",
+                &upper_digest,
+                "--proof",
+                "/abs/proof.ndjson",
+                "--proof-sha256",
+                &digest,
+                "--result-file",
+                &res_str,
+            ],
+        ),
+        (
+            "jobs_zero",
+            &[
+                "--checker",
+                "con-ron",
+                "--staged-binary",
+                "/bin/true",
+                "--expected-sha256",
+                &digest,
+                "--proof",
+                "/abs/proof.ndjson",
+                "--proof-sha256",
+                &digest,
+                "--result-file",
+                &res_str,
+                "--jobs",
+                "0",
+            ],
+        ),
+        (
+            "stdout_cap_too_large",
+            &[
+                "--checker",
+                "con-ron",
+                "--staged-binary",
+                "/bin/true",
+                "--expected-sha256",
+                &digest,
+                "--proof",
+                "/abs/proof.ndjson",
+                "--proof-sha256",
+                &digest,
+                "--result-file",
+                &res_str,
+                "--stdout-cap",
+                &over_cap,
+            ],
+        ),
+        (
+            "stderr_cap_too_large",
+            &[
+                "--checker",
+                "con-ron",
+                "--staged-binary",
+                "/bin/true",
+                "--expected-sha256",
+                &digest,
+                "--proof",
+                "/abs/proof.ndjson",
+                "--proof-sha256",
+                &digest,
+                "--result-file",
+                &res_str,
+                "--stderr-cap",
+                &over_cap,
+            ],
+        ),
+    ];
+    for (label, cli) in bad_arg_cases {
+        let out = Command::new(worker).args(cli).output().expect("run worker");
+        assert_eq!(
+            out.status.code(),
+            Some(WORKER_EXIT_USAGE),
+            "{label} must exit with WORKER_EXIT_USAGE"
+        );
+    }
+
     dir.cleanup().expect("cleanup");
 }
 
@@ -783,6 +1004,8 @@ fn worker_enforces_zero_decl_paranoid_exit1_overflow_drain_and_clean_env() {
     let flood_digest = write_executable_script(&flood_bin, &flood_script);
     let res3 = dir.path().join("res3.json");
     let rep3 = dir.path().join("rep3.txt");
+    let custom_tmpdir = dir.path().join("custom-tmp");
+    fs::create_dir_all(&custom_tmpdir).expect("create custom tmpdir");
     let out3 = Command::new(worker)
         .args([
             "--checker",
@@ -799,6 +1022,7 @@ fn worker_enforces_zero_decl_paranoid_exit1_overflow_drain_and_clean_env() {
             &res3.to_string_lossy(),
         ])
         .env("KRINO_HOST_MARKER", "must-not-leak")
+        .env("TMPDIR", &custom_tmpdir)
         .env(REPORT_FILE_ENV, &rep3)
         .output()
         .expect("run worker 3");
@@ -817,6 +1041,11 @@ fn worker_enforces_zero_decl_paranoid_exit1_overflow_drain_and_clean_env() {
 
     let env_text = fs::read_to_string(env_dump).expect("read env dump");
     assert!(env_text.lines().any(|l| l == "LEAN_NUM_THREADS=1"));
+    let expected_tmpdir = format!("TMPDIR={}", custom_tmpdir.display());
+    assert!(
+        env_text.lines().any(|l| l == expected_tmpdir),
+        "TMPDIR must be forwarded to checker env, got: {env_text}"
+    );
     assert!(!env_text.contains("KRINO_HOST_MARKER"));
     assert!(!env_text.contains(REPORT_FILE_ENV));
 
@@ -929,6 +1158,112 @@ fn worker_con_ron_exit_zero_with_truncated_stdout_fails_closed() {
                 .is_some_and(|d| d.contains("truncated"))
         );
     }
+
+    dir.cleanup().expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_records_signal_kill_and_spawn_failure_as_non_accepted_error() {
+    let _guard = lock_subprocess_tests();
+    let worker = env!("CARGO_BIN_EXE_krino-check-worker");
+    let mut dir = test_handoff_dir("worker-sig-spawn");
+    let proof_digest = sample_digest(0xee);
+    let proof_path = dir.path().join("proof.ndjson");
+    fs::write(&proof_path, b"dummy\n").expect("write proof");
+    let exp_argv = [
+        "--verified".to_owned(),
+        "--jobs=1".to_owned(),
+        "--".to_owned(),
+        proof_path.to_string_lossy().into_owned(),
+    ];
+
+    // 1. Checker killed by SIGKILL (signal 9).
+    let sig_bin = dir.path().join("sigkill-checker");
+    let sig_digest = write_executable_script(&sig_bin, "#!/bin/sh\nkill -9 $$\n");
+    let sig_res = dir.path().join("sig.json");
+    let sig_rep = dir.path().join("sig.rep");
+    let sig_out = Command::new(worker)
+        .args([
+            "--checker",
+            "con-ron",
+            "--staged-binary",
+            &sig_bin.to_string_lossy(),
+            "--expected-sha256",
+            &sig_digest.to_string(),
+            "--proof",
+            &proof_path.to_string_lossy(),
+            "--proof-sha256",
+            &proof_digest.to_string(),
+            "--result-file",
+            &sig_res.to_string_lossy(),
+        ])
+        .env(REPORT_FILE_ENV, &sig_rep)
+        .output()
+        .expect("run worker sigkill");
+    assert_eq!(sig_out.status.code(), Some(WORKER_EXIT_NON_ACCEPTED));
+    assert_eq!(
+        fs::read_to_string(sig_rep).expect("sig rep"),
+        format!("final check_rejected digest={proof_digest}\n")
+    );
+    let sig_rf = read_and_validate_worker_result(&sig_res, CheckerKind::ConRon, proof_digest)
+        .expect("sig result");
+    assert_eq!(sig_rf.exit_code, None);
+    assert_eq!(sig_rf.signal, Some(9));
+    let sig_recl = reclassify_con_ron_outcome(
+        TerminalState::Completed(CompletedOutcome::SemanticError(
+            SemanticError::CheckerRejected,
+        )),
+        Some(&sideband(FinalReportKind::CheckRejected, proof_digest)),
+        proof_digest,
+        &exp_argv,
+        Ok(&sig_rf),
+    );
+    assert_eq!(sig_recl.outcome, ConRonOutcome::Error);
+
+    // 2. Spawn failure via nonexistent interpreter in shebang.
+    let bad_bin = dir.path().join("bad-shebang-checker");
+    let bad_digest = write_executable_script(&bad_bin, "#!/nonexistent/krino-interp\n");
+    let bad_res = dir.path().join("bad.json");
+    let bad_rep = dir.path().join("bad.rep");
+    let bad_out = Command::new(worker)
+        .args([
+            "--checker",
+            "con-ron",
+            "--staged-binary",
+            &bad_bin.to_string_lossy(),
+            "--expected-sha256",
+            &bad_digest.to_string(),
+            "--proof",
+            &proof_path.to_string_lossy(),
+            "--proof-sha256",
+            &proof_digest.to_string(),
+            "--result-file",
+            &bad_res.to_string_lossy(),
+        ])
+        .env(REPORT_FILE_ENV, &bad_rep)
+        .output()
+        .expect("run worker spawn fail");
+    assert_eq!(bad_out.status.code(), Some(WORKER_EXIT_NON_ACCEPTED));
+    assert_eq!(
+        fs::read_to_string(bad_rep).expect("bad rep"),
+        format!("final check_rejected digest={proof_digest}\n")
+    );
+    let bad_rf = read_and_validate_worker_result(&bad_res, CheckerKind::ConRon, proof_digest)
+        .expect("bad result");
+    assert!(bad_rf.spawn_error.is_some());
+    assert_eq!(bad_rf.exit_code, None);
+    assert_eq!(bad_rf.signal, None);
+    let bad_recl = reclassify_con_ron_outcome(
+        TerminalState::Completed(CompletedOutcome::SemanticError(
+            SemanticError::CheckerRejected,
+        )),
+        Some(&sideband(FinalReportKind::CheckRejected, proof_digest)),
+        proof_digest,
+        &exp_argv,
+        Ok(&bad_rf),
+    );
+    assert_eq!(bad_recl.outcome, ConRonOutcome::Error);
 
     dir.cleanup().expect("cleanup");
 }

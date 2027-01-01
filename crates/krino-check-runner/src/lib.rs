@@ -153,8 +153,10 @@ pub struct CheckerResourceUsage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckerRunRecord {
     pub checker: CheckerKind,
-    /// Compiled pinned upstream revision when this run verified against the
-    /// compiled pinned digest for `checker`; `None` for non-pinned test binaries.
+    /// Compiled pinned upstream revision requested by the binary spec when its
+    /// expected digest matches `krino-check`'s pin; `None` for non-pinned test
+    /// binaries. Whether the binary actually passed two-stage SHA-256
+    /// verification is reported solely by `verified_binary_sha256`.
     pub pinned_revision: Option<&'static str>,
     /// Verified SHA-256 digest of the checker binary. `Some` only when both
     /// outside-cgroup staging and worker pre-exec verification succeeded.
@@ -182,6 +184,12 @@ pub struct DualCheckReport {
     pub proof_sha256: Digest,
     pub seal_digest: Digest,
     pub parent_job_id: JobId,
+    /// Terminal state of the composite checking parent `P`.
+    ///
+    /// When the runner converges an uncommitted `P`, it cancels `P` with
+    /// `CancelReason::SessionClosed` as a fixed placeholder reason; that does
+    /// not mean the caller's session was closed. Inspect `CheckRunOutcome`,
+    /// `synthesis`, and per-checker `diagnostic_notes` for the real cause.
     pub parent_terminal: TerminalState,
     pub conclusion_committed: bool,
     pub synthesis: SynthesisResult,
@@ -241,7 +249,8 @@ pub enum SingleCheckOutcome {
     },
 }
 
-/// Configuration or harness error preventing check orchestration from starting.
+/// Configuration, dispatch, or orchestration error returned before starting or
+/// mid-run (for example, unwired dispatch or a second-checker submission error).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckRunnerError {
     /// Invalid budget, missing worker binary, or invalid static option.
