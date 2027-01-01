@@ -17,6 +17,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "krino-check-runner"
+version = "0.1.0-dev.1"
+dependencies = [
+ "krino-check",
+ "krino-job",
+]
+
+[[package]]
 name = "krino-export"
 version = "0.1.0-dev.1"
 dependencies = [

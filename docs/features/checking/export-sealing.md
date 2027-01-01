@@ -41,13 +41,13 @@ the proof checkers remain planned.
   `std::process::id()` for unique private directory names); running
   `leanexport` and the proof checkers belongs outside `krino-check`. Any caller
   invoking `leanexport` must explicitly set `LEAN_SYSROOT` to the
-  digest-verified toolchain directory: when `LEAN_SYSROOT` is unset, `leanexport` resolves the
-  sysroot by running `lean --print-prefix` from `PATH`, which may name another
-  installation. Lean refuses compiled files that record another commit, but not
-  those of a different build that records the same commit, and the first line
-  of the export does not show the difference. Because `leanexport` prints line
-  1 before exporting the body, callers must also verify that `leanexport` exits
-  with status 0 before trusting its output.
+  digest-verified toolchain directory: when `LEAN_SYSROOT` is unset,
+  `leanexport` resolves the sysroot by running `lean --print-prefix` from
+  `PATH`, which may name another installation. Lean refuses compiled files that
+  record another commit, but not those of a different build that records the
+  same commit, and the first line of the export does not show the difference.
+  Because `leanexport` prints line 1 before exporting the body, callers must
+  also verify that `leanexport` exits with status 0 before trusting its output.
 - **Bounded input parsing.** The first-line reader reads at most
   `MAX_HEADER_LINE_BYTES` (4096 bytes, including `\n`) into a fixed-capacity
   buffer without reallocating, with container nesting capped at

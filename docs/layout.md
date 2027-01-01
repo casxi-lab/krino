@@ -31,7 +31,8 @@ The names are working names; a package may get another one when it is added.
 
 | Package | Role | Status |
 | --- | --- | --- |
-| `krino-check` | Reads exported proofs, compares statements, lists axioms and unfinished items, applies the acceptance policy and writes the check record | present; export first-line header whitelist, streaming format 3.1.0 body and closure validation, canonical JCS/SHA-256 `krino.seal/0` sealing, safe private handoff opening and reverification, `.olean` path/magic rejection, and pure-byte statement-side source rewriting and verification implemented; statement comparison, analysis and policy planned |
+| `krino-check` | Reads exported proofs, compares statements, lists axioms and unfinished items, applies the acceptance policy and writes the check record | present; export first-line header whitelist, streaming format 3.1.0 body and closure validation, canonical JCS/SHA-256 `krino.seal/0` sealing, safe private handoff opening and reverification, `.olean` path/magic rejection, pure-byte statement-side source rewriting and verification, and compiled proof-checker pins, exit-code classification, exhaustive 5x4 synthesis, and no-follow binary verification and staging implemented; statement comparison, analysis and policy planned |
+| `krino-check-runner` | Runs the pinned proof checkers serially over sealed handoffs through `krino-job` and delegates verdict synthesis to `krino-check` | present; `krino-check-worker` subprocess binary, outside-cgroup private staging with pre-exec second digest check, bounded EOF stream draining, atomic JSON result protocol, serial composite-parent orchestration with post-check reverification and commit-gate check, named host budgets, and single-checker API implemented; end-to-end frozen-sample runs against the real pinned toolchain in CI planned |
 | `krino-job` | Runs elaboration, compiling, running and checking as jobs with budgets, cancellation and one final state | present; pure state machine, backend-independent ports, role/execution-right model, bounded output/diagnostics/control-channel pipeline with raw-byte line-prefix counting, Linux host process runner with bounded initial stdin, signal and no-core-dump `RLIMIT_CORE` handling, `HostMonotonicClock`, sideband structured reporting, per-job scratch management, three-worker checking coordinator, parallel live-job quota decorator, and interactive elaboration session controller implemented |
 | `krino-export` | Runs the pinned Lean exporter and hands bounded exports to `krino-check` | present; bounded `Compile(ExecRight::None)` host orchestration via `krino-job`, embedded `lean/extract_proof_spans.lean` helper, independent statement-side compilation and export, and dual proof/statement `krino.seal/0` sealing implemented |
 | `krino-source` | Holds versions of the source, with the goals and diagnostics that belong to each version | planned |
@@ -59,6 +60,7 @@ acyclic.
 | --- | --- |
 | `krino-check` | none |
 | `krino-job` | none |
+| `krino-check-runner` | `krino-check`, `krino-job` |
 | `krino-export` | `krino-check`, `krino-job` |
 | `krino-build` | `krino-job` |
 
