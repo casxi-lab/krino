@@ -179,8 +179,545 @@ pub fn run(root: &Path, facts: &mut Facts) -> Result<(), String> {
     );
     facts.push(("files".to_string(), cases.len().to_string()));
     compare(&cases, &|name| run_lean(&lean, &dir, name), &mut problems);
+    run_build_run_probe(root, &package.dir)?;
     problems.result()
 }
+
+fn run_build_run_probe(root: &Path, package_dir: &Path) -> Result<(), String> {
+    let work_dir = root.join("target").join("probe-work");
+    let status = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(PROBE_SCRIPT)
+        .arg(package_dir)
+        .arg(&work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::inherit())
+        .stderr(Stdio::inherit())
+        .status()
+        .map_err(|error| format!("cannot run python3 probe: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("build-run probe exited with {status}"))
+    }
+}
+
+const PROBE_SCRIPT: &str = r####"
+import hashlib, json, os, shutil, subprocess, sys, time
+from pathlib import Path
+
+pkg = Path(sys.argv[1]).resolve()
+work = Path(sys.argv[2]).resolve()
+if work.exists():
+    shutil.rmtree(work)
+work.mkdir(parents=True)
+
+def sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def run(cmd, cwd=None, env=None, stdin_bytes=b"", timeout=120):
+    t0 = time.monotonic()
+    r = subprocess.run(
+        [str(c) for c in cmd],
+        cwd=str(cwd) if cwd else None,
+        env=env if env is not None else {},
+        input=stdin_bytes,
+        capture_output=True,
+        timeout=timeout,
+    )
+    dt = time.monotonic() - t0
+    return r.returncode, r.stdout, r.stderr, dt
+
+def show(label, rc, out, err, dt):
+    print(f"  [{label}] rc={rc} dt={dt:.3f}s out_len={len(out)} err_len={len(err)}", flush=True)
+    if out:
+        print("    stdout:", repr(out[:600]), flush=True)
+    if err:
+        print("    stderr:", repr(err[:600]), flush=True)
+
+lean = pkg / "bin" / "lean"
+leanc = pkg / "bin" / "leanc"
+clang = pkg / "bin" / "clang"
+lld = pkg / "bin" / "ld.lld"
+
+print("=== PROBE PART ONE: PACKAGE INVENTORY ===", flush=True)
+try:
+    bin_dir = pkg / "bin"
+    for entry in sorted(bin_dir.iterdir()):
+        if entry.is_symlink():
+            target = os.readlink(entry)
+            digest = sha256_file(entry) if entry.is_file() else "non-file"
+            print(f"  bin/{entry.name}: symlink -> {target} sha256={digest}", flush=True)
+        elif entry.is_file():
+            print(f"  bin/{entry.name}: file size={entry.stat().st_size} sha256={sha256_file(entry)}", flush=True)
+        else:
+            print(f"  bin/{entry.name}: other", flush=True)
+    cfg_h = pkg / "include" / "lean" / "config.h"
+    if cfg_h.is_file():
+        print(f"  config.h sha256={sha256_file(cfg_h)}", flush=True)
+        print("  config.h content:", repr(cfg_h.read_text(encoding="utf-8", errors="replace")), flush=True)
+    for label, cmd, env in [
+        ("leanc-cflags-empty-env", [leanc, "--print-cflags"], {}),
+        ("leanc-ldflags-empty-env", [leanc, "--print-ldflags"], {}),
+        ("leanc-cflags-sysroot", [leanc, "--print-cflags"], {"LEAN_SYSROOT": str(pkg)}),
+        ("clang-version", [clang, "--version"], {}),
+        ("lld-version", [lld, "--version"], {}),
+    ]:
+        show(label, *run(cmd, env=env))
+except Exception as e:
+    print("PART ONE EXC:", repr(e), flush=True)
+
+print("=== PROBE PART TWO: COMPILE FOUR STAGES AND REPRODUCIBILITY ===", flush=True)
+SAMPLE_SRC = """def fib : Nat → Nat
+  | 0 => 0
+  | 1 => 1
+  | n + 2 => fib n + fib (n + 1)
+
+def main (args : List String) : IO UInt32 := do
+  IO.println s!"fib(10)={fib 10}"
+  IO.println s!"args={args}"
+  return 0
+"""
+
+native_bin_path = None
+native_stdout = None
+try:
+    dir_alpha = work / "build_alpha_short"
+    dir_beta = work / "build_beta_with_a_much_longer_directory_name_for_path_check"
+    dir_alpha.mkdir()
+    dir_beta.mkdir()
+
+    def build_once(d: Path, tag: str, extra_cc, extra_ld, verbose=False):
+        (d / "Sample.lean").write_text(SAMPLE_SRC, encoding="utf-8")
+        rc1, out1, err1, dt1 = run(
+            [lean, "-j", "2", "-o", "Sample.olean", "-i", "Sample.ilean", "-c", "Sample.c", "Sample.lean"],
+            cwd=d,
+            env={},
+        )
+        show(f"{tag}-lean", rc1, out1, err1, dt1)
+        cc_cmd = [leanc, "-c", "Sample.c", "-o", f"Sample_{tag}.o"] + extra_cc
+        if verbose:
+            cc_cmd.append("-v")
+        rc2, out2, err2, dt2 = run(cc_cmd, cwd=d, env={"TMPDIR": str(d)})
+        show(f"{tag}-cc", rc2, out2, err2, dt2)
+        ld_cmd = [leanc, f"Sample_{tag}.o", "-o", f"Sample_{tag}"] + extra_ld
+        if verbose:
+            ld_cmd.append("-v")
+        rc3, out3, err3, dt3 = run(ld_cmd, cwd=d, env={"TMPDIR": str(d)})
+        show(f"{tag}-ld", rc3, out3, err3, dt3)
+        res = {}
+        for name in ["Sample.olean", "Sample.ilean", "Sample.c", f"Sample_{tag}.o", f"Sample_{tag}"]:
+            p = d / name
+            res[name] = (p.stat().st_size, sha256_file(p)) if p.is_file() else None
+        return res
+
+    a_def = build_once(dir_alpha, "def", [], [], verbose=True)
+    b_def = build_once(dir_beta, "def", [], [], verbose=False)
+    for k in a_def:
+        print(f"  default {k}: alpha={a_def[k]} beta={b_def[k]} equal={a_def[k] == b_def[k]}", flush=True)
+
+    a_rep = build_once(dir_alpha, "rep", [f"-ffile-prefix-map={dir_alpha}=."], ["-Wl,--build-id=none", "-Wl,--threads=2"])
+    b_rep = build_once(dir_beta, "rep", [f"-ffile-prefix-map={dir_beta}=."], ["-Wl,--build-id=none", "-Wl,--threads=2"])
+    for k in a_rep:
+        print(f"  repro   {k}: alpha={a_rep[k]} beta={b_rep[k]} equal={a_rep[k] == b_rep[k]}", flush=True)
+
+    if a_def["Sample_def"] != b_def["Sample_def"]:
+        ba = (dir_alpha / "Sample_def").read_bytes()
+        bb = (dir_beta / "Sample_def").read_bytes()
+        diffs = [i for i in range(min(len(ba), len(bb))) if ba[i] != bb[i]]
+        print(f"  default binary diff count={len(diffs)} len_a={len(ba)} len_b={len(bb)} first10={diffs[:10]}", flush=True)
+        if shutil.which("readelf"):
+            rc_s, out_s, _, _ = run(["readelf", "-SW", str(dir_alpha / "Sample_def")], env={"PATH": "/usr/bin:/bin"})
+            if rc_s == 0:
+                for line in out_s.decode("utf-8", errors="replace").splitlines():
+                    parts = line.split()
+                    if len(parts) >= 7 and parts[0].startswith("[") and parts[0].endswith("]"):
+                        sec_name = parts[1]
+                        try:
+                            off = int(parts[4], 16)
+                            sz = int(parts[5], 16)
+                        except ValueError:
+                            continue
+                        if sz > 0 and off + sz <= min(len(ba), len(bb)):
+                            sa, sb = ba[off:off+sz], bb[off:off+sz]
+                            if sa != sb:
+                                print(f"    DIFF section {sec_name} off=0x{off:x} sz={sz} a={sa[:64].hex()} b={sb[:64].hex()}", flush=True)
+    if a_rep["Sample_rep"] != b_rep["Sample_rep"]:
+        ba = (dir_alpha / "Sample_rep").read_bytes()
+        bb = (dir_beta / "Sample_rep").read_bytes()
+        diffs = [i for i in range(min(len(ba), len(bb))) if ba[i] != bb[i]]
+        print(f"  repro binary diff count={len(diffs)} len_a={len(ba)} len_b={len(bb)} first10={diffs[:10]}", flush=True)
+        if shutil.which("readelf"):
+            rc_s, out_s, _, _ = run(["readelf", "-SW", str(dir_alpha / "Sample_rep")], env={"PATH": "/usr/bin:/bin"})
+            if rc_s == 0:
+                for line in out_s.decode("utf-8", errors="replace").splitlines():
+                    parts = line.split()
+                    if len(parts) >= 7 and parts[0].startswith("[") and parts[0].endswith("]"):
+                        sec_name = parts[1]
+                        try:
+                            off = int(parts[4], 16)
+                            sz = int(parts[5], 16)
+                        except ValueError:
+                            continue
+                        if sz > 0 and off + sz <= min(len(ba), len(bb)):
+                            sa, sb = ba[off:off+sz], bb[off:off+sz]
+                            if sa != sb:
+                                print(f"    DIFF repro section {sec_name} off=0x{off:x} sz={sz} a={sa[:64].hex()} b={sb[:64].hex()}", flush=True)
+
+    # Thread count observation for lean CLI (-j vs LEAN_NUM_THREADS) and native binary.
+    tdir = work / "thread_probe"
+    tdir.mkdir()
+    (tdir / "SleepElab.lean").write_text("#eval IO.sleep 500\n", encoding="utf-8")
+    (tdir / "SleepBin.lean").write_text("def main : IO Unit := IO.sleep 500\n", encoding="utf-8")
+    run([lean, "-j", "1", "-o", "SleepBin.olean", "-c", "SleepBin.c", "SleepBin.lean"], cwd=tdir, env={})
+    run([leanc, "-c", "SleepBin.c", "-o", "SleepBin.o"], cwd=tdir, env={"TMPDIR": str(tdir)})
+    run([leanc, "SleepBin.o", "-o", "SleepBin"], cwd=tdir, env={"TMPDIR": str(tdir)})
+
+    def sample_threads(label, cmd, env):
+        p = subprocess.Popen([str(c) for c in cmd], cwd=str(tdir), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        counts = []
+        while p.poll() is None:
+            try:
+                counts.append(len(os.listdir(f"/proc/{p.pid}/task")))
+            except OSError:
+                pass
+            time.sleep(0.02)
+        out, err = p.communicate(timeout=30)
+        mx = max(counts) if counts else 0
+        print(f"  [threads:{label}] rc={p.returncode} samples={len(counts)} max_tasks={mx} min_tasks={min(counts) if counts else 0} err={err[:120]!r}", flush=True)
+
+    print(f"  host cpu_count={os.cpu_count()}", flush=True)
+    sample_threads("lean-env-only-1", [lean, "SleepElab.lean"], {"LEAN_NUM_THREADS": "1"})
+    sample_threads("lean-j1", [lean, "-j", "1", "SleepElab.lean"], {})
+    sample_threads("lean-j4", [lean, "-j", "4", "SleepElab.lean"], {})
+    sample_threads("native-env-1", [tdir / "SleepBin"], {"LEAN_NUM_THREADS": "1"})
+    sample_threads("native-env-4", [tdir / "SleepBin"], {"LEAN_NUM_THREADS": "4"})
+
+    native_bin_path = dir_alpha / "Sample_rep"
+    if native_bin_path.is_file():
+        rc, out, err, dt = run(
+            [native_bin_path, "one", "two"],
+            cwd=dir_alpha,
+            env={"LEAN_NUM_THREADS": "2", "LEAN_BACKTRACE": "0"},
+        )
+        show("native-run", rc, out, err, dt)
+        native_stdout = out
+
+    err_dir = work / "err_cases"
+    err_dir.mkdir()
+    cases = [
+        ("syntax_err", "def bad : Nat := (\n"),
+        ("type_err", "def bad : Nat := \"not a nat\"\n"),
+        ("noncomp_err", "noncomputable def nc : Nat := Classical.choice ⟨0⟩\ndef main : IO Unit := IO.println nc\n"),
+        ("missing_import", "import NonExistentKrinoProbeMod\ndef main : IO Unit := pure ()\n"),
+    ]
+    for cname, csrc in cases:
+        f = err_dir / f"{cname}.lean"
+        f.write_text(csrc, encoding="utf-8")
+        show(f"err-{cname}", *run([lean, "-j", "1", "--json", "-o", f"{cname}.olean", "-c", f"{cname}.c", f"{cname}.lean"], cwd=err_dir, env={}))
+
+    ext_src = '@[extern "krino_probe_missing_c_symbol"]\nopaque missingSym : UInt32 → UInt32\ndef main : IO Unit := IO.println (missingSym 1)\n'
+    (err_dir / "ExtErr.lean").write_text(ext_src, encoding="utf-8")
+    show("ext-lean", *run([lean, "-j", "1", "-o", "ExtErr.olean", "-c", "ExtErr.c", "ExtErr.lean"], cwd=err_dir, env={}))
+    show("ext-cc", *run([leanc, "-c", "ExtErr.c", "-o", "ExtErr.o"], cwd=err_dir, env={"TMPDIR": str(err_dir)}))
+    show("ext-ld", *run([leanc, "ExtErr.o", "-o", "ExtErr"], cwd=err_dir, env={"TMPDIR": str(err_dir)}))
+except Exception as e:
+    print("PART TWO EXC:", repr(e), flush=True)
+
+print("=== PROBE PART THREE: INTERPRETED RUN VIA LEAN.RUNMAIN ===", flush=True)
+DRIVER_OWN_EXTERN = """import Lean
+
+@[extern "lean_eval_main"]
+opaque runMainDirect (env : @& Lean.Environment) (opts : @& Lean.Options) (args : @& List String) : BaseIO UInt32
+
+unsafe def main (args : List String) : IO UInt32 := do
+  match args with
+  | modStr :: rest =>
+    let userArgs := match rest with
+      | "--" :: tail => tail
+      | other => other
+    if let some root ← IO.getEnv "LEAN_SYSROOT" then
+      Lean.initSearchPath root
+    Lean.enableInitializersExecution
+    let env ← Lean.importModules #[{ module := modStr.toName }] {} (loadExts := true)
+    runMainDirect env {} userArgs
+  | [] =>
+    IO.eprintln "usage: driver <module> [-- args...]"
+    return 2
+"""
+
+DRIVER_IMPORT_SHELL = """import Lean
+import Lean.Shell
+
+unsafe def main (args : List String) : IO UInt32 := do
+  match args with
+  | modStr :: rest =>
+    let userArgs := match rest with
+      | "--" :: tail => tail
+      | other => other
+    if let some root ← IO.getEnv "LEAN_SYSROOT" then
+      Lean.initSearchPath root
+    Lean.enableInitializersExecution
+    let env ← Lean.importModules #[{ module := modStr.toName }] {} (loadExts := true)
+    Lean.runMain env {} userArgs
+  | [] =>
+    return 2
+"""
+
+try:
+    drv_dir = work / "driver"
+    drv_dir.mkdir()
+    (drv_dir / "DriverOwn.lean").write_text(DRIVER_OWN_EXTERN, encoding="utf-8")
+    (drv_dir / "DriverShell.lean").write_text(DRIVER_IMPORT_SHELL, encoding="utf-8")
+
+    show("driver-shell-check", *run([lean, "-j", "1", "DriverShell.lean"], cwd=drv_dir, env={}))
+
+    # Copy ONLY compiled .olean (NO .lean source!) into a clean run dir.
+    run_plain = work / "run_plain"
+    run_plain.mkdir()
+    shutil.copy2(work / "build_alpha_short" / "Sample.olean", run_plain / "Sample.olean")
+    rc, out, err, dt = run(
+        [lean, "-j", "2", "--run", str(drv_dir / "DriverOwn.lean"), "Sample", "--", "one", "two"],
+        cwd=run_plain,
+        env={"LEAN_PATH": str(run_plain), "LEAN_BACKTRACE": "0"},
+    )
+    show("driver-own-plain", rc, out, err, dt)
+    print(f"  stdout matches native: {out == native_stdout}", flush=True)
+
+    # Extra cases: IO UInt32 = 7, IO Unit, uncaught IO error, user extern, module keyword.
+    elab_dir = work / "interp_elab"
+    elab_dir.mkdir()
+    oleans_only = work / "interp_oleans_only"
+    oleans_only.mkdir()
+
+    interp_cases = {
+        "ExitSeven": "def main : IO UInt32 := return 7\n",
+        "UnitZero": "def main : IO Unit := IO.println \"unit_ok\"\n",
+        "IoBoom": "def main : IO Unit := throw (IO.userError \"boom_io\")\n",
+        "UserExtern": '@[extern "krino_probe_missing_c_symbol"]\nopaque missingSym : UInt32 → UInt32\ndef main : IO Unit := IO.println (missingSym 1)\n',
+        "ModSample": "module\n\nprivate def helper (n : Nat) : Nat := n * 2 + 1\n\npublic def main (args : List String) : IO UInt32 := do\n  IO.println s!\"mod_helper={helper 20} args={args}\"\n  return 5\n",
+    }
+    for mod, src in interp_cases.items():
+        (elab_dir / f"{mod}.lean").write_text(src, encoding="utf-8")
+        show(f"elab-{mod}", *run([lean, "-j", "1", "-o", f"{mod}.olean", f"{mod}.lean"], cwd=elab_dir, env={}))
+        produced = sorted(p.name for p in elab_dir.glob(f"{mod}.*") if not p.name.endswith(".lean"))
+        print(f"  {mod} artifacts: {produced}", flush=True)
+        for name in produced:
+            shutil.copy2(elab_dir / name, oleans_only / name)
+        show(
+            f"driver-{mod}",
+            *run(
+                [lean, "-j", "1", "--run", str(drv_dir / "DriverOwn.lean"), mod, "--", "arg_a"],
+                cwd=oleans_only,
+                env={"LEAN_PATH": str(oleans_only), "LEAN_BACKTRACE": "0"},
+            ),
+        )
+
+    # Also test compiling DriverOwn into a native executable (with -leanshared and static).
+    show("driver-compile-lean", *run([lean, "-j", "1", "-o", "DriverOwn.olean", "-c", "DriverOwn.c", "DriverOwn.lean"], cwd=drv_dir, env={}))
+    show("driver-compile-cc", *run([leanc, "-c", "DriverOwn.c", "-o", "DriverOwn.o"], cwd=drv_dir, env={"TMPDIR": str(drv_dir)}))
+    rc_dl, out_dl, err_dl, dt_dl = run([leanc, "-leanshared", "DriverOwn.o", "-o", "DriverOwnBin"], cwd=drv_dir, env={"TMPDIR": str(drv_dir)})
+    show("driver-compile-ld-shared", rc_dl, out_dl, err_dl, dt_dl)
+    if rc_dl == 0:
+        show(
+            "driver-bin-run-plain",
+            *run(
+                [drv_dir / "DriverOwnBin", "Sample", "--", "one", "two"],
+                cwd=run_plain,
+                env={"LEAN_PATH": str(run_plain), "LEAN_SYSROOT": str(pkg), "LEAN_BACKTRACE": "0", "LD_LIBRARY_PATH": str(pkg / "lib" / "lean")},
+            ),
+        )
+        show(
+            "driver-bin-run-mod",
+            *run(
+                [drv_dir / "DriverOwnBin", "ModSample", "--", "arg_a"],
+                cwd=oleans_only,
+                env={"LEAN_PATH": str(oleans_only), "LEAN_SYSROOT": str(pkg), "LEAN_BACKTRACE": "0", "LD_LIBRARY_PATH": str(pkg / "lib" / "lean")},
+            ),
+        )
+except Exception as e:
+    print("PART THREE EXC:", repr(e), flush=True)
+
+print("=== PROBE PART FOUR: PANIC AND EXIT REASONS ===", flush=True)
+PANIC_SRC = """def trigger (n : Nat) : Nat :=
+  let arr := #[10, 20]
+  arr[n]!
+
+def main : IO UInt32 := do
+  let a := trigger 5
+  let b := trigger 6
+  let c := trigger 7
+  IO.println s!"after={a},{b},{c}"
+  return 0
+"""
+try:
+    pdir = work / "panic_test"
+    pdir.mkdir()
+    (pdir / "PanicSample.lean").write_text(PANIC_SRC, encoding="utf-8")
+    show("panic-lean", *run([lean, "-j", "1", "-o", "PanicSample.olean", "-c", "PanicSample.c", "PanicSample.lean"], cwd=pdir, env={}))
+    show("panic-cc", *run([leanc, "-c", "PanicSample.c", "-o", "PanicSample.o"], cwd=pdir, env={"TMPDIR": str(pdir)}))
+    show("panic-ld", *run([leanc, "PanicSample.o", "-o", "PanicSample"], cwd=pdir, env={"TMPDIR": str(pdir)}))
+
+    show("panic-native-continue", *run([pdir / "PanicSample"], cwd=pdir, env={"LEAN_NUM_THREADS": "1", "LEAN_BACKTRACE": "0"}))
+    show("panic-native-abort", *run([pdir / "PanicSample"], cwd=pdir, env={"LEAN_NUM_THREADS": "1", "LEAN_BACKTRACE": "0", "LEAN_ABORT_ON_PANIC": "1"}))
+
+    p_oleans = work / "panic_oleans"
+    p_oleans.mkdir()
+    shutil.copy2(pdir / "PanicSample.olean", p_oleans / "PanicSample.olean")
+    show(
+        "panic-interp-continue",
+        *run(
+            [lean, "-j", "1", "--run", str(work / "driver" / "DriverOwn.lean"), "PanicSample"],
+            cwd=p_oleans,
+            env={"LEAN_PATH": str(p_oleans), "LEAN_BACKTRACE": "0"},
+        ),
+    )
+    show(
+        "panic-interp-abort",
+        *run(
+            [lean, "-j", "1", "--run", str(work / "driver" / "DriverOwn.lean"), "PanicSample"],
+            cwd=p_oleans,
+            env={"LEAN_PATH": str(p_oleans), "LEAN_BACKTRACE": "0", "LEAN_ABORT_ON_PANIC": "1"},
+        ),
+    )
+    show(
+        "panic-lean-run-exitOnPanic",
+        *run(
+            [lean, "-j", "1", "--exitOnPanic", "--run", "PanicSample.lean"],
+            cwd=pdir,
+            env={"LEAN_BACKTRACE": "0"},
+        ),
+    )
+except Exception as e:
+    print("PART FOUR EXC:", repr(e), flush=True)
+
+print("=== PROBE PART FIVE: RESTRICTED PARSER CHECK ===", flush=True)
+CHECKER_SRC = """import Lean
+
+open Lean Elab Frontend
+
+def bannedKinds : Array Name := #[
+  `Lean.Parser.Command.eval,
+  `Lean.Parser.Command.evalBang,
+  `Lean.runCmd,
+  `Lean.runElab,
+  `Lean.runMeta
+]
+
+def isQuotKind (k : Name) : Bool :=
+  match k with
+  | .str _ "quot" => true
+  | _ => false
+
+partial def findBanned (stx : Syntax) : Option Syntax :=
+  let k := stx.getKind
+  if isQuotKind k then
+    none
+  else if bannedKinds.contains k then
+    some stx
+  else
+    match stx with
+    | .node _ _ args => args.findSome? findBanned
+    | _ => none
+
+unsafe def main (args : List String) : IO UInt32 := do
+  let [filePath] := args | return 2
+  Lean.enableInitializersExecution
+  let input ← IO.FS.readFile filePath
+  let inputCtx := Parser.mkInputContext input filePath
+  let (header, parserState, messages) ← Parser.parseHeader inputCtx
+  let (env, messages) ← processHeader header {} messages inputCtx
+  let mut cmdState := Command.mkState env messages {}
+  let mut pstate := parserState
+  let mut rejected : Nat := 0
+  repeat do
+    let scope := cmdState.scopes.head!
+    let pmctx := {
+      env := cmdState.env,
+      options := scope.opts,
+      currNamespace := scope.currNamespace,
+      openDecls := scope.openDecls
+    }
+    let (cmd, ps, msgs) := Parser.parseCommand inputCtx pmctx pstate cmdState.messages
+    let cmdPos := pstate.pos
+    pstate := ps
+    cmdState := { cmdState with messages := msgs }
+    if let some hit := findBanned cmd then
+      rejected := rejected + 1
+      let range := hit.getRange? (canonicalOnly := false)
+      let (s, e) := match range with
+        | some r => (r.start.byteIdx, r.stop.byteIdx)
+        | none => (cmdPos.byteIdx, ps.pos.byteIdx)
+      IO.println s!"REJECT kind={hit.getKind} bytes=[{s},{e})"
+    else
+      let cmdCtx : Command.Context := {
+        cmdPos := cmdPos,
+        fileName := inputCtx.fileName,
+        fileMap := inputCtx.fileMap,
+        snap? := none,
+        cancelTk? := none
+      }
+      match ← EIO.toIO' <| (Command.elabCommandTopLevel cmd cmdCtx).run cmdState with
+      | .ok (_, nextState) => cmdState := nextState
+      | .error err =>
+        IO.eprintln s!"INTERNAL_ERR {← err.toMessageData.toString}"
+        return 1
+    if Parser.isTerminalCommand cmd then
+      break
+  for msg in cmdState.messages.toList do
+    IO.println s!"MSG severity={repr msg.severity} text={(← msg.toString).trimAscii}"
+  IO.println s!"SUMMARY rejected={rejected} hasOkAfter={cmdState.env.contains `okAfter}"
+  return 0
+"""
+
+RESTRICTED_INPUT = """-- #eval 1 in line comment
+/- #eval 2 in block comment -/
+def notEval : String := "#eval 3 and run_cmd in string"
+
+#eval IO.println "should_not_run_eval"
+#eval! (sorry : Nat)
+run_cmd IO.println "should_not_run_cmd"
+set_option pp.all true in #eval 42
+
+def okAfter : Nat := 99
+
+macro "hiddenMacro" : command => `(#eval IO.println "macro_expanded_eval_ran")
+hiddenMacro
+"""
+
+try:
+    rdir = work / "restricted_test"
+    rdir.mkdir()
+    (rdir / "CheckRestricted.lean").write_text(CHECKER_SRC, encoding="utf-8")
+    (rdir / "Input.lean").write_text(RESTRICTED_INPUT, encoding="utf-8")
+    (rdir / "InputCrlf.lean").write_bytes(RESTRICTED_INPUT.replace("\n", "\r\n").encode("utf-8"))
+    show(
+        "restricted-check-lf",
+        *run(
+            [lean, "-j", "1", "--run", "CheckRestricted.lean", "Input.lean"],
+            cwd=rdir,
+            env={"LEAN_BACKTRACE": "0"},
+        ),
+    )
+    show(
+        "restricted-check-crlf",
+        *run(
+            [lean, "-j", "1", "--run", "CheckRestricted.lean", "InputCrlf.lean"],
+            cwd=rdir,
+            env={"LEAN_BACKTRACE": "0"},
+        ),
+    )
+except Exception as e:
+    print("PART FIVE EXC:", repr(e), flush=True)
+
+shutil.rmtree(work, ignore_errors=True)
+print("=== PROBE DONE ===", flush=True)
+"####;
 
 #[cfg(test)]
 mod tests {
