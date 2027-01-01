@@ -722,8 +722,8 @@ const MUTANTS: &[Mutant] = &[
     Mutant {
         id: "m101",
         file: "crates/krino-check/src/seal.rs",
-        old: "    reqp(!is_forbidden_olean_path(path), S::OleanPathRejected, path)",
-        new: "    reqp(true, S::OleanPathRejected, path)",
+        old: "    req(ok, S::InvalidManifest, format!(\"filename {name:?}\"))?;\n    reqp(!is_forbidden_olean_path(path), S::OleanPathRejected, path)",
+        new: "    req(ok, S::InvalidManifest, format!(\"filename {name:?}\"))?;\n    reqp(true, S::OleanPathRejected, path)",
         why: "skip .olean path check in validate_filename",
     },
     Mutant {
