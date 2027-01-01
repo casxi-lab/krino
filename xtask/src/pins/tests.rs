@@ -9,6 +9,8 @@ const LOCKED: &str = r#"version = "4.37.1"
 commit = "0123456789abcdef0123456789abcdef01234567"
 released = 2026-12-17
 use-until = 2027-06-17
+exporter = "lean4export"
+exporter-version = "3.1.0"
 export-format = "3.1.0"
 con-ron = "89abcdef0123456789abcdef0123456789abcdef"
 
@@ -22,6 +24,13 @@ lake = "2222222222222222222222222222222222222222222222222222222222222222"
 leanexport = "3333333333333333333333333333333333333333333333333333333333333333"
 con-ron = "4444444444444444444444444444444444444444444444444444444444444444"
 leanchecker-paranoid = "5555555555555555555555555555555555555555555555555555555555555555"
+"#;
+
+const WHITELIST_RS: &str = r#"pub const EXPORTER_NAME: &str = "lean4export";
+pub const EXPORTER_VERSION: &str = "3.1.0";
+pub const FORMAT_VERSION: &str = "3.1.0";
+pub const LEAN_VERSION: &str = "4.37.1";
+pub const LEAN_GITHASH: &str = "0123456789abcdef0123456789abcdef01234567";
 "#;
 
 const BASE: &str = r#"repository = "https://github.com/leanprover/lean4"
@@ -63,6 +72,7 @@ impl Fixture {
             (LOCK, LOCKED.to_string()),
             (UPSTREAM, BASE.to_string()),
             (PATCHES, LIST.to_string()),
+            (WHITELIST, WHITELIST_RS.to_string()),
             (
                 "engine/patches/0001-event-loop.patch",
                 patch(&["src/runtime/libuv.cpp", "src/Initialize.lean"]),
@@ -173,7 +183,7 @@ fn no_patch_at_all_passes() {
 
 #[test]
 fn a_missing_file_is_refused() {
-    for path in [LOCK, UPSTREAM, PATCHES] {
+    for path in [LOCK, UPSTREAM, PATCHES, WHITELIST] {
         let mut fixture = Fixture::new().without(path);
         if path == PATCHES {
             fixture = fixture
@@ -187,9 +197,9 @@ fn a_missing_file_is_refused() {
 #[test]
 fn an_unknown_or_missing_field_is_refused() {
     for (path, before, line) in [
-        (LOCK, "[package]\n", 8),
-        (LOCK, "\n[programs]\n", 11),
-        (LOCK, "leanchecker-paranoid = ", 17),
+        (LOCK, "[package]\n", 10),
+        (LOCK, "\n[programs]\n", 13),
+        (LOCK, "leanchecker-paranoid = ", 19),
         (UPSTREAM, "tag = ", 2),
         (PATCHES, "[[patch]]\nfile = \"0001", 1),
         (PATCHES, "file = \"0002", 8),
@@ -216,13 +226,19 @@ fn another_version_must_change_every_place() {
     Fixture::new()
         .change(LOCK, "version = \"4.37.1\"", "version = \"4.37.2\"")
         .fails(&[
+            "crates/krino-check/src/whitelist.rs:4: LEAN_VERSION: must be \"4.37.2\", matching toolchain/lean.toml",
             "engine/upstream.toml:2: must be \"v4.37.2\"",
-            "toolchain/lean.toml:9: must be \"https://github.com/leanprover/lean4/releases/download/v4.37.2/lean-4.37.2-linux_aarch64.tar.zst\"",
+            "toolchain/lean.toml:11: must be \"https://github.com/leanprover/lean4/releases/download/v4.37.2/lean-4.37.2-linux_aarch64.tar.zst\"",
         ]);
     let commit = "fedcba9876543210fedcba9876543210fedcba98";
     Fixture::new()
         .change(LOCK, "0123456789abcdef0123456789abcdef01234567", commit)
-        .fails(&[&format!("engine/upstream.toml:3: must be {commit:?}")]);
+        .fails(&[
+            &format!(
+                "crates/krino-check/src/whitelist.rs:5: LEAN_GITHASH: must be {commit:?}, matching toolchain/lean.toml"
+            ),
+            &format!("engine/upstream.toml:3: must be {commit:?}"),
+        ]);
     Fixture::new()
         .change(UPSTREAM, "leanprover/lean4", "example/lean4")
         .fails(&["engine/upstream.toml:1: must be \"https://github.com/leanprover/lean4\""]);
@@ -237,11 +253,28 @@ fn a_version_that_is_not_a_release_is_refused() {
                 "export-format = \"3.1.0\"",
                 &format!("export-format = {version:?}"),
             )
-            .fails(&["toolchain/lean.toml:5: must be a version x.y.z"]);
+            .change(
+                WHITELIST,
+                "FORMAT_VERSION: &str = \"3.1.0\"",
+                &format!("FORMAT_VERSION: &str = {version:?}"),
+            )
+            .fails(&["toolchain/lean.toml:7: must be a version x.y.z"]);
+        Fixture::new()
+            .change(
+                LOCK,
+                "exporter-version = \"3.1.0\"",
+                &format!("exporter-version = {version:?}"),
+            )
+            .change(
+                WHITELIST,
+                "EXPORTER_VERSION: &str = \"3.1.0\"",
+                &format!("EXPORTER_VERSION: &str = {version:?}"),
+            )
+            .fails(&["toolchain/lean.toml:6: must be a version x.y.z"]);
     }
     let release = "4.38.0-rc2";
     let mut fixture = Fixture::new();
-    for path in [LOCK, UPSTREAM] {
+    for path in [LOCK, UPSTREAM, WHITELIST] {
         let text = fixture.0.get_mut(path).unwrap();
         *text = text.replace("4.37.1", release);
     }
@@ -259,15 +292,15 @@ fn a_digest_that_is_not_complete_is_refused() {
     ] {
         Fixture::new()
             .change(LOCK, commit, other)
-            .fails(&["toolchain/lean.toml:6: must be 40 hexadecimal digits in lower case"]);
+            .fails(&["toolchain/lean.toml:8: must be 40 hexadecimal digits in lower case"]);
     }
     for (digit, line) in [
-        ('0', 10),
-        ('1', 13),
-        ('2', 14),
-        ('3', 15),
-        ('4', 16),
-        ('5', 17),
+        ('0', 12),
+        ('1', 15),
+        ('2', 16),
+        ('3', 17),
+        ('4', 18),
+        ('5', 19),
     ] {
         let digest = digit.to_string().repeat(64);
         for other in [&digest[1..], &format!("{digest}0")] {
@@ -283,7 +316,112 @@ fn a_digest_that_is_not_complete_is_refused() {
         let text = fixture.0.get_mut(path).unwrap();
         *text = text.replace("commit = \"0", "commit = \"");
     }
+    let whitelist = fixture.0.get_mut(WHITELIST).unwrap();
+    *whitelist = whitelist.replace("LEAN_GITHASH: &str = \"0", "LEAN_GITHASH: &str = \"");
     fixture.fails(&["toolchain/lean.toml:2: must be 40 hexadecimal digits in lower case"]);
+}
+
+#[test]
+fn an_invalid_exporter_name_is_refused() {
+    for bad in ["", "lean 4", "lean\u{00e9}"] {
+        Fixture::new()
+            .change(
+                LOCK,
+                "exporter = \"lean4export\"",
+                &format!("exporter = {bad:?}"),
+            )
+            .change(
+                WHITELIST,
+                "EXPORTER_NAME: &str = \"lean4export\"",
+                &format!("EXPORTER_NAME: &str = {bad:?}"),
+            )
+            .fails(&["toolchain/lean.toml:5: must be a non-empty ASCII name without whitespace"]);
+    }
+    Fixture::new()
+        .change(
+            LOCK,
+            "exporter = \"lean4export\"",
+            "exporter = \"lean\\t4\"",
+        )
+        .fails(&[
+            "crates/krino-check/src/whitelist.rs:1: EXPORTER_NAME: must be \"lean\\t4\", matching toolchain/lean.toml",
+            "toolchain/lean.toml:5: must be a non-empty ASCII name without whitespace",
+        ]);
+}
+
+#[test]
+fn a_mismatched_whitelist_constant_is_refused() {
+    for (line, const_name, from, to, expected) in [
+        (
+            1,
+            "EXPORTER_NAME",
+            "EXPORTER_NAME: &str = \"lean4export\"",
+            "EXPORTER_NAME: &str = \"other\"",
+            "lean4export",
+        ),
+        (
+            2,
+            "EXPORTER_VERSION",
+            "EXPORTER_VERSION: &str = \"3.1.0\"",
+            "EXPORTER_VERSION: &str = \"3.0.0\"",
+            "3.1.0",
+        ),
+        (
+            3,
+            "FORMAT_VERSION",
+            "FORMAT_VERSION: &str = \"3.1.0\"",
+            "FORMAT_VERSION: &str = \"3.2.0\"",
+            "3.1.0",
+        ),
+        (
+            4,
+            "LEAN_VERSION",
+            "LEAN_VERSION: &str = \"4.37.1\"",
+            "LEAN_VERSION: &str = \"4.37.0\"",
+            "4.37.1",
+        ),
+        (
+            5,
+            "LEAN_GITHASH",
+            "LEAN_GITHASH: &str = \"0123456789abcdef0123456789abcdef01234567\"",
+            "LEAN_GITHASH: &str = \"ffffffffffffffffffffffffffffffffffffffff\"",
+            "0123456789abcdef0123456789abcdef01234567",
+        ),
+    ] {
+        Fixture::new()
+            .change(WHITELIST, from, to)
+            .fails(&[&format!(
+                "crates/krino-check/src/whitelist.rs:{line}: {const_name}: must be {expected:?}, matching toolchain/lean.toml"
+            )]);
+    }
+}
+
+#[test]
+fn a_missing_duplicate_or_malformed_whitelist_constant_is_refused() {
+    Fixture::new()
+        .change(
+            WHITELIST,
+            "pub const EXPORTER_NAME: &str = \"lean4export\";\n",
+            "",
+        )
+        .fails(&[
+            "crates/krino-check/src/whitelist.rs: is missing `pub const EXPORTER_NAME: &str`",
+        ]);
+    Fixture::new()
+        .file(
+            WHITELIST,
+            &format!("{WHITELIST_RS}pub const FORMAT_VERSION: &str = \"3.1.0\";\n"),
+        )
+        .fails(&["crates/krino-check/src/whitelist.rs:6: FORMAT_VERSION: defined more than once"]);
+    Fixture::new()
+        .change(
+            WHITELIST,
+            "pub const LEAN_VERSION: &str = \"4.37.1\";",
+            "pub const LEAN_VERSION: &str = OTHER;",
+        )
+        .fails(&[
+            "crates/krino-check/src/whitelist.rs:4: LEAN_VERSION: must be a plain string literal",
+        ]);
 }
 
 #[test]

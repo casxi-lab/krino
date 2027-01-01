@@ -267,10 +267,12 @@ and the `JobLayer` coordinator ([layer.rs](../../../crates/krino-job/src/layer.r
   with `LayerSubmitError::MissingCheckChild` and re-verified as defense in
   depth when `commit_gate` runs in `AwaitingCommitGate`), and direct `Check`
   children must match their checking parent's `Versions`
-  (`LayerSubmitError::VersionMismatch`). `JobLayer` does not yet enforce child
-  stage ordering (and `CheckPipeline` requires `&mut JobMachine`, which
+  (`LayerSubmitError::VersionMismatch`). `JobLayer` itself does not enforce
+  child stage ordering (and `CheckPipeline` requires `&mut JobMachine`, which
   `JobLayer` does not expose); full three-stage `Elaborate -> Export -> Check`
-  ordering is enforced by the planned multi-process coordinator.
+  ordering is enforced by `CheckingCoordinator` in
+  [coordinator.rs](../../../crates/krino-job/src/coordinator.rs) (see
+  [Host process backend and budget enforcement](#host-process-backend-and-budget-enforcement)).
 - **Host honesty boundary.** On host, execution-right and role checks only
   declare, validate, and report typed errors. They do not block host execution,
   do not claim OS or hardware isolation, and never certify an independently

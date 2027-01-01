@@ -69,12 +69,15 @@
   in the project's coordination records outside this repository. Documents and
   comments here state the technical content: the rule, the condition that
   lifts a limit, or the module that will hold a planned item.
-- Take a Rust package only from crates.io, at an exact version and with an
-  entry in `third-party.toml`; `docs/third-party.md` has the rules, also for
-  other libraries and for data files. Do not add a Git or path dependency, a
-  submodule, the source of Lean or a Lean release package. `docs/layout.md`
-  names the directories; a directory appears with the first change that needs
-  it.
+- Take external Rust packages only from crates.io, at an exact version and
+  with an entry in `third-party.toml`; `docs/third-party.md` has the rules,
+  also for other libraries and for data files. Intra-workspace `path`
+  dependencies are allowed only within `crates/` along the directions in
+  `docs/layout.md` at the exact uniform workspace version. Do not add a Git
+  dependency, an outside-repository or cross-workspace path dependency, a path
+  dependency in `xtask/`, a submodule, the source of Lean or a Lean release
+  package. `docs/layout.md` names the directories; a directory appears with the
+  first change that needs it.
 - krino follows the patch releases of Lean. Do not move to another minor
   version, replace one of the two checkers or accept another export format
   without a decision of the maintainers; `docs/lean-version.md` has the rules.
@@ -87,11 +90,11 @@
 - Use English Conventional Commit subjects of at most 72 characters and the
   local `.githooks/commit-msg` hook. Preserve history. Do not create remotes,
   tags or releases without authorization.
-- The krino packages live in the Cargo workspace in `crates/` (starting with
-  `krino-job`), alongside the repository-task workspace in `xtask/`. CI runs
-  `cargo xtask check` on every pull request to `main` and every push to `main`,
-  covering both workspaces, and its result decides: do not run it locally
-  first. When it fails, fix the change from the log, and reproduce the failing
-  step locally only when the log does not show the cause. Before committing,
-  run `git diff --check` and `git diff --cached --check` and review the staged
-  diff.
+- The krino packages live in the Cargo workspace in `crates/` (including
+  `krino-check` and `krino-job`), alongside the repository-task workspace in
+  `xtask/`. CI runs `cargo xtask check` on every pull request to `main` and
+  every push to `main`, covering both workspaces, and its result decides: do
+  not run it locally first. When it fails, fix the change from the log, and
+  reproduce the failing step locally only when the log does not show the cause.
+  Before committing, run `git diff --check` and `git diff --cached --check` and
+  review the staged diff.

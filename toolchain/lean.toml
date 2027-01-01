@@ -1,17 +1,22 @@
 # The Lean release that krino uses. docs/lean-version.md says why it is this
 # one and when another one replaces it. The pins step of `cargo xtask check`
-# compares this file with engine/upstream.toml.
+# compares this file with engine/upstream.toml and
+# crates/krino-check/src/whitelist.rs.
 #
-#   commit         the commit of the release tag, which `lean --githash` prints
-#   released       the day on which upstream published the release
-#   use-until      the last day on which krino may use it, six months later
-#   export-format  the version of the export format that its leanexport writes,
-#                  and the only one that krino accepts
-#   con-ron        the commit of con-ron from which its con-ron is built
+#   commit            the commit of the release tag, which `lean --githash` prints
+#   released          the day on which upstream published the release
+#   use-until         the last day on which krino may use it, six months later
+#   exporter          the exporter name written in the first line of an export
+#   exporter-version  the exporter version written in the first line of an export
+#   export-format     the version of the export format that its leanexport writes,
+#                     and the only one that krino accepts
+#   con-ron           the commit of con-ron from which its con-ron is built
 version = "4.37.1"
 commit = "6be762c4573d467cf3159beda61a8e74cc269a36"
 released = 2026-12-17
 use-until = 2027-06-17
+exporter = "lean4export"
+exporter-version = "3.1.0"
 export-format = "3.1.0"
 con-ron = "45af676e734c2abdf6d3178f86bdf945b701b963"
 

@@ -1,10 +1,13 @@
 //! The lean step: the Lean release of `toolchain/lean.toml` on the files of
-//! `corpus/core/`.
+//! `corpus/core/` and the ignored Lean integration tests in `crates/`.
 //!
-//! Each file has an expected exit status, in `corpus/core/corpus.toml`, and an
-//! expected output, in the `.out` file beside it. Both must be the same to the
-//! byte. This is elaboration only: the step exports nothing and runs neither of
-//! the two proof checkers.
+//! Each file in `corpus/core/` has an expected exit status, in
+//! `corpus/core/corpus.toml`, and an expected output, in the `.out` file beside
+//! it. Both must be the same to the byte. After `corpus/core/` passes, the step
+//! discovers every package in `crates/` that declares
+//! `#[ignore = "requires pinned Lean toolchain"]`, runs that package's ignored
+//! tests against the verified unpacked toolchain, and requires at least one
+//! test to pass in each such package.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -13,15 +16,26 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 use toml::Spanned;
 
-use crate::check::Facts;
+use crate::check::{self, Facts};
 use crate::deps::read;
 use crate::pins::{self, Lock};
 use crate::problems::{Problems, line_of};
-use crate::repo::Tree;
+use crate::repo::{Tree, parent};
 use crate::toolchain;
 
 const LIST: &str = "corpus/core/corpus.toml";
 const DIR: &str = "corpus/core/";
+const LEAN_TOOLCHAIN_IGNORE_ATTR: &str = "#[ignore = \"requires pinned Lean toolchain\"]";
+
+#[derive(Debug, Deserialize)]
+struct CrateManifest {
+    package: Option<CratePackage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CratePackage {
+    name: String,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -154,6 +168,179 @@ fn compare(
     }
 }
 
+/// Parses `cargo test` standard output and returns the total number of passed
+/// tests across all `test result:` summary lines.
+///
+/// Fails if no summary line is present, if any test binary reports a non-`ok`
+/// status or any failure, or if the summed pass count is zero.
+fn parse_ignored_test_summary(stdout: &str) -> Result<usize, String> {
+    let mut summaries = 0usize;
+    let mut total_passed = 0usize;
+    for line in stdout.lines() {
+        let Some(rest) = line.trim().strip_prefix("test result: ") else {
+            continue;
+        };
+        summaries += 1;
+        let Some((status, stats)) = rest.split_once('.') else {
+            return Err(format!("malformed test summary line: {line:?}"));
+        };
+        if status != "ok" {
+            return Err(format!("workspace Lean tests did not pass: {line}"));
+        }
+        let mut passed: Option<usize> = None;
+        let mut failed: Option<usize> = None;
+        for field in stats.split(';') {
+            let field = field.trim();
+            if let Some(count) = field.strip_suffix(" passed") {
+                passed = Some(
+                    count
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("malformed passed count in: {line:?}"))?,
+                );
+            } else if let Some(count) = field.strip_suffix(" failed") {
+                failed = Some(
+                    count
+                        .trim()
+                        .parse::<usize>()
+                        .map_err(|_| format!("malformed failed count in: {line:?}"))?,
+                );
+            }
+        }
+        let passed =
+            passed.ok_or_else(|| format!("missing passed count in test summary: {line:?}"))?;
+        let failed =
+            failed.ok_or_else(|| format!("missing failed count in test summary: {line:?}"))?;
+        if failed > 0 {
+            return Err(format!(
+                "workspace Lean tests reported {failed} failure(s): {line}"
+            ));
+        }
+        total_passed = total_passed
+            .checked_add(passed)
+            .ok_or_else(|| "workspace Lean test count overflowed".to_string())?;
+    }
+    if summaries == 0 {
+        return Err("no `test result:` summary found in workspace Lean test output".to_string());
+    }
+    if total_passed == 0 {
+        return Err("workspace Lean tests ran 0 passed tests; expected at least 1".to_string());
+    }
+    Ok(total_passed)
+}
+
+/// Discovers every package in `crates/` whose tracked `.rs` files declare
+/// `#[ignore = "requires pinned Lean toolchain"]`, sorted by package name.
+///
+/// Fails if zero packages declare that attribute.
+fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<String>, String> {
+    let mut manifests: Vec<(String, String)> = Vec::new();
+    for (path, text) in tree.texts() {
+        if !path.starts_with("crates/") || !path.ends_with("/Cargo.toml") {
+            continue;
+        }
+        let Ok(parsed) = toml::from_str::<CrateManifest>(text) else {
+            continue;
+        };
+        if let Some(package) = parsed.package {
+            let prefix = format!("{}/", parent(path));
+            manifests.push((prefix, package.name));
+        }
+    }
+    // Prefer the longest matching manifest directory prefix if manifests are nested.
+    manifests.sort_by(|(a, _), (b, _)| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let mut found: BTreeSet<String> = BTreeSet::new();
+    for (path, text) in tree.texts() {
+        if !path.starts_with("crates/") || !path.ends_with(".rs") {
+            continue;
+        }
+        let declares_attr = text.lines().any(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("//") && trimmed.contains(LEAN_TOOLCHAIN_IGNORE_ATTR)
+        });
+        if !declares_attr {
+            continue;
+        }
+        if let Some((_, pkg_name)) = manifests
+            .iter()
+            .find(|(prefix, _)| path.starts_with(prefix.as_str()))
+        {
+            found.insert(pkg_name.clone());
+        }
+    }
+    if found.is_empty() {
+        return Err(format!(
+            "no package in crates/ declares `{LEAN_TOOLCHAIN_IGNORE_ATTR}`"
+        ));
+    }
+    Ok(found.into_iter().collect())
+}
+
+/// Runs the ignored Lean integration tests for each discovered package in
+/// `crates/` against the verified unpacked toolchain at `toolchain_dir`.
+fn run_crates_lean_tests(
+    root: &Path,
+    tree: &Tree,
+    toolchain_dir: &Path,
+    facts: &mut Facts,
+) -> Result<(), String> {
+    let packages = discover_lean_test_packages(tree)?;
+    let cargo = check::cargo();
+    let mut total_passed = 0usize;
+
+    for pkg in &packages {
+        let args = [
+            "test",
+            "--manifest-path",
+            "crates/Cargo.toml",
+            "-p",
+            pkg.as_str(),
+            "--locked",
+            "--lib",
+            "--bins",
+            "--tests",
+            "--",
+            "--ignored",
+        ];
+        let shown = format!("{} {}", cargo.to_string_lossy(), args.join(" "));
+        println!("$ {shown}");
+        let output = Command::new(&cargo)
+            .args(args)
+            .current_dir(root)
+            .env("KRINO_LEAN_TOOLCHAIN_DIR", toolchain_dir)
+            .env("KRINO_REQUIRE_LEAN_TOOLCHAIN", "1")
+            .output()
+            .map_err(|error| format!("cannot run `{shown}`: {error}"))?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !stdout.is_empty() {
+            print!("{stdout}");
+        }
+        if !stderr.is_empty() {
+            eprint!("{stderr}");
+        }
+        if !output.status.success() {
+            return Err(format!("`{shown}` exited with {}", output.status));
+        }
+        let passed = parse_ignored_test_summary(&stdout)
+            .map_err(|error| format!("package {pkg}: {error}"))?;
+        let fact_key = format!("crates_lean_tests_{}", pkg.replace('-', "_"));
+        facts.push((fact_key, passed.to_string()));
+        println!("lean: {pkg}: {passed} Lean tests passed");
+        total_passed = total_passed
+            .checked_add(passed)
+            .ok_or_else(|| "workspace Lean test count overflowed".to_string())?;
+    }
+
+    facts.push(("crates_lean_tests".to_string(), total_passed.to_string()));
+    println!(
+        "lean: {total_passed} workspace Lean tests passed across {} package(s)",
+        packages.len()
+    );
+    Ok(())
+}
+
 /// The lean step.
 pub fn run(root: &Path, facts: &mut Facts) -> Result<(), String> {
     let tree = Tree::load(root)?;
@@ -179,7 +366,8 @@ pub fn run(root: &Path, facts: &mut Facts) -> Result<(), String> {
     );
     facts.push(("files".to_string(), cases.len().to_string()));
     compare(&cases, &|name| run_lean(&lean, &dir, name), &mut problems);
-    problems.result()
+    problems.result()?;
+    run_crates_lean_tests(root, &tree, &package.dir, facts)
 }
 
 #[cfg(test)]
@@ -359,5 +547,121 @@ mod tests {
         assert_eq!(produced.output, b"in the directory\nno home\n");
         assert_eq!(produced.errors, "why\n");
         assert!(run_lean(Path::new("no-such-lean"), scratch.path(), "case").is_err());
+    }
+
+    #[test]
+    fn ignored_test_summary_sums_passes_and_rejects_empty_or_failed_runs() {
+        let single = "running 1 test\ntest foo ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s\n";
+        assert_eq!(parse_ignored_test_summary(single), Ok(1));
+
+        let multi = "\
+running 0 tests\n\
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\
+running 2 tests\n\
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s\n\
+running 3 tests\n\
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s\n";
+        assert_eq!(parse_ignored_test_summary(multi), Ok(5));
+
+        let zero = "\
+running 0 tests\n\
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        assert!(
+            parse_ignored_test_summary(zero)
+                .unwrap_err()
+                .contains("0 passed")
+        );
+
+        let failed_status = "test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n";
+        assert!(
+            parse_ignored_test_summary(failed_status)
+                .unwrap_err()
+                .contains("did not pass")
+        );
+
+        let ok_with_failed_count = "test result: ok. 1 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n";
+        assert!(
+            parse_ignored_test_summary(ok_with_failed_count)
+                .unwrap_err()
+                .contains("2 failure(s)")
+        );
+
+        assert!(
+            parse_ignored_test_summary("")
+                .unwrap_err()
+                .contains("no `test result:` summary")
+        );
+        assert!(
+            parse_ignored_test_summary("running 0 tests\n")
+                .unwrap_err()
+                .contains("no `test result:` summary")
+        );
+        assert!(
+            parse_ignored_test_summary("test result: ok without dot\n")
+                .unwrap_err()
+                .contains("malformed")
+        );
+    }
+
+    #[test]
+    fn discovers_crates_declaring_pinned_lean_toolchain_tests() {
+        let tree = Tree::from_files(&[
+            (
+                "crates/krino-z/Cargo.toml",
+                "[package]\nname = \"krino-z\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "crates/krino-z/tests/smoke.rs",
+                "#[test]\n#[ignore = \"requires pinned Lean toolchain\"]\nfn smoke() {}\n",
+            ),
+            (
+                "crates/krino-a/Cargo.toml",
+                "[package]\nname = \"krino-a\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "crates/krino-a/src/lib.rs",
+                "#[test]\n#[ignore = \"requires pinned Lean toolchain\"]\nfn lib_smoke() {}\n",
+            ),
+            (
+                "crates/krino-job/Cargo.toml",
+                "[package]\nname = \"krino-job\"\nversion = \"0.1.0\"\n",
+            ),
+            (
+                "crates/krino-job/src/lib.rs",
+                "//! Mentions #[ignore = \"requires pinned Lean toolchain\"] only in a comment.\n\
+                 #[test]\n#[ignore = \"unrelated\"]\nfn other() {}\n",
+            ),
+            (
+                "xtask/src/example.rs",
+                "#[ignore = \"requires pinned Lean toolchain\"]\n",
+            ),
+        ]);
+        assert_eq!(
+            discover_lean_test_packages(&tree),
+            Ok(vec!["krino-a".to_string(), "krino-z".to_string()])
+        );
+
+        let none = Tree::from_files(&[
+            (
+                "crates/krino-job/Cargo.toml",
+                "[package]\nname = \"krino-job\"\nversion = \"0.1.0\"\n",
+            ),
+            ("crates/krino-job/src/lib.rs", "pub fn noop() {}\n"),
+        ]);
+        assert!(
+            discover_lean_test_packages(&none)
+                .unwrap_err()
+                .contains("no package in crates/")
+        );
+    }
+
+    #[test]
+    fn this_repository_has_at_least_one_pinned_lean_test_package() {
+        let tree = Tree::load(&crate::repo::root()).unwrap();
+        let packages = discover_lean_test_packages(&tree).unwrap();
+        assert!(
+            packages.iter().any(|pkg| pkg == "krino-check"),
+            "expected krino-check in {packages:?}"
+        );
     }
 }

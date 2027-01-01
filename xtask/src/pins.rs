@@ -2,16 +2,17 @@
 //! starts from, and the patches of the port.
 //!
 //! `toolchain/lean.toml` names the release, `engine/upstream.toml` the source,
-//! and `engine/patches.toml` the patches in `engine/patches/`. The step checks
-//! that the first two name the same release, that the last day of use is six
-//! months after the release, and that the entries and the files of the patches
-//! are the same. It asks `git apply` which files each patch changes, and
-//! refuses a patch to a file that the port may not change.
+//! `crates/krino-check/src/whitelist.rs` the export header whitelist, and
+//! `engine/patches.toml` the patches in `engine/patches/`. The step checks
+//! that the first three name the same release and export parameters, that the
+//! last day of use is six months after the release, and that the entries and
+//! the files of the patches are the same. It asks `git apply` which files each
+//! patch changes, and refuses a patch to a file that the port may not change.
 //!
 //! It downloads nothing and does not look at the date, so its result depends
 //! on the tracked files only.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::Stdio;
@@ -30,6 +31,8 @@ use crate::repo::{self, Tree};
 pub const LOCK: &str = "toolchain/lean.toml";
 /// The source of the port.
 const UPSTREAM: &str = "engine/upstream.toml";
+/// The compiled export header whitelist in `krino-check`.
+const WHITELIST: &str = "crates/krino-check/src/whitelist.rs";
 /// The list of the patches.
 const PATCHES: &str = "engine/patches.toml";
 /// The directory of the patches.
@@ -60,6 +63,8 @@ pub struct Lock {
     pub commit: Spanned<String>,
     released: Spanned<Datetime>,
     use_until: Spanned<Datetime>,
+    pub exporter: Spanned<String>,
+    pub exporter_version: Spanned<String>,
     export_format: Spanned<String>,
     con_ron: Spanned<String>,
     pub package: Archive,
@@ -137,6 +142,12 @@ enum Class {
     Platform,
     Build,
     Frontend,
+}
+
+/// Whether `text` is a non-empty ASCII graphic name (no whitespace or control
+/// characters).
+fn is_exporter_name(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_graphic())
 }
 
 /// Whether `text` is three numbers with dots between them.
@@ -223,6 +234,14 @@ impl Source<'_> {
 
 fn check_lock(source: &Source, lock: &Lock, problems: &mut Problems) {
     source.version(&lock.version, problems);
+    if !is_exporter_name(lock.exporter.get_ref()) {
+        source.report(
+            &lock.exporter,
+            "must be a non-empty ASCII name without whitespace",
+            problems,
+        );
+    }
+    source.version(&lock.exporter_version, problems);
     source.version(&lock.export_format, problems);
     source.hex(&lock.commit, 40, problems);
     source.hex(&lock.con_ron, 40, problems);
@@ -250,6 +269,101 @@ fn check_upstream(source: &Source, upstream: &Upstream, lock: &Lock, problems: &
     let tag = format!("v{}", lock.version.get_ref());
     source.equals(&upstream.tag, &tag, problems);
     source.equals(&upstream.commit, lock.commit.get_ref(), problems);
+}
+
+/// Parses a `pub const NAME: &str = "VALUE";` line.
+///
+/// Returns `None` for lines that are not `pub const <NAME>: &str` items,
+/// `Some((name, Ok(value)))` for a plain string literal, or
+/// `Some((name, Err(reason)))` when the declaration is malformed.
+fn parse_pub_str_const(line: &str) -> Option<(&str, Result<&str, &'static str>)> {
+    let rest = line.trim().strip_prefix("pub const ")?;
+    let (name, rhs) = rest.split_once(':')?;
+    let name = name.trim();
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        return None;
+    }
+    let rhs = rhs.trim();
+    let after_ty = rhs.strip_prefix("&str")?;
+    if !after_ty.is_empty() && !after_ty.starts_with([' ', '\t', '=']) {
+        return None;
+    }
+    let Some(after_eq) = after_ty.trim().strip_prefix('=') else {
+        return Some((name, Err("must be `pub const NAME: &str = \"...\";`")));
+    };
+    let Some(quoted) = after_eq.trim().strip_suffix(';') else {
+        return Some((name, Err("must end with `;` on one line")));
+    };
+    let quoted = quoted.trim();
+    let Some(inner) = quoted
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        return Some((name, Err("must be a plain string literal")));
+    };
+    if inner.contains('"') || inner.contains('\\') {
+        return Some((name, Err("must be an unescaped plain string literal")));
+    }
+    Some((name, Ok(inner)))
+}
+
+/// Compares the compiled export whitelist constants in `krino-check` against
+/// `toolchain/lean.toml`.
+fn check_whitelist(tree: &Tree, lock: &Lock, problems: &mut Problems) {
+    let Some(text) = tree.text(WHITELIST) else {
+        problems.add(WHITELIST, 0, "is missing or is not a UTF-8 file");
+        return;
+    };
+    let mut found: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
+    let mut malformed: BTreeSet<&str> = BTreeSet::new();
+    for (index, line) in text.lines().enumerate() {
+        let line_no = index + 1;
+        let Some((name, parsed)) = parse_pub_str_const(line) else {
+            continue;
+        };
+        match parsed {
+            Ok(value) => {
+                if found.insert(name, (line_no, value)).is_some() {
+                    problems.add(
+                        WHITELIST,
+                        line_no,
+                        format!("{name}: defined more than once"),
+                    );
+                }
+            }
+            Err(reason) => {
+                malformed.insert(name);
+                problems.add(WHITELIST, line_no, format!("{name}: {reason}"));
+            }
+        }
+    }
+    let expected = [
+        ("EXPORTER_NAME", lock.exporter.get_ref().as_str()),
+        ("EXPORTER_VERSION", lock.exporter_version.get_ref().as_str()),
+        ("FORMAT_VERSION", lock.export_format.get_ref().as_str()),
+        ("LEAN_VERSION", lock.version.get_ref().as_str()),
+        ("LEAN_GITHASH", lock.commit.get_ref().as_str()),
+    ];
+    for (name, want) in expected {
+        match found.get(name) {
+            Some(&(line_no, value)) if value != want => {
+                problems.add(
+                    WHITELIST,
+                    line_no,
+                    format!("{name}: must be {want:?}, matching {LOCK}"),
+                );
+            }
+            Some(_) => {}
+            None if malformed.contains(name) => {}
+            None => {
+                problems.add(WHITELIST, 0, format!("is missing `pub const {name}: &str`"));
+            }
+        }
+    }
 }
 
 /// Whether `path` begins with `start`, in capital or small letters: some file
@@ -434,6 +548,7 @@ fn check(root: &Path, tree: &Tree, facts: &mut Facts) -> Result<(), String> {
             let path = UPSTREAM;
             check_upstream(&Source { path, text }, &upstream, &lock, &mut problems);
         }
+        check_whitelist(tree, &lock, &mut problems);
     }
     if let Some((text, patches)) = read::<Patches>(tree, PATCHES, &mut problems) {
         facts.push(("patches".to_string(), patches.patch.len().to_string()));

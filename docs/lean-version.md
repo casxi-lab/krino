@@ -48,10 +48,15 @@ move to it.
 
 krino accepts exports in format 3.1.0 only, the format that the `leanexport` of
 this release writes. Neither checker compares the format version in the first
-line of the file, so the program of krino that hands an export to them will do
-it; it is planned as part of `krino-check`. When the release changes, the
-accepted format changes with it; two formats are never accepted at the same
-time.
+line of the file, so `krino-check` verifies the first-line header whitelist
+(`crates/krino-check/src/whitelist.rs` and `crates/krino-check/src/header.rs`)
+against all five pinned fields (`exporter`, `exporter-version`,
+`export-format`, `version`, and `commit` in `toolchain/lean.toml`), and the
+`pins` step of `cargo xtask check` checks that the compiled constants match
+`toolchain/lean.toml`. Closure checking, sealing, and checker invocation remain
+planned; see [Export and sealing](features/checking/export-sealing.md). When
+the release changes, the accepted format changes with it; two formats are never
+accepted at the same time.
 
 ## What a check rests on
 
@@ -92,16 +97,18 @@ krino uses. It is planned.
 
 A change of the release updates these together:
 
-1. `toolchain/lean.toml` and `engine/upstream.toml`. The `pins` step of `cargo
-   xtask check` compares the two files and refuses a last day of use that is
-   not six months after the release. It downloads nothing. The `lean` step
+1. `toolchain/lean.toml`, `engine/upstream.toml` and
+   `crates/krino-check/src/whitelist.rs`. The `pins` step of `cargo xtask
+   check` compares all three files and refuses a last day of use that is not
+   six months after the release. It downloads nothing. The `lean` step
    downloads the package and compares its digest, those of the programs and the
    commit that `lean` prints. Whether the day of the release, the commit of
-   `con-ron` and the export format are those of upstream is for the reviewer of
-   the change. The workflow `lean-tests` compares the last day of use with the
-   current date and fails when it has passed. It runs once a month, so it says
-   so up to a month late, or later when a run is dropped or the schedule is
-   disabled. Nothing else compares the date.
+   `con-ron`, the exporter name and version, and the export format are those of
+   upstream is for the reviewer of the change. The workflow `lean-tests`
+   compares the last day of use with the current date and fails when it has
+   passed. It runs once a month, so it says so up to a month late, or later
+   when a run is dropped or the schedule is disabled. Nothing else compares the
+   date.
 2. The table and the text of this page.
 3. The entry of GMP in `third-party.toml`.
 4. The output that `corpus/core/` expects, and `corpus/upstream-failures.toml`,

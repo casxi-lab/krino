@@ -8,11 +8,20 @@ file and, where there is one, its line.
 
 ## Rust packages
 
-- A dependency comes from crates.io. A Git repository, a path, another
+- Every external dependency comes from crates.io. A Git repository, another
   registry and a `[patch]` or `[replace]` table are refused, and so is a file
-  in a `.cargo` directory that sets anything but `[alias]`. A dependency
-  between two packages of this repository is a path dependency too and is
-  refused as well; there is no such pair yet.
+  in a `.cargo` directory that sets anything but `[alias]`.
+- Intra-workspace `path` dependencies are permitted only inside `crates/`,
+  along the acyclic directions listed in
+  [Repository layout](layout.md#allowed-intra-workspace-dependencies). Every
+  package in `crates/` declares `[package].version` and all `crates/` packages
+  share one uniform version; each intra-workspace `path` dependency pins that
+  exact version (`=x.y.z`), targets a tracked member manifest in `crates/`
+  whose `[package].name` matches the dependency name, and never points to
+  itself. Outside-repository `path` dependencies, cross-workspace `path`
+  dependencies, and all `path` dependencies in `xtask/` remain refused.
+- Local `[package].name` values must be unique within and across all
+  workspaces.
 - A manifest gives the exact version, `=x.y.z`. The lock file of every
   workspace is in the repository, and the check runs Cargo with `--locked`.
 - Every manifest belongs to a workspace that the check covers, as its root or
@@ -21,9 +30,10 @@ file and, where there is one, its line.
   follow it to a file that the check does not read as Cargo does. So is a name
   that differs from `Cargo.toml`, `Cargo.lock`, `.cargo` or the `data/` in the
   root only in upper and lower case.
-- Every package in a lock file has a `[[crate]]` entry, also one that only
-  comes in through another package. An entry that no lock file needs is
-  refused.
+- Every external package in a lock file has a `[[crate]]` entry, also one that
+  only comes in through another package. An entry that no lock file needs is
+  refused. Intra-workspace `path` dependencies in `crates/` do not have
+  `[[crate]]` entries.
 - `used-by` names the packages of this repository that may declare the
   dependency. The step compares it with the manifests in both directions.
 - A build script and a procedural macro run on the computer that builds krino.

@@ -26,13 +26,19 @@ on first use. The repository tasks are a Cargo workspace of their own in
 `xtask/`, with its own `Cargo.lock`, run as `cargo xtask`. `cargo xtask check`
 runs these steps in order and stops at the first one that fails:
 
-1. `deps`: every dependency comes from crates.io at an exact version, and the
+1. `deps`: local package names are unique within and across workspaces; every
+   external dependency comes from crates.io at an exact version, and the
    packages, their licenses and the third-party data files are those of
-   `third-party.toml`. [Third-party code and data](docs/third-party.md)
-   describes the rules and how to add a package;
-2. `pins`: `toolchain/lean.toml` and `engine/upstream.toml` name the same Lean
-   release, and the patches in `engine/patches/` are those of
-   `engine/patches.toml`. [Lean version](docs/lean-version.md) and
+   `third-party.toml`; intra-workspace `path` dependencies are allowed only
+   inside `crates/` along the acyclic directions in
+   [Repository layout](docs/layout.md#allowed-intra-workspace-dependencies) at
+   the exact uniform workspace version.
+   [Third-party code and data](docs/third-party.md) describes the rules and how
+   to add a package;
+2. `pins`: `toolchain/lean.toml`, `engine/upstream.toml` and
+   `crates/krino-check/src/whitelist.rs` name the same pinned Lean release and
+   export header whitelist constants, and the patches in `engine/patches/` are
+   those of `engine/patches.toml`. [Lean version](docs/lean-version.md) and
    [The port of Lean](docs/engine.md) describe the rules;
 3. `fmt`, `clippy` with warnings as errors, and `test`, in the `xtask` and
    `crates` workspaces;
@@ -52,11 +58,18 @@ runs these steps in order and stops at the first one that fails:
    `secrets` in an expression, an `if` condition or a key, even inside a
    string literal;
 7. `lean`: the Lean release of `toolchain/lean.toml` gives the expected exit
-   status and output for every file of `corpus/core/`. The step downloads the
-   release package, about 660 MB, to `target/lean/`, compares its digest,
-   unpacks it, which takes about 4 GB, and compares the digests of the programs
-   that `toolchain/lean.toml` lists. The package runs on 64-bit Arm Linux only,
-   so on another computer this last step fails after the others have passed.
+   status and output for every file of `corpus/core/`, and every package in
+   `crates/` declaring `#[ignore = "requires pinned Lean toolchain"]` passes
+   its ignored Lean integration tests when run per package with
+   `KRINO_LEAN_TOOLCHAIN_DIR` pointing at the unpacked verified package and
+   `KRINO_REQUIRE_LEAN_TOOLCHAIN=1` (requiring at least one discovered package
+   and at least one passed test per package, recording both per-package
+   `crates_lean_tests_<pkg>` facts and total `crates_lean_tests` in the
+   receipt). The step downloads the release package, about 660 MB, to
+   `target/lean/`, compares its digest, unpacks it, which takes about 4 GB, and
+   compares the digests of the programs that `toolchain/lean.toml` lists. The
+   package runs on 64-bit Arm Linux only, so on another computer this last step
+   fails after the others have passed.
 
 The tests need `sha256sum` and a `tar` that can write and read zstd archives.
 
