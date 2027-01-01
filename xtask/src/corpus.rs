@@ -301,6 +301,8 @@ fn discover_lean_test_packages(tree: &Tree) -> Result<Vec<(String, usize)>, Stri
             let code_attr_ignore =
                 ((code.contains("#[") || code.contains("#![") || code.contains("cfg_attr("))
                     && has_ignore_ident(code))
+                    || code.contains("ignore = \"")
+                    || code.contains("ignore = r")
                     || code
                         .strip_prefix("ignore")
                         .is_some_and(|rest| rest.trim_start().starts_with('='))
@@ -767,6 +769,14 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             (
                 "#[test]\n#[cfg_attr(\n    target_os = \"linux\",\n    ignore = r\"other\",\n)]\nfn standalone_raw_ignore_reason() {}\n",
                 4,
+            ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\", ignore = \"other\",\n)]\nfn inline_multiline_ignore_reason() {}\n",
+                3,
+            ),
+            (
+                "#[test]\n#[cfg_attr(\n    target_os = \"linux\", ignore = r\"other\",\n)]\nfn inline_multiline_raw_ignore_reason() {}\n",
+                3,
             ),
             (
                 "#[test]\n#[cfg_attr(foo = \"a//b\", ignore)]\nfn slash_in_string() {}\n",
