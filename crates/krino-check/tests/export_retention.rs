@@ -99,6 +99,7 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
         r#"{"in":25,"str":{"pre":0,"str":"LamDef"}}"#,
         r#"{"in":26,"str":{"pre":0,"str":"LamInst"}}"#,
         r#"{"in":27,"str":{"pre":0,"str":"LetNondep"}}"#,
+        r#"{"in":28,"str":{"pre":0,"str":"v"}}"#,
         r#"{"il":1,"succ":0}"#,
         r#"{"il":2,"param":1}"#,
         r#"{"il":3,"max":[1,2]}"#,
@@ -109,34 +110,35 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
         r#"{"ie":3,"const":{"name":24,"us":[]}}"#,
         r#"{"ie":4,"const":{"name":3,"us":[]}}"#,
         r#"{"ie":5,"app":{"fn":3,"arg":4}}"#,
-        r#"{"ie":6,"lam":{"name":0,"type":0,"body":2,"binderInfo":"default"}}"#,
-        r#"{"ie":7,"forallE":{"name":1,"type":1,"body":0,"binderInfo":"implicit"}}"#,
-        r#"{"ie":8,"forallE":{"name":0,"type":0,"body":0,"binderInfo":"strictImplicit"}}"#,
-        r#"{"ie":9,"lam":{"name":1,"type":0,"body":2,"binderInfo":"instImplicit"}}"#,
-        r#"{"ie":10,"letE":{"name":0,"type":0,"value":2,"body":2,"nondep":false}}"#,
-        r#"{"ie":11,"letE":{"name":1,"type":0,"value":2,"body":2,"nondep":true}}"#,
-        r#"{"ie":12,"natVal":"0"}"#,
-        r#"{"ie":13,"natVal":"147573952589676412927"}"#,
-        r#"{"ie":14,"strVal":"hello"}"#,
-        r#"{"ie":15,"const":{"name":22,"us":[2,3,4]}}"#,
-        r#"{"ie":16,"proj":{"typeName":22,"idx":7,"struct":2}}"#,
-        r#"{"inductive":{"types":[{"name":2,"levelParams":[],"type":1,"numParams":0,"numIndices":0,"all":[2],"ctors":[3],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":3,"levelParams":[],"type":3,"induct":2,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}],"recs":[{"name":4,"levelParams":[1],"type":5,"all":[2],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{"ctor":3,"nfields":0,"rhs":4}],"k":true,"isUnsafe":false}]}}"#,
-        r#"{"inductive":{"types":[{"name":22,"levelParams":[1],"type":1,"numParams":1,"numIndices":2,"all":[22],"ctors":[23],"numNested":3,"isRec":true,"isReflexive":true,"isUnsafe":false}],"ctors":[{"name":23,"levelParams":[1],"type":15,"induct":22,"cidx":0,"numParams":1,"numFields":2,"isUnsafe":false}],"recs":[]}}"#,
+        r#"{"ie":6,"bvar":5}"#,
+        r#"{"ie":7,"lam":{"name":1,"type":0,"body":6,"binderInfo":"default"}}"#,
+        r#"{"ie":8,"forallE":{"name":1,"type":1,"body":0,"binderInfo":"implicit"}}"#,
+        r#"{"ie":9,"forallE":{"name":2,"type":1,"body":6,"binderInfo":"strictImplicit"}}"#,
+        r#"{"ie":10,"lam":{"name":3,"type":0,"body":6,"binderInfo":"instImplicit"}}"#,
+        r#"{"ie":11,"letE":{"name":2,"type":0,"value":2,"body":6,"nondep":false}}"#,
+        r#"{"ie":12,"letE":{"name":3,"type":1,"value":6,"body":2,"nondep":true}}"#,
+        r#"{"ie":13,"natVal":"0"}"#,
+        r#"{"ie":14,"natVal":"147573952589676412927"}"#,
+        r#"{"ie":15,"strVal":"hello"}"#,
+        r#"{"ie":16,"const":{"name":22,"us":[2,3,4]}}"#,
+        r#"{"ie":17,"proj":{"typeName":22,"idx":7,"struct":6}}"#,
+        r#"{"inductive":{"types":[{"name":2,"levelParams":[],"type":1,"numParams":0,"numIndices":0,"all":[2],"ctors":[3],"numNested":0,"isRec":true,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":3,"levelParams":[1],"type":3,"induct":2,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}],"recs":[{"name":4,"levelParams":[1,28],"type":5,"all":[2],"numParams":1,"numIndices":2,"numMotives":3,"numMinors":4,"rules":[{"ctor":3,"nfields":5,"rhs":4}],"k":true,"isUnsafe":false}]}}"#,
+        r#"{"inductive":{"types":[{"name":22,"levelParams":[1,28],"type":1,"numParams":1,"numIndices":2,"all":[22],"ctors":[23],"numNested":3,"isRec":false,"isReflexive":true,"isUnsafe":false}],"ctors":[{"name":23,"levelParams":[1,28],"type":16,"induct":22,"cidx":1,"numParams":2,"numFields":3,"isUnsafe":false}],"recs":[]}}"#,
         r#"{"axiom":{"name":6,"levelParams":[],"type":0,"isUnsafe":false}}"#,
         r#"{"axiom":{"name":8,"levelParams":[],"type":0,"isUnsafe":false}}"#,
-        r#"{"quot":{"name":9,"levelParams":[1],"type":0,"kind":"type"}}"#,
-        r#"{"quot":{"name":10,"levelParams":[1],"type":0,"kind":"ctor"}}"#,
-        r#"{"quot":{"name":11,"levelParams":[1],"type":0,"kind":"lift"}}"#,
-        r#"{"quot":{"name":12,"levelParams":[1],"type":0,"kind":"ind"}}"#,
-        r#"{"axiom":{"name":13,"levelParams":[],"type":7,"isUnsafe":false}}"#,
-        r#"{"def":{"name":14,"levelParams":[],"type":0,"value":12,"hints":"opaque","safety":"safe","all":[14,15]}}"#,
-        r#"{"def":{"name":15,"levelParams":[],"type":0,"value":13,"hints":"abbrev","safety":"safe","all":[14,15]}}"#,
-        r#"{"def":{"name":16,"levelParams":[],"type":0,"value":14,"hints":{"regular":42},"safety":"safe","all":[16]}}"#,
-        r#"{"opaque":{"name":17,"levelParams":[],"type":0,"value":16,"all":[17],"isUnsafe":false}}"#,
-        r#"{"thm":{"name":21,"levelParams":[1],"type":8,"value":10,"all":[21]}}"#,
-        r#"{"thm":{"name":25,"levelParams":[],"type":0,"value":6,"all":[25]}}"#,
-        r#"{"thm":{"name":26,"levelParams":[],"type":0,"value":9,"all":[26]}}"#,
-        r#"{"thm":{"name":27,"levelParams":[],"type":0,"value":11,"all":[27]}}"#,
+        r#"{"quot":{"name":9,"levelParams":[1,28],"type":0,"kind":"type"}}"#,
+        r#"{"quot":{"name":10,"levelParams":[1,28],"type":0,"kind":"ctor"}}"#,
+        r#"{"quot":{"name":11,"levelParams":[1,28],"type":0,"kind":"lift"}}"#,
+        r#"{"quot":{"name":12,"levelParams":[1,28],"type":0,"kind":"ind"}}"#,
+        r#"{"axiom":{"name":13,"levelParams":[28,1],"type":8,"isUnsafe":false}}"#,
+        r#"{"def":{"name":14,"levelParams":[1],"type":0,"value":13,"hints":"opaque","safety":"safe","all":[14,15]}}"#,
+        r#"{"def":{"name":15,"levelParams":[1,28],"type":1,"value":14,"hints":"abbrev","safety":"safe","all":[14,15]}}"#,
+        r#"{"def":{"name":16,"levelParams":[28],"type":0,"value":15,"hints":{"regular":42},"safety":"safe","all":[16]}}"#,
+        r#"{"opaque":{"name":17,"levelParams":[28,1],"type":0,"value":17,"all":[17],"isUnsafe":false}}"#,
+        r#"{"thm":{"name":21,"levelParams":[1,28],"type":9,"value":11,"all":[21]}}"#,
+        r#"{"thm":{"name":25,"levelParams":[1],"type":0,"value":7,"all":[25]}}"#,
+        r#"{"thm":{"name":26,"levelParams":[28],"type":0,"value":10,"all":[26]}}"#,
+        r#"{"thm":{"name":27,"levelParams":[1,28],"type":0,"value":12,"all":[27]}}"#,
     ]);
 
     let targets = ["_private.M.0.Thm", "Def3", "Opq"];
@@ -148,14 +150,22 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
     // Summary is bit-for-bit identical.
     assert_eq!(parsed.summary(), &validated);
     assert_eq!(parsed.summary().header, ExportHeader::expected());
-    assert_eq!(parsed.summary().name_count, 27);
-    // 26 unique non-anonymous names + NameId::ANONYMOUS = 27 unique entries.
-    assert_eq!(parsed.unique_name_count(), 27);
+    assert_eq!(parsed.summary().name_count, 28);
+    // 27 unique non-anonymous names + NameId::ANONYMOUS = 28 unique entries.
+    assert_eq!(parsed.unique_name_count(), 28);
     assert_eq!(parsed.name(NameId::ANONYMOUS), &NameNode::Anonymous);
     assert_eq!(parsed.targets().len(), 3);
 
     // Duplicate `in: 24` ("Nat") resolves to the exact same canonical NameId as `in: 2`.
+    let u_id = parsed.lookup_name(&[NameComponent::Str("u")]).unwrap();
+    let v_id = parsed.lookup_name(&[NameComponent::Str("v")]).unwrap();
     let nat_id = parsed.lookup_name(&[NameComponent::Str("Nat")]).unwrap();
+    let nat_zero_id = parsed
+        .lookup_name(&[NameComponent::Str("Nat"), NameComponent::Str("zero")])
+        .unwrap();
+    let nat_rec_id = parsed
+        .lookup_name(&[NameComponent::Str("Nat"), NameComponent::Str("rec")])
+        .unwrap();
     assert_eq!(parsed.implicit_nat(), Some(nat_id));
     assert_eq!(
         parsed.implicit_char_of_nat(),
@@ -165,14 +175,15 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
         parsed.implicit_string_of_list(),
         parsed.lookup_name(&[NameComponent::Str("String"), NameComponent::Str("ofList")])
     );
+
     // Expression 3 used raw index 24; retained Const must carry canonical `nat_id`.
-    let nat_zero_id = parsed
-        .lookup_name(&[NameComponent::Str("Nat"), NameComponent::Str("zero")])
-        .unwrap();
+    let nat_zero_decl = parsed.decl(nat_zero_id).unwrap();
+    assert_eq!(nat_zero_decl.level_params(), &[u_id]);
+    assert_eq!(nat_zero_decl.ty().raw(), 3);
     let ExprNode::Const {
         name: e3_name,
         levels: e3_levels,
-    } = parsed.expr(parsed.decl(nat_zero_id).unwrap().ty())
+    } = parsed.expr(nat_zero_decl.ty())
     else {
         panic!("expected Const at ie:3");
     };
@@ -181,6 +192,8 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
 
     // Verify target NameIds and numeric segment expansion.
     let thm_id = parsed.targets()[0];
+    let def3_id = parsed.targets()[1];
+    let opq_id = parsed.targets()[2];
     assert_eq!(
         parsed.name_components(thm_id),
         vec![
@@ -192,30 +205,60 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
     );
     assert_eq!(parsed.resolve_target("_private.M.0.Thm"), Some(thm_id));
 
-    // Verify level table (Zero, Succ, Param, Max, Imax) and App expression.
+    // Verify level table (Zero, Succ, Param, Max, Imax).
     assert_eq!(parsed.level_count(), 5);
     assert_eq!(parsed.level(LevelId::ZERO), LevelNode::Zero);
-    let u_id = parsed.lookup_name(&[NameComponent::Str("u")]).unwrap();
-    let l1 = match parsed.expr(parsed.decl(nat_id).unwrap().ty()) {
+    let nat_decl = parsed.decl(nat_id).unwrap();
+    assert!(nat_decl.level_params().is_empty());
+    let l1 = match parsed.expr(nat_decl.ty()) {
         ExprNode::Sort(lid) => lid,
         other => panic!("expected Sort, got {other:?}"),
     };
+    assert_eq!(l1.raw(), 1);
     assert_eq!(parsed.level(l1), LevelNode::Succ(LevelId::ZERO));
 
-    // Verify Box inductive metadata, ctor fields, and const levels (Param, Max, Imax).
+    // Verify Nat inductive block (including types, ctors, AND recs) and non-symmetric flags.
+    let nat_block_id = nat_decl.inductive_block().unwrap();
+    let nat_block = parsed.inductive_block(nat_block_id);
+    assert_eq!(nat_block.types(), &[nat_id]);
+    assert_eq!(nat_block.ctors(), &[nat_zero_id]);
+    assert_eq!(nat_block.recs(), &[nat_rec_id]);
+    match nat_decl.kind() {
+        DeclKind::InductiveType {
+            block,
+            num_params,
+            num_indices,
+            all,
+            ctors,
+            num_nested,
+            is_rec,
+            is_reflexive,
+        } => {
+            assert_eq!(*block, nat_block_id);
+            assert_eq!((*num_params, *num_indices, *num_nested), (0, 0, 0));
+            assert_eq!(all, &[nat_id]);
+            assert_eq!(ctors, &[nat_zero_id]);
+            assert!(*is_rec && !*is_reflexive);
+        }
+        other => panic!("expected InductiveType for Nat, got {other:?}"),
+    }
+
+    // Verify Box inductive metadata, non-zero ctor fields, and const levels (Param, Max, Imax).
     let box_id = parsed.lookup_name(&[NameComponent::Str("Box")]).unwrap();
     let box_mk_id = parsed
         .lookup_name(&[NameComponent::Str("Box"), NameComponent::Str("mk")])
         .unwrap();
     let box_decl = parsed.decl(box_id).unwrap();
-    assert_eq!(box_decl.level_params(), &[u_id]);
-    let block_id = box_decl.inductive_block().unwrap();
-    let block = parsed.inductive_block(block_id);
-    assert_eq!(block.types(), &[box_id]);
-    assert_eq!(block.ctors(), &[box_mk_id]);
-    assert!(block.recs().is_empty());
+    assert_eq!(box_decl.level_params(), &[u_id, v_id]);
+    let box_block_id = box_decl.inductive_block().unwrap();
+    assert_ne!(box_block_id, nat_block_id);
+    let box_block = parsed.inductive_block(box_block_id);
+    assert_eq!(box_block.types(), &[box_id]);
+    assert_eq!(box_block.ctors(), &[box_mk_id]);
+    assert!(box_block.recs().is_empty());
     match box_decl.kind() {
         DeclKind::InductiveType {
+            block,
             num_params,
             num_indices,
             num_nested,
@@ -223,55 +266,60 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
             is_reflexive,
             ctors,
             all,
-            ..
         } => {
+            assert_eq!(*block, box_block_id);
             assert_eq!((*num_params, *num_indices, *num_nested), (1, 2, 3));
-            assert!(*is_rec && *is_reflexive);
+            assert!(!*is_rec && *is_reflexive);
             assert_eq!(ctors, &[box_mk_id]);
             assert_eq!(all, &[box_id]);
         }
         other => panic!("expected InductiveType, got {other:?}"),
     }
     let box_mk_decl = parsed.decl(box_mk_id).unwrap();
-    assert_eq!(box_mk_decl.inductive_block(), Some(block_id));
+    assert_eq!(box_mk_decl.level_params(), &[u_id, v_id]);
+    assert_eq!(box_mk_decl.inductive_block(), Some(box_block_id));
     match box_mk_decl.kind() {
         DeclKind::InductiveCtor {
+            block,
             induct,
             cidx,
             num_params,
             num_fields,
-            ..
         } => {
+            assert_eq!(*block, box_block_id);
             assert_eq!(*induct, box_id);
-            assert_eq!((*cidx, *num_params, *num_fields), (0, 1, 2));
+            assert_eq!((*cidx, *num_params, *num_fields), (1, 2, 3));
         }
         other => panic!("expected InductiveCtor, got {other:?}"),
     }
     let ExprNode::Const {
-        name: ie15_name,
-        levels: ie15_levels,
+        name: ie16_name,
+        levels: ie16_levels,
     } = parsed.expr(box_mk_decl.ty())
     else {
-        panic!("expected Const at ie:15");
+        panic!("expected Const at ie:16");
     };
-    assert_eq!(ie15_name, box_id);
-    assert_eq!(ie15_levels.len(), 3);
-    let ls = parsed.const_levels(ie15_levels);
+    assert_eq!(ie16_name, box_id);
+    assert_eq!(ie16_levels.len(), 3);
+    let ls = parsed.const_levels(ie16_levels);
     assert_eq!(parsed.level(ls[0]), LevelNode::Param(u_id));
     assert_eq!(parsed.level(ls[1]), LevelNode::Max(l1, ls[0]));
     assert_eq!(parsed.level(ls[2]), LevelNode::Imax(LevelId::ZERO, ls[0]));
 
-    // Verify Nat.rec App type, metadata, rule retention, and `k = true`.
-    let nat_rec_id = parsed
-        .lookup_name(&[NameComponent::Str("Nat"), NameComponent::Str("rec")])
-        .unwrap();
+    // Verify Nat.rec exact App { func, arg }, distinct metadata counts, rule retention, and level_params.
     let nat_rec_decl = parsed.decl(nat_rec_id).unwrap();
-    assert!(matches!(
-        parsed.expr(nat_rec_decl.ty()),
-        ExprNode::App { .. }
-    ));
+    assert_eq!(nat_rec_decl.level_params(), &[u_id, v_id]);
+    assert_eq!(nat_rec_decl.inductive_block(), Some(nat_block_id));
+    match parsed.expr(nat_rec_decl.ty()) {
+        ExprNode::App { func, arg } => {
+            assert_eq!(func.raw(), 3);
+            assert_eq!(arg.raw(), 4);
+        }
+        other => panic!("expected App at ie:5, got {other:?}"),
+    }
     match nat_rec_decl.kind() {
         DeclKind::InductiveRec {
+            block,
             all,
             num_params,
             num_indices,
@@ -279,23 +327,23 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
             num_minors,
             rules,
             k,
-            ..
         } => {
+            assert_eq!(*block, nat_block_id);
             assert_eq!(all, &[nat_id]);
             assert_eq!(
                 (*num_params, *num_indices, *num_motives, *num_minors),
-                (0, 0, 1, 1)
+                (1, 2, 3, 4)
             );
             assert!(*k);
             assert_eq!(rules.len(), 1);
             assert_eq!(rules[0].ctor(), nat_zero_id);
-            assert_eq!(rules[0].nfields(), 0);
+            assert_eq!(rules[0].nfields(), 5);
             assert_eq!(rules[0].rhs().raw(), 4);
         }
         other => panic!("expected InductiveRec, got {other:?}"),
     }
 
-    // Verify all 4 Quot kinds.
+    // Verify all 4 Quot kinds and their level_params.
     for (comps, expected) in [
         (vec![NameComponent::Str("Quot")], QuotKind::Type),
         (
@@ -312,34 +360,29 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
         ),
     ] {
         let id = parsed.lookup_name(&comps).unwrap();
-        assert_eq!(
-            parsed.decl(id).unwrap().kind(),
-            &DeclKind::Quot { kind: expected }
-        );
+        let decl = parsed.decl(id).unwrap();
+        assert_eq!(decl.level_params(), &[u_id, v_id]);
+        assert_eq!(decl.kind(), &DeclKind::Quot { kind: expected });
     }
 
-    // Verify Def hints + literal pools + Opaque proj + Thm letE + Axiom forallE binderInfo.
-    let def1 = parsed
-        .decl(parsed.lookup_name(&[NameComponent::Str("Def1")]).unwrap())
-        .unwrap();
-    let def2 = parsed
-        .decl(parsed.lookup_name(&[NameComponent::Str("Def2")]).unwrap())
-        .unwrap();
-    let def3 = parsed
-        .decl(parsed.lookup_name(&[NameComponent::Str("Def3")]).unwrap())
-        .unwrap();
-    let opq = parsed
-        .decl(parsed.lookup_name(&[NameComponent::Str("Opq")]).unwrap())
-        .unwrap();
+    // Verify Def hints + literal pools + exact level_params/all + Opaque proj + Thm letE + Axiom forallE.
+    let def1_id = parsed.lookup_name(&[NameComponent::Str("Def1")]).unwrap();
+    let def2_id = parsed.lookup_name(&[NameComponent::Str("Def2")]).unwrap();
+    let def1 = parsed.decl(def1_id).unwrap();
+    let def2 = parsed.decl(def2_id).unwrap();
+    let def3 = parsed.decl(def3_id).unwrap();
+    let opq = parsed.decl(opq_id).unwrap();
     let ax = parsed
         .decl(parsed.lookup_name(&[NameComponent::Str("Ax")]).unwrap())
         .unwrap();
     let thm = parsed.decl(thm_id).unwrap();
 
+    assert_eq!(def1.level_params(), &[u_id]);
+    assert_eq!(def1.ty().raw(), 0);
     match def1.kind() {
         DeclKind::Def { value, hints, all } => {
             assert_eq!(*hints, ReducibilityHints::Opaque);
-            assert_eq!(all.len(), 2);
+            assert_eq!(all, &[def1_id, def2_id]);
             let ExprNode::NatVal(lit) = parsed.expr(*value) else {
                 panic!("expected NatVal");
             };
@@ -347,9 +390,12 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
         }
         other => panic!("expected Def, got {other:?}"),
     }
+    assert_eq!(def2.level_params(), &[u_id, v_id]);
+    assert_eq!(def2.ty().raw(), 1);
     match def2.kind() {
-        DeclKind::Def { value, hints, .. } => {
+        DeclKind::Def { value, hints, all } => {
             assert_eq!(*hints, ReducibilityHints::Abbrev);
+            assert_eq!(all, &[def1_id, def2_id]);
             let ExprNode::NatVal(lit) = parsed.expr(*value) else {
                 panic!("expected NatVal");
             };
@@ -357,9 +403,12 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
         }
         other => panic!("expected Def, got {other:?}"),
     }
+    assert_eq!(def3.level_params(), &[v_id]);
+    assert_eq!(def3.ty().raw(), 0);
     match def3.kind() {
-        DeclKind::Def { value, hints, .. } => {
+        DeclKind::Def { value, hints, all } => {
             assert_eq!(*hints, ReducibilityHints::Regular(42));
+            assert_eq!(all, &[def3_id]);
             let ExprNode::StrVal(lit) = parsed.expr(*value) else {
                 panic!("expected StrVal");
             };
@@ -367,8 +416,11 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
         }
         other => panic!("expected Def, got {other:?}"),
     }
+    assert_eq!(opq.level_params(), &[v_id, u_id]);
+    assert_eq!(opq.ty().raw(), 0);
     match opq.kind() {
-        DeclKind::Opaque { value, .. } => {
+        DeclKind::Opaque { value, all } => {
+            assert_eq!(all, &[opq_id]);
             let ExprNode::Proj {
                 type_name,
                 idx,
@@ -379,68 +431,146 @@ fn parse_export_stream_retains_all_format_3_1_0_tables_and_matches_validator() {
             };
             assert_eq!(type_name, box_id);
             assert_eq!(idx, 7);
-            assert_eq!(parsed.expr(struct_expr), ExprNode::BVar(0));
+            assert_eq!(struct_expr.raw(), 6);
+            assert_eq!(parsed.expr(struct_expr), ExprNode::BVar(5));
         }
         other => panic!("expected Opaque, got {other:?}"),
     }
+    assert_eq!(ax.level_params(), &[v_id, u_id]);
     assert_eq!(ax.kind(), &DeclKind::Axiom);
-    assert!(matches!(
-        parsed.expr(ax.ty()),
+    match parsed.expr(ax.ty()) {
         ExprNode::ForallE {
-            info: BinderInfo::Implicit,
-            ..
+            name,
+            ty,
+            body,
+            info,
+        } => {
+            assert_eq!(name, u_id);
+            assert_eq!(ty.raw(), 1);
+            assert_eq!(body.raw(), 0);
+            assert_eq!(info, BinderInfo::Implicit);
         }
-    ));
+        other => panic!("expected ForallE at ie:8, got {other:?}"),
+    }
+    assert_eq!(thm.level_params(), &[u_id, v_id]);
     match thm.kind() {
-        DeclKind::Thm { value, .. } => {
-            assert!(matches!(
-                parsed.expr(thm.ty()),
+        DeclKind::Thm { value, all } => {
+            assert_eq!(all, &[thm_id]);
+            match parsed.expr(thm.ty()) {
                 ExprNode::ForallE {
-                    info: BinderInfo::StrictImplicit,
-                    ..
+                    name,
+                    ty,
+                    body,
+                    info,
+                } => {
+                    assert_eq!(name, nat_id);
+                    assert_eq!(ty.raw(), 1);
+                    assert_eq!(body.raw(), 6);
+                    assert_eq!(info, BinderInfo::StrictImplicit);
                 }
-            ));
-            assert!(matches!(
-                parsed.expr(*value),
-                ExprNode::LetE { nondep: false, .. }
-            ));
+                other => panic!("expected ForallE at ie:9, got {other:?}"),
+            }
+            match parsed.expr(*value) {
+                ExprNode::LetE {
+                    name,
+                    ty,
+                    value: let_val,
+                    body,
+                    nondep,
+                } => {
+                    assert_eq!(name, nat_id);
+                    assert_eq!(ty.raw(), 0);
+                    assert_eq!(let_val.raw(), 2);
+                    assert_eq!(parsed.expr(let_val), ExprNode::BVar(0));
+                    assert_eq!(body.raw(), 6);
+                    assert_eq!(parsed.expr(body), ExprNode::BVar(5));
+                    assert!(!nondep);
+                }
+                other => panic!("expected LetE at ie:11, got {other:?}"),
+            }
         }
         other => panic!("expected Thm, got {other:?}"),
     }
 
-    // Verify Lam (Default & InstImplicit) and LetE (nondep = true) retention.
-    let lam_def = parsed
-        .decl(parsed.lookup_name(&[NameComponent::Str("LamDef")]).unwrap())
+    // Verify Lam (Default & InstImplicit) and LetE (nondep = true) with exact field assertions.
+    let lam_def_id = parsed.lookup_name(&[NameComponent::Str("LamDef")]).unwrap();
+    let lam_inst_id = parsed
+        .lookup_name(&[NameComponent::Str("LamInst")])
         .unwrap();
-    let lam_inst = parsed
-        .decl(
-            parsed
-                .lookup_name(&[NameComponent::Str("LamInst")])
-                .unwrap(),
-        )
+    let let_nd_id = parsed
+        .lookup_name(&[NameComponent::Str("LetNondep")])
         .unwrap();
-    let let_nd = parsed
-        .decl(
-            parsed
-                .lookup_name(&[NameComponent::Str("LetNondep")])
-                .unwrap(),
-        )
-        .unwrap();
-    assert!(matches!(
-        lam_def.kind(),
-        DeclKind::Thm { value, .. }
-            if matches!(parsed.expr(*value), ExprNode::Lam { info: BinderInfo::Default, .. })
-    ));
-    assert!(matches!(
-        lam_inst.kind(),
-        DeclKind::Thm { value, .. }
-            if matches!(parsed.expr(*value), ExprNode::Lam { info: BinderInfo::InstImplicit, .. })
-    ));
-    assert!(matches!(
-        let_nd.kind(),
-        DeclKind::Thm { value, .. }
-            if matches!(parsed.expr(*value), ExprNode::LetE { nondep: true, .. })
-    ));
+    let lam_def = parsed.decl(lam_def_id).unwrap();
+    let lam_inst = parsed.decl(lam_inst_id).unwrap();
+    let let_nd = parsed.decl(let_nd_id).unwrap();
+
+    assert_eq!(lam_def.level_params(), &[u_id]);
+    match lam_def.kind() {
+        DeclKind::Thm { value, all } => {
+            assert_eq!(all, &[lam_def_id]);
+            match parsed.expr(*value) {
+                ExprNode::Lam {
+                    name,
+                    ty,
+                    body,
+                    info,
+                } => {
+                    assert_eq!(name, u_id);
+                    assert_eq!(ty.raw(), 0);
+                    assert_eq!(body.raw(), 6);
+                    assert_eq!(info, BinderInfo::Default);
+                }
+                other => panic!("expected Lam at ie:7, got {other:?}"),
+            }
+        }
+        other => panic!("expected Thm, got {other:?}"),
+    }
+
+    assert_eq!(lam_inst.level_params(), &[v_id]);
+    match lam_inst.kind() {
+        DeclKind::Thm { value, all } => {
+            assert_eq!(all, &[lam_inst_id]);
+            match parsed.expr(*value) {
+                ExprNode::Lam {
+                    name,
+                    ty,
+                    body,
+                    info,
+                } => {
+                    assert_eq!(name, nat_zero_id);
+                    assert_eq!(ty.raw(), 0);
+                    assert_eq!(body.raw(), 6);
+                    assert_eq!(info, BinderInfo::InstImplicit);
+                }
+                other => panic!("expected Lam at ie:10, got {other:?}"),
+            }
+        }
+        other => panic!("expected Thm, got {other:?}"),
+    }
+
+    assert_eq!(let_nd.level_params(), &[u_id, v_id]);
+    match let_nd.kind() {
+        DeclKind::Thm { value, all } => {
+            assert_eq!(all, &[let_nd_id]);
+            match parsed.expr(*value) {
+                ExprNode::LetE {
+                    name,
+                    ty,
+                    value: let_val,
+                    body,
+                    nondep,
+                } => {
+                    assert_eq!(name, nat_zero_id);
+                    assert_eq!(ty.raw(), 1);
+                    assert_eq!(let_val.raw(), 6);
+                    assert_eq!(body.raw(), 2);
+                    assert!(nondep);
+                }
+                other => panic!("expected LetE at ie:12, got {other:?}"),
+            }
+        }
+        other => panic!("expected Thm, got {other:?}"),
+    }
 
     // 17 declaration records in stream -> 20 individual constant decls (2 blocks expand to 3 + 2 = 5).
     assert_eq!(parsed.summary().declaration_count, 17);

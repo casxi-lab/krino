@@ -106,10 +106,7 @@ footprint) and the `CheckedHandoff` loaders (`load_proof_from_handoff`,
 copy with `O_NOFOLLOW | O_NONBLOCK`, reject `.olean` paths and magic bytes,
 hash and parse in the same single streaming pass over the open file handle, and
 verify `(header, bytes, lines, sha256)` against the sealed manifest before
-returning. Compact table identifiers (`NameId`, `LevelId`, `ExprId`, `BlockId`,
-`LevelSlice`, and `LitId`) are meaningful only inside the `ParsedExport`
-instance that produced them; passing an identifier into another `ParsedExport`
-reads an unrelated node or panics out of bounds:
+returning:
 
 - **Framing and strict JSON.** Every line must be LF-terminated UTF-8 with no
   `0x0D` (`\r`), no blank lines, no trailing tokens, no duplicate keys (even
@@ -155,6 +152,11 @@ reads an unrelated node or panics out of bounds:
   with guillemet escaping (`«...»`, for example identifiers requiring escaping
   in Lean's name printer) cannot round-trip through dotted target names and fail
   as `MissingTarget`.
+
+Compact table identifiers (`NameId`, `LevelId`, `ExprId`, `BlockId`,
+`LevelSlice`, and `LitId`) are meaningful only inside the `ParsedExport`
+instance that produced them; passing an identifier into another `ParsedExport`
+reads an unrelated node or panics out of bounds.
 
 ## Canonical JCS sealing and check handoff
 
@@ -543,7 +545,9 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   rejection), `all` sibling handling, linear-time exponential DAG walking,
   framing, schema, index, `mdata`, safety, duplicate, and target negatives,
   compact `u32`-indexed table retention (`parse_export_stream`), checked `u32`
-  overflow rejection, canonical name component disambiguation, and single-pass
+  overflow rejection, canonical name component disambiguation, independent
+  raw-JSON field-by-field cross-checking of all five pinned-toolchain corpus
+  exports (`crates/krino-check/tests/leanexport_closure_seal.rs`), and single-pass
   digest-verified `CheckedHandoff` loading (including post-load file swap,
   `.olean` magic across split chunks, symlink, FIFO, and directory rejections).
 - **Sealing, handoff, and `.olean` tests**
