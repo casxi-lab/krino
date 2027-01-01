@@ -86,9 +86,8 @@ six-state synthesis, and no-follow binary verification/staging
 against `toolchain/lean.toml` by `xtask/src/pins.rs`), `krino-export`
 orchestrates bounded proof-side and independent statement-side exports through
 `krino-job`, and `krino-check-runner` implements the host dual-checker and
-single-checker runners and worker protocol; end-to-end frozen-sample runs in
-CI against the real pinned toolchain, statement comparison, and acceptance
-policy remain planned; see
+single-checker runners, worker protocol, and pinned-toolchain frozen-sample CI
+runs; statement comparison and acceptance policy remain planned; see
 [Export and sealing](features/checking/export-sealing.md),
 [Dual proof checkers and synthesis](features/checking/dual-checkers.md), and
 [Proof analysis and statement comparison](features/checking/analysis-comparison.md). When

@@ -37,6 +37,8 @@ pub const ETXTBSY_RETRY_STEP_MS: u64 = 5;
 pub const WORKER_EXIT_NON_ACCEPTED: i32 = 1;
 /// Exit code emitted by `krino-check-worker` on invalid CLI arguments.
 pub const WORKER_EXIT_USAGE: i32 = 64;
+/// Sibling filename created by `krino-check-worker` immediately after spawning the checker.
+pub const LAUNCH_MARKER_FILENAME: &str = "checker.launched";
 
 const RESULT_KEYS: &str = "argv checker elapsed_ms exit_code peak_memory_bytes \
     pre_exec_error proof_sha256 schema signal spawn_error stderr stderr_truncated \
@@ -340,6 +342,30 @@ pub fn temp_result_path(target: &Path) -> PathBuf {
     let mut raw: OsString = target.as_os_str().to_os_string();
     raw.push(".tmp");
     PathBuf::from(raw)
+}
+
+/// Returns the sibling launch marker path alongside `result_file`.
+pub fn launch_marker_path(result_file: &Path) -> PathBuf {
+    result_file.with_file_name(LAUNCH_MARKER_FILENAME)
+}
+
+/// Creates the diagnostic-only launch marker file using `create_new(true)` (no `sync_all`).
+pub fn write_launch_marker(result_file: &Path) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let _file = opts.open(launch_marker_path(result_file))?;
+    Ok(())
+}
+
+/// Returns `true` if the sibling launch marker exists and is a regular file
+/// (rejecting symlinks and directories).
+pub fn read_launch_marker(result_file: &Path) -> bool {
+    fs::symlink_metadata(launch_marker_path(result_file)).is_ok_and(|m| m.file_type().is_file())
 }
 
 /// Atomically writes `result` to `target` via `<target>.tmp` created with

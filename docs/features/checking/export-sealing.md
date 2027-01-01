@@ -17,9 +17,9 @@ no-follow binary verification and private staging (`checker`; see
 [Dual proof checkers and synthesis](dual-checkers.md)), proof-side axiom and
 `krino.canon/0` standard-axiom canonical digest analysis (`analyze`; see
 [Proof analysis and statement comparison](analysis-comparison.md)), as well as
-untrusted host dual-checker orchestration (`krino-check-runner`). End-to-end CI
-runs with pinned real checker binaries over frozen samples, statement
-comparison, and acceptance policy evaluation remain planned.
+untrusted host dual-checker orchestration and pinned-toolchain frozen-sample
+end-to-end checker runs (`krino-check-runner`). Statement comparison and
+acceptance policy evaluation remain planned.
 
 ## Trust boundary
 
@@ -603,7 +603,8 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
 - **Pinned-toolchain integration tests**
   (`crates/krino-check/tests/leanexport_header.rs`,
   `crates/krino-check/tests/leanexport_closure_seal.rs`,
-  `crates/krino-export/tests/leanexport_pipeline.rs`): marked
+  `crates/krino-export/tests/leanexport_pipeline.rs`,
+  `crates/krino-check-runner/tests/pinned_corpus_e2e.rs`): marked
   `#[ignore = "requires pinned Lean toolchain"]` and executed automatically by
   the `lean` step of `cargo xtask check` on 64-bit Arm Linux.
 
@@ -622,10 +623,10 @@ KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path c
 
 ## Limits and planned work
 
-- Host orchestration of `con-ron` and `leanchecker-paranoid` is implemented
-  outside `krino-check` (which starts no process) in `krino-check-runner`; see
-  [Dual proof checkers and synthesis](dual-checkers.md). End-to-end CI runs
-  with pinned real checker binaries over frozen samples, statement comparison
+- Host orchestration and pinned-toolchain frozen-sample end-to-end runs of
+  `con-ron` and `leanchecker-paranoid` are implemented outside `krino-check`
+  (which starts no process) in `krino-check-runner`; see
+  [Dual proof checkers and synthesis](dual-checkers.md). Statement comparison
   (including verifying that depended-on definitions match between proof and
   statement exports), axiom and unfinished-item analysis, and acceptance policy
   evaluation remain planned. See [Scope](../../scope.md),

@@ -181,6 +181,10 @@ pub struct CheckerRunRecord {
     pub stderr: String,
     pub stderr_truncated: bool,
     pub zero_declarations: bool,
+    /// Diagnostic-only flag populated from the untrusted worker's post-spawn
+    /// `create_new(true)` launch marker (`checker.launched`); never
+    /// participates in exit-code classification, synthesis, or acceptance.
+    pub checker_launched: bool,
     pub resource_usage: CheckerResourceUsage,
     pub diagnostic_notes: Vec<String>,
     pub cleanup_errors: Vec<String>,
