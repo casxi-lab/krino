@@ -2151,6 +2151,25 @@ mod tests {
             .kind(),
             ExportLoadErrorKind::DigestMismatch
         );
+        // Manifest byte cap stops reading BEFORE trailing garbage bytes past manifest length,
+        // reporting DigestMismatch (without the cap, parsing line 5 would report MalformedJson).
+        let trailing_garbage_path = dir.join("proof-trailing-garbage.ndjson");
+        let mut extended = sample.clone();
+        extended.push_str("NOT_VALID_JSON\n");
+        std::fs::write(&trailing_garbage_path, extended.as_bytes()).unwrap();
+        assert_eq!(
+            load_export_file_single_pass(
+                &trailing_garbage_path,
+                &good_entry,
+                &expected_hdr,
+                &["T"],
+                ExportLimits::default(),
+            )
+            .unwrap_err()
+            .kind(),
+            ExportLoadErrorKind::DigestMismatch
+        );
+
         assert_eq!(
             load_export_file_single_pass(
                 &valid_path,
