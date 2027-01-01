@@ -92,6 +92,30 @@ fn fixed_argv_builders_never_include_forbidden_flags_and_forward_budget() {
             "Demo",
             "Demo.lean",
             "spans.json",
+            "250000",
+            "--",
+            "Demo.t1",
+        ]
+    );
+    let default_hb_args = build_lean_extract_args(
+        "extract.lean",
+        "Demo",
+        "Demo.lean",
+        "spans.json",
+        &["Demo.t1"],
+        &JobBudget::new(1, 1_000_000_000),
+    );
+    assert_eq!(
+        default_hb_args,
+        vec![
+            "-j",
+            "1",
+            "--run",
+            "extract.lean",
+            "Demo",
+            "Demo.lean",
+            "spans.json",
+            "default",
             "--",
             "Demo.t1",
         ]
@@ -241,7 +265,7 @@ fn parses_untrusted_span_json_strictly_and_enforces_exact_target_bijection() {
 
     // Unknown key, wrong field type, duplicate JSON key, CR, oversized, and invalid span rejected.
     for bad in [
-        format!("{{\"theorems\":[],\"extra\":1}}"),
+        "{\"theorems\":[],\"extra\":1}".to_owned(),
         format!(
             "{{\"theorems\":[{{\"name\":\"a\",\"start\":{a_start},\"end\":{a_end},\"x\":1}}]}}"
         ),
@@ -349,8 +373,8 @@ mod linux_host_mock_tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     use krino_check::export::ExportLimits;
@@ -361,11 +385,12 @@ mod linux_host_mock_tests {
     };
     use krino_export::{
         ExportDispatch, ExportOptions, ExportRequest, ExportRunError, ExportSide,
-        StatementSideMode, ToolchainPaths, export_and_seal, make_export_resolver,
+        MAX_ELAB_DIAGNOSTICS_BYTES, StatementSideMode, ToolchainPaths, export_and_seal,
+        make_export_resolver,
     };
     use krino_job::{
-        CgroupPolicy, HostBackend, HostBackendConfig, JobBudget, JobClock, JobLayer, TerminalState,
-        Versions,
+        CgroupPolicy, CompletedOutcome, HostBackend, HostBackendConfig, JobBudget, JobClock,
+        JobLayer, SemanticError, TerminalState, Versions,
     };
 
     use super::TempDir;
@@ -402,16 +427,47 @@ mod linux_host_mock_tests {
         )
     }
 
-    fn make_layer() -> (JobLayer<HostBackend, MonotonicClock>, ExportDispatch) {
+    fn make_layer_with_handoff_recorder() -> (
+        JobLayer<HostBackend, MonotonicClock>,
+        ExportDispatch,
+        Arc<Mutex<Vec<PathBuf>>>,
+    ) {
         let dispatch = ExportDispatch::new();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_clone = recorded.clone();
+        let base_resolver = make_export_resolver(&dispatch);
         let clock = MonotonicClock::new();
         let cfg = HostBackendConfig {
             cgroup_policy: CgroupPolicy::ForceFallbackNoCgroup,
             ..HostBackendConfig::default()
         };
-        let backend = HostBackend::new(clock.fork(), cfg, make_export_resolver(&dispatch))
-            .expect("HostBackend::new");
-        (JobLayer::new(backend, clock), dispatch)
+        let backend = HostBackend::new(clock.fork(), cfg, move |req| {
+            let spec = base_resolver(req);
+            if let Some(root) = &spec.handoff_root {
+                rec_clone
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(root.clone());
+            }
+            spec
+        })
+        .expect("HostBackend::new");
+        (JobLayer::new(backend, clock), dispatch, recorded)
+    }
+
+    fn assert_all_handoffs_removed(recorded: &Arc<Mutex<Vec<PathBuf>>>) {
+        let paths = recorded.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            !paths.is_empty(),
+            "expected at least one recorded handoff_root"
+        );
+        for p in paths.iter() {
+            assert!(
+                !p.exists(),
+                "handoff_root '{}' must be removed after job failure/kill/cancel",
+                p.display()
+            );
+        }
     }
 
     #[test]
@@ -597,12 +653,17 @@ mod linux_host_mock_tests {
 
         let lean_logged = fs::read_to_string(&lean_log).unwrap();
         assert!(lean_logged.contains("-j 2 --memory 512 -DmaxHeartbeats=200000"));
+        assert!(lean_logged.contains("200000 -- Demo"));
         assert!(lean_logged.contains("LEAN_ABORT_ON_PANIC=1"));
         assert!(lean_logged.contains("PATH=UNSET"));
         assert!(lean_logged.contains("KRINO_HOST_MARKER=UNSET"));
         assert!(!lean_logged.contains("TMPDIR=/tmp\n"));
         // Every lean invocation starts in a clean dir with 0 pre-existing .olean files.
         assert_eq!(lean_logged.matches("HAS_PROOF_OLEAN=0").count(), 3);
+        assert!(
+            dispatch.is_empty(),
+            "single-slot dispatch must be empty after run"
+        );
 
         let exp_logged = fs::read_to_string(&export_log).unwrap();
         assert!(exp_logged.contains("LEAN_NUM_THREADS=2"));
@@ -625,7 +686,36 @@ mod linux_host_mock_tests {
         let fail_lean = tc_root.join("lean-elab-err");
         write_exec_script(
             &fail_lean,
-            "#!/bin/sh\necho 'DemoMod.lean:1:0: error: type mismatch' >&2\nexit 1\n",
+            "#!/bin/sh\n\
+             echo 'stderr noise line' >&2\n\
+             echo 'DemoMod.lean:1:0: error: type mismatch on stdout'\n\
+             head -c 262144 /dev/zero | tr '\\0' 'z'\n\
+             exit 1\n",
+        );
+        let span_exit3_lean = tc_root.join("lean-span-exit3");
+        write_exec_script(
+            &span_exit3_lean,
+            "#!/bin/sh\n\
+             for a in \"$@\"; do\n\
+               if [ \"$a\" = \"--run\" ]; then echo 'no canonical span' >&2; exit 3; fi\n\
+             done\n\
+             while [ \"$1\" != \"-o\" ]; do shift; done\n\
+             printf 'o' > \"$2\"\n",
+        );
+        let ok_exp = tc_root.join("exp-ok");
+        write_exec_script(
+            &ok_exp,
+            &format!("#!/bin/sh\n{}", minimal_valid_export_sh("Demo")),
+        );
+        let exp_exit3 = tc_root.join("exp-exit3");
+        write_exec_script(
+            &exp_exit3,
+            "#!/bin/sh\necho 'exporter code 3' >&2\nexit 3\n",
+        );
+        let exp_exit4 = tc_root.join("exp-exit4");
+        write_exec_script(
+            &exp_exit4,
+            "#!/bin/sh\necho 'exporter code 4' >&2\nexit 4\n",
         );
         let big_exp = tc_root.join("exp-big");
         write_exec_script(
@@ -643,9 +733,9 @@ mod linux_host_mock_tests {
         let src = b"theorem Demo : True := trivial\n";
         let cancel = AtomicBool::new(false);
 
-        // 1. Oversized export -> ExportOversized, output_dir not created.
+        // 1. Oversized export -> ExportOversized, output_dir not created, handoff_root deleted.
         {
-            let (mut layer, dispatch) = make_layer();
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
             let session = layer.open_session().unwrap();
             let tc = ToolchainPaths {
                 root: tc_root.clone(),
@@ -687,11 +777,13 @@ mod linux_host_mock_tests {
                 }
             ));
             assert!(!out_dir.exists());
+            assert!(dispatch.is_empty());
+            assert_all_handoffs_removed(&handoffs);
         }
 
-        // 2. Truncated (no trailing LF) -> ExportTruncated, output_dir not created.
+        // 2. Truncated (no trailing LF) -> ExportTruncated, handoff_root deleted.
         {
-            let (mut layer, dispatch) = make_layer();
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
             let session = layer.open_session().unwrap();
             let tc = ToolchainPaths {
                 root: tc_root.clone(),
@@ -730,11 +822,12 @@ mod linux_host_mock_tests {
                 }
             ));
             assert!(!out_dir.exists());
+            assert_all_handoffs_removed(&handoffs);
         }
 
-        // 3. Elaboration error -> ElaborationFailed { side: Proof, diagnostics } with bounded diagnostics.
+        // 3. Elaboration error with noisy stderr + stdout error + 256 KiB flood -> bounded combined diagnostics.
         {
-            let (mut layer, dispatch) = make_layer();
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
             let session = layer.open_session().unwrap();
             let tc = ToolchainPaths {
                 root: tc_root.clone(),
@@ -768,16 +861,111 @@ mod linux_host_mock_tests {
             match err {
                 ExportRunError::ElaborationFailed { side, diagnostics } => {
                     assert_eq!(side, ExportSide::Proof);
-                    assert!(diagnostics.contains("type mismatch"), "{diagnostics:?}");
+                    assert!(diagnostics.len() <= MAX_ELAB_DIAGNOSTICS_BYTES);
+                    assert!(
+                        diagnostics.contains("type mismatch on stdout"),
+                        "stdout error must not be dropped when stderr is non-empty: {diagnostics:?}"
+                    );
                 }
                 other => panic!("expected ElaborationFailed, got {other:?}"),
             }
             assert!(!out_dir.exists());
+            assert_all_handoffs_removed(&handoffs);
         }
 
-        // 4. Real forced kill via short time budget + zero grace -> JobFailed preserving ResourceExhausted.
+        // 4. Child exit codes 3 & 4 from leanexport map to JobFailed (exit 1), NEVER ExportOversized/Truncated;
+        //    span extractor exit code 3 maps to SpanExtractionFailed, NEVER ExportOversized.
+        for (bin, label) in [(&exp_exit3, "exit-3"), (&exp_exit4, "exit-4")] {
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
+            let session = layer.open_session().unwrap();
+            let tc = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: ok_lean.clone(),
+                leanexport: bin.clone(),
+                expected_lean_sha256: sha256(&fs::read(&ok_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(bin).unwrap()),
+            };
+            let out_dir = tmp.path().join(format!("out-child-{label}"));
+            let err = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &out_dir,
+                    statement_mode: StatementSideMode::ProofOnly,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    ExportRunError::JobFailed {
+                        side: ExportSide::Proof,
+                        terminal: TerminalState::Completed(CompletedOutcome::SemanticError(
+                            SemanticError::NonZeroExit(1)
+                        )),
+                        ..
+                    }
+                ),
+                "leanexport {label} must map to JobFailed(NonZeroExit(1)), got {err:?}"
+            );
+            assert_all_handoffs_removed(&handoffs);
+        }
         {
-            let (mut layer, dispatch) = make_layer();
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
+            let session = layer.open_session().unwrap();
+            let tc = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: span_exit3_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&span_exit3_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let out_dir = tmp.path().join("out-span-exit3");
+            let err = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &out_dir,
+                    statement_mode: StatementSideMode::RewriteToSorry,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, ExportRunError::SpanExtractionFailed(ref m) if m.contains("no canonical span")),
+                "span extractor exit 3 must map to SpanExtractionFailed, got {err:?}"
+            );
+            assert!(!out_dir.exists());
+            assert_all_handoffs_removed(&handoffs);
+        }
+
+        // 5. Real forced kill via short time budget + short grace -> JobFailed preserving ResourceExhausted,
+        //    and HandoffDir is confirmed deleted by parent.
+        {
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
             let session = layer.open_session().unwrap();
             let tc = ToolchainPaths {
                 root: tc_root.clone(),
@@ -820,11 +1008,12 @@ mod linux_host_mock_tests {
                 "expected JobFailed(ResourceExhausted), got {err:?}"
             );
             assert!(!out_dir.exists());
+            assert_all_handoffs_removed(&handoffs);
         }
 
-        // 5. Caller cancellation via AtomicBool -> JobFailed preserving Cancelled.
+        // 6. Caller cancellation via AtomicBool -> JobFailed preserving Cancelled, HandoffDir deleted.
         {
-            let (mut layer, dispatch) = make_layer();
+            let (mut layer, dispatch, handoffs) = make_layer_with_handoff_recorder();
             let session = layer.open_session().unwrap();
             let tc = ToolchainPaths {
                 root: tc_root.clone(),
@@ -874,6 +1063,47 @@ mod linux_host_mock_tests {
                 "expected JobFailed(Cancelled), got {err:?}"
             );
             assert!(!out_dir.exists());
+            assert_all_handoffs_removed(&handoffs);
+        }
+
+        // 7. Single-slot dispatch leaves no stale entry after a shutdown/failed submit.
+        {
+            let (mut layer, dispatch, _handoffs) = make_layer_with_handoff_recorder();
+            let session = layer.open_session().unwrap();
+            let _ = layer.shutdown();
+            let tc = ToolchainPaths {
+                root: tc_root.clone(),
+                lean: ok_lean.clone(),
+                leanexport: ok_exp.clone(),
+                expected_lean_sha256: sha256(&fs::read(&ok_lean).unwrap()),
+                expected_leanexport_sha256: sha256(&fs::read(&ok_exp).unwrap()),
+            };
+            let err = export_and_seal(
+                &mut layer,
+                &dispatch,
+                session,
+                Versions::new(1, 1, 1),
+                &tc,
+                &ExportOptions {
+                    budget: JobBudget::new(1, 500_000_000),
+                    limits: ExportLimits::default(),
+                    worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+                },
+                &ExportRequest {
+                    module_name: "DemoMod",
+                    source: src,
+                    targets: &["Demo"],
+                    output_dir: &tmp.path().join("out-shutdown"),
+                    statement_mode: StatementSideMode::ProofOnly,
+                },
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(matches!(err, ExportRunError::IoError(_)));
+            assert!(
+                dispatch.is_empty(),
+                "dispatch slot must be cleared even when submit_single fails before resolver"
+            );
         }
     }
 }

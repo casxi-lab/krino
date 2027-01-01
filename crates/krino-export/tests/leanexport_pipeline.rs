@@ -379,7 +379,8 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
 
         // 2. Syntax-coverage fixtures (outside the 7 corpus theorems):
         //    private theorem, where local defs, termination_by + decreasing_by,
-        //    whereStructInst, declValEqns, and multibyte UTF-8 characters.
+        //    whereStructInst, declValEqns, mutual block theorems, `open ... in theorem`,
+        //    `set_option ... in theorem`, and multibyte UTF-8 characters.
         let syntax_src = concat!(
             "-- αβγ UTF-8 boundary check\n",
             "private theorem hidden_add (n : Nat) : n + 0 = n := by\n",
@@ -409,6 +410,17 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
             "theorem with_eqns : ∀ n : Nat, n = n\n",
             "  | 0 => rfl\n",
             "  | k + 1 => congrArg Nat.succ (with_eqns k)\n",
+            "\n",
+            "mutual\n",
+            "  theorem mut_left : 0 = 0 := rfl\n",
+            "  theorem mut_right : 1 = 1 := rfl\n",
+            "end\n",
+            "\n",
+            "open Nat in\n",
+            "theorem with_open_in (n : Nat) : add n 0 = n := add_zero n\n",
+            "\n",
+            "set_option autoImplicit false in\n",
+            "theorem with_set_option_in (n : Nat) : n = n := rfl\n",
         );
         let syntax_targets = [
             "_private.SyntaxCov.0.hidden_add",
@@ -416,6 +428,10 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
             "with_termination",
             "with_where_struct",
             "with_eqns",
+            "mut_left",
+            "mut_right",
+            "with_open_in",
+            "with_set_option_in",
         ];
         let syntax_out_dir = tmp.path().join("bundle-syntax");
         let syntax_outcome = export_and_seal(
@@ -452,6 +468,53 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
         run_paranoid_oracle(&paranoid, syntax_handoff.statement_path().unwrap());
         syntax_handoff.reverify_after_check().unwrap();
         syntax_handoff.close().unwrap();
+
+        // 2b. Verify non-default `maxHeartbeats` budget reaches user source elaboration in all
+        //     three Compile jobs (proof compile, span extraction, statement compile).
+        let hb_src = concat!(
+            "import Lean\n",
+            "open Lean Elab Command in\n",
+            "run_cmd do\n",
+            "  let hb := (← getOptions).getNat `maxHeartbeats 200000\n",
+            "  if hb != 345678 then\n",
+            "    throwError s!\"expected maxHeartbeats=345678, got {hb}\"\n",
+            "theorem hb_checked : True := trivial\n",
+        );
+        let hb_options = ExportOptions {
+            budget: JobBudget::new(2, 5_000_000_000).with_max_heartbeats(Some(345_678)),
+            limits: ExportLimits::default(),
+            worker_bin: PathBuf::from(env!("CARGO_BIN_EXE_krino-export-worker")),
+        };
+        let hb_out_dir = tmp.path().join("bundle-heartbeats");
+        let hb_outcome = export_and_seal(
+            &mut layer,
+            &dispatch,
+            session,
+            Versions::new(1, 1, 98),
+            &tc,
+            &hb_options,
+            &ExportRequest {
+                module_name: "HeartbeatCheck",
+                source: hb_src.as_bytes(),
+                targets: &["hb_checked"],
+                output_dir: &hb_out_dir,
+                statement_mode: StatementSideMode::RewriteToSorry,
+            },
+            &cancel,
+        )
+        .expect("non-default maxHeartbeats must propagate to proof, span-extraction, and statement jobs");
+        let hb_handoff = open_for_check(
+            &hb_outcome.bundle.manifest_path,
+            &hb_out_dir,
+            &priv_parent,
+            hb_outcome.bundle.seal_digest,
+            ExportLimits::default(),
+        )
+        .expect("open_for_check accepts heartbeat-checked dual bundle");
+        run_paranoid_oracle(&paranoid, hb_handoff.proof_path());
+        run_paranoid_oracle(&paranoid, hb_handoff.statement_path().unwrap());
+        hb_handoff.reverify_after_check().unwrap();
+        hb_handoff.close().unwrap();
 
         // 3. Empirical leanexport behavior on numeric name segments & invalid/missing names:
         //    - `_private.SyntaxCov.0.hidden_add` contains real numeric segment `0` and exports cleanly
@@ -530,7 +593,7 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
         ));
         assert!(!bad_dir.exists());
 
-        // Statement-side elaboration failure when proof side fails elaboration reports ElaborationFailed.
+        // Proof-side elaboration failure reports ElaborationFailed with real Lean diagnostic text.
         let bad_src_dir = tmp.path().join("bad-elab");
         let elab_err = export_and_seal(
             &mut layer,
@@ -549,13 +612,16 @@ fn pinned_corpus_and_syntax_fixtures_end_to_end_dual_seal_and_name_edges() {
             &cancel,
         )
         .unwrap_err();
-        assert!(matches!(
-            elab_err,
-            ExportRunError::ElaborationFailed {
-                side: ExportSide::Proof,
-                ..
+        match elab_err {
+            ExportRunError::ElaborationFailed { side, diagnostics } => {
+                assert_eq!(side, ExportSide::Proof);
+                assert!(
+                    diagnostics.contains("type mismatch") || diagnostics.contains("False"),
+                    "expected real Lean elaboration error in diagnostics, got {diagnostics:?}"
+                );
             }
-        ));
+            other => panic!("expected ElaborationFailed, got {other:?}"),
+        }
         assert!(!bad_src_dir.exists());
     }
 }

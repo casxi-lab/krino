@@ -161,12 +161,16 @@ check operates on the exact artifact that was sealed.
     structural format of `source_sha256`, `exporter_sha256`, and
     `compile_job_id` and binds them into the canonical seal digest. When
     orchestrated via `krino-export`, `ToolchainPaths::verify_digests` verifies
-    both `lean` and `leanexport` SHA-256 digests against the caller's expected
-    pinned digests (sourced from `toolchain/lean.toml` in tests) before launching
-    any job, computes `source_sha256` from the input source bytes, and records
-    the **proof-side** `krino-job` `JobId` as the manifest's single
-    `compile_job_id` field (the independent statement-side `JobId` is returned
-    separately in `ExportSideOutput::compile_job_id`).
+    the SHA-256 digests of the `lean` and `leanexport` executables against the
+    caller's expected pinned digests (sourced from `toolchain/lean.toml` in
+    tests) before launching any job, computes `source_sha256` from the input
+    source bytes, and records the **proof-side** `krino-job` `JobId` as the
+    manifest's single `compile_job_id` field (the independent statement-side
+    `JobId` is returned separately in `ExportSideOutput::compile_job_id`). Note
+    that `verify_digests` covers only the two executables themselves (not the
+    shared libraries they dynamically load from `lib/lean/`, which are covered
+    by the release package digest), and a time-of-check to time-of-use window
+    remains between digest verification and process execution on the host.
 - **Opening for check (`open_for_check`).** Opens the manifest and each export
   file using `O_NOFOLLOW | O_NONBLOCK` on Unix (rejecting symlinks, FIFOs,
   directories, and other non-regular files without blocking), rejects `.olean`
@@ -274,15 +278,23 @@ caller-owned `JobLayer<HostBackend, C>`:
   is embedded via `include_str!` (`EXTRACT_PROOF_SPANS_LEAN`) and written into
   the span-extraction job's private scratch directory at runtime. It runs via
   `lean --run`, which interprets the krino helper script and elaborates the
-  user source, carrying the same untrusted execution risk tier as normal
-  compilation (`Compile(ExecRight::None)`). Its JSON output is treated as
-  untrusted input capped at `MAX_SPAN_REPORT_BYTES` (256 KiB), parsed strictly
-  with `krino_check::json::parse_json`, and accepted only when the reported
-  theorem names form an exact 1-to-1 bijection with `request.targets` (zero
-  extra names, zero omissions, zero duplicates). **Target-only rewriting:**
-  only the requested target theorems are rewritten to `:= sorry` (rather than
-  every theorem in the file) so an untrusted extractor cannot smuggle spans for
-  unrelated declarations or definitions outside the target set.
+  user source using the forwarded `maxHeartbeats` budget option, carrying the
+  same untrusted execution risk tier as normal compilation
+  (`Compile(ExecRight::None)`). The extractor recognizes direct `theorem`
+  declarations at top level, inside `namespace` / `section`, inside `mutual`
+  blocks, and after `... in` command modifiers (such as `open ... in theorem`
+  and `set_option ... in theorem`), covering `declValSimple`, `declValEqns`,
+  `whereStructInst`, `where`, `termination_by`, `decreasing_by`, and
+  `private theorem`; it does not recognize macro-generated theorems, `lemma`
+  aliases, or non-`theorem` declarations (`def`, `instance`, `axiom`). Its JSON
+  output is treated as untrusted input capped at `MAX_SPAN_REPORT_BYTES`
+  (256 KiB), parsed strictly with `krino_check::json::parse_json`, and accepted
+  only when the reported theorem names form an exact 1-to-1 bijection with
+  `request.targets` (zero extra names, zero omissions, zero duplicates).
+  **Target-only rewriting:** only the requested target theorems are rewritten
+  to `:= sorry` (rather than every theorem in the file) so an untrusted
+  extractor cannot smuggle spans for unrelated declarations or definitions
+  outside the target set.
 - **Independent statement-side job and safe handoff reading.** After
   `krino-check` rewrites and verifies the source, statement-side compilation
   and export run in a fresh `Compile(ExecRight::None)` job with a new empty
@@ -301,10 +313,15 @@ caller-owned `JobLayer<HostBackend, C>`:
   `validate_export_targets` reject empty, duplicate, whitespace/control, and
   leading-`-` names up front. Failures distinguish
   `ToolchainDigestMismatch`, `ElaborationFailed { side, diagnostics }` (bounded
-  to `MAX_ELAB_DIAGNOSTICS_BYTES`, 16 KiB), `ExportOversized`,
+  to `MAX_ELAB_DIAGNOSTICS_BYTES`, 16 KiB, preserving combined stdout and
+  stderr while draining excess output without closing child pipes; any non-zero
+  non-signaled exit from `lean` reports `ElaborationFailed`, which may also
+  include environment failures such as inability to write `.olean`, so callers
+  inspect `diagnostics` for the specific cause), `ExportOversized`,
   `ExportTruncated`, `SpanExtractionFailed`, `RewriteFailed`, `InvalidExport`,
   `SealFailed`, and `JobFailed { side, terminal, detail }` preserving the raw
-  `krino_job::TerminalState`.
+  `krino_job::TerminalState`. Worker exit codes for oversized/truncated/span
+  errors are never confused with raw child process exit codes.
 - **Empirical `leanexport` determinism and name behavior.** On the pinned
   4.37.1 AArch64 Linux toolchain, the pinned-toolchain suite
   (`crates/krino-export/tests/leanexport_pipeline.rs`) verifies byte-for-byte

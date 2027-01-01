@@ -8,12 +8,13 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use krino_export::{
-    EXTRACT_PROOF_SPANS_LEAN, WORKER_EXIT_ELAB_ERROR, WORKER_EXIT_EXPORT_OVERSIZED,
-    WORKER_EXIT_EXPORT_TRUNCATED, WORKER_EXIT_USAGE, bound_diagnostics, build_lean_compile_args,
-    build_lean_extract_args, build_leanexport_args, validate_export_targets, validate_module_name,
+    EXTRACT_PROOF_SPANS_LEAN, MAX_ELAB_DIAGNOSTICS_BYTES, WORKER_EXIT_ELAB_ERROR,
+    WORKER_EXIT_EXPORT_OVERSIZED, WORKER_EXIT_EXPORT_TRUNCATED, WORKER_EXIT_SPAN_EXTRACTOR_ERROR,
+    WORKER_EXIT_USAGE, bound_diagnostics, build_lean_compile_args, build_lean_extract_args,
+    build_leanexport_args, validate_export_targets, validate_module_name,
 };
 use krino_job::{JobBudget, REPORT_FILE_ENV};
 
@@ -59,6 +60,55 @@ fn validate_single_filename(name: &str) -> Result<(), String> {
         return Err(format!("invalid output filename {name:?}"));
     }
     Ok(())
+}
+
+/// Drains `reader` completely until EOF (preventing child SIGPIPE), retaining
+/// at most `cap` bytes in memory and discarding any excess.
+fn drain_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if kept.len() < cap {
+                    let take = (cap - kept.len()).min(n);
+                    kept.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    kept
+}
+
+/// Runs `cmd` while draining both stdout and stderr completely to EOF with a
+/// hard per-stream memory ceiling, returning combined diagnostics from both streams.
+fn run_command_bounded(
+    cmd: &mut Command,
+    per_stream_cap: usize,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let h_out = std::thread::spawn(move || drain_bounded(stdout, per_stream_cap));
+    let h_err = std::thread::spawn(move || drain_bounded(stderr, per_stream_cap));
+    let status = child.wait()?;
+    let out_bytes = h_out.join().unwrap_or_default();
+    let err_bytes = h_err.join().unwrap_or_default();
+
+    let mut combined = Vec::with_capacity(out_bytes.len() + err_bytes.len() + 1);
+    if !out_bytes.is_empty() {
+        combined.extend_from_slice(&out_bytes);
+    }
+    if !err_bytes.is_empty() {
+        if !combined.is_empty() && !combined.ends_with(b"\n") {
+            combined.push(b'\n');
+        }
+        combined.extend_from_slice(&err_bytes);
+    }
+    Ok((status, combined))
 }
 
 fn parse_common_args(
@@ -240,22 +290,18 @@ fn run_compile_and_export(args: &[String]) -> ExitCode {
     }
 
     let compile_args = build_lean_compile_args(&olean_file, &lean_file, &cfg.budget);
-    let compile_out =
-        match clean_command(&cfg.lean_bin, &compile_args, &scratch, &cfg.tc_root).output() {
-            Ok(o) => o,
+    let mut compile_cmd = clean_command(&cfg.lean_bin, &compile_args, &scratch, &cfg.tc_root);
+    let (compile_status, compile_diag) =
+        match run_command_bounded(&mut compile_cmd, MAX_ELAB_DIAGNOSTICS_BYTES) {
+            Ok(v) => v,
             Err(e) => {
                 eprintln!("failed to spawn lean: {e}");
                 return exit_code(1);
             }
         };
-    if !compile_out.status.success() {
-        let diag = if compile_out.stderr.is_empty() {
-            &compile_out.stdout
-        } else {
-            &compile_out.stderr
-        };
-        eprintln!("{}", bound_diagnostics(diag));
-        if compile_out.status.code().is_some() {
+    if !compile_status.success() {
+        eprintln!("{}", bound_diagnostics(&compile_diag));
+        if compile_status.code().is_some() {
             let _ = write_report("final elaboration_error\n");
             return exit_code(WORKER_EXIT_ELAB_ERROR);
         }
@@ -296,12 +342,9 @@ fn run_compile_and_export(args: &[String]) -> ExitCode {
     };
 
     let mut stdout = child.stdout.take().expect("piped stdout");
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let stderr_handle = std::thread::spawn(move || {
-        let mut err_buf = Vec::new();
-        let _ = stderr.by_ref().take(16 * 1024).read_to_end(&mut err_buf);
-        err_buf
-    });
+    let stderr = child.stderr.take().expect("piped stderr");
+    let stderr_handle =
+        std::thread::spawn(move || drain_bounded(stderr, MAX_ELAB_DIAGNOSTICS_BYTES));
 
     let (mut total, mut last_byte, mut oversized, mut io_failed) = (0u64, None, false, None);
     let mut buf = [0u8; 8192];
@@ -355,12 +398,13 @@ fn run_compile_and_export(args: &[String]) -> ExitCode {
         return abort("failed waiting for leanexport".to_owned(), 1, tmp_file);
     };
     if !status.success() {
+        // Never forward raw child exit codes (which could collide with worker codes 2..=5).
         return abort(
             format!(
                 "leanexport exited with {status}: {}",
                 bound_diagnostics(&stderr_bytes)
             ),
-            status.code().unwrap_or(1).max(1),
+            1,
             tmp_file,
         );
     }
@@ -415,27 +459,28 @@ fn run_extract_spans(args: &[String]) -> ExitCode {
         &t_refs,
         &cfg.budget,
     );
-    let out = match clean_command(&cfg.lean_bin, &extract_args, &scratch, &cfg.tc_root).output() {
-        Ok(o) => o,
+    let mut cmd = clean_command(&cfg.lean_bin, &extract_args, &scratch, &cfg.tc_root);
+    let (status, diag) = match run_command_bounded(&mut cmd, MAX_ELAB_DIAGNOSTICS_BYTES) {
+        Ok(v) => v,
         Err(e) => {
             let _ = fs::remove_file(&tmp_path);
             eprintln!("failed to spawn lean --run for span extraction: {e}");
             return exit_code(1);
         }
     };
-    if !out.status.success() {
+    if !status.success() {
         let _ = fs::remove_file(&tmp_path);
-        let diag = if out.stderr.is_empty() {
-            &out.stdout
-        } else {
-            &out.stderr
-        };
-        eprintln!("{}", bound_diagnostics(diag));
-        if out.status.code() == Some(WORKER_EXIT_ELAB_ERROR) {
+        eprintln!(
+            "span extractor exited with {status}: {}",
+            bound_diagnostics(&diag)
+        );
+        if status.code() == Some(WORKER_EXIT_ELAB_ERROR) {
             let _ = write_report("final elaboration_error\n");
             return exit_code(WORKER_EXIT_ELAB_ERROR);
         }
-        return exit_code(out.status.code().unwrap_or(1).max(1));
+        // Map any non-elaboration extractor exit code (including script code 3) to
+        // WORKER_EXIT_SPAN_EXTRACTOR_ERROR so it never collides with ExportOversized/Truncated.
+        return exit_code(WORKER_EXIT_SPAN_EXTRACTOR_ERROR);
     }
 
     let size = match fs::symlink_metadata(&tmp_path) {
@@ -443,11 +488,11 @@ fn run_extract_spans(args: &[String]) -> ExitCode {
         Ok(_) => {
             let _ = fs::remove_file(&tmp_path);
             eprintln!("span report is not a regular file");
-            return exit_code(1);
+            return exit_code(WORKER_EXIT_SPAN_EXTRACTOR_ERROR);
         }
         Err(e) => {
             eprintln!("span report missing: {e}");
-            return exit_code(1);
+            return exit_code(WORKER_EXIT_SPAN_EXTRACTOR_ERROR);
         }
     };
     if size == 0 || size > cfg.max_bytes {
@@ -456,7 +501,7 @@ fn run_extract_spans(args: &[String]) -> ExitCode {
             "span report size {size} out of bounds (max {})",
             cfg.max_bytes
         );
-        return exit_code(WORKER_EXIT_EXPORT_OVERSIZED);
+        return exit_code(WORKER_EXIT_SPAN_EXTRACTOR_ERROR);
     }
     finish_handoff(&tmp_path, &final_path, &cfg.out_file, size)
 }

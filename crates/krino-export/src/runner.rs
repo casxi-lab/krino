@@ -4,7 +4,6 @@
 
 #![cfg(target_os = "linux")]
 
-use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -26,34 +25,42 @@ use krino_job::{
 use crate::{
     ExportOptions, ExportOutcome, ExportRequest, ExportRunError, ExportSide, ExportSideOutput,
     MAX_SPAN_REPORT_BYTES, StatementSideMode, ToolchainPaths, WORKER_EXIT_EXPORT_OVERSIZED,
-    WORKER_EXIT_EXPORT_TRUNCATED, bound_diagnostics, budget_memory_mb,
-    parse_and_verify_extracted_spans, read_handoff_file_checked, validate_export_targets,
-    validate_module_name,
+    WORKER_EXIT_EXPORT_TRUNCATED, WORKER_EXIT_SPAN_EXTRACTOR_ERROR, bound_diagnostics,
+    budget_memory_mb, parse_and_verify_extracted_spans, read_handoff_file_checked,
+    validate_export_targets, validate_module_name,
 };
 
-/// Shared command-dispatch queue connecting [`export_and_seal`] to a caller-owned
-/// [`HostBackend`] built with [`make_export_resolver`].
+/// Single-slot command-dispatch cell connecting [`export_and_seal`] to a
+/// caller-owned [`HostBackend`] built with [`make_export_resolver`].
+///
+/// Using a single slot (always cleared immediately after `submit_single`)
+/// guarantees that an early failure inside `HostBackend::submit` before calling
+/// the resolver can never leave a stale command spec for a later job.
 #[derive(Clone, Debug, Default)]
 pub struct ExportDispatch {
-    queue: Arc<Mutex<VecDeque<HostCommandSpec>>>,
+    slot: Arc<Mutex<Option<HostCommandSpec>>>,
 }
 
 impl ExportDispatch {
-    /// Creates an empty dispatch queue.
+    /// Creates an empty single-slot dispatch cell.
     pub fn new() -> Self {
         Self::default()
     }
-    fn push(&self, spec: HostCommandSpec) {
-        self.queue
+    /// Returns `true` when no pending command spec is waiting in the slot.
+    pub fn is_empty(&self) -> bool {
+        self.slot
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .push_back(spec);
+            .is_none()
     }
-    fn pop(&self) -> Option<HostCommandSpec> {
-        self.queue
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .pop_front()
+    fn set(&self, spec: HostCommandSpec) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec);
+    }
+    fn take(&self) -> Option<HostCommandSpec> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+    fn clear(&self) {
+        *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 
@@ -61,9 +68,9 @@ impl ExportDispatch {
 pub fn make_export_resolver(
     dispatch: &ExportDispatch,
 ) -> impl Fn(&BackendJobRequest) -> HostCommandSpec + 'static {
-    let q = dispatch.clone();
+    let cell = dispatch.clone();
     move |_req: &BackendJobRequest| {
-        q.pop()
+        cell.take()
             .unwrap_or_else(|| HostCommandSpec::new("/bin/false").with_forward_budget_args(false))
     }
 }
@@ -91,19 +98,18 @@ fn extract_bounded_diagnostics(rec: Option<&HostJobRecord>) -> String {
         return String::new();
     };
     let mut combined = Vec::new();
-    if let Some(err) = &rec.stderr_snapshot {
-        combined.extend_from_slice(err.head.as_bytes());
-        if !err.tail.is_empty() {
-            if !combined.is_empty() && !combined.ends_with(b"\n") {
-                combined.push(b'\n');
-            }
-            combined.extend_from_slice(err.tail.as_bytes());
-        }
-    }
-    if combined.is_empty()
-        && let Some(out) = &rec.stdout_snapshot
+    for snap in [&rec.stderr_snapshot, &rec.stdout_snapshot]
+        .into_iter()
+        .flatten()
     {
-        combined.extend_from_slice(out.head.as_bytes());
+        for part in [snap.head.as_bytes(), snap.tail.as_bytes()] {
+            if !part.is_empty() {
+                if !combined.is_empty() && !combined.ends_with(b"\n") {
+                    combined.push(b'\n');
+                }
+                combined.extend_from_slice(part);
+            }
+        }
     }
     bound_diagnostics(&combined)
 }
@@ -190,19 +196,22 @@ fn run_worker_job<C: JobClock>(
         .with_require_structured_report(false)
         .with_handoff_root(handoff_dir.path())
         .with_max_export_bytes(max_artifact_bytes);
-    dispatch.push(spec);
+    dispatch.set(spec);
 
     let snap = SnapshotDigest::new(*sha256(source_bytes).as_bytes());
     let role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
-    let job_id = match layer.submit_single(
+    let submit_res = layer.submit_single(
         JobSpec::single(session, versions),
         role,
         options.budget,
         snap,
-    ) {
+    );
+    // Always clear the single dispatch slot immediately after `submit_single` returns so an
+    // early error inside `HostBackend::submit` before calling the resolver never leaks a stale spec.
+    dispatch.clear();
+    let job_id = match submit_res {
         Ok(id) => id,
         Err(e) => {
-            let _ = dispatch.pop();
             let _ = handoff_dir.cleanup();
             return Err(ExportRunError::IoError(format!(
                 "submit {side} job failed: {e}"
@@ -262,6 +271,9 @@ fn run_worker_job<C: JobClock>(
             TerminalState::Completed(CompletedOutcome::SemanticError(
                 SemanticError::NonZeroExit(WORKER_EXIT_EXPORT_TRUNCATED),
             )) => Err(ExportRunError::ExportTruncated { side, detail: diag }),
+            TerminalState::Completed(CompletedOutcome::SemanticError(
+                SemanticError::NonZeroExit(WORKER_EXIT_SPAN_EXTRACTOR_ERROR),
+            )) => Err(ExportRunError::SpanExtractionFailed(diag)),
             other => Err(ExportRunError::JobFailed {
                 side,
                 terminal: other,

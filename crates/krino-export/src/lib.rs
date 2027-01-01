@@ -51,6 +51,8 @@ pub const WORKER_EXIT_ELAB_ERROR: i32 = 2;
 pub const WORKER_EXIT_EXPORT_OVERSIZED: i32 = 3;
 /// Exit code emitted by `krino-export-worker` when `leanexport` output is empty or misses `\n`.
 pub const WORKER_EXIT_EXPORT_TRUNCATED: i32 = 4;
+/// Exit code emitted by `krino-export-worker` when the span extractor fails (non-elaboration error).
+pub const WORKER_EXIT_SPAN_EXTRACTOR_ERROR: i32 = 5;
 /// Exit code emitted by `krino-export-worker` on invalid/unknown CLI arguments.
 pub const WORKER_EXIT_USAGE: i32 = 64;
 
@@ -351,6 +353,11 @@ pub fn build_lean_extract_args(
     args.push(module_name.to_owned());
     args.push(source_file.to_owned());
     args.push(out_json.to_owned());
+    args.push(
+        budget
+            .max_heartbeats
+            .map_or_else(|| "default".to_owned(), |hb| hb.to_string()),
+    );
     args.push("--".to_owned());
     args.extend(targets.iter().map(|t| (*t).to_owned()));
     args

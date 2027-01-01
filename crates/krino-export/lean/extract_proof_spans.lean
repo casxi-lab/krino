@@ -23,7 +23,15 @@ private partial def collectDeclNodes (stx : Syntax) : Array Syntax :=
   if stx.getKind == ``Lean.Parser.Command.declaration then
     #[stx]
   else if stx.getKind == ``Lean.Parser.Command.mutual then
-    stx.getArgs.foldl (fun acc arg => acc ++ collectDeclNodes arg) #[]
+    if stx.getNumArgs >= 2 then
+      stx[1].getArgs.foldl (fun acc arg => acc ++ collectDeclNodes arg) #[]
+    else
+      #[]
+  else if stx.getKind == ``Lean.Parser.Command.in then
+    if stx.getNumArgs >= 3 then
+      collectDeclNodes stx[2]
+    else
+      #[]
   else
     #[]
 
@@ -58,13 +66,23 @@ def main (args : List String) : IO UInt32 := do
   let targets := match tail with
     | "--" :: ts => ts
     | _ => []
-  let [modNameStr, srcPath, outPath] := head
+  let [modNameStr, srcPath, outPath, maxHbStr] := head
     | do
-      IO.eprintln "usage: extract_proof_spans.lean <module> <source> <out-json> -- <target...>"
+      IO.eprintln "usage: extract_proof_spans.lean <module> <source> <out-json> <max-heartbeats|default> -- <target...>"
       return 64
   if targets.isEmpty then
     IO.eprintln "no targets provided"
     return 64
+
+  let userOpts : Options ←
+    if maxHbStr == "default" then
+      pure Options.empty
+    else
+      match maxHbStr.toNat? with
+      | some hb => pure (Options.empty.setNat `maxHeartbeats hb)
+      | none =>
+        IO.eprintln s!"invalid maxHeartbeats argument: {maxHbStr}"
+        return 64
 
   let rawBytes ← IO.FS.readBinFile srcPath
   if rawBytes.any (· == 0x0d) then
@@ -80,7 +98,7 @@ def main (args : List String) : IO UInt32 := do
 
   let inputCtx := Parser.mkInputContext source srcPath
   let (header, parserState, messages) ← Parser.parseHeader inputCtx
-  let (env, messages) ← Elab.processHeader header {} messages inputCtx
+  let (env, messages) ← Elab.processHeader header userOpts messages inputCtx
   let env := env.setMainModule (modNameStr.toName)
   if messages.hasErrors then
     for msg in messages.toList do
@@ -88,7 +106,7 @@ def main (args : List String) : IO UInt32 := do
     return 2
 
   let mut pState := parserState
-  let mut cmdState := Command.mkState env messages {}
+  let mut cmdState := Command.mkState env messages userOpts
   let mut extracted : Array (String × Nat × Nat) := #[]
 
   repeat do
