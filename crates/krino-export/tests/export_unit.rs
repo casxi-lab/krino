@@ -507,7 +507,7 @@ mod linux_host_mock_tests {
                    echo \"LEAN_PATH=${{LEAN_PATH-UNSET}}\"\n\
                    echo \"LEAN_ABORT_ON_PANIC=${{LEAN_ABORT_ON_PANIC-UNSET}}\"\n\
                    echo \"TMPDIR=${{TMPDIR-UNSET}}\"\n\
-                   echo \"PATH=${{PATH-UNSET}}\"\n\
+                   echo \"ENV_PATH=$(/usr/bin/env | grep '^PATH=' || echo UNSET)\"\n\
                    echo \"KRINO_HOST_MARKER=${{KRINO_HOST_MARKER-UNSET}}\"\n\
                    echo \"HAS_PROOF_OLEAN=$(ls *.olean 2>/dev/null | wc -l)\"\n\
                    echo \"---\"\n\
@@ -547,7 +547,7 @@ mod linux_host_mock_tests {
                    echo \"LEAN_NUM_THREADS=${{LEAN_NUM_THREADS-UNSET}}\"\n\
                    echo \"LEAN_ABORT_ON_PANIC=${{LEAN_ABORT_ON_PANIC-UNSET}}\"\n\
                    echo \"TMPDIR=${{TMPDIR-UNSET}}\"\n\
-                   echo \"PATH=${{PATH-UNSET}}\"\n\
+                   echo \"ENV_PATH=$(/usr/bin/env | grep '^PATH=' || echo UNSET)\"\n\
                    echo \"KRINO_HOST_MARKER=${{KRINO_HOST_MARKER-UNSET}}\"\n\
                    echo \"---\"\n\
                  }} >> \"{}\"\n\
@@ -651,11 +651,16 @@ mod linux_host_mock_tests {
         handoff.reverify_after_check().unwrap();
         handoff.close().unwrap();
 
+        let fake_path_str = fake_path_dir.to_string_lossy();
         let lean_logged = fs::read_to_string(&lean_log).unwrap();
         assert!(lean_logged.contains("-j 2 --memory 512 -DmaxHeartbeats=200000"));
         assert!(lean_logged.contains("200000 -- Demo"));
         assert!(lean_logged.contains("LEAN_ABORT_ON_PANIC=1"));
-        assert!(lean_logged.contains("PATH=UNSET"));
+        assert!(lean_logged.contains("ENV_PATH=UNSET"), "{lean_logged}");
+        assert!(
+            !lean_logged.contains(fake_path_str.as_ref()),
+            "{lean_logged}"
+        );
         assert!(lean_logged.contains("KRINO_HOST_MARKER=UNSET"));
         assert!(!lean_logged.contains("TMPDIR=/tmp\n"));
         // Every lean invocation starts in a clean dir with 0 pre-existing .olean files.
@@ -668,7 +673,8 @@ mod linux_host_mock_tests {
         let exp_logged = fs::read_to_string(&export_log).unwrap();
         assert!(exp_logged.contains("LEAN_NUM_THREADS=2"));
         assert!(exp_logged.contains("LEAN_ABORT_ON_PANIC=1"));
-        assert!(exp_logged.contains("PATH=UNSET"));
+        assert!(exp_logged.contains("ENV_PATH=UNSET"), "{exp_logged}");
+        assert!(!exp_logged.contains(fake_path_str.as_ref()), "{exp_logged}");
         assert!(exp_logged.contains("KRINO_HOST_MARKER=UNSET"));
         assert_eq!(exp_logged.matches("ARGV=DemoMod -- Demo").count(), 2);
     }
