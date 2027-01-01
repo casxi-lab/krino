@@ -1,0 +1,45 @@
+# Small Lean programs compiled to native host binaries and exercised by
+# krino-build. Exit statuses stay outside 129..=192 so cgroup shell wrappers
+# and direct waitpid classify them identically.
+
+[[case]]
+name = "fib_args"
+exit = 0
+args = ["one", "two"]
+expected_stdout = "fib(10)=55\nargs=[one,two]\n"
+for = "Recursive Fibonacci computation, command-line argument forwarding, and clean exit 0."
+
+[[case]]
+name = "exit_code"
+exit = 7
+expected_stdout = "exit_seven\n"
+for = "Explicit non-zero UInt32 exit status outside the POSIX signal range."
+
+[[case]]
+name = "unit_io"
+exit = 0
+stdin = "hello\n"
+expected_stdout = "stdin:hello\n"
+for = "IO Unit entry point reading standard input to EOF and echoing to standard output."
+
+[[case]]
+name = "uncaught_io"
+exit = 1
+expected_stdout = ""
+expected_stderr_contains = ["uncaught exception:", "boom_io"]
+for = "Uncaught IO.userError producing exit status 1 and diagnostic output on standard error."
+
+[[case]]
+name = "mod_private"
+exit = 5
+args = ["alpha"]
+expected_stdout = "mod_helper=41 args=[alpha]\n"
+for = "Module-system file with a private helper and public main entry point."
+
+[[case]]
+name = "panic_multi"
+exit = 0
+args = ["both", "2"]
+expected_stdout = "step=0 val=0\nstep=1 val=0\noob=0\n"
+expected_stderr_contains = ["sample_panic_0", "sample_panic_1", "out of bounds"]
+for = "Runtime-driven repeated panic! calls and out-of-bounds array indexing without CSE collapse."

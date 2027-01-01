@@ -427,9 +427,10 @@ supports single- and multi-stage structured workers alongside three-stage
     wrapper is passed as `/bin/sh -c` argv (so `systemd-run --scope` does not
     perform systemd `$` value expansion on wrapper commands under current
     default systemd behavior, though future systemd versions could change that
-    default; `--unit` and `-p` values are numeric or sanitized). The wrapper
-    also exports `KRINO_START_FILE` solely for internal wrapper and
-    test-fixture coordination. Only after `verify_scope_path`
+    default; `--unit` and `-p` values are numeric or sanitized) and executes the
+    worker through `/usr/bin/env -i --` so no inherited host or systemd bus
+    variables leak into any worker role (`Compile`, `Run`, or `Check`). Only
+    after `verify_scope_path`
     succeeds does `HostBackend` open a `pidfd` for the reported worker PID and
     confirm `scope.contains_pid(worker_pid)` (opening `pidfd` strictly before
     checking membership to prevent PID reuse). If `.start` is missing or fails
@@ -517,16 +518,30 @@ supports single- and multi-stage structured workers alongside three-stage
   pipes have reached `EOF`, and `teardown_note` explicitly records that
   `setsid` descendants with closed stdio cannot be observed or proven stopped
   without cgroup v2.
-- **Worker budget propagation.** `WorkerBudgetEnv::from_budget` validates
-  `JobBudget` without reading host CPU counts, injects `LEAN_NUM_THREADS` from
-  `budget.parallelism` (`>= 1`), derives `--memory <MiB>` from
-  `memory_hard_bytes.or(memory_soft_bytes)` (clamped to at least `1` MiB), and
-  forwards `-DmaxHeartbeats=<N>` verbatim from `budget.max_heartbeats`.
-  `HostBackend` appends `WorkerBudgetEnv::cli_args()` at the tail of
-  `HostCommandSpec::args` whenever `forward_budget_args` is `true` (default);
-  callers targeting executables that require flags before positional arguments
-  or `--` should set `forward_budget_args = false` and position the arguments
-  explicitly.
+- **Worker budget propagation and clean host environment.**
+  `WorkerBudgetEnv::from_budget` validates `JobBudget` without reading host CPU
+  counts, injects `LEAN_NUM_THREADS` from `budget.parallelism` (`>= 1`),
+  prepends `-j <parallelism>` in `WorkerBudgetEnv::cli_args()`, derives
+  `--memory <MiB>` from `memory_hard_bytes.or(memory_soft_bytes)` (clamped to
+  at least `1` MiB), and forwards `-DmaxHeartbeats=<N>` verbatim from
+  `budget.max_heartbeats`. `HostBackend` appends `WorkerBudgetEnv::cli_args()`
+  at the tail of `HostCommandSpec::args` whenever `forward_budget_args` is
+  `true` (default); callers targeting executables that require flags before
+  positional arguments or `--` should set `forward_budget_args = false` and
+  position the arguments explicitly. For all three roles (`Compile`, `Run`, and
+  `Check`), `HostBackend` unconditionally strips the inherited host environment
+  (`env_clear()` in fallback mode, and `env_clear()` on `systemd-run` plus
+  `/usr/bin/env -i --` in the cgroup v2 scope wrapper) and populates only
+  explicit `HostCommandSpec::extra_env` entries followed by fixed
+  `PATH=/usr/bin:/bin`, `TMPDIR=<scratch_dir>`, `KRINO_REPORT_FILE`, and
+  `LEAN_NUM_THREADS` (so `extra_env` cannot override those four protected
+  variables). Before launching any process, `HostBackend` rejects empty
+  `program` paths, `program` paths containing `=` or `\0`, and `extra_env`
+  entries with empty, `-`-prefixed, `=`-containing, or `\0`-containing keys or
+  `\0`-containing values (`FailureReason::InternalError` with an explanatory
+  `teardown_note`). `Check` workers additionally enforce pre-launch
+  `validate_clean_check_launch` (`FailureReason::InvalidRoleDeclaration`) and
+  default `working_dir` to `scratch_dir`.
 - **Bounded pipe draining, retained snapshots, and per-job drop cleanup.**
   `HostBackend` constructs every job's `OutputPipeline` strictly through
   `OutputPipeline::for_budget`, marks both `stdout` and `stderr` descriptors
@@ -748,11 +763,11 @@ Verification level: **A1** for the pure job state machine (`crates/krino-job/`).
     key other than exact `LEAN_NUM_THREADS` with `InvalidRoleDeclaration` and
     zero process spawns; at launch time `HostBackend` defaults `working_dir` to
     the job's private `scratch_dir` (never inheriting the coordinator's working
-    directory) and clears the inherited environment (`env_clear()` in fallback
-    mode and `env_clear()` plus `/usr/bin/env -i --` via
-    `CLEAN_CHECK_WRAPPER_SCRIPT` in cgroup v2 mode) so neither poisoned loader
+    directory) alongside the unconditional host environment stripping shared by
+    all three worker roles (`env_clear()` in fallback mode and `env_clear()`
+    plus `/usr/bin/env -i --` in cgroup v2 mode) so neither poisoned loader
     variables nor systemd bus variables (`XDG_RUNTIME_DIR`,
-    `DBUS_SESSION_BUS_ADDRESS`, `HOME`) leak into the check worker, and
+    `DBUS_SESSION_BUS_ADDRESS`, `HOME`) leak into the worker, and
     `krino-worker-check` enforces a matching second-line self-check before
     reading the export file.
   - Each job receives a private `0o700` scratch directory exported via

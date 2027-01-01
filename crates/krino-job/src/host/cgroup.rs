@@ -16,30 +16,12 @@ use crate::types::JobId;
 const CGROUP_ROOT: &str = "/sys/fs/cgroup";
 
 /// Shell wrapper executed via `/bin/sh -c` argv inside `systemd-run --user --scope`
-/// (bypassing systemd `$` value expansion). Publishes worker PID and cgroup path
-/// atomically, waits for exit, detects POSIX signal exit codes (`129..=192`), and
-/// records `memory.events` `oom_kill` before the scope closes.
+/// (bypassing systemd `$` value expansion). Strips the entire inherited
+/// environment (including systemd bus variables) via `/usr/bin/env -i`,
+/// publishes worker PID and cgroup path atomically, waits for exit, detects
+/// POSIX signal exit codes (`129..=192`), and records `memory.events`
+/// `oom_kill` before the scope closes.
 pub const SCOPE_WRAPPER_SCRIPT: &str = "\
-cg=$(sed -n 's/^0:://p' /proc/self/cgroup)\n\
-sf=\"$1\"; shift\n\
-KRINO_START_FILE=\"$sf.start\"\n\
-export KRINO_START_FILE\n\
-(echo 500 > /proc/self/oom_score_adj 2>/dev/null || true; exec \"$@\") &\n\
-wpid=$!\n\
-printf 'pid=%s\\ncgroup=%s\\n' \"$wpid\" \"$cg\" > \"$sf.start.tmp\" && mv \"$sf.start.tmp\" \"$sf.start\"\n\
-wait \"$wpid\"\n\
-rc=$?\n\
-sig=\"\"\n\
-if [ \"$rc\" -gt 128 ] && [ \"$rc\" -le 192 ]; then sig=$(kill -l \"$rc\" 2>/dev/null || true); fi\n\
-oom=$(awk '$1==\"oom_kill\"{print $2}' \"/sys/fs/cgroup$cg/memory.events\" 2>/dev/null || echo 0)\n\
-printf 'rc=%s\\nsig=%s\\noom_kill=%s\\n' \"$rc\" \"$sig\" \"$oom\" > \"$sf.done.tmp\" && mv \"$sf.done.tmp\" \"$sf.done\"\n\
-exit \"$rc\"\n";
-
-/// Shell wrapper for strict clean-environment check workers inside
-/// `systemd-run --user --scope`. Strips the entire inherited environment
-/// (including systemd bus variables) via `/usr/bin/env -i` before exec'ing
-/// the check worker with only explicit whitelisted `KEY=VALUE` pairs.
-pub const CLEAN_CHECK_WRAPPER_SCRIPT: &str = "\
 cg=$(sed -n 's/^0:://p' /proc/self/cgroup)\n\
 sf=\"$1\"; shift\n\
 (echo 500 > /proc/self/oom_score_adj 2>/dev/null || true; exec /usr/bin/env -i -- \"$@\") &\n\

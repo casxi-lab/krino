@@ -19,7 +19,7 @@ something into it, and that change updates this page.
 | `crates/test-vectors/` | Shared checked-in test vectors for cross-crate validation | present |
 | `engine/` | The port of Lean and Lake: which upstream commit it starts from, the patches to it, and the recipes that build it. It is not a Cargo workspace, because Lean is built with CMake. [The port of Lean](engine.md) describes it | present; patches and recipes planned |
 | `toolchain/` | Which Lean release krino uses, with the digests of the release package and of the programs in it. [Lean version](lean-version.md) describes it | present |
-| `corpus/` | The Lean sources that the checks run, with the results they must give: `corpus/core/` for files that use the core library only. `corpus/upstream-failures.toml` lists the tests of Lean itself that fail for a known reason | present |
+| `corpus/` | The Lean sources that the checks run, with the results they must give: `corpus/core/` for files that use the core library only, and `corpus/build/` for frozen native-compilation samples. `corpus/upstream-failures.toml` lists the tests of Lean itself that fail for a known reason | present |
 | `data/` | Third-party data files, one directory for each source | planned |
 
 Build output and downloaded files belong under `target/` or `artifacts/`,
@@ -35,7 +35,7 @@ The names are working names; a package may get another one when it is added.
 | `krino-job` | Runs elaboration, compiling, running and checking as jobs with budgets, cancellation and one final state | present; pure state machine, backend-independent ports, role/execution-right model, bounded output/diagnostics/control-channel pipeline, Linux host process runner, sideband structured reporting, per-job scratch management, three-worker checking coordinator, parallel live-job quota decorator, and interactive elaboration session controller implemented |
 | `krino-export` | Runs the pinned Lean exporter and hands bounded exports to `krino-check` | planned |
 | `krino-source` | Holds versions of the source, with the goals and diagnostics that belong to each version | planned |
-| `krino-build` | Compiles and runs programs written in Lean | planned |
+| `krino-build` | Compiles and runs programs written in Lean | present; host native Lean compilation, canonical JCS build manifests, pure-Rust SHA-256 hashing, and stage-attributed compile diagnostics implemented; interpreted execution, panic policies, and restricted-mode filtering planned |
 | `krino-lake` | Opens and builds Lake projects from fixed sources | planned |
 | `krino-cli` | The line-mode front end | planned |
 | `krino-view` | The types that carry goals, diagnostics and results to the views of kosmo | planned |

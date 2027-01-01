@@ -1,0 +1,11 @@
+[package]
+name = "krino-build"
+version = "0.1.0-dev.1"
+description = "Host native Lean compilation, canonical manifests, and error attribution for krino"
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.99"
+
+[dependencies]
+krino-job = { path = "../krino-job", version = "=0.1.0-dev.1" }
