@@ -1,0 +1,148 @@
+import Lean
+
+open Lean Elab Command
+
+private def hasPrivateModifier (mods : Syntax) : Bool :=
+  if mods.getKind == ``Lean.Parser.Command.private then
+    true
+  else
+    mods.getArgs.any hasPrivateModifier
+
+private def resolveDeclName (env : Environment) (currNs : Name) (rawId : Name) (isPriv : Bool) : Name :=
+  let base :=
+    if rawId.getRoot == `_root_ then
+      rawId.replacePrefix `_root_ Name.anonymous
+    else
+      currNs ++ rawId
+  if isPriv then
+    mkPrivateName env base
+  else
+    base
+
+private partial def collectDeclNodes (stx : Syntax) : Array Syntax :=
+  if stx.getKind == ``Lean.Parser.Command.declaration then
+    #[stx]
+  else if stx.getKind == ``Lean.Parser.Command.mutual then
+    stx.getArgs.foldl (fun acc arg => acc ++ collectDeclNodes arg) #[]
+  else
+    #[]
+
+private def jsonEscape (s : String) : String :=
+  Id.run do
+    let mut out := "\""
+    for c in s.toList do
+      match c with
+      | '"'  => out := out ++ "\\\""
+      | '\\' => out := out ++ "\\\\"
+      | '\n' => out := out ++ "\\n"
+      | '\r' => out := out ++ "\\r"
+      | '\t' => out := out ++ "\\t"
+      | _ =>
+        let code := c.toNat
+        if code < 0x20 then
+          let hex := Nat.toDigits 16 code
+          let pad := List.replicate (4 - hex.length) '0'
+          out := out ++ "\\u" ++ String.ofList (pad ++ hex)
+        else
+          out := out.push c
+    out := out.push '"'
+    return out
+
+private def formatSpanJson (entries : Array (String × Nat × Nat)) : String :=
+  let items := entries.toList.map fun (name, s, e) =>
+    s!"\{\"name\":{jsonEscape name},\"start\":{s},\"end\":{e}}"
+  "{\"theorems\":[" ++ String.intercalate "," items ++ "]}\n"
+
+def main (args : List String) : IO UInt32 := do
+  let (head, tail) := args.span (· != "--")
+  let targets := match tail with
+    | "--" :: ts => ts
+    | _ => []
+  let [modNameStr, srcPath, outPath] := head
+    | do
+      IO.eprintln "usage: extract_proof_spans.lean <module> <source> <out-json> -- <target...>"
+      return 64
+  if targets.isEmpty then
+    IO.eprintln "no targets provided"
+    return 64
+
+  let rawBytes ← IO.FS.readBinFile srcPath
+  if rawBytes.any (· == 0x0d) then
+    IO.eprintln "source contains carriage return (0x0D)"
+    return 65
+  let some source := String.fromUTF8? rawBytes
+    | do
+      IO.eprintln "source is not valid UTF-8"
+      return 65
+
+  let sysroot ← Lean.findSysroot
+  Lean.initSearchPath sysroot
+
+  let inputCtx := Parser.mkInputContext source srcPath
+  let (header, parserState, messages) ← Parser.parseHeader inputCtx
+  let (env, messages) ← Elab.processHeader header {} messages inputCtx
+  let env := env.setMainModule (modNameStr.toName)
+  if messages.hasErrors then
+    for msg in messages.toList do
+      IO.eprintln (← msg.toString)
+    return 2
+
+  let mut pState := parserState
+  let mut cmdState := Command.mkState env messages {}
+  let mut extracted : Array (String × Nat × Nat) := #[]
+
+  repeat do
+    let scope := cmdState.scopes.head!
+    let pmctx : Parser.ParserModuleContext := {
+      env := cmdState.env
+      options := scope.opts
+      currNamespace := scope.currNamespace
+      openDecls := scope.openDecls
+    }
+    let (cmd, nextPState, nextMessages) :=
+      Parser.parseCommand inputCtx pmctx pState cmdState.messages
+    pState := nextPState
+    cmdState := { cmdState with messages := nextMessages }
+    if Parser.isTerminalCommand cmd then
+      break
+
+    let currNs := cmdState.scopes.head!.currNamespace
+    let (_, nextCmdState) ← (elabCommandTopLevel cmd).run {
+      fileName := srcPath
+      fileMap := inputCtx.fileMap
+    } |>.run cmdState
+    cmdState := nextCmdState
+
+    if !cmdState.messages.hasErrors then
+      for declNode in collectDeclNodes cmd do
+        if declNode.getNumArgs >= 2 then
+          let mods := declNode[0]
+          let inner := declNode[1]
+          if inner.getKind == ``Lean.Parser.Command.theorem && inner.getNumArgs >= 4 then
+            let declId := inner[1]
+            let declVal := inner[3]
+            let rawId := declId[0].getId
+            let isPriv := hasPrivateModifier mods
+            let fullName := resolveDeclName cmdState.env currNs rawId isPriv
+            let fullStr := fullName.toString
+            if targets.contains fullStr then
+              match cmdState.env.find? fullName with
+              | some (ConstantInfo.thmInfo _) =>
+                match declVal.getPos? (canonicalOnly := true), declVal.getTailPos? (canonicalOnly := true) with
+                | some sPos, some ePos =>
+                  extracted := extracted.push (fullStr, sPos.byteIdx, ePos.byteIdx)
+                | _, _ =>
+                  IO.eprintln s!"theorem {fullStr} has no canonical proof-body span"
+                  return 3
+              | _ =>
+                IO.eprintln s!"resolved theorem {fullStr} missing as thmInfo in environment"
+                return 3
+
+  if cmdState.messages.hasErrors then
+    for msg in cmdState.messages.toList do
+      IO.eprintln (← msg.toString)
+    return 2
+
+  let sorted := extracted.qsort fun a b => a.2.1 < b.2.1
+  IO.FS.writeFile outPath (formatSpanJson sorted)
+  return 0

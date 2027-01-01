@@ -1,0 +1,19 @@
+[package]
+name = "krino-export"
+version = "0.1.0-dev.1"
+description = "Untrusted Lean export and statement-side orchestration crate for krino"
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.99"
+
+[dependencies]
+krino-check = { path = "../krino-check", version = "=0.1.0-dev.1" }
+krino-job = { path = "../krino-job", version = "=0.1.0-dev.1" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.192"
+
+[[bin]]
+name = "krino-export-worker"
+path = "src/bin/krino-export-worker.rs"

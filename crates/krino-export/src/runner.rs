@@ -1,0 +1,520 @@
+//! Linux host orchestration driving `krino-job`'s [`HostBackend`] and
+//! [`JobLayer`] for proof-side export, span extraction, trusted rewriting, and
+//! independent statement-side export and sealing.
+
+#![cfg(target_os = "linux")]
+
+use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use krino_check::export::validate_export_stream;
+use krino_check::rewrite::{rewrite_proof_spans_to_sorry, validate_rewrite_spans};
+use krino_check::seal::{SealBundleRequest, seal_export_bundle};
+use krino_check::sha256::sha256;
+use krino_job::{
+    BackendJobRequest, CancelReason, CompileRoleConfig, CompletedOutcome, CompletionKind,
+    FinalReportKind, HandoffDir, HostBackend, HostCommandSpec, HostJobRecord, JobClock, JobId,
+    JobLayer, JobSpec, SemanticError, SessionId, SnapshotDigest, TerminalState, Versions,
+    WorkerRoleConfig,
+};
+
+use crate::{
+    ExportOptions, ExportOutcome, ExportRequest, ExportRunError, ExportSide, ExportSideOutput,
+    MAX_SPAN_REPORT_BYTES, StatementSideMode, ToolchainPaths, WORKER_EXIT_EXPORT_OVERSIZED,
+    WORKER_EXIT_EXPORT_TRUNCATED, bound_diagnostics, budget_memory_mb,
+    parse_and_verify_extracted_spans, read_handoff_file_checked, validate_export_targets,
+    validate_module_name,
+};
+
+/// Shared command-dispatch queue connecting [`export_and_seal`] to a caller-owned
+/// [`HostBackend`] built with [`make_export_resolver`].
+#[derive(Clone, Debug, Default)]
+pub struct ExportDispatch {
+    queue: Arc<Mutex<VecDeque<HostCommandSpec>>>,
+}
+
+impl ExportDispatch {
+    /// Creates an empty dispatch queue.
+    pub fn new() -> Self {
+        Self::default()
+    }
+    fn push(&self, spec: HostCommandSpec) {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(spec);
+    }
+    fn pop(&self) -> Option<HostCommandSpec> {
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front()
+    }
+}
+
+/// Builds a [`HostBackend`] command resolver backed by `dispatch`.
+pub fn make_export_resolver(
+    dispatch: &ExportDispatch,
+) -> impl Fn(&BackendJobRequest) -> HostCommandSpec + 'static {
+    let q = dispatch.clone();
+    move |_req: &BackendJobRequest| {
+        q.pop()
+            .unwrap_or_else(|| HostCommandSpec::new("/bin/false").with_forward_budget_args(false))
+    }
+}
+
+struct WorkerJobOutput {
+    bytes: Vec<u8>,
+    job_id: JobId,
+    host_record: HostJobRecord,
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), ExportRunError> {
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|e| ExportRunError::IoError(format!("create '{}': {e}", path.display())))?;
+    f.write_all(bytes)
+        .and_then(|()| f.flush())
+        .map_err(|e| ExportRunError::IoError(format!("write '{}': {e}", path.display())))
+}
+
+fn extract_bounded_diagnostics(rec: Option<&HostJobRecord>) -> String {
+    let Some(rec) = rec else {
+        return String::new();
+    };
+    let mut combined = Vec::new();
+    if let Some(err) = &rec.stderr_snapshot {
+        combined.extend_from_slice(err.head.as_bytes());
+        if !err.tail.is_empty() {
+            if !combined.is_empty() && !combined.ends_with(b"\n") {
+                combined.push(b'\n');
+            }
+            combined.extend_from_slice(err.tail.as_bytes());
+        }
+    }
+    if combined.is_empty()
+        && let Some(out) = &rec.stdout_snapshot
+    {
+        combined.extend_from_slice(out.head.as_bytes());
+    }
+    bound_diagnostics(&combined)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_worker_args(
+    mode: &str,
+    toolchain: &ToolchainPaths,
+    include_exporter: bool,
+    module_name: &str,
+    src_path: &Path,
+    handoff: &Path,
+    output_file: &str,
+    limit_flag: &str,
+    max_bytes: u64,
+    options: &ExportOptions,
+    targets: &[&str],
+) -> Vec<String> {
+    let mut args = vec![
+        mode.to_owned(),
+        "--toolchain-root".to_owned(),
+        toolchain.root.to_string_lossy().into_owned(),
+        "--lean".to_owned(),
+        toolchain.lean.to_string_lossy().into_owned(),
+    ];
+    if include_exporter {
+        args.push("--leanexport".to_owned());
+        args.push(toolchain.leanexport.to_string_lossy().into_owned());
+    }
+    args.extend([
+        "--module".to_owned(),
+        module_name.to_owned(),
+        "--source".to_owned(),
+        src_path.to_string_lossy().into_owned(),
+        "--handoff-dir".to_owned(),
+        handoff.to_string_lossy().into_owned(),
+        "--output-file".to_owned(),
+        output_file.to_owned(),
+        limit_flag.to_owned(),
+        max_bytes.to_string(),
+        "--parallelism".to_owned(),
+        options.budget.parallelism.max(1).to_string(),
+    ]);
+    if let Some(mb) = budget_memory_mb(&options.budget) {
+        args.extend(["--memory-mb".to_owned(), mb.to_string()]);
+    }
+    if let Some(hb) = options.budget.max_heartbeats {
+        args.extend(["--max-heartbeats".to_owned(), hb.to_string()]);
+    }
+    args.push("--".to_owned());
+    args.extend(targets.iter().map(|t| (*t).to_owned()));
+    args
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_worker_job<C: JobClock>(
+    layer: &mut JobLayer<HostBackend, C>,
+    dispatch: &ExportDispatch,
+    session: SessionId,
+    versions: Versions,
+    options: &ExportOptions,
+    side: ExportSide,
+    source_bytes: &[u8],
+    output_filename: &str,
+    max_artifact_bytes: u64,
+    build_args: impl FnOnce(&Path, &Path) -> Vec<String>,
+    cancel: &AtomicBool,
+) -> Result<WorkerJobOutput, ExportRunError> {
+    let mut handoff_dir = HandoffDir::new(&format!("krino-{side}"))
+        .map_err(|e| ExportRunError::IoError(format!("create handoff dir: {e}")))?;
+    let source_path = handoff_dir.path().join(".input-source.lean");
+    if let Err(err) = write_private_file(&source_path, source_bytes) {
+        let _ = handoff_dir.cleanup();
+        return Err(err);
+    }
+
+    // Structured reporting is enforced on success (`final_kind == Ok` with validated export)
+    // and on elaboration errors (`final elaboration_error`); worker-specific non-zero exits
+    // (oversized / truncated) intentionally omit a report file so `HostBackend` preserves
+    // their exact `NonZeroExit` code rather than collapsing them to `ProtocolError`.
+    let spec = HostCommandSpec::new(&options.worker_bin)
+        .with_args(build_args(&source_path, handoff_dir.path()))
+        .with_forward_budget_args(false)
+        .with_require_structured_report(false)
+        .with_handoff_root(handoff_dir.path())
+        .with_max_export_bytes(max_artifact_bytes);
+    dispatch.push(spec);
+
+    let snap = SnapshotDigest::new(*sha256(source_bytes).as_bytes());
+    let role = WorkerRoleConfig::Compile(CompileRoleConfig::document_default());
+    let job_id = match layer.submit_single(
+        JobSpec::single(session, versions),
+        role,
+        options.budget,
+        snap,
+    ) {
+        Ok(id) => id,
+        Err(e) => {
+            let _ = dispatch.pop();
+            let _ = handoff_dir.cleanup();
+            return Err(ExportRunError::IoError(format!(
+                "submit {side} job failed: {e}"
+            )));
+        }
+    };
+
+    let mut cancel_sent = false;
+    loop {
+        if cancel.load(Ordering::Acquire) && !cancel_sent {
+            layer.cancel(job_id, CancelReason::UserStop);
+            cancel_sent = true;
+        }
+        layer.tick_clock();
+        layer.poll_backend();
+        if layer.terminal(job_id).is_some() {
+            break;
+        }
+        let _ = layer.wait_one_event();
+    }
+
+    let terminal = layer
+        .take_terminal(job_id)
+        .expect("terminal state present after loop");
+    let host_record = layer.backend_mut().take_record(job_id);
+    let final_path = handoff_dir.path().join(output_filename);
+
+    if !matches!(
+        terminal,
+        TerminalState::Completed(CompletedOutcome::Succeeded(CompletionKind::Standard))
+    ) {
+        let leaked_final = fs::symlink_metadata(&final_path).is_ok();
+        let _ = handoff_dir.cleanup();
+        let diag = extract_bounded_diagnostics(host_record.as_ref());
+        if leaked_final {
+            return Err(ExportRunError::JobFailed {
+                side,
+                terminal,
+                detail: format!(
+                    "worker left unexpected final artifact '{output_filename}' on non-success exit (cleaned up): {diag}"
+                ),
+            });
+        }
+        return match terminal {
+            TerminalState::Completed(CompletedOutcome::SemanticError(
+                SemanticError::ElaborationError,
+            )) => Err(ExportRunError::ElaborationFailed {
+                side,
+                diagnostics: diag,
+            }),
+            TerminalState::Completed(CompletedOutcome::SemanticError(
+                SemanticError::NonZeroExit(WORKER_EXIT_EXPORT_OVERSIZED),
+            )) => Err(ExportRunError::ExportOversized {
+                side,
+                max_bytes: max_artifact_bytes,
+            }),
+            TerminalState::Completed(CompletedOutcome::SemanticError(
+                SemanticError::NonZeroExit(WORKER_EXIT_EXPORT_TRUNCATED),
+            )) => Err(ExportRunError::ExportTruncated { side, detail: diag }),
+            other => Err(ExportRunError::JobFailed {
+                side,
+                terminal: other,
+                detail: diag,
+            }),
+        };
+    }
+
+    let Some(rec) = host_record else {
+        let _ = handoff_dir.cleanup();
+        return Err(ExportRunError::IoError(format!(
+            "missing HostJobRecord for completed {side} job {job_id}"
+        )));
+    };
+    let Some(hr) = rec.handoff_report.as_ref() else {
+        let _ = handoff_dir.cleanup();
+        return Err(ExportRunError::IoError(format!(
+            "missing HandoffReport for completed {side} job {job_id}"
+        )));
+    };
+    if hr.final_kind != Some(FinalReportKind::Ok) {
+        let _ = handoff_dir.cleanup();
+        return Err(ExportRunError::IoError(format!(
+            "completed {side} job {job_id} had unexpected final_kind {:?}",
+            hr.final_kind
+        )));
+    }
+    let (Some(rel), Some(reported_size)) = (hr.export_relpath.as_deref(), hr.export_size) else {
+        let _ = handoff_dir.cleanup();
+        return Err(ExportRunError::IoError(format!(
+            "completed {side} job {job_id} omitted export path or size in sideband report"
+        )));
+    };
+    if rel != output_filename {
+        let _ = handoff_dir.cleanup();
+        return Err(ExportRunError::IoError(format!(
+            "completed {side} job {job_id} reported '{rel}', expected '{output_filename}'"
+        )));
+    }
+    if reported_size > max_artifact_bytes {
+        let _ = handoff_dir.cleanup();
+        return Err(ExportRunError::ExportOversized {
+            side,
+            max_bytes: max_artifact_bytes,
+        });
+    }
+
+    let bytes_res = read_handoff_file_checked(&final_path, Some(reported_size), max_artifact_bytes);
+    let _ = handoff_dir.cleanup();
+    Ok(WorkerJobOutput {
+        bytes: bytes_res?,
+        job_id,
+        host_record: rec,
+    })
+}
+
+/// Orchestrates proof-side export, optional statement-side span extraction,
+/// trusted `krino-check` source rewriting, independent statement-side export,
+/// and canonical `krino.seal/0` sealing using a caller-owned [`JobLayer`].
+#[allow(clippy::too_many_arguments)]
+pub fn export_and_seal<C: JobClock>(
+    layer: &mut JobLayer<HostBackend, C>,
+    dispatch: &ExportDispatch,
+    session: SessionId,
+    versions: Versions,
+    toolchain: &ToolchainPaths,
+    options: &ExportOptions,
+    request: &ExportRequest<'_>,
+    cancel: &AtomicBool,
+) -> Result<ExportOutcome, ExportRunError> {
+    validate_module_name(request.module_name)?;
+    validate_export_targets(request.targets)?;
+    options
+        .budget
+        .validate()
+        .map_err(|e| ExportRunError::InvalidRequest(format!("invalid job budget: {e}")))?;
+    if request.source.contains(&b'\r') {
+        return Err(ExportRunError::InvalidRequest(
+            "source contains forbidden carriage-return byte (0x0D)".to_owned(),
+        ));
+    }
+    if std::str::from_utf8(request.source).is_err() {
+        return Err(ExportRunError::InvalidRequest(
+            "source is not valid UTF-8".to_owned(),
+        ));
+    }
+    let worker_meta = fs::symlink_metadata(&options.worker_bin).map_err(|e| {
+        ExportRunError::ToolchainMissing(format!(
+            "worker binary '{}': {e}",
+            options.worker_bin.display()
+        ))
+    })?;
+    if !worker_meta.file_type().is_file() {
+        return Err(ExportRunError::ToolchainMissing(format!(
+            "worker binary '{}' is not a regular file",
+            options.worker_bin.display()
+        )));
+    }
+    toolchain.verify_digests()?;
+
+    // 1. Proof-side compile + export job.
+    let proof_job = run_worker_job(
+        layer,
+        dispatch,
+        session,
+        versions,
+        options,
+        ExportSide::Proof,
+        request.source,
+        "proof.ndjson",
+        options.limits.max_total_bytes,
+        |src, handoff| {
+            build_worker_args(
+                "compile-and-export",
+                toolchain,
+                true,
+                request.module_name,
+                src,
+                handoff,
+                "proof.ndjson",
+                "--max-export-bytes",
+                options.limits.max_total_bytes,
+                options,
+                request.targets,
+            )
+        },
+        cancel,
+    )?;
+    let mut proof_cursor = proof_job.bytes.as_slice();
+    let proof_validated =
+        validate_export_stream(&mut proof_cursor, request.targets, options.limits).map_err(
+            |error| ExportRunError::InvalidExport {
+                side: ExportSide::Proof,
+                error,
+            },
+        )?;
+
+    // 2. Optional statement side: extract spans -> trusted rewrite -> independent clean Compile job.
+    let mut statement_job_out: Option<(WorkerJobOutput, u64)> = None;
+    let mut rewrite_spans = None;
+    let mut statement_source = None;
+
+    if request.statement_mode == StatementSideMode::RewriteToSorry {
+        let span_job = run_worker_job(
+            layer,
+            dispatch,
+            session,
+            versions,
+            options,
+            ExportSide::SpanExtraction,
+            request.source,
+            "spans.json",
+            MAX_SPAN_REPORT_BYTES as u64,
+            |src, handoff| {
+                build_worker_args(
+                    "extract-spans",
+                    toolchain,
+                    false,
+                    request.module_name,
+                    src,
+                    handoff,
+                    "spans.json",
+                    "--max-report-bytes",
+                    MAX_SPAN_REPORT_BYTES as u64,
+                    options,
+                    request.targets,
+                )
+            },
+            cancel,
+        )?;
+        let spans =
+            parse_and_verify_extracted_spans(&span_job.bytes, request.targets, request.source)?;
+        validate_rewrite_spans(request.source, &spans).map_err(ExportRunError::RewriteFailed)?;
+        let rewritten = rewrite_proof_spans_to_sorry(request.source, &spans)
+            .map_err(ExportRunError::RewriteFailed)?;
+
+        let stmt_job = run_worker_job(
+            layer,
+            dispatch,
+            session,
+            versions,
+            options,
+            ExportSide::Statement,
+            &rewritten,
+            "statement.ndjson",
+            options.limits.max_total_bytes,
+            |src, handoff| {
+                build_worker_args(
+                    "compile-and-export",
+                    toolchain,
+                    true,
+                    request.module_name,
+                    src,
+                    handoff,
+                    "statement.ndjson",
+                    "--max-export-bytes",
+                    options.limits.max_total_bytes,
+                    options,
+                    request.targets,
+                )
+            },
+            cancel,
+        )?;
+        let mut stmt_cursor = stmt_job.bytes.as_slice();
+        let stmt_validated =
+            validate_export_stream(&mut stmt_cursor, request.targets, options.limits).map_err(
+                |error| ExportRunError::InvalidExport {
+                    side: ExportSide::Statement,
+                    error,
+                },
+            )?;
+        statement_job_out = Some((stmt_job, stmt_validated.lines));
+        rewrite_spans = Some(spans);
+        statement_source = Some(rewritten);
+    }
+
+    // 3. Seal proof (and optional statement) into one canonical krino.seal/0 manifest.
+    let stmt_pair = statement_job_out
+        .as_ref()
+        .map(|(j, _)| ("statement.ndjson", j.bytes.as_slice()));
+    let bundle = seal_export_bundle(&SealBundleRequest {
+        output_dir: request.output_dir,
+        proof_filename: "proof.ndjson",
+        proof_bytes: &proof_job.bytes,
+        statement: stmt_pair,
+        targets: request.targets,
+        rewrite_spans: rewrite_spans.clone(),
+        source_sha256: sha256(request.source),
+        exporter_sha256: toolchain.expected_leanexport_sha256,
+        compile_job_id: proof_job.job_id.get(),
+        limits: options.limits,
+    })
+    .map_err(ExportRunError::SealFailed)?;
+
+    Ok(ExportOutcome {
+        bundle,
+        proof: ExportSideOutput {
+            filename: "proof.ndjson".to_owned(),
+            bytes: proof_validated.bytes,
+            lines: proof_validated.lines,
+            sha256: proof_validated.sha256,
+            compile_job_id: proof_job.job_id,
+            host_record: proof_job.host_record,
+        },
+        statement: statement_job_out.map(|(job, lines)| ExportSideOutput {
+            filename: "statement.ndjson".to_owned(),
+            bytes: job.bytes.len() as u64,
+            lines,
+            sha256: sha256(&job.bytes),
+            compile_job_id: job.job_id,
+            host_record: job.host_record,
+        }),
+        rewrite_spans,
+        statement_source,
+    })
+}
