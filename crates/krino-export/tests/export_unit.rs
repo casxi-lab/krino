@@ -527,7 +527,7 @@ mod linux_host_mock_tests {
                      if [ \"$1\" = \"--run\" ]; then shift 4; out_json=\"$1\"; break; fi\n\
                      shift\n\
                    done\n\
-                   printf '{{\"theorems\":[{{\"name\":\"Demo\",\"start\":19,\"end\":29}}]}}\\n' > \"$out_json\"\n\
+                   printf '{{\"theorems\":[{{\"name\":\"Demo\",\"start\":20,\"end\":30}}]}}\\n' > \"$out_json\"\n\
                    exit 0\n\
                  fi\n\
                  printf 'mock-olean' > \"$olean\"\n",
