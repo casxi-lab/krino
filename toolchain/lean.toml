@@ -1,7 +1,7 @@
 # The Lean release that krino uses. docs/lean-version.md says why it is this
 # one and when another one replaces it. The pins step of `cargo xtask check`
-# compares this file with engine/upstream.toml and
-# crates/krino-check/src/whitelist.rs.
+# compares this file with engine/upstream.toml,
+# crates/krino-check/src/whitelist.rs, and crates/krino-check/src/checker.rs.
 #
 #   commit            the commit of the release tag, which `lean --githash` prints
 #   released          the day on which upstream published the release

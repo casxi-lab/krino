@@ -37,7 +37,8 @@ runs these steps in order and stops at the first one that fails:
    to add a package;
 2. `pins`: `engine/upstream.toml` names the Lean release of
    `toolchain/lean.toml`, the constants in
-   `crates/krino-check/src/whitelist.rs` are those of `toolchain/lean.toml`,
+   `crates/krino-check/src/whitelist.rs` and
+   `crates/krino-check/src/checker.rs` are those of `toolchain/lean.toml`,
    and the patches in `engine/patches/` are those of `engine/patches.toml`.
    [Lean version](docs/lean-version.md) and [The port of Lean](docs/engine.md)
    describe the rules;

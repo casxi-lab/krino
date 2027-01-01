@@ -1,16 +1,19 @@
 //! The pins step: the Lean release that krino uses, the source that its port
 //! starts from, and the patches of the port.
 //!
-//! `toolchain/lean.toml` names the Lean release and the export header
-//! whitelist values, `engine/upstream.toml` names the upstream Lean source for
-//! that release, `crates/krino-check/src/whitelist.rs` holds the compiled
-//! export header constants from `toolchain/lean.toml`, and
+//! `toolchain/lean.toml` names the Lean release, the export header whitelist
+//! values, and the pinned proof checkers; `engine/upstream.toml` names the
+//! upstream Lean source for that release; `crates/krino-check/src/whitelist.rs`
+//! holds the compiled export header constants and
+//! `crates/krino-check/src/checker.rs` holds the compiled checker commit and
+//! binary digest constants from `toolchain/lean.toml`; and
 //! `engine/patches.toml` lists the patches in `engine/patches/`. The step
 //! checks that `engine/upstream.toml` matches the Lean release of
 //! `toolchain/lean.toml`, that `crates/krino-check/src/whitelist.rs` matches
-//! all five export header constants of `toolchain/lean.toml`, that the last
-//! day of use is six months after the release, and that the entries and the
-//! files of the patches are the same. It asks `git apply` which files each
+//! all five export header constants and `crates/krino-check/src/checker.rs`
+//! matches all three checker pin constants of `toolchain/lean.toml`, that the
+//! last day of use is six months after the release, and that the entries and
+//! the files of the patches are the same. It asks `git apply` which files each
 //! patch changes, and refuses a patch to a file that the port may not change.
 //!
 //! It downloads nothing and does not look at the date, so its result depends
@@ -37,6 +40,8 @@ pub const LOCK: &str = "toolchain/lean.toml";
 const UPSTREAM: &str = "engine/upstream.toml";
 /// The compiled export header whitelist in `krino-check`.
 const WHITELIST: &str = "crates/krino-check/src/whitelist.rs";
+/// The compiled proof-checker pins in `krino-check`.
+const CHECKER_PINS: &str = "crates/krino-check/src/checker.rs";
 /// The list of the patches.
 const PATCHES: &str = "engine/patches.toml";
 /// The directory of the patches.
@@ -302,13 +307,18 @@ fn check_upstream(source: &Source, upstream: &Upstream, lock: &Lock, problems: &
     source.equals(&upstream.commit, lock.commit.get_ref(), problems);
 }
 
-/// Parses a `pub const NAME: &str = "VALUE";` line.
+/// Parses a `pub const NAME: &str = "VALUE";` item at `lines[index]` (either
+/// on one line, or wrapped immediately after `=` onto `lines[index + 1]` as
+/// `rustfmt` formats long digests).
 ///
 /// Returns `None` for lines that are not `pub const <NAME>: &str` items,
 /// `Some((name, Ok(value)))` for a plain string literal, or
 /// `Some((name, Err(reason)))` when the declaration is malformed.
-fn parse_pub_str_const(line: &str) -> Option<(&str, Result<&str, &'static str>)> {
-    let rest = line.trim().strip_prefix("pub const ")?;
+fn parse_pub_str_const_at<'a>(
+    lines: &[&'a str],
+    index: usize,
+) -> Option<(&'a str, Result<&'a str, &'static str>)> {
+    let rest = lines[index].trim().strip_prefix("pub const ")?;
     let (name, rhs) = rest.split_once(':')?;
     let name = name.trim();
     if name.is_empty()
@@ -326,8 +336,15 @@ fn parse_pub_str_const(line: &str) -> Option<(&str, Result<&str, &'static str>)>
     let Some(after_eq) = after_ty.trim().strip_prefix('=') else {
         return Some((name, Err("must be `pub const NAME: &str = \"...\";`")));
     };
-    let Some(quoted) = after_eq.trim().strip_suffix(';') else {
-        return Some((name, Err("must end with `;` on one line")));
+    let expr = match after_eq.trim() {
+        "" => match lines.get(index + 1) {
+            Some(next) => next.trim(),
+            None => return Some((name, Err("must end with `;`"))),
+        },
+        same_line => same_line,
+    };
+    let Some(quoted) = expr.strip_suffix(';') else {
+        return Some((name, Err("must end with `;`")));
     };
     let quoted = quoted.trim();
     let Some(inner) = quoted
@@ -342,48 +359,103 @@ fn parse_pub_str_const(line: &str) -> Option<(&str, Result<&str, &'static str>)>
     Some((name, Ok(inner)))
 }
 
-/// Compares the compiled export whitelist constants in `krino-check` against
+/// Returns `true` when `line` contains adjacent whole-word identifier tokens
+/// `const <name>` or `static <name>`.
+fn line_declares_const_or_static(line: &str, name: &str) -> bool {
+    let mut prev: Option<&str> = None;
+    for word in line.split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')) {
+        if word.is_empty() {
+            continue;
+        }
+        if word == name && matches!(prev, Some("const" | "static")) {
+            return true;
+        }
+        prev = Some(word);
+    }
+    false
+}
+
+/// Compares a list of compiled `pub const NAME: &str` values in `path` against
 /// `toolchain/lean.toml`.
-fn check_whitelist(tree: &Tree, lock: &Lock, problems: &mut Problems) {
-    let Some(text) = tree.text(WHITELIST) else {
-        problems.add(WHITELIST, 0, "is missing or is not a UTF-8 file");
+///
+/// Only names listed in `expected` are validated so unrelated string constants
+/// in the same module do not fail this step. In addition to matching single-
+/// and two-line `pub const NAME: &str = "VALUE";` items, every expected name
+/// may appear as `const NAME` or `static NAME` on at most one non-`//` line in
+/// the file (and it must be that parsed declaration), rejecting shadow
+/// declarations inside block comments, multiline strings, nested modules, or
+/// non-`pub const ...: &str` forms. Macro-generated items remain outside
+/// source-line scanning and are verified by the compiled-constant tests in
+/// `crates/krino-check/tests/checker_synthesis.rs` and
+/// `crates/krino-check/tests/leanexport_header.rs`.
+fn check_pinned_consts(
+    tree: &Tree,
+    path: &'static str,
+    expected: &[(&str, &str)],
+    problems: &mut Problems,
+) {
+    let Some(text) = tree.text(path) else {
+        problems.add(path, 0, "is missing or is not a UTF-8 file");
         return;
     };
+    let expected_names: BTreeSet<&str> = expected.iter().map(|&(name, _)| name).collect();
+    let lines: Vec<&str> = text.lines().collect();
     let mut found: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
     let mut malformed: BTreeSet<&str> = BTreeSet::new();
-    for (index, line) in text.lines().enumerate() {
+    let mut reported_lines: BTreeSet<(usize, &str)> = BTreeSet::new();
+    for index in 0..lines.len() {
         let line_no = index + 1;
-        let Some((name, parsed)) = parse_pub_str_const(line) else {
+        let Some((name, parsed)) = parse_pub_str_const_at(&lines, index) else {
             continue;
         };
+        if !expected_names.contains(name) {
+            continue;
+        }
         match parsed {
-            Ok(value) => {
-                if found.insert(name, (line_no, value)).is_some() {
-                    problems.add(
-                        WHITELIST,
-                        line_no,
-                        format!("{name}: defined more than once"),
-                    );
+            Ok(value) => match found.entry(name) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert((line_no, value));
                 }
-            }
+                std::collections::btree_map::Entry::Occupied(_) => {
+                    reported_lines.insert((line_no, name));
+                    problems.add(path, line_no, format!("{name}: defined more than once"));
+                }
+            },
             Err(reason) => {
                 malformed.insert(name);
-                problems.add(WHITELIST, line_no, format!("{name}: {reason}"));
+                reported_lines.insert((line_no, name));
+                problems.add(path, line_no, format!("{name}: {reason}"));
             }
         }
     }
-    let expected = [
-        ("EXPORTER_NAME", lock.exporter.get_ref().as_str()),
-        ("EXPORTER_VERSION", lock.exporter_version.get_ref().as_str()),
-        ("FORMAT_VERSION", lock.export_format.get_ref().as_str()),
-        ("LEAN_VERSION", lock.version.get_ref().as_str()),
-        ("LEAN_GITHASH", lock.commit.get_ref().as_str()),
-    ];
-    for (name, want) in expected {
+    for (index, line) in lines.iter().enumerate() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        let line_no = index + 1;
+        for &(name, _) in expected {
+            if !line_declares_const_or_static(line, name) {
+                continue;
+            }
+            let is_unique_parsed = found
+                .get(name)
+                .is_some_and(|&(parsed_line, _)| parsed_line == line_no);
+            if is_unique_parsed || reported_lines.contains(&(line_no, name)) {
+                continue;
+            }
+            malformed.insert(name);
+            problems.add(
+                path,
+                line_no,
+                format!("{name}: must appear only as a single `pub const {name}: &str = \"...\";`"),
+            );
+        }
+    }
+    for &(name, want) in expected {
         match found.get(name) {
             Some(&(line_no, value)) if value != want => {
                 problems.add(
-                    WHITELIST,
+                    path,
                     line_no,
                     format!("{name}: must be {want:?}, matching {LOCK}"),
                 );
@@ -391,10 +463,37 @@ fn check_whitelist(tree: &Tree, lock: &Lock, problems: &mut Problems) {
             Some(_) => {}
             None if malformed.contains(name) => {}
             None => {
-                problems.add(WHITELIST, 0, format!("is missing `pub const {name}: &str`"));
+                problems.add(path, 0, format!("is missing `pub const {name}: &str`"));
             }
         }
     }
+}
+
+/// Compares the compiled export whitelist constants in `krino-check` against
+/// `toolchain/lean.toml`.
+fn check_whitelist(tree: &Tree, lock: &Lock, problems: &mut Problems) {
+    let expected = [
+        ("EXPORTER_NAME", lock.exporter.get_ref().as_str()),
+        ("EXPORTER_VERSION", lock.exporter_version.get_ref().as_str()),
+        ("FORMAT_VERSION", lock.export_format.get_ref().as_str()),
+        ("LEAN_VERSION", lock.version.get_ref().as_str()),
+        ("LEAN_GITHASH", lock.commit.get_ref().as_str()),
+    ];
+    check_pinned_consts(tree, WHITELIST, &expected, problems);
+}
+
+/// Compares the compiled proof-checker pin constants in `krino-check` against
+/// `toolchain/lean.toml`.
+fn check_checker_pins(tree: &Tree, lock: &Lock, problems: &mut Problems) {
+    let expected = [
+        ("CON_RON_COMMIT", lock.con_ron.get_ref().as_str()),
+        ("CON_RON_SHA256", lock.programs.con_ron.get_ref().as_str()),
+        (
+            "LEANCHECKER_PARANOID_SHA256",
+            lock.programs.leanchecker_paranoid.get_ref().as_str(),
+        ),
+    ];
+    check_pinned_consts(tree, CHECKER_PINS, &expected, problems);
 }
 
 /// Whether `path` begins with `start`, in capital or small letters: some file
@@ -580,6 +679,7 @@ fn check(root: &Path, tree: &Tree, facts: &mut Facts) -> Result<(), String> {
             check_upstream(&Source { path, text }, &upstream, &lock, &mut problems);
         }
         check_whitelist(tree, &lock, &mut problems);
+        check_checker_pins(tree, &lock, &mut problems);
     }
     if let Some((text, patches)) = read::<Patches>(tree, PATCHES, &mut problems) {
         facts.push(("patches".to_string(), patches.patch.len().to_string()));
