@@ -645,6 +645,17 @@ fn pinned_toolchain_axiom_analysis_matches_collect_axioms_and_verifies_all_class
             StandardAxiomKind::Propext,
         ]
     );
+    let std_export_ns: Vec<String> = std_analysis
+        .export_declared_non_standard_axioms()
+        .iter()
+        .map(|&id| dotted_name(&std_parsed, id))
+        .collect();
+    for std_name in ["propext", "Classical.choice", "Quot.sound"] {
+        assert!(
+            !std_export_ns.iter().any(|n| n == std_name),
+            "genuine standard axiom {std_name} must be excluded from export_declared_non_standard_axioms"
+        );
+    }
 
     // 3. Native, fake native, custom, unused custom, and three legacy native axioms.
     let inline_cases: &[(&str, &str, &str, &[&str])] = &[

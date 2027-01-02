@@ -368,7 +368,35 @@ fn proof_closure_reaches_axioms_in_rec_rules_ctors_proj_and_implicit_literals() 
         .other()[0];
     assert_eq!(rec_a.canonical_digest(), rec_a2.canonical_digest());
     assert_ne!(rec_a.canonical_digest(), rec_b.canonical_digest());
-    assert_eq!(analysis.export_declared_non_standard_axioms().len(), 8);
+    assert_eq!(analysis.proof_sha256(), export.summary().sha256);
+    let export_ns_names: Vec<String> = analysis
+        .export_declared_non_standard_axioms()
+        .iter()
+        .map(|&id| {
+            export
+                .name_components(id)
+                .into_iter()
+                .map(|c| match c {
+                    NameComponent::Str(s) => s.to_string(),
+                    NameComponent::Num(n) => n.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(".")
+        })
+        .collect();
+    assert_eq!(
+        export_ns_names,
+        vec![
+            "hidden_char_ax",
+            "hidden_ctor_ax",
+            "hidden_nat_ax",
+            "hidden_opaque_ax",
+            "hidden_proj_ax",
+            "hidden_rec_ax",
+            "hidden_str_ax",
+            "unused_ax",
+        ]
+    );
 }
 
 #[test]
@@ -526,6 +554,24 @@ fn classifies_sorry_shared_dag_native_legacy_native_and_standard_impersonators()
                 .unwrap(),
         ]
     );
+    assert_eq!(t_native.native_records().len(), 2);
+    for (rec, &expected_id) in t_native.native_records().iter().zip(t_native.native()) {
+        assert_eq!(rec.name(), expected_id);
+        let matching_axiom = t_native
+            .axioms()
+            .iter()
+            .find(|a| a.name() == expected_id)
+            .expect("native axiom present in axioms()");
+        assert_eq!(matching_axiom.class(), AxiomClass::Native);
+        assert_eq!(
+            matching_axiom.canonical_digest(),
+            Some(rec.canonical_digest())
+        );
+    }
+    assert_ne!(
+        t_native.native_records()[0].canonical_digest(),
+        t_native.native_records()[1].canonical_digest()
+    );
     assert_eq!(t_native.other().len(), 2);
     assert_eq!(
         t_native.other()[0].name(),
@@ -543,6 +589,11 @@ fn classifies_sorry_shared_dag_native_legacy_native_and_standard_impersonators()
     assert_eq!(
         t_native_only.native(),
         &[export.resolve_target("_native.bv_decide").unwrap()]
+    );
+    assert_eq!(t_native_only.native_records().len(), 1);
+    assert_eq!(
+        t_native_only.native_records()[0].name(),
+        export.resolve_target("_native.bv_decide").unwrap()
     );
     assert!(t_native_only.other().is_empty());
     assert!(t_native_only.sorry_ax().is_none());
@@ -580,6 +631,146 @@ fn classifies_sorry_shared_dag_native_legacy_native_and_standard_impersonators()
             .expect("impersonator carries observed canonical digest");
         assert_ne!(observed, expected_standard_axiom_digest(kind));
     }
+
+    // 5. export_declared_non_standard_axioms contains every non-standard axiom
+    //    (sorryAx, _native, legacy-native, impersonated standard, custom) in exact canonical order.
+    let all_ns: Vec<String> = analysis
+        .export_declared_non_standard_axioms()
+        .iter()
+        .map(|&id| {
+            export
+                .name_components(id)
+                .into_iter()
+                .map(|c| match c {
+                    NameComponent::Str(s) => s.to_string(),
+                    NameComponent::Num(n) => n.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(".")
+        })
+        .collect();
+    assert_eq!(
+        all_ns,
+        vec![
+            "Classical.choice",
+            "Lean.ofReduceBool",
+            "Lean.ofReduceNat",
+            "Lean.trustCompiler",
+            "Quot.sound",
+            "_native.bv_decide",
+            "foo._native.0",
+            "foo._native_like",
+            "foo.trustCompiler",
+            "my_native",
+            "propext",
+            "sorryAx",
+        ]
+    );
+}
+
+#[test]
+fn export_non_standard_excludes_genuine_standard_and_validates_unused_standard_level_params() {
+    // 1. Genuine `Classical.choice` (matching canonical pinned digest) is
+    //    excluded from `export_declared_non_standard_axioms`, while custom
+    //    axioms declared in the same export remain included.
+    //    `Classical.choice.{u} : forall (α : Sort u), Nonempty.{u} α -> α`
+    let genuine = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"u"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"α"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"val"}}"#,
+            r#"{"in":4,"str":{"pre":0,"str":"motive"}}"#,
+            r#"{"in":5,"str":{"pre":0,"str":"h"}}"#,
+            r#"{"in":6,"str":{"pre":0,"str":"t"}}"#,
+            r#"{"in":7,"str":{"pre":0,"str":"Nonempty"}}"#,
+            r#"{"in":8,"str":{"pre":7,"str":"intro"}}"#,
+            r#"{"in":9,"str":{"pre":7,"str":"rec"}}"#,
+            r#"{"in":10,"str":{"pre":0,"str":"Classical"}}"#,
+            r#"{"in":11,"str":{"pre":10,"str":"choice"}}"#,
+            r#"{"in":12,"str":{"pre":0,"str":"custom_ax"}}"#,
+            r#"{"in":13,"str":{"pre":0,"str":"UsesChoice"}}"#,
+            r#"{"il":1,"param":1}"#,
+            // Exprs:
+            r#"{"ie":0,"sort":0}"#, // Prop
+            r#"{"ie":1,"sort":1}"#, // Sort u
+            r#"{"ie":2,"bvar":0}"#,
+            r#"{"ie":3,"bvar":1}"#,
+            r#"{"ie":4,"bvar":2}"#,
+            // Nonempty : Sort u -> Prop
+            r#"{"ie":5,"forallE":{"name":2,"type":1,"body":0,"binderInfo":"default"}}"#,
+            // Nonempty.{u}
+            r#"{"ie":6,"const":{"name":7,"us":[1]}}"#,
+            // Nonempty.{u} #0
+            r#"{"ie":7,"app":{"fn":6,"arg":2}}"#,
+            // Nonempty.{u} #1
+            r#"{"ie":8,"app":{"fn":6,"arg":3}}"#,
+            // Nonempty.{u} #2
+            r#"{"ie":9,"app":{"fn":6,"arg":4}}"#,
+            // Nonempty.intro : forall (α : Sort u) (val : α), Nonempty.{u} α
+            r#"{"ie":10,"forallE":{"name":3,"type":2,"body":8,"binderInfo":"default"}}"#,
+            r#"{"ie":11,"forallE":{"name":2,"type":1,"body":10,"binderInfo":"implicit"}}"#,
+            // Nonempty.intro.{u}
+            r#"{"ie":12,"const":{"name":8,"us":[1]}}"#,
+            // Nonempty.intro.{u} #2 #0
+            r#"{"ie":13,"app":{"fn":12,"arg":4}}"#,
+            r#"{"ie":14,"app":{"fn":13,"arg":2}}"#,
+            // #1 (Nonempty.intro.{u} #2 #0)
+            r#"{"ie":15,"app":{"fn":3,"arg":14}}"#,
+            // minor: forall (val : #1), #1 (Nonempty.intro.{u} #2 #0)
+            r#"{"ie":16,"forallE":{"name":3,"type":3,"body":15,"binderInfo":"default"}}"#,
+            // motive type: Nonempty.{u} #0 -> Prop
+            r#"{"ie":17,"forallE":{"name":6,"type":7,"body":0,"binderInfo":"default"}}"#,
+            // #2 #0 (motive t)
+            r#"{"ie":18,"app":{"fn":4,"arg":2}}"#,
+            // Nonempty.rec type: forall α motive h (t : Nonempty.{u} α), motive t
+            r#"{"ie":19,"forallE":{"name":6,"type":9,"body":18,"binderInfo":"default"}}"#,
+            r#"{"ie":20,"forallE":{"name":5,"type":16,"body":19,"binderInfo":"default"}}"#,
+            r#"{"ie":21,"forallE":{"name":4,"type":17,"body":20,"binderInfo":"implicit"}}"#,
+            r#"{"ie":22,"forallE":{"name":2,"type":1,"body":21,"binderInfo":"implicit"}}"#,
+            // Nonempty.rec rule rhs: fun α motive h (val : α) => h val
+            r#"{"ie":23,"app":{"fn":3,"arg":2}}"#, // h val (#1 #0)
+            r#"{"ie":24,"lam":{"name":3,"type":4,"body":23,"binderInfo":"default"}}"#,
+            r#"{"ie":25,"lam":{"name":5,"type":16,"body":24,"binderInfo":"default"}}"#,
+            r#"{"ie":26,"lam":{"name":4,"type":17,"body":25,"binderInfo":"implicit"}}"#,
+            r#"{"ie":27,"lam":{"name":2,"type":1,"body":26,"binderInfo":"implicit"}}"#,
+            // Classical.choice : forall {α : Sort u}, Nonempty.{u} α -> α
+            r#"{"ie":28,"forallE":{"name":5,"type":7,"body":3,"binderInfo":"default"}}"#,
+            r#"{"ie":29,"forallE":{"name":2,"type":1,"body":28,"binderInfo":"implicit"}}"#,
+            // Target uses Classical.choice.{0}
+            r#"{"ie":30,"const":{"name":11,"us":[0]}}"#,
+            // Declarations
+            r#"{"inductive":{"types":[{"name":7,"levelParams":[1],"type":5,"numParams":1,"numIndices":0,"all":[7],"ctors":[8],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":8,"levelParams":[1],"type":11,"induct":7,"cidx":0,"numParams":1,"numFields":1,"isUnsafe":false}],"recs":[{"name":9,"levelParams":[1],"type":22,"all":[7],"numParams":1,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{"ctor":8,"nfields":1,"rhs":27}],"k":false,"isUnsafe":false}]}}"#,
+            r#"{"axiom":{"name":11,"levelParams":[1],"type":29,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":12,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":13,"levelParams":[],"type":0,"value":30,"all":[13]}}"#,
+        ],
+        &["UsesChoice"],
+    );
+    let analysis = analyze_export(&genuine).expect("genuine Classical.choice analyzes");
+    let t = &analysis.targets()[0];
+    assert_eq!(t.standard(), &[StandardAxiomKind::ClassicalChoice]);
+    assert!(t.has_only_standard_axioms());
+    assert_eq!(
+        analysis.export_declared_non_standard_axioms(),
+        &[genuine.resolve_target("custom_ax").unwrap()]
+    );
+
+    // 2. Unused declaration named `propext` repeating a level param must fail closed
+    //    during `export_declared_non_standard_axioms` collection even though `CleanThm`
+    //    does not reference `propext`.
+    let dup_unused = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"u"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"propext"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"CleanThm"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"axiom":{"name":2,"levelParams":[1,1],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":3,"levelParams":[],"type":0,"value":0,"all":[3]}}"#,
+        ],
+        &["CleanThm"],
+    );
+    let err = analyze_export(&dup_unused).unwrap_err();
+    assert_eq!(err.kind(), AnalysisErrorKind::DuplicateLevelParam);
 }
 
 #[test]

@@ -5,16 +5,21 @@
 //! exhaustive combination-table verdict evaluation (`krino_check::verdict`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use krino_check::analyze::{
     ALL_ANALYSIS_ERROR_KINDS, AnalysisErrorKind, AxiomClass, StandardAxiomKind, analyze_export,
-    expected_standard_axiom_digest,
+    analyze_handoff_proof, expected_standard_axiom_digest,
 };
 use krino_check::checker::{
     CheckerKind, CombinedVerdict, ConRonOutcome, ParanoidOutcome, synthesize,
 };
-use krino_check::compare::{ALL_COMPARE_ERROR_KINDS, CompareErrorKind, compare_exports};
+use krino_check::compare::{
+    ALL_COMPARE_ERROR_KINDS, CompareErrorKind, compare_exports, compare_handoff,
+};
 use krino_check::export::{
     ExportLimits, ExportLoadErrorKind, NameComponent, ParsedExport, parse_export_stream,
 };
@@ -22,9 +27,9 @@ use krino_check::facts::{
     ALL_ANALYSIS_UNAVAILABLE_KINDS, ALL_COMPARE_MISMATCH_KINDS, ALL_COMPARE_UNAVAILABLE_KINDS,
     ANALYSIS_WORKER_RESULT_SCHEMA, AnalysisFacts, AnalysisUnavailableKind, AssumptionKind,
     CheckerRunFacts, CompareMismatchKind, CompareUnavailableKind, ComparisonInput, DualCheckFacts,
-    ExecutionPlatform, FactsErrorKind, MAX_ANALYSIS_RESULT_BYTES, MAX_EXPORT_NON_STANDARD_AXIOMS,
-    MAX_RECORD_TARGETS, MemoryEnforcementStatus, ProofAnalysisInput, SealBinding,
-    classify_compare_error_kind,
+    DualCheckRunnerErrorKind, ExecutionPlatform, FactsErrorKind, MAX_ANALYSIS_RESULT_BYTES,
+    MAX_EXPORT_NON_STANDARD_AXIOMS, MAX_RECORD_TARGETS, MemoryEnforcementStatus,
+    ProofAnalysisInput, ProofAnalysisSnapshot, SealBinding, classify_compare_error_kind,
 };
 use krino_check::jcs;
 use krino_check::json::JsonValue;
@@ -39,7 +44,10 @@ use krino_check::policy::{
 use krino_check::render::{
     MAX_RENDERED_NAME_CHARS, render_name_components_bounded, render_name_con_ron_components_bounded,
 };
-use krino_check::seal::{ExportFileEntry, SEAL_SCHEMA, SealManifest};
+use krino_check::seal::{
+    ExportFileEntry, SEAL_SCHEMA, SealBundleRequest, SealError, SealManifest, open_for_check,
+    seal_export_bundle,
+};
 use krino_check::sha256::{Digest, sha256};
 use krino_check::verdict::{
     ALL_NOT_EVALUATED_REASONS, ConRonDeclineParsed, EvaluateError, EvaluationOutcome,
@@ -108,7 +116,7 @@ fn con_ron_exit_status(out: ConRonOutcome) -> (Option<i32>, Option<i32>) {
         ConRonOutcome::Accepted => (Some(0), None),
         ConRonOutcome::Rejected => (Some(1), None),
         ConRonOutcome::Declined => (Some(2), None),
-        ConRonOutcome::ResourceExhausted => (None, Some(9)),
+        ConRonOutcome::ResourceExhausted => (None, None),
         ConRonOutcome::Error => (Some(3), None),
     }
 }
@@ -117,9 +125,13 @@ fn paranoid_exit_status(out: ParanoidOutcome) -> (Option<i32>, Option<i32>) {
     match out {
         ParanoidOutcome::Accepted => (Some(0), None),
         ParanoidOutcome::NotAccepted => (Some(1), None),
-        ParanoidOutcome::ResourceExhausted => (None, Some(9)),
+        ParanoidOutcome::ResourceExhausted => (None, None),
         ParanoidOutcome::Error => (Some(2), None),
     }
+}
+
+fn sample_seal_error() -> SealError {
+    SealManifest::from_canonical_json_bytes(b"{}").unwrap_err()
 }
 
 fn pinned_checker_facts(
@@ -293,7 +305,13 @@ fn build_worker_facts(
                         ("name", j_bt("sorryAx", false, 0)),
                     ]));
                 }
-                for imp in &t.impersonated_std {
+                let mut imp_sorted = t.impersonated_std.clone();
+                imp_sorted.sort();
+                imp_sorted.dedup();
+                let mut leg_sorted = t.legacy_native.clone();
+                leg_sorted.sort();
+                leg_sorted.dedup();
+                for imp in &imp_sorted {
                     export_names.insert(imp.clone());
                     ax_entries.push(j_obj(vec![
                         (
@@ -312,7 +330,7 @@ fn build_worker_facts(
                         ("name", j_bt(imp, false, 0)),
                     ]));
                 }
-                for leg in &t.legacy_native {
+                for leg in &leg_sorted {
                     export_names.insert(leg.clone());
                     ax_entries.push(j_obj(vec![
                         (
@@ -424,18 +442,11 @@ fn build_worker_facts(
                     ("has_sorry_ax", JsonValue::Bool(t.has_sorry)),
                     (
                         "impersonated_standard_con_ron_names",
-                        JsonValue::Array(
-                            t.impersonated_std
-                                .iter()
-                                .map(|s| j_bt(s, false, 0))
-                                .collect(),
-                        ),
+                        JsonValue::Array(imp_sorted.iter().map(|s| j_bt(s, false, 0)).collect()),
                     ),
                     (
                         "legacy_native_con_ron_names",
-                        JsonValue::Array(
-                            t.legacy_native.iter().map(|s| j_bt(s, false, 0)).collect(),
-                        ),
+                        JsonValue::Array(leg_sorted.iter().map(|s| j_bt(s, false, 0)).collect()),
                     ),
                     (
                         "sorry_direct_users",
@@ -459,6 +470,10 @@ fn build_worker_facts(
                         ),
                     ),
                     ("target", j_bt(&t.name, false, 0)),
+                    (
+                        "target_name_sha256",
+                        JsonValue::String(sha256(t.name.as_bytes()).to_hex()),
+                    ),
                 ]));
             }
             let ens_entries: Vec<JsonValue> = export_names
@@ -507,14 +522,24 @@ fn build_worker_facts(
                 ("note", j_bt("mismatch", false, 0)),
                 ("subject", j_bt(&t.name, false, 0)),
             ]),
-            SyntheticCmpSpec::AbortedBySiblingFailure(failing, mk) => j_obj(vec![
-                ("failing_kind", JsonValue::String(mk.as_str().into())),
-                ("failing_target", j_bt(failing, false, 0)),
-                (
-                    "kind",
-                    JsonValue::String("aborted_by_sibling_failure".into()),
-                ),
-            ]),
+            SyntheticCmpSpec::AbortedBySiblingFailure(failing, mk) => {
+                let failing_idx = targets
+                    .iter()
+                    .position(|x| &x.name == failing)
+                    .expect("failing target in synthetic targets");
+                j_obj(vec![
+                    ("failing_kind", JsonValue::String(mk.as_str().into())),
+                    ("failing_target", j_bt(failing, false, 0)),
+                    (
+                        "failing_target_index",
+                        JsonValue::Number(failing_idx.to_string()),
+                    ),
+                    (
+                        "kind",
+                        JsonValue::String("aborted_by_sibling_failure".into()),
+                    ),
+                ])
+            }
             SyntheticCmpSpec::Unavailable(uk) => j_obj(vec![
                 ("kind", JsonValue::String("unavailable".into())),
                 ("note", j_bt("unavailable", false, 0)),
@@ -720,29 +745,53 @@ fn policy_partial_order_meet_and_three_layer_resolution() {
         ));
     }
 
-    // Named unknown / version errors abort even on document layer.
-    assert!(matches!(
-        resolve_policy(
-            Some(&PolicySpec::Named {
+    // Named unknown / version errors abort on BOTH document and restricted layers.
+    for (doc, res) in [
+        (
+            Some(PolicySpec::Named {
                 name: "krino.missing".into(),
                 version: 0,
                 expected_digest: None,
             }),
-            None
+            None,
         ),
-        Err(PolicyError::UnknownPolicy { .. })
-    ));
-    assert!(matches!(
-        resolve_policy(
-            Some(&PolicySpec::Named {
+        (
+            None,
+            Some(PolicySpec::Named {
+                name: "krino.missing".into(),
+                version: 0,
+                expected_digest: None,
+            }),
+        ),
+    ] {
+        assert!(matches!(
+            resolve_policy(doc.as_ref(), res.as_ref()),
+            Err(PolicyError::UnknownPolicy { .. })
+        ));
+    }
+    for (doc, res) in [
+        (
+            Some(PolicySpec::Named {
                 name: POLICY_CONSTRUCTIVE.into(),
                 version: 2,
                 expected_digest: None,
             }),
-            None
+            None,
         ),
-        Err(PolicyError::UnknownVersion { .. })
-    ));
+        (
+            None,
+            Some(PolicySpec::Named {
+                name: POLICY_CONSTRUCTIVE.into(),
+                version: 2,
+                expected_digest: None,
+            }),
+        ),
+    ] {
+        assert!(matches!(
+            resolve_policy(doc.as_ref(), res.as_ref()),
+            Err(PolicyError::UnknownVersion { .. })
+        ));
+    }
 
     // Inline structural errors abort on BOTH document and restricted layers.
     let mut bad_empty = base_inline("");
@@ -942,6 +991,69 @@ fn monotonicity_and_lattice_property_suite() {
     )
     .unwrap();
 
+    // Direct 7-field AcceptancePolicy lattice test covering all requirement
+    // fields (including non-default require_checkers, forbid_admitted,
+    // forbid_native, require_statement_match).
+    let make_raw_policy = |rng: &mut XorShift64, idx: usize| {
+        let mut allowed_axioms = BTreeSet::new();
+        for kind in [
+            StandardAxiomKind::Propext,
+            StandardAxiomKind::ClassicalChoice,
+            StandardAxiomKind::QuotSound,
+        ] {
+            if rng.bool() {
+                allowed_axioms.insert(kind);
+            }
+        }
+        let mut require_checkers = BTreeSet::new();
+        for checker in CheckerKind::ALL {
+            if rng.bool() {
+                require_checkers.insert(checker);
+            }
+        }
+        AcceptancePolicy {
+            name: format!("raw.p{idx}"),
+            version: POLICY_VERSION,
+            allowed_axioms,
+            require_checkers,
+            forbid_admitted: rng.bool(),
+            forbid_native: rng.bool(),
+            require_statement_match: rng.bool(),
+            admit_relative: rng.bool(),
+            require_platform: if rng.bool() {
+                PolicyPlatform::Device
+            } else {
+                PolicyPlatform::Host
+            },
+        }
+    };
+    for trial in 0..2048usize {
+        let ra = make_raw_policy(&mut rng, trial * 3);
+        let rb = make_raw_policy(&mut rng, trial * 3 + 1);
+        let rc = make_raw_policy(&mut rng, trial * 3 + 2);
+        assert!(stricter_or_equal(&ra, &ra));
+        assert_eq!(
+            stricter_or_equal(&ra, &rb) && stricter_or_equal(&rb, &ra),
+            ra.requirements_eq(&rb)
+        );
+        if stricter_or_equal(&ra, &rb) && stricter_or_equal(&rb, &rc) {
+            assert!(stricter_or_equal(&ra, &rc));
+        }
+        let rab = meet_policies(&ra, &rb);
+        assert_eq!(rab, meet_policies(&rb, &ra));
+        assert_eq!(meet_policies(&ra, &ra), ra);
+        assert_eq!(
+            meet_policies(&rab, &rc),
+            meet_policies(&ra, &meet_policies(&rb, &rc))
+        );
+        assert!(stricter_or_equal(&rab, &ra));
+        assert!(stricter_or_equal(&rab, &rb));
+        if stricter_or_equal(&rc, &ra) && stricter_or_equal(&rc, &rb) {
+            assert!(stricter_or_equal(&rc, &rab));
+        }
+    }
+
+    let (mut met_hits, mut rel_hits, mut not_met_hits, mut not_eval_hits) = (0usize, 0, 0, 0);
     for trial in 0..MONOTONICITY_PROP_TRIALS {
         let pa = random_valid_policy(&mut rng, trial * 3);
         let pb = random_valid_policy(&mut rng, trial * 3 + 1);
@@ -988,20 +1100,31 @@ fn monotonicity_and_lattice_property_suite() {
         .unwrap();
         assert!(stricter_or_equal(pm.effective(), pb.effective()));
 
-        // Randomize check facts (platform, Accepted vs Declined, standard axioms, custom/native/sorry, cmp).
+        // Randomize check facts (platform, Accepted vs Declined with diverse stderr,
+        // standard axioms, custom/native/sorry/impersonated/legacy, cmp).
         let platform = if rng.bool() {
             ExecutionPlatform::DeviceIsolated
         } else {
             ExecutionPlatform::HostUnisolated
         };
-        let is_declined = rng.bool();
-        let (con_ron_out, stderr) = if is_declined {
-            (
+        let (con_ron_out, stderr) = match rng.next() % 6 {
+            0..=1 => (ConRonOutcome::Accepted, ""),
+            2 => (
                 ConRonOutcome::Declined,
                 "con-ron: declined: non-standard axiom (ax_custom); con-leche does not support such axioms at the moment [at axiom ax_custom, fold position 11] (--verified) t=0.022s\n",
-            )
-        } else {
-            (ConRonOutcome::Accepted, "")
+            ),
+            3 => (
+                ConRonOutcome::Declined,
+                "con-ron: declined: non-standard axiom (T._native.bv_decide.ax_1), apparently added by the `bv_decide` tactic; con-leche does not support such axioms at the moment [at axiom T._native.bv_decide.ax_1, fold position 19] (--verified) t=0.025s\n",
+            ),
+            4 => (
+                ConRonOutcome::Declined,
+                "con-ron: declined: use of the sorryAx axiom in value of T0 [at theorem T0, fold position 12] (--verified) t=0.012s\n",
+            ),
+            _ => (
+                ConRonOutcome::Declined,
+                "con-ron: declined: standard axiom shape mismatch [at axiom propext, fold position 5] (--verified) t=0.010s\n",
+            ),
         };
         let dual = make_dual(
             binding.clone(),
@@ -1025,9 +1148,10 @@ fn monotonicity_and_lattice_property_suite() {
                 ),
             ),
         };
+        let use_imp_propext = rng.next().is_multiple_of(12);
         let make_target = |rng: &mut XorShift64, name: &str, cmp: SyntheticCmpSpec| {
             let mut stds = Vec::new();
-            if rng.bool() {
+            if !use_imp_propext && rng.bool() {
                 stds.push(StandardAxiomKind::Propext);
             }
             if rng.bool() {
@@ -1041,13 +1165,28 @@ fn monotonicity_and_lattice_property_suite() {
             } else {
                 Vec::new()
             };
+            let native = if rng.next().is_multiple_of(6) {
+                vec!["T._native.bv_decide.ax_1".to_string()]
+            } else {
+                Vec::new()
+            };
+            let imp = if use_imp_propext && rng.bool() {
+                vec!["propext".to_string()]
+            } else {
+                Vec::new()
+            };
+            let leg = if rng.next().is_multiple_of(16) {
+                vec!["Lean.trustCompiler".to_string()]
+            } else {
+                Vec::new()
+            };
             SyntheticTargetSpec {
                 name: name.to_string(),
                 standard: stds,
                 has_sorry: rng.next().is_multiple_of(8),
-                impersonated_std: Vec::new(),
-                legacy_native: Vec::new(),
-                native_assumptions: Vec::new(),
+                impersonated_std: imp,
+                legacy_native: leg,
+                native_assumptions: native,
                 custom_assumptions: custom,
                 cmp,
             }
@@ -1068,6 +1207,12 @@ fn monotonicity_and_lattice_property_suite() {
         };
 
         for (ts, tl) in ev_strict.targets().iter().zip(ev_loose.targets()) {
+            match ts.acceptance() {
+                TargetAcceptance::Met(_) => met_hits += 1,
+                TargetAcceptance::HoldsRelativeTo(_) => rel_hits += 1,
+                TargetAcceptance::NotMet { .. } => not_met_hits += 1,
+                TargetAcceptance::NotEvaluated { .. } => not_eval_hits += 1,
+            }
             assert!(target_rank(ts.acceptance()) <= target_rank(tl.acceptance()));
             if matches!(ts.acceptance(), TargetAcceptance::Met(_)) {
                 assert!(matches!(tl.acceptance(), TargetAcceptance::Met(_)));
@@ -1090,6 +1235,13 @@ fn monotonicity_and_lattice_property_suite() {
             assert!(matches!(ev_loose.overall(), OverallAcceptance::Met(_)));
         }
     }
+    assert!(met_hits >= 50, "expected >=50 Met hits, got {met_hits}");
+    assert!(
+        rel_hits >= 25,
+        "expected >=25 HoldsRelativeTo hits, got {rel_hits}"
+    );
+    assert!(not_met_hits >= 500);
+    assert!(not_eval_hits >= 500);
 }
 
 fn policy_to_inline(p: &AcceptancePolicy, name: &str) -> InlinePolicyInput {
@@ -1247,7 +1399,8 @@ fn exhaustive_combination_table_and_error_mappings() {
         &[],
     );
 
-    // 1. Cancelled on either side => EvaluationOutcome::Cancelled.
+    // 1–3. Exhaustive 4x3 run-state precedence matrix (Levels 1..=3a).
+    let seal_err = sample_seal_error();
     let dual_ok = make_dual(
         binding.clone(),
         ExecutionPlatform::HostUnisolated,
@@ -1257,56 +1410,219 @@ fn exhaustive_combination_table_and_error_mappings() {
         false,
     );
     let dual_cancel = DualCheckFacts::cancelled(binding.clone(), ExecutionPlatform::HostUnisolated);
-    let ana_cancel =
-        AnalysisFacts::cancelled(binding.clone(), MemoryEnforcementStatus::EnforcedCgroupV2);
-    assert_eq!(
-        evaluate_acceptance(&policy, &dual_cancel, &clean_facts).unwrap(),
-        EvaluationOutcome::Cancelled
-    );
-    assert_eq!(
-        evaluate_acceptance(&policy, &dual_ok, &ana_cancel).unwrap(),
-        EvaluationOutcome::Cancelled
-    );
-
-    // 2. Invalidated on either side => SealInvalidated.
     let dual_inv = DualCheckFacts::invalidated(
         binding.clone(),
         ExecutionPlatform::HostUnisolated,
-        "tampered",
+        &seal_err,
     );
+    let dual_rerr = DualCheckFacts::runner_error(
+        binding.clone(),
+        ExecutionPlatform::HostUnisolated,
+        DualCheckRunnerErrorKind::JobLayerError,
+    );
+    let ana_cancel =
+        AnalysisFacts::cancelled(binding.clone(), MemoryEnforcementStatus::EnforcedCgroupV2);
     let ana_inv = AnalysisFacts::invalidated(
         binding.clone(),
-        "tampered",
+        &seal_err,
         MemoryEnforcementStatus::EnforcedCgroupV2,
     );
-    for (d, a) in [(&dual_inv, &clean_facts), (&dual_ok, &ana_inv)] {
-        let EvaluationOutcome::Evaluated(ev) = evaluate_acceptance(&policy, d, a).unwrap() else {
+
+    let state_matrix: [(&DualCheckFacts, &AnalysisFacts, Option<NotEvaluatedReason>); 12] = [
+        (&dual_cancel, &ana_cancel, None),
+        (&dual_cancel, &ana_inv, None),
+        (&dual_cancel, &clean_facts, None),
+        (&dual_inv, &ana_cancel, None),
+        (
+            &dual_inv,
+            &ana_inv,
+            Some(NotEvaluatedReason::SealInvalidated),
+        ),
+        (
+            &dual_inv,
+            &clean_facts,
+            Some(NotEvaluatedReason::SealInvalidated),
+        ),
+        (&dual_rerr, &ana_cancel, None),
+        (
+            &dual_rerr,
+            &ana_inv,
+            Some(NotEvaluatedReason::SealInvalidated),
+        ),
+        (
+            &dual_rerr,
+            &clean_facts,
+            Some(NotEvaluatedReason::CheckerExecutionError),
+        ),
+        (&dual_ok, &ana_cancel, None),
+        (
+            &dual_ok,
+            &ana_inv,
+            Some(NotEvaluatedReason::SealInvalidated),
+        ),
+        (&dual_ok, &clean_facts, None), // checked as Met below
+    ];
+    for (idx, (d, a, expected_ne)) in state_matrix.into_iter().enumerate() {
+        let out = evaluate_acceptance(&policy, d, a).unwrap();
+        if idx == 11 {
+            let EvaluationOutcome::Evaluated(ev) = out else {
+                panic!("completed x completed must evaluate");
+            };
+            assert!(matches!(ev.overall(), OverallAcceptance::Met(_)));
+        } else if let Some(reason) = expected_ne {
+            let EvaluationOutcome::Evaluated(ev) = out else {
+                panic!("cell {idx} expected NotEvaluated({reason:?})");
+            };
+            assert_eq!(
+                ev.targets()[0].acceptance(),
+                &TargetAcceptance::NotEvaluated {
+                    reason,
+                    resource_exhausted: false,
+                },
+                "cell {idx}"
+            );
+        } else {
+            assert_eq!(out, EvaluationOutcome::Cancelled, "cell {idx}");
+        }
+    }
+
+    // 3b. Exhaustive 2x4 analysis x comparison matrix (Levels 7..=9),
+    //     explicitly proving Level 7 (StatementMismatch) beats Level 8 (AnalysisUnavailable).
+    let mt_binding = SealBinding::new(
+        sha256(b"m2x4-seal"),
+        sha256(b"m2x4-proof"),
+        Some(sha256(b"m2x4-stmt")),
+        vec!["T0".into(), "T1".into()],
+    )
+    .unwrap();
+    let mt_dual_ok = make_dual(
+        mt_binding.clone(),
+        ExecutionPlatform::HostUnisolated,
+        ConRonOutcome::Accepted,
+        ParanoidOutcome::Accepted,
+        "",
+        false,
+    );
+    let make_clean_spec = |name: &str, cmp: SyntheticCmpSpec| SyntheticTargetSpec {
+        name: name.into(),
+        standard: Vec::new(),
+        has_sorry: false,
+        impersonated_std: Vec::new(),
+        legacy_native: Vec::new(),
+        native_assumptions: Vec::new(),
+        custom_assumptions: Vec::new(),
+        cmp,
+    };
+    for proof_unavail in [None, Some(AnalysisUnavailableKind::WorkerFailed)] {
+        // Match
+        let f_match = build_worker_facts(
+            &mt_binding,
+            proof_unavail,
+            &[
+                make_clean_spec("T0", SyntheticCmpSpec::Match),
+                make_clean_spec("T1", SyntheticCmpSpec::Match),
+            ],
+            &[],
+        );
+        let EvaluationOutcome::Evaluated(ev_m) =
+            evaluate_acceptance(&policy, &mt_dual_ok, &f_match).unwrap()
+        else {
+            panic!("evaluated");
+        };
+        if proof_unavail.is_some() {
+            assert_eq!(
+                ev_m.targets()[0].acceptance(),
+                &TargetAcceptance::NotEvaluated {
+                    reason: NotEvaluatedReason::AnalysisUnavailable,
+                    resource_exhausted: false,
+                }
+            );
+        } else {
+            assert!(matches!(
+                ev_m.targets()[0].acceptance(),
+                TargetAcceptance::Met(_)
+            ));
+        }
+
+        // Mismatch + AbortedBySiblingFailure (covers both Mismatch and Aborted cells!)
+        let f_mis = build_worker_facts(
+            &mt_binding,
+            proof_unavail,
+            &[
+                make_clean_spec(
+                    "T0",
+                    SyntheticCmpSpec::Mismatch(CompareMismatchKind::TargetTypeMismatch),
+                ),
+                make_clean_spec(
+                    "T1",
+                    SyntheticCmpSpec::AbortedBySiblingFailure(
+                        "T0".into(),
+                        CompareMismatchKind::TargetTypeMismatch,
+                    ),
+                ),
+            ],
+            &[],
+        );
+        let EvaluationOutcome::Evaluated(ev_mis) =
+            evaluate_acceptance(&policy, &mt_dual_ok, &f_mis).unwrap()
+        else {
+            panic!("evaluated");
+        };
+        // Level 7 StatementMismatch beats Level 8 AnalysisUnavailable on T0!
+        assert_eq!(
+            ev_mis.targets()[0].acceptance(),
+            &TargetAcceptance::NotMet {
+                reasons: vec![NotMetReason::StatementMismatch(
+                    CompareMismatchKind::TargetTypeMismatch
+                )]
+            }
+        );
+        // On T1 (AbortedBySiblingFailure): AnalysisUnavailable beats sibling abort when proof is Unavailable.
+        assert_eq!(
+            ev_mis.targets()[1].acceptance(),
+            &TargetAcceptance::NotEvaluated {
+                reason: if proof_unavail.is_some() {
+                    NotEvaluatedReason::AnalysisUnavailable
+                } else {
+                    NotEvaluatedReason::ComparisonAbortedBySiblingFailure
+                },
+                resource_exhausted: false,
+            }
+        );
+
+        // Unavailable
+        let f_unavail = build_worker_facts(
+            &mt_binding,
+            proof_unavail,
+            &[
+                make_clean_spec(
+                    "T0",
+                    SyntheticCmpSpec::Unavailable(CompareUnavailableKind::NotRun),
+                ),
+                make_clean_spec(
+                    "T1",
+                    SyntheticCmpSpec::Unavailable(CompareUnavailableKind::NotRun),
+                ),
+            ],
+            &[],
+        );
+        let EvaluationOutcome::Evaluated(ev_u) =
+            evaluate_acceptance(&policy, &mt_dual_ok, &f_unavail).unwrap()
+        else {
             panic!("evaluated");
         };
         assert_eq!(
-            ev.targets()[0].acceptance(),
+            ev_u.targets()[0].acceptance(),
             &TargetAcceptance::NotEvaluated {
-                reason: NotEvaluatedReason::SealInvalidated,
+                reason: if proof_unavail.is_some() {
+                    NotEvaluatedReason::AnalysisUnavailable
+                } else {
+                    NotEvaluatedReason::ComparisonUnavailable
+                },
                 resource_exhausted: false,
             }
         );
     }
-
-    // 3. RunnerError => CheckerExecutionError.
-    let dual_rerr =
-        DualCheckFacts::runner_error(binding.clone(), ExecutionPlatform::HostUnisolated, "spawn");
-    let EvaluationOutcome::Evaluated(ev_rerr) =
-        evaluate_acceptance(&policy, &dual_rerr, &clean_facts).unwrap()
-    else {
-        panic!("evaluated");
-    };
-    assert_eq!(
-        ev_rerr.targets()[0].acceptance(),
-        &TargetAcceptance::NotEvaluated {
-            reason: NotEvaluatedReason::CheckerExecutionError,
-            resource_exhausted: false,
-        }
-    );
 
     // 4. All 20 cells of 5x4 synthesis table.
     for &c_out in &ConRonOutcome::ALL {
@@ -1681,6 +1997,8 @@ fn con_ron_stderr_parser_verbatim_probe_lines_and_negatives() {
         "con-ron: declined: non-standard axiom (my_custom_ax); con-leche does not support such axioms at the moment [at axiom my_custom_ax, fold position 11] (--trusted) t=0.022s\n",
         // Mismatched `at axiom` name
         "con-ron: declined: non-standard axiom (my_custom_ax); con-leche does not support such axioms at the moment [at axiom other_ax, fold position 11] (--verified) t=0.022s\n",
+        // Empty `at axiom ` name must fail closed rather than collapsing into `[at fold position N]`
+        "con-ron: declined: non-standard axiom (my_custom_ax); con-leche does not support such axioms at the moment [at axiom , fold position 3] (--verified) t=0.010s\n",
         // Mismatched sorry decl name
         "con-ron: declined: use of the sorryAx axiom in value of later [at theorem other, fold position 286] (--verified) t=0.049s\n",
         // Unknown kind in sorry bracket
@@ -2504,50 +2822,62 @@ fn unexpected_discrepancy_boundaries() {
         false,
     );
 
-    // Accepted + sorryAx / _native / impersonated / custom => discrepancy = true!
+    // Accepted + sorryAx / _native / impersonated / custom => discrepancy = true & exact reason!
     let discrepant_specs = [
-        SyntheticTargetSpec {
-            name: "T".into(),
-            standard: Vec::new(),
-            has_sorry: true,
-            impersonated_std: Vec::new(),
-            legacy_native: Vec::new(),
-            native_assumptions: Vec::new(),
-            custom_assumptions: Vec::new(),
-            cmp: SyntheticCmpSpec::Match,
-        },
-        SyntheticTargetSpec {
-            name: "T".into(),
-            standard: Vec::new(),
-            has_sorry: false,
-            impersonated_std: Vec::new(),
-            legacy_native: Vec::new(),
-            native_assumptions: vec!["T._native.native_decide.ax_1_1".into()],
-            custom_assumptions: Vec::new(),
-            cmp: SyntheticCmpSpec::Match,
-        },
-        SyntheticTargetSpec {
-            name: "T".into(),
-            standard: Vec::new(),
-            has_sorry: false,
-            impersonated_std: vec!["propext".into()],
-            legacy_native: Vec::new(),
-            native_assumptions: Vec::new(),
-            custom_assumptions: Vec::new(),
-            cmp: SyntheticCmpSpec::Match,
-        },
-        SyntheticTargetSpec {
-            name: "T".into(),
-            standard: Vec::new(),
-            has_sorry: false,
-            impersonated_std: Vec::new(),
-            legacy_native: Vec::new(),
-            native_assumptions: Vec::new(),
-            custom_assumptions: vec!["my_custom_ax".into()],
-            cmp: SyntheticCmpSpec::Match,
-        },
+        (
+            SyntheticTargetSpec {
+                name: "T".into(),
+                standard: Vec::new(),
+                has_sorry: true,
+                impersonated_std: Vec::new(),
+                legacy_native: Vec::new(),
+                native_assumptions: Vec::new(),
+                custom_assumptions: Vec::new(),
+                cmp: SyntheticCmpSpec::Match,
+            },
+            NotMetReason::SorryAxPresent,
+        ),
+        (
+            SyntheticTargetSpec {
+                name: "T".into(),
+                standard: Vec::new(),
+                has_sorry: false,
+                impersonated_std: Vec::new(),
+                legacy_native: Vec::new(),
+                native_assumptions: vec!["T._native.native_decide.ax_1_1".into()],
+                custom_assumptions: Vec::new(),
+                cmp: SyntheticCmpSpec::Match,
+            },
+            NotMetReason::NativeAxiomPresent,
+        ),
+        (
+            SyntheticTargetSpec {
+                name: "T".into(),
+                standard: Vec::new(),
+                has_sorry: false,
+                impersonated_std: vec!["propext".into()],
+                legacy_native: Vec::new(),
+                native_assumptions: Vec::new(),
+                custom_assumptions: Vec::new(),
+                cmp: SyntheticCmpSpec::Match,
+            },
+            NotMetReason::ImpersonatedStandardAxiom,
+        ),
+        (
+            SyntheticTargetSpec {
+                name: "T".into(),
+                standard: Vec::new(),
+                has_sorry: false,
+                impersonated_std: Vec::new(),
+                legacy_native: Vec::new(),
+                native_assumptions: Vec::new(),
+                custom_assumptions: vec!["my_custom_ax".into()],
+                cmp: SyntheticCmpSpec::Match,
+            },
+            NotMetReason::CustomAxiomPresent,
+        ),
     ];
-    for spec in discrepant_specs {
+    for (spec, expected_reason) in discrepant_specs {
         let facts = build_worker_facts(&binding, None, &[spec], &[]);
         let EvaluationOutcome::Evaluated(ev) =
             evaluate_acceptance(&policy, &dual_acc, &facts).unwrap()
@@ -2556,6 +2886,12 @@ fn unexpected_discrepancy_boundaries() {
         };
         assert!(ev.checker_analyzer_discrepancy());
         assert!(ev.targets()[0].checker_analyzer_discrepancy());
+        assert_eq!(
+            ev.targets()[0].acceptance(),
+            &TargetAcceptance::NotMet {
+                reasons: vec![expected_reason]
+            }
+        );
         assert_eq!(ev.overall(), &OverallAcceptance::NotMet);
     }
 
@@ -2790,15 +3126,58 @@ fn analysis_facts_json_codec_and_strict_rejections() {
         FactsErrorKind::InconsistentFlags
     );
 
-    // Assumptions total_count > axioms total_count rejected!
-    let mut bad_as_json = json_text.clone();
-    // Bump assumptions total_count from 1 to 50 with truncated=true and fake sha so cap passes
-    // only to hit `as_total > ax_total` (or bump to 4 > ax_total=3 without exceeding cap 32).
-    bad_as_json = bad_as_json.replacen(
-        r#""full_sequence_sha256":null,"total_count":1,"truncated":false},"axioms""#,
-        r#""full_sequence_sha256":null,"total_count":4,"truncated":false},"axioms""#,
+    // Truncated assumptions with total_count > axioms.total_count (passing finish_bounded
+    // with 32 entries on both lists, 40 assumptions vs 35 axioms) rejected as InconsistentFlags!
+    let mut lines_35: Vec<String> = Vec::new();
+    for i in 0..35usize {
+        lines_35.push(format!(
+            r#"{{"in":{},"str":{{"pre":0,"str":"ax_{i:02}"}}}}"#,
+            i + 1
+        ));
+    }
+    lines_35.push(r#"{"in":36,"str":{"pre":0,"str":"T"}}"#.into());
+    lines_35.push(r#"{"ie":0,"sort":0}"#.into());
+    for i in 1..=35usize {
+        lines_35.push(format!(r#"{{"ie":{i},"const":{{"name":{i},"us":[]}}}}"#));
+    }
+    let mut prev = 1usize;
+    for (next_ie, i) in (36usize..).zip(2..=35usize) {
+        lines_35.push(format!(
+            r#"{{"ie":{next_ie},"app":{{"fn":{prev},"arg":{i}}}}}"#
+        ));
+        prev = next_ie;
+    }
+    for i in 1..=35usize {
+        lines_35.push(format!(
+            r#"{{"axiom":{{"name":{i},"levelParams":[],"type":0,"isUnsafe":false}}}}"#
+        ));
+    }
+    lines_35.push(format!(
+        r#"{{"thm":{{"name":36,"levelParams":[],"type":0,"value":{prev},"all":[36]}}}}"#
+    ));
+    let refs_35: Vec<&str> = lines_35.iter().map(String::as_str).collect();
+    let proof_35 = parse_export(&refs_35, &["T"]);
+    let (m35, d35) = make_manifest(&proof_35, None, &["T"]);
+    let a35 = analyze_export(&proof_35).unwrap();
+    let f35 = AnalysisFacts::from_in_process_inputs(
+        &m35,
+        d35,
+        &proof_35,
+        ProofAnalysisInput::Computed(&a35),
+        ComparisonInput::Unavailable {
+            kind: CompareUnavailableKind::NotRun,
+            note: "not run",
+        },
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+    let f35_json = f35.to_worker_json().unwrap();
+    let bad_as_json = f35_json.replacen(
+        r#""total_count":35,"truncated":true},"axioms""#,
+        r#""total_count":40,"truncated":true},"axioms""#,
         1,
     );
+    assert_ne!(bad_as_json, f35_json);
     assert_eq!(
         AnalysisFacts::from_worker_json_bytes(bad_as_json.as_bytes())
             .unwrap_err()
@@ -2896,6 +3275,187 @@ fn in_process_seal_binding_validation_rejects_mismatched_export_and_digest() {
     )
     .unwrap_err();
     assert_eq!(err_digest.kind(), FactsErrorKind::SealMismatch);
+    // Same byte length and line count, different SHA-256 => SealMismatch (isolates sha256 check).
+    let lines_same_a = [
+        r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+        r#"{"in":2,"str":{"pre":0,"str":"extra_a"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":0,"all":[1]}}"#,
+    ];
+    let lines_same_b = [
+        r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+        r#"{"in":2,"str":{"pre":0,"str":"extra_b"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":0,"all":[1]}}"#,
+    ];
+    let same_a = parse_export(&lines_same_a, &["T"]);
+    let same_b = parse_export(&lines_same_b, &["T"]);
+    assert_eq!(same_a.summary().bytes, same_b.summary().bytes);
+    assert_eq!(same_a.summary().lines, same_b.summary().lines);
+    assert_ne!(same_a.summary().sha256, same_b.summary().sha256);
+    let (manifest_same_a, digest_same_a) = make_manifest(&same_a, None, &["T"]);
+    let analysis_same_b = analyze_export(&same_b).unwrap();
+    let err_same_len = AnalysisFacts::from_in_process_inputs(
+        &manifest_same_a,
+        digest_same_a,
+        &same_b,
+        ProofAnalysisInput::Computed(&analysis_same_b),
+        ComparisonInput::Unavailable {
+            kind: CompareUnavailableKind::NotRun,
+            note: "not run",
+        },
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap_err();
+    assert_eq!(err_same_len.kind(), FactsErrorKind::SealMismatch);
+
+    // SealBinding::from_manifest validates canonical digest directly.
+    assert_eq!(
+        SealBinding::from_manifest(&manifest_a, sha256(b"wrong-digest"))
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::SealMismatch
+    );
+
+    // Cross-export ExportAnalysis paired with Export A (even when T has NameId=1 on both sides,
+    // or Export B references NameId=2 absent in Export A) => SealMismatch (no panic!).
+    let lines_b_extra_ax = [
+        r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+        r#"{"in":2,"str":{"pre":0,"str":"ax_only_in_b"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"ie":1,"const":{"name":2,"us":[]}}"#,
+        r#"{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+        r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":1,"all":[1]}}"#,
+    ];
+    let export_b_extra = parse_export(&lines_b_extra_ax, &["T"]);
+    let analysis_b_extra = analyze_export(&export_b_extra).unwrap();
+    for foreign_analysis in [&analysis_b, &analysis_b_extra] {
+        let err = AnalysisFacts::from_in_process_inputs(
+            &manifest_a,
+            digest_a,
+            &export_a,
+            ProofAnalysisInput::Computed(foreign_analysis),
+            ComparisonInput::Unavailable {
+                kind: CompareUnavailableKind::NotRun,
+                note: "not run",
+            },
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), FactsErrorKind::SealMismatch);
+    }
+
+    // Foreign ExportComparison and foreign semantic CompareError => SealMismatch!
+    let stmt_a = parse_export(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"sorryAx"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":2,"us":[]}}"#,
+            r#"{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":1,"all":[1]}}"#,
+        ],
+        &["T"],
+    );
+    let stmt_b_match = parse_export(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"sorryAx"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"unused_stmt_tag"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":2,"us":[]}}"#,
+            r#"{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":1,"all":[1]}}"#,
+        ],
+        &["T"],
+    );
+    let stmt_b_mismatch = parse_export(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"sorryAx"}}"#,
+            r#"{"il":1,"succ":0}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"sort":1}"#,
+            r#"{"ie":2,"const":{"name":2,"us":[]}}"#,
+            r#"{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":1,"levelParams":[],"type":1,"value":2,"all":[1]}}"#,
+        ],
+        &["T"],
+    );
+    let (manifest_with_stmt_a, digest_with_stmt_a) =
+        make_manifest(&export_a, Some(&stmt_a), &["T"]);
+    let cmp_with_stmt_b = compare_exports(&export_a, &stmt_b_match).unwrap();
+    let cmp_err_with_stmt_b = compare_exports(&export_a, &stmt_b_mismatch).unwrap_err();
+    let cmp_with_proof_b = compare_exports(&export_b, &stmt_a).unwrap();
+    assert_eq!(
+        AnalysisFacts::from_in_process(
+            &manifest_with_stmt_a,
+            digest_with_stmt_a,
+            &export_a,
+            Ok(&analysis_a),
+            Ok(&cmp_with_stmt_b),
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::SealMismatch
+    );
+    assert_eq!(
+        AnalysisFacts::from_in_process(
+            &manifest_with_stmt_a,
+            digest_with_stmt_a,
+            &export_a,
+            Ok(&analysis_a),
+            Ok(&cmp_with_proof_b),
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::SealMismatch
+    );
+    assert_eq!(
+        AnalysisFacts::from_in_process(
+            &manifest_with_stmt_a,
+            digest_with_stmt_a,
+            &export_a,
+            Ok(&analysis_a),
+            Err(&cmp_err_with_stmt_b),
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::SealMismatch
+    );
+
+    // No sealed statement export (statement_sha256 == None) MUST reject computed Match
+    // and semantic Mismatch in-process!
+    let cmp_a_match = compare_exports(&export_a, &stmt_a).unwrap();
+    assert_eq!(
+        AnalysisFacts::from_in_process(
+            &manifest_a,
+            digest_a,
+            &export_a,
+            Ok(&analysis_a),
+            Ok(&cmp_a_match),
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+    assert_eq!(
+        AnalysisFacts::from_in_process(
+            &manifest_a,
+            digest_a,
+            &export_a,
+            Ok(&analysis_a),
+            Err(&cmp_err_with_stmt_b),
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::SealMismatch
+    );
 }
 
 #[test]
@@ -3024,6 +3584,7 @@ fn worker_json_validates_target_names_and_sibling_abort_consistency() {
             JsonValue::String("target_type_mismatch".into()),
         ),
         ("failing_target", j_bt("Alpha", false, 0)),
+        ("failing_target_index", JsonValue::Number("0".into())),
         (
             "kind",
             JsonValue::String("aborted_by_sibling_failure".into()),
@@ -3035,6 +3596,19 @@ fn worker_json_validates_target_names_and_sibling_abort_consistency() {
             JsonValue::String("target_type_mismatch".into()),
         ),
         ("failing_target", j_bt("Beta", false, 0)),
+        ("failing_target_index", JsonValue::Number("0".into())),
+        (
+            "kind",
+            JsonValue::String("aborted_by_sibling_failure".into()),
+        ),
+    ]);
+    let aborted_wrong_index = j_obj(vec![
+        (
+            "failing_kind",
+            JsonValue::String("target_type_mismatch".into()),
+        ),
+        ("failing_target", j_bt("Alpha", false, 0)),
+        ("failing_target_index", JsonValue::Number("1".into())),
         (
             "kind",
             JsonValue::String("aborted_by_sibling_failure".into()),
@@ -3046,6 +3620,7 @@ fn worker_json_validates_target_names_and_sibling_abort_consistency() {
             JsonValue::String("def_value_mismatch".into()),
         ),
         ("failing_target", j_bt("Alpha", false, 0)),
+        ("failing_target_index", JsonValue::Number("0".into())),
         (
             "kind",
             JsonValue::String("aborted_by_sibling_failure".into()),
@@ -3105,6 +3680,17 @@ fn worker_json_validates_target_names_and_sibling_abort_consistency() {
         AnalysisFacts::from_worker_json_bytes(&make_cmp_json(vec![
             mismatch_alpha.clone(),
             aborted_wrong_target,
+        ]))
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // Wrong failing_target_index => InconsistentFlags.
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(&make_cmp_json(vec![
+            mismatch_alpha.clone(),
+            aborted_wrong_index,
         ]))
         .unwrap_err()
         .kind(),
@@ -3390,11 +3976,13 @@ fn dual_check_facts_rejects_contradictory_checker_exit_status() {
     let ok_par_acc =
         || pinned_checker_facts(CheckerKind::LeanCheckerParanoid, Some(0), None, "", false);
 
-    // con-ron Accepted requires exit 0, no signal, zero_declarations=false.
+    // con-ron Accepted requires exit 0, no signal, zero_declarations=false, stdout_truncated=false.
     for mutate in [
         (|c: &mut CheckerRunFacts| c.exit_code = Some(2)) as fn(&mut CheckerRunFacts),
         (|c: &mut CheckerRunFacts| c.signal = Some(15)) as fn(&mut CheckerRunFacts),
         (|c: &mut CheckerRunFacts| c.zero_declarations = true) as fn(&mut CheckerRunFacts),
+        (|c: &mut CheckerRunFacts| c.stdout_truncated = true) as fn(&mut CheckerRunFacts),
+        (|c: &mut CheckerRunFacts| c.stderr_sha256 = sha256(b"wrong")) as fn(&mut CheckerRunFacts),
     ] {
         let mut cr = ok_cr_acc();
         mutate(&mut cr);
@@ -3412,11 +4000,12 @@ fn dual_check_facts_rejects_contradictory_checker_exit_status() {
         );
     }
 
-    // leanchecker-paranoid Accepted requires exit 0, no signal, zero_declarations=false.
+    // leanchecker-paranoid Accepted requires exit 0, no signal, zero_declarations=false, valid stderr digest.
     for mutate in [
         (|p: &mut CheckerRunFacts| p.exit_code = Some(1)) as fn(&mut CheckerRunFacts),
         (|p: &mut CheckerRunFacts| p.signal = Some(9)) as fn(&mut CheckerRunFacts),
         (|p: &mut CheckerRunFacts| p.zero_declarations = true) as fn(&mut CheckerRunFacts),
+        (|p: &mut CheckerRunFacts| p.stderr_sha256 = sha256(b"wrong")) as fn(&mut CheckerRunFacts),
     ] {
         let mut par = ok_par_acc();
         mutate(&mut par);
@@ -3455,4 +4044,1459 @@ fn dual_check_facts_rejects_contradictory_checker_exit_status() {
             FactsErrorKind::InconsistentFlags
         );
     }
+
+    // con-ron Rejected and leanchecker-paranoid NotAccepted require exit 1 and no signal.
+    let rej_syn = synthesize(ConRonOutcome::Rejected, ParanoidOutcome::Accepted);
+    for (exit_code, signal) in [(Some(0), None), (Some(2), None), (Some(1), Some(9))] {
+        let cr = pinned_checker_facts(CheckerKind::ConRon, exit_code, signal, "", false);
+        assert_eq!(
+            DualCheckFacts::from_synthesized(
+                binding.clone(),
+                ExecutionPlatform::HostUnisolated,
+                rej_syn,
+                cr,
+                ok_par_acc(),
+            )
+            .unwrap_err()
+            .kind(),
+            FactsErrorKind::InconsistentFlags
+        );
+    }
+    let na_syn = synthesize(ConRonOutcome::Accepted, ParanoidOutcome::NotAccepted);
+    for (exit_code, signal) in [(Some(0), None), (Some(2), None), (Some(1), Some(9))] {
+        let par = pinned_checker_facts(
+            CheckerKind::LeanCheckerParanoid,
+            exit_code,
+            signal,
+            "",
+            false,
+        );
+        assert_eq!(
+            DualCheckFacts::from_synthesized(
+                binding.clone(),
+                ExecutionPlatform::HostUnisolated,
+                na_syn,
+                ok_cr_acc(),
+                par,
+            )
+            .unwrap_err()
+            .kind(),
+            FactsErrorKind::InconsistentFlags
+        );
+    }
+
+    // ResourceExhausted on either checker requires exit_code=None and signal=None.
+    let res_cr_syn = synthesize(ConRonOutcome::ResourceExhausted, ParanoidOutcome::Accepted);
+    for (exit_code, signal) in [(Some(1), None), (None, Some(9))] {
+        let cr = pinned_checker_facts(CheckerKind::ConRon, exit_code, signal, "", false);
+        assert_eq!(
+            DualCheckFacts::from_synthesized(
+                binding.clone(),
+                ExecutionPlatform::HostUnisolated,
+                res_cr_syn,
+                cr,
+                ok_par_acc(),
+            )
+            .unwrap_err()
+            .kind(),
+            FactsErrorKind::InconsistentFlags
+        );
+    }
+    let res_par_syn = synthesize(ConRonOutcome::Accepted, ParanoidOutcome::ResourceExhausted);
+    for (exit_code, signal) in [(Some(1), None), (None, Some(9))] {
+        let par = pinned_checker_facts(
+            CheckerKind::LeanCheckerParanoid,
+            exit_code,
+            signal,
+            "",
+            false,
+        );
+        assert_eq!(
+            DualCheckFacts::from_synthesized(
+                binding.clone(),
+                ExecutionPlatform::HostUnisolated,
+                res_par_syn,
+                ok_cr_acc(),
+                par,
+            )
+            .unwrap_err()
+            .kind(),
+            FactsErrorKind::InconsistentFlags
+        );
+    }
+
+    // Error outcome stays intentionally unconstrained (commit-gate failure can demote exit 0 to Error).
+    let err_syn = synthesize(ConRonOutcome::Error, ParanoidOutcome::Accepted);
+    assert!(
+        DualCheckFacts::from_synthesized(
+            binding,
+            ExecutionPlatform::HostUnisolated,
+            err_syn,
+            ok_cr_acc(),
+            ok_par_acc(),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn holds_relative_to_single_blocker_gates_and_standard_axioms() {
+    let default = default_resolved();
+    let no_rel = resolve_policy(None, Some(&named_spec(POLICY_RESTRICTED_NO_RELATIVE))).unwrap();
+    let axiom_free = resolve_policy(None, Some(&named_spec(POLICY_AXIOM_FREE))).unwrap();
+    let binding = SealBinding::new(
+        sha256(b"gate-seal"),
+        sha256(b"gate-proof"),
+        Some(sha256(b"gate-stmt")),
+        vec!["T".into()],
+    )
+    .unwrap();
+
+    // 1. Single blocker: admit_relative = false alone (custom-only and native-only).
+    let custom_only = build_worker_facts(
+        &binding,
+        None,
+        &[SyntheticTargetSpec {
+            name: "T".into(),
+            standard: Vec::new(),
+            has_sorry: false,
+            impersonated_std: Vec::new(),
+            legacy_native: Vec::new(),
+            native_assumptions: Vec::new(),
+            custom_assumptions: vec!["ax_custom".into()],
+            cmp: SyntheticCmpSpec::Match,
+        }],
+        &[],
+    );
+    let dual_custom = make_dual(
+        binding.clone(),
+        ExecutionPlatform::HostUnisolated,
+        ConRonOutcome::Declined,
+        ParanoidOutcome::Accepted,
+        "con-ron: declined: non-standard axiom (ax_custom); con-leche does not support such axioms at the moment [at axiom ax_custom, fold position 11] (--verified) t=0.022s\n",
+        false,
+    );
+    let EvaluationOutcome::Evaluated(ev_rel_ok) =
+        evaluate_acceptance(&default, &dual_custom, &custom_only).unwrap()
+    else {
+        panic!("evaluated");
+    };
+    assert!(matches!(
+        ev_rel_ok.targets()[0].acceptance(),
+        TargetAcceptance::HoldsRelativeTo(_)
+    ));
+    let EvaluationOutcome::Evaluated(ev_no_rel_c) =
+        evaluate_acceptance(&no_rel, &dual_custom, &custom_only).unwrap()
+    else {
+        panic!("evaluated");
+    };
+    assert_eq!(
+        ev_no_rel_c.targets()[0].acceptance(),
+        &TargetAcceptance::NotMet {
+            reasons: vec![
+                NotMetReason::CustomAxiomPresent,
+                NotMetReason::RelativeDisallowedByPolicy,
+            ]
+        }
+    );
+
+    let native_only = build_worker_facts(
+        &binding,
+        None,
+        &[SyntheticTargetSpec {
+            name: "T".into(),
+            standard: Vec::new(),
+            has_sorry: false,
+            impersonated_std: Vec::new(),
+            legacy_native: Vec::new(),
+            native_assumptions: vec!["T._native.native_decide.ax_1_1".into()],
+            custom_assumptions: Vec::new(),
+            cmp: SyntheticCmpSpec::Match,
+        }],
+        &[],
+    );
+    let dual_native = make_dual(
+        binding.clone(),
+        ExecutionPlatform::HostUnisolated,
+        ConRonOutcome::Declined,
+        ParanoidOutcome::Accepted,
+        "con-ron: declined: non-standard axiom (T._native.native_decide.ax_1_1), apparently added by the `native_decide` tactic; con-leche does not support such axioms at the moment [at axiom T._native.native_decide.ax_1_1, fold position 68] (--verified) t=0.029s\n",
+        false,
+    );
+    let EvaluationOutcome::Evaluated(ev_no_rel_n) =
+        evaluate_acceptance(&no_rel, &dual_native, &native_only).unwrap()
+    else {
+        panic!("evaluated");
+    };
+    assert_eq!(
+        ev_no_rel_n.targets()[0].acceptance(),
+        &TargetAcceptance::NotMet {
+            reasons: vec![
+                NotMetReason::NativeAxiomPresent,
+                NotMetReason::RelativeDisallowedByPolicy,
+            ]
+        }
+    );
+
+    // 2. Single blocker: stderr_truncated = true alone through evaluate_acceptance.
+    let dual_trunc_stderr = make_dual(
+        binding.clone(),
+        ExecutionPlatform::HostUnisolated,
+        ConRonOutcome::Declined,
+        ParanoidOutcome::Accepted,
+        "con-ron: declined: non-standard axiom (ax_custom); con-leche does not support such axioms at the moment [at axiom ax_custom, fold position 11] (--verified) t=0.022s\n",
+        true,
+    );
+    let EvaluationOutcome::Evaluated(ev_trunc_err) =
+        evaluate_acceptance(&default, &dual_trunc_stderr, &custom_only).unwrap()
+    else {
+        panic!("evaluated");
+    };
+    assert_eq!(
+        ev_trunc_err.targets()[0].acceptance(),
+        &TargetAcceptance::NotMet {
+            reasons: vec![
+                NotMetReason::CustomAxiomPresent,
+                NotMetReason::CheckerDeclined,
+            ]
+        }
+    );
+    assert!(!ev_trunc_err.checker_analyzer_discrepancy());
+
+    // 3. Single blocker: > 32 custom assumptions WITHOUT sorryAx (con-ron names ax_00 in prefix).
+    let stmt_lines = [
+        r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#,
+        r#"{"in":2,"str":{"pre":0,"str":"T"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+        r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+        r#"{"thm":{"name":2,"levelParams":[],"type":0,"value":1,"all":[2]}}"#,
+    ];
+    let stmt = parse_export(&stmt_lines, &["T"]);
+    let mut lines_35: Vec<String> = Vec::new();
+    for i in 0..35usize {
+        lines_35.push(format!(
+            r#"{{"in":{},"str":{{"pre":0,"str":"ax_{i:02}"}}}}"#,
+            i + 1
+        ));
+    }
+    lines_35.push(r#"{"in":36,"str":{"pre":0,"str":"T"}}"#.into());
+    lines_35.push(r#"{"ie":0,"sort":0}"#.into());
+    for i in 1..=35usize {
+        lines_35.push(format!(r#"{{"ie":{i},"const":{{"name":{i},"us":[]}}}}"#));
+    }
+    let mut prev = 1usize;
+    for (next_ie, i) in (36usize..).zip(2..=35usize) {
+        lines_35.push(format!(
+            r#"{{"ie":{next_ie},"app":{{"fn":{prev},"arg":{i}}}}}"#
+        ));
+        prev = next_ie;
+    }
+    for i in 1..=35usize {
+        lines_35.push(format!(
+            r#"{{"axiom":{{"name":{i},"levelParams":[],"type":0,"isUnsafe":false}}}}"#
+        ));
+    }
+    lines_35.push(format!(
+        r#"{{"thm":{{"name":36,"levelParams":[],"type":0,"value":{prev},"all":[36]}}}}"#
+    ));
+    let refs_35: Vec<&str> = lines_35.iter().map(String::as_str).collect();
+    let proof_35 = parse_export(&refs_35, &["T"]);
+    let (m35, d35) = make_manifest(&proof_35, Some(&stmt), &["T"]);
+    let a35 = analyze_export(&proof_35).unwrap();
+    let c35 = compare_exports(&proof_35, &stmt).unwrap();
+    let f35 = AnalysisFacts::from_in_process(
+        &m35,
+        d35,
+        &proof_35,
+        Ok(&a35),
+        Ok(&c35),
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+    let dual_ax00 = make_dual(
+        f35.seal_binding().clone(),
+        ExecutionPlatform::HostUnisolated,
+        ConRonOutcome::Declined,
+        ParanoidOutcome::Accepted,
+        "con-ron: declined: non-standard axiom (ax_00); con-leche does not support such axioms at the moment [at axiom ax_00, fold position 11] (--verified) t=0.022s\n",
+        false,
+    );
+    let EvaluationOutcome::Evaluated(ev_35) =
+        evaluate_acceptance(&default, &dual_ax00, &f35).unwrap()
+    else {
+        panic!("evaluated");
+    };
+    assert_eq!(
+        ev_35.targets()[0].acceptance(),
+        &TargetAcceptance::NotMet {
+            reasons: vec![
+                NotMetReason::CustomAxiomPresent,
+                NotMetReason::AssumptionsIncomplete,
+            ]
+        }
+    );
+
+    // 4. Single blocker: any_name_truncated alone (short custom axiom + 600-char custom axiom in closure).
+    let long_ax = "z".repeat(600);
+    let lines_long_in_closure = [
+        r#"{"in":1,"str":{"pre":0,"str":"ax_short"}}"#.to_string(),
+        format!(r#"{{"in":2,"str":{{"pre":0,"str":"{long_ax}"}}}}"#),
+        r#"{"in":3,"str":{"pre":0,"str":"T"}}"#.to_string(),
+        r#"{"ie":0,"sort":0}"#.to_string(),
+        r#"{"ie":1,"const":{"name":1,"us":[]}}"#.to_string(),
+        r#"{"ie":2,"const":{"name":2,"us":[]}}"#.to_string(),
+        r#"{"ie":3,"app":{"fn":1,"arg":2}}"#.to_string(),
+        r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#.to_string(),
+        r#"{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}"#.to_string(),
+        r#"{"thm":{"name":3,"levelParams":[],"type":0,"value":3,"all":[3]}}"#.to_string(),
+    ];
+    let refs_lic: Vec<&str> = lines_long_in_closure.iter().map(String::as_str).collect();
+    let proof_lic = parse_export(&refs_lic, &["T"]);
+    let (m_lic, d_lic) = make_manifest(&proof_lic, Some(&stmt), &["T"]);
+    let a_lic = analyze_export(&proof_lic).unwrap();
+    let c_lic = compare_exports(&proof_lic, &stmt).unwrap();
+    let f_lic = AnalysisFacts::from_in_process(
+        &m_lic,
+        d_lic,
+        &proof_lic,
+        Ok(&a_lic),
+        Ok(&c_lic),
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+    let dual_short = make_dual(
+        f_lic.seal_binding().clone(),
+        ExecutionPlatform::HostUnisolated,
+        ConRonOutcome::Declined,
+        ParanoidOutcome::Accepted,
+        "con-ron: declined: non-standard axiom (ax_short); con-leche does not support such axioms at the moment [at axiom ax_short, fold position 11] (--verified) t=0.022s\n",
+        false,
+    );
+    let EvaluationOutcome::Evaluated(ev_lic) =
+        evaluate_acceptance(&default, &dual_short, &f_lic).unwrap()
+    else {
+        panic!("evaluated");
+    };
+    assert_eq!(
+        ev_lic.targets()[0].acceptance(),
+        &TargetAcceptance::NotMet {
+            reasons: vec![
+                NotMetReason::CustomAxiomPresent,
+                NotMetReason::AssumptionsIncomplete,
+            ]
+        }
+    );
+
+    // 5. All three standard axioms individually: Met under krino.default, DisallowedStandardAxiom under krino.axiom-free.
+    let dual_acc = make_dual(
+        binding.clone(),
+        ExecutionPlatform::HostUnisolated,
+        ConRonOutcome::Accepted,
+        ParanoidOutcome::Accepted,
+        "",
+        false,
+    );
+    for std_kind in [
+        StandardAxiomKind::Propext,
+        StandardAxiomKind::ClassicalChoice,
+        StandardAxiomKind::QuotSound,
+    ] {
+        let std_facts = build_worker_facts(
+            &binding,
+            None,
+            &[SyntheticTargetSpec {
+                name: "T".into(),
+                standard: vec![std_kind],
+                has_sorry: false,
+                impersonated_std: Vec::new(),
+                legacy_native: Vec::new(),
+                native_assumptions: Vec::new(),
+                custom_assumptions: Vec::new(),
+                cmp: SyntheticCmpSpec::Match,
+            }],
+            &[],
+        );
+        let EvaluationOutcome::Evaluated(ev_def) =
+            evaluate_acceptance(&default, &dual_acc, &std_facts).unwrap()
+        else {
+            panic!("evaluated");
+        };
+        assert!(matches!(ev_def.overall(), OverallAcceptance::Met(_)));
+        let EvaluationOutcome::Evaluated(ev_af) =
+            evaluate_acceptance(&axiom_free, &dual_acc, &std_facts).unwrap()
+        else {
+            panic!("evaluated");
+        };
+        assert_eq!(
+            ev_af.targets()[0].acceptance(),
+            &TargetAcceptance::NotMet {
+                reasons: vec![NotMetReason::DisallowedStandardAxiom(std_kind)]
+            }
+        );
+    }
+
+    // 6. Declined Case (b): impersonated propext + standard axiom shape mismatch line -> [ImpersonatedStandardAxiom], discrepancy=false.
+    let imp_facts = build_worker_facts(
+        &binding,
+        None,
+        &[SyntheticTargetSpec {
+            name: "T".into(),
+            standard: Vec::new(),
+            has_sorry: false,
+            impersonated_std: vec!["propext".into()],
+            legacy_native: Vec::new(),
+            native_assumptions: Vec::new(),
+            custom_assumptions: Vec::new(),
+            cmp: SyntheticCmpSpec::Match,
+        }],
+        &[],
+    );
+    for stderr in [
+        "con-ron: declined: standard axiom shape mismatch [at axiom propext, fold position 11] (--verified) t=0.022s\n",
+        // Defensive synthetic NonStandardAxiom branch: never misreport ExportDeclinedByOtherDeclaration.
+        "con-ron: declined: non-standard axiom (propext); con-leche does not support such axioms at the moment [at axiom propext, fold position 11] (--verified) t=0.022s\n",
+    ] {
+        let dual_imp = make_dual(
+            binding.clone(),
+            ExecutionPlatform::HostUnisolated,
+            ConRonOutcome::Declined,
+            ParanoidOutcome::Accepted,
+            stderr,
+            false,
+        );
+        let EvaluationOutcome::Evaluated(ev_imp) =
+            evaluate_acceptance(&default, &dual_imp, &imp_facts).unwrap()
+        else {
+            panic!("evaluated");
+        };
+        assert_eq!(
+            ev_imp.targets()[0].acceptance(),
+            &TargetAcceptance::NotMet {
+                reasons: vec![NotMetReason::ImpersonatedStandardAxiom]
+            }
+        );
+        assert!(!ev_imp.checker_analyzer_discrepancy());
+    }
+
+    // Defensive synthetic NonStandardAxiom branch for in-closure legacy-native axiom.
+    let leg_facts = build_worker_facts(
+        &binding,
+        None,
+        &[SyntheticTargetSpec {
+            name: "T".into(),
+            standard: Vec::new(),
+            has_sorry: false,
+            impersonated_std: Vec::new(),
+            legacy_native: vec!["Lean.trustCompiler".into()],
+            native_assumptions: Vec::new(),
+            custom_assumptions: Vec::new(),
+            cmp: SyntheticCmpSpec::Match,
+        }],
+        &[],
+    );
+    let dual_leg_syn = make_dual(
+        binding,
+        ExecutionPlatform::HostUnisolated,
+        ConRonOutcome::Declined,
+        ParanoidOutcome::Accepted,
+        "con-ron: declined: non-standard axiom (Lean.trustCompiler); con-leche does not support such axioms at the moment [at axiom Lean.trustCompiler, fold position 11] (--verified) t=0.022s\n",
+        false,
+    );
+    let EvaluationOutcome::Evaluated(ev_leg_syn) =
+        evaluate_acceptance(&default, &dual_leg_syn, &leg_facts).unwrap()
+    else {
+        panic!("evaluated");
+    };
+    assert_eq!(
+        ev_leg_syn.targets()[0].acceptance(),
+        &TargetAcceptance::NotMet {
+            reasons: vec![NotMetReason::LegacyNativeAxiom]
+        }
+    );
+    assert!(!ev_leg_syn.checker_analyzer_discrepancy());
+}
+
+#[test]
+fn in_process_real_export_legacy_native_sets_pre_truncation_flag_and_verdict() {
+    let proof = parse_export(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"Lean"}}"#,
+            r#"{"in":2,"str":{"pre":1,"str":"trustCompiler"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"T"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":2,"us":[]}}"#,
+            r#"{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":3,"levelParams":[],"type":0,"value":1,"all":[3]}}"#,
+        ],
+        &["T"],
+    );
+    let stmt = parse_export(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"T"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+            r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":2,"levelParams":[],"type":0,"value":1,"all":[2]}}"#,
+        ],
+        &["T"],
+    );
+    let (manifest, seal_digest) = make_manifest(&proof, Some(&stmt), &["T"]);
+    let analysis = analyze_export(&proof).unwrap();
+    let cmp = compare_exports(&proof, &stmt).unwrap();
+    let facts = AnalysisFacts::from_in_process(
+        &manifest,
+        seal_digest,
+        &proof,
+        Ok(&analysis),
+        Ok(&cmp),
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+    let json = facts.to_worker_json().unwrap();
+    let decoded = AnalysisFacts::from_worker_json_bytes(json.as_bytes()).unwrap();
+    assert_eq!(facts, decoded);
+    let krino_check::facts::AnalysisRunState::Completed {
+        proof_analysis: krino_check::facts::ProofAnalysisOutcome::Computed { targets, .. },
+        ..
+    } = decoded.state()
+    else {
+        panic!("computed");
+    };
+    assert!(targets[0].has_legacy_native());
+    assert_eq!(targets[0].legacy_native_con_ron_names().len(), 1);
+    assert_eq!(
+        targets[0].legacy_native_con_ron_names()[0].as_str(),
+        "Lean.trustCompiler"
+    );
+
+    let dual = make_dual(
+        decoded.seal_binding().clone(),
+        ExecutionPlatform::HostUnisolated,
+        ConRonOutcome::Accepted,
+        ParanoidOutcome::Accepted,
+        "",
+        false,
+    );
+    let EvaluationOutcome::Evaluated(ev) =
+        evaluate_acceptance(&default_resolved(), &dual, &decoded).unwrap()
+    else {
+        panic!("evaluated");
+    };
+    assert_eq!(
+        ev.targets()[0].acceptance(),
+        &TargetAcceptance::NotMet {
+            reasons: vec![NotMetReason::LegacyNativeAxiom]
+        }
+    );
+    assert!(!ev.checker_analyzer_discrepancy());
+}
+
+#[test]
+fn worker_json_rejects_cross_list_class_name_statement_and_canonical_contradictions() {
+    let binding = SealBinding::new(
+        sha256(b"contra-seal"),
+        sha256(b"contra-proof"),
+        Some(sha256(b"contra-stmt")),
+        vec!["T".into()],
+    )
+    .unwrap();
+    let encode_raw = |root: JsonValue| jcs::canonicalize_value(&root).unwrap().into_bytes();
+    let seal_json = |stmt: Option<Digest>, targets: &[&str]| {
+        j_obj(vec![
+            (
+                "proof_sha256",
+                JsonValue::String(binding.proof_sha256().to_hex()),
+            ),
+            (
+                "seal_digest",
+                JsonValue::String(binding.seal_digest().to_hex()),
+            ),
+            (
+                "statement_sha256",
+                stmt.map_or(JsonValue::Null, |d| JsonValue::String(d.to_hex())),
+            ),
+            (
+                "targets",
+                JsonValue::Array(
+                    targets
+                        .iter()
+                        .map(|t| JsonValue::String((*t).into()))
+                        .collect(),
+                ),
+            ),
+        ])
+    };
+    let wrap_root = |stmt: Option<Digest>, pa: JsonValue, cmp: Vec<JsonValue>| {
+        encode_raw(j_obj(vec![
+            (
+                "memory_enforcement",
+                JsonValue::String(MemoryEnforcementStatus::EnforcedCgroupV2.as_str().into()),
+            ),
+            (
+                "schema",
+                JsonValue::String(ANALYSIS_WORKER_RESULT_SCHEMA.into()),
+            ),
+            ("seal_binding", seal_json(stmt, &["T"])),
+            (
+                "state",
+                j_obj(vec![
+                    ("comparison_targets", JsonValue::Array(cmp)),
+                    ("kind", JsonValue::String("completed".into())),
+                    ("proof_analysis", pa),
+                ]),
+            ),
+        ]))
+    };
+    let match_cmp = || {
+        vec![j_obj(vec![
+            ("compared_dep_count", JsonValue::Number("1".into())),
+            ("kind", JsonValue::String("match".into())),
+            ("proposition_text", j_bt("Prop", false, 0)),
+            (
+                "target_type_digest",
+                JsonValue::String(sha256(b"T").to_hex()),
+            ),
+        ])]
+    };
+    let empty_bounded = || {
+        j_obj(vec![
+            ("entries", JsonValue::Array(Vec::new())),
+            ("full_sequence_sha256", JsonValue::Null),
+            ("total_count", JsonValue::Number("0".into())),
+            ("truncated", JsonValue::Bool(false)),
+        ])
+    };
+    let empty_assumptions = || {
+        j_obj(vec![
+            ("any_name_truncated", JsonValue::Bool(false)),
+            ("entries", JsonValue::Array(Vec::new())),
+            ("full_sequence_sha256", JsonValue::Null),
+            ("total_count", JsonValue::Number("0".into())),
+            ("truncated", JsonValue::Bool(false)),
+        ])
+    };
+    let propext_hex = expected_standard_axiom_digest(StandardAxiomKind::Propext).to_hex();
+    let propext_entry = || {
+        j_obj(vec![
+            ("canonical_digest", JsonValue::String(propext_hex.clone())),
+            (
+                "class",
+                j_obj(vec![
+                    ("kind", JsonValue::String("standard".into())),
+                    ("standard", JsonValue::String("propext".into())),
+                ]),
+            ),
+            ("con_ron_name", j_bt("propext", false, 0)),
+            ("name", j_bt("propext", false, 0)),
+        ])
+    };
+
+    // Counterexample A: 32 duplicate propext entries claiming total_count=1000 while all other counts are 0.
+    let raw_a = wrap_root(
+        binding.statement_sha256(),
+        j_obj(vec![
+            ("export_non_standard_axioms", empty_bounded()),
+            ("kind", JsonValue::String("computed".into())),
+            (
+                "targets",
+                JsonValue::Array(vec![j_obj(vec![
+                    ("assumptions", empty_assumptions()),
+                    (
+                        "axioms",
+                        j_obj(vec![
+                            ("entries", JsonValue::Array(vec![propext_entry(); 32])),
+                            (
+                                "full_sequence_sha256",
+                                JsonValue::String(sha256(b"seq").to_hex()),
+                            ),
+                            ("total_count", JsonValue::Number("1000".into())),
+                            ("truncated", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                    ("has_custom_other", JsonValue::Bool(false)),
+                    ("has_impersonated_standard", JsonValue::Bool(false)),
+                    ("has_legacy_native", JsonValue::Bool(false)),
+                    ("has_native", JsonValue::Bool(false)),
+                    ("has_sorry_ax", JsonValue::Bool(false)),
+                    (
+                        "impersonated_standard_con_ron_names",
+                        JsonValue::Array(Vec::new()),
+                    ),
+                    ("legacy_native_con_ron_names", JsonValue::Array(Vec::new())),
+                    ("sorry_direct_users", empty_bounded()),
+                    (
+                        "standard_axioms_used",
+                        JsonValue::Array(vec![JsonValue::String("propext".into())]),
+                    ),
+                    ("target", j_bt("T", false, 0)),
+                    (
+                        "target_name_sha256",
+                        JsonValue::String(sha256(b"T").to_hex()),
+                    ),
+                ])]),
+            ),
+        ]),
+        match_cmp(),
+    );
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(&raw_a)
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // Counterexample B: untruncated axioms=[A, B] while assumptions=[A] drops B.
+    let valid_ab = build_worker_facts(
+        &binding,
+        None,
+        &[SyntheticTargetSpec {
+            name: "T".into(),
+            standard: Vec::new(),
+            has_sorry: false,
+            impersonated_std: Vec::new(),
+            legacy_native: Vec::new(),
+            native_assumptions: Vec::new(),
+            custom_assumptions: vec!["ax_a".into(), "ax_b".into()],
+            cmp: SyntheticCmpSpec::Match,
+        }],
+        &[],
+    )
+    .to_worker_json()
+    .unwrap();
+    let mut parsed_ab: JsonValue = krino_check::json::parse_json(&valid_ab, 64).unwrap();
+    if let JsonValue::Object(ref mut root) = parsed_ab
+        && let Some(JsonValue::Object(state)) = root.get_mut("state")
+        && let Some(JsonValue::Object(pa)) = state.get_mut("proof_analysis")
+        && let Some(JsonValue::Array(targets)) = pa.get_mut("targets")
+        && let JsonValue::Object(t0) = &mut targets[0]
+        && let Some(JsonValue::Object(asmp)) = t0.get_mut("assumptions")
+    {
+        if let Some(JsonValue::Array(entries)) = asmp.get_mut("entries") {
+            entries.pop();
+        }
+        asmp.insert("total_count".into(), JsonValue::Number("1".into()));
+    }
+    let raw_b = encode_raw(parsed_ab);
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(&raw_b)
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // Counterexample E: target assumptions total_count=40 > export_non_standard_axioms.total_count=32.
+    let mut lines_40: Vec<String> = Vec::new();
+    for i in 0..40usize {
+        lines_40.push(format!(
+            r#"{{"in":{},"str":{{"pre":0,"str":"ax_{i:02}"}}}}"#,
+            i + 1
+        ));
+    }
+    lines_40.push(r#"{"in":41,"str":{"pre":0,"str":"T"}}"#.into());
+    lines_40.push(r#"{"ie":0,"sort":0}"#.into());
+    for i in 1..=40usize {
+        lines_40.push(format!(r#"{{"ie":{i},"const":{{"name":{i},"us":[]}}}}"#));
+    }
+    let mut prev = 1usize;
+    for (next_ie, i) in (41usize..).zip(2..=40usize) {
+        lines_40.push(format!(
+            r#"{{"ie":{next_ie},"app":{{"fn":{prev},"arg":{i}}}}}"#
+        ));
+        prev = next_ie;
+    }
+    for i in 1..=40usize {
+        lines_40.push(format!(
+            r#"{{"axiom":{{"name":{i},"levelParams":[],"type":0,"isUnsafe":false}}}}"#
+        ));
+    }
+    lines_40.push(format!(
+        r#"{{"thm":{{"name":41,"levelParams":[],"type":0,"value":{prev},"all":[41]}}}}"#
+    ));
+    let refs_40: Vec<&str> = lines_40.iter().map(String::as_str).collect();
+    let proof_40 = parse_export(&refs_40, &["T"]);
+    let (m40, d40) = make_manifest(&proof_40, None, &["T"]);
+    let a40 = analyze_export(&proof_40).unwrap();
+    let f40 = AnalysisFacts::from_in_process_inputs(
+        &m40,
+        d40,
+        &proof_40,
+        ProofAnalysisInput::Computed(&a40),
+        ComparisonInput::Unavailable {
+            kind: CompareUnavailableKind::NotRun,
+            note: "not run",
+        },
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+    let mut v40 = krino_check::json::parse_json(&f40.to_worker_json().unwrap(), 64).unwrap();
+    if let JsonValue::Object(ref mut root) = v40
+        && let Some(JsonValue::Object(state)) = root.get_mut("state")
+        && let Some(JsonValue::Object(pa)) = state.get_mut("proof_analysis")
+        && let Some(JsonValue::Object(ens)) = pa.get_mut("export_non_standard_axioms")
+    {
+        if let Some(JsonValue::Array(entries)) = ens.get_mut("entries") {
+            entries.truncate(32);
+        }
+        ens.insert("total_count".into(), JsonValue::Number("32".into()));
+    }
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(&encode_raw(v40))
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // Counterexample F: standard_axioms_used=["propext"] while export_non_standard_axioms also lists "propext".
+    let std_p = build_worker_facts(
+        &binding,
+        None,
+        &[SyntheticTargetSpec {
+            name: "T".into(),
+            standard: vec![StandardAxiomKind::Propext],
+            has_sorry: false,
+            impersonated_std: Vec::new(),
+            legacy_native: Vec::new(),
+            native_assumptions: Vec::new(),
+            custom_assumptions: Vec::new(),
+            cmp: SyntheticCmpSpec::Match,
+        }],
+        &[],
+    )
+    .to_worker_json()
+    .unwrap();
+    let mut vf = krino_check::json::parse_json(&std_p, 64).unwrap();
+    if let JsonValue::Object(ref mut root) = vf
+        && let Some(JsonValue::Object(state)) = root.get_mut("state")
+        && let Some(JsonValue::Object(pa)) = state.get_mut("proof_analysis")
+        && let Some(JsonValue::Object(ens)) = pa.get_mut("export_non_standard_axioms")
+    {
+        ens.insert(
+            "entries".into(),
+            JsonValue::Array(vec![j_obj(vec![
+                ("con_ron_name", j_bt("propext", false, 0)),
+                ("display_name", j_bt("propext", false, 0)),
+            ])]),
+        );
+        ens.insert("total_count".into(), JsonValue::Number("1".into()));
+    }
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(&encode_raw(vf))
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // Counterexample C: Lean.ofReduceBool disguised as Standard(Propext).
+    let raw_c = std_p.replace(r#""text":"propext""#, r#""text":"Lean.ofReduceBool""#);
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(raw_c.as_bytes())
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // Counterexample D: Lean.ofReduceBool disguised as ordinary custom assumption.
+    let valid_cus = build_worker_facts(
+        &binding,
+        None,
+        &[SyntheticTargetSpec {
+            name: "T".into(),
+            standard: Vec::new(),
+            has_sorry: false,
+            impersonated_std: Vec::new(),
+            legacy_native: Vec::new(),
+            native_assumptions: Vec::new(),
+            custom_assumptions: vec!["harmless".into()],
+            cmp: SyntheticCmpSpec::Match,
+        }],
+        &[],
+    )
+    .to_worker_json()
+    .unwrap();
+    let raw_d = valid_cus.replace(r#""text":"harmless""#, r#""text":"Lean.ofReduceBool""#);
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(raw_d.as_bytes())
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // Mismatched display name vs con_ron_name ({name:"harmless", con_ron_name:"evil"}).
+    let raw_split = valid_cus.replacen(
+        r#""con_ron_name":{"omitted_chars":0,"text":"harmless","truncated":false}"#,
+        r#""con_ron_name":{"omitted_chars":0,"text":"evil","truncated":false}"#,
+        3,
+    );
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(raw_split.as_bytes())
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // Non-standard name inside impersonated_standard_con_ron_names (["bar"]).
+    let valid_imp = build_worker_facts(
+        &binding,
+        None,
+        &[SyntheticTargetSpec {
+            name: "T".into(),
+            standard: Vec::new(),
+            has_sorry: false,
+            impersonated_std: vec!["propext".into()],
+            legacy_native: Vec::new(),
+            native_assumptions: Vec::new(),
+            custom_assumptions: Vec::new(),
+            cmp: SyntheticCmpSpec::Match,
+        }],
+        &[],
+    )
+    .to_worker_json()
+    .unwrap();
+    let raw_bad_imp = valid_imp.replace(r#""text":"propext""#, r#""text":"bar""#);
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(raw_bad_imp.as_bytes())
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // Missing statement_sha256 (null) with Match or Mismatch rejected; Unavailable accepted!
+    let raw_no_stmt_match = valid_cus.replacen(
+        &format!(
+            r#""statement_sha256":"{}""#,
+            binding.statement_sha256().unwrap().to_hex()
+        ),
+        r#""statement_sha256":null"#,
+        1,
+    );
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(raw_no_stmt_match.as_bytes())
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+    let binding_no_stmt = SealBinding::new(
+        sha256(b"ns-seal"),
+        sha256(b"ns-proof"),
+        None,
+        vec!["T".into()],
+    )
+    .unwrap();
+    let ok_no_stmt = build_worker_facts(
+        &binding_no_stmt,
+        None,
+        &[SyntheticTargetSpec {
+            name: "T".into(),
+            standard: Vec::new(),
+            has_sorry: false,
+            impersonated_std: Vec::new(),
+            legacy_native: Vec::new(),
+            native_assumptions: Vec::new(),
+            custom_assumptions: Vec::new(),
+            cmp: SyntheticCmpSpec::Unavailable(CompareUnavailableKind::MissingStatementExport),
+        }],
+        &[],
+    );
+    assert!(
+        AnalysisFacts::from_worker_json_bytes(ok_no_stmt.to_worker_json().unwrap().as_bytes())
+            .is_ok()
+    );
+
+    // Non-canonical standard_axioms_used order rejected as NotCanonical.
+    let two_std = build_worker_facts(
+        &binding,
+        None,
+        &[SyntheticTargetSpec {
+            name: "T".into(),
+            standard: vec![
+                StandardAxiomKind::ClassicalChoice,
+                StandardAxiomKind::Propext,
+            ],
+            has_sorry: false,
+            impersonated_std: Vec::new(),
+            legacy_native: Vec::new(),
+            native_assumptions: Vec::new(),
+            custom_assumptions: Vec::new(),
+            cmp: SyntheticCmpSpec::Match,
+        }],
+        &[],
+    )
+    .to_worker_json()
+    .unwrap();
+    let bad_std_order = two_std.replacen(
+        r#"["Classical.choice","propext"]"#,
+        r#"["propext","Classical.choice"]"#,
+        1,
+    );
+    assert_ne!(bad_std_order, two_std);
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(bad_std_order.as_bytes())
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::NotCanonical
+    );
+
+    // Truncated BoundedText missing `…[N more characters]` or `…[truncated]` suffix rejected.
+    let bad_name_suffix = valid_cus.replacen(
+        r#"{"omitted_chars":0,"text":"T","truncated":false}"#,
+        r#"{"omitted_chars":999,"text":"T","truncated":true}"#,
+        1,
+    );
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(bad_name_suffix.as_bytes())
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+    let bad_prop_suffix = valid_cus.replacen(
+        r#""proposition_text":{"omitted_chars":0,"text":"Prop","truncated":false}"#,
+        r#""proposition_text":{"omitted_chars":0,"text":"Prop","truncated":true}"#,
+        1,
+    );
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(bad_prop_suffix.as_bytes())
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // Two >512-char targets sharing identical 512-char prefix & total length:
+    // index 1 mismatch must not swap with index 0, and swapping targets in JSON fails with TargetMismatch.
+    let prefix_515 = "a".repeat(515);
+    let t_long_a = format!("{prefix_515}A");
+    let t_long_b = format!("{prefix_515}B");
+    let proof_2long = parse_export(
+        &[
+            &format!(r#"{{"in":1,"str":{{"pre":0,"str":"{t_long_a}"}}}}"#),
+            &format!(r#"{{"in":2,"str":{{"pre":0,"str":"{t_long_b}"}}}}"#),
+            r#"{"il":1,"succ":0}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"sort":1}"#,
+            r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":0,"all":[1]}}"#,
+            r#"{"thm":{"name":2,"levelParams":[],"type":0,"value":0,"all":[2]}}"#,
+        ],
+        &[&t_long_a, &t_long_b],
+    );
+    let stmt_2long = parse_export(
+        &[
+            &format!(r#"{{"in":1,"str":{{"pre":0,"str":"{t_long_a}"}}}}"#),
+            &format!(r#"{{"in":2,"str":{{"pre":0,"str":"{t_long_b}"}}}}"#),
+            r#"{"in":3,"str":{"pre":0,"str":"sorryAx"}}"#,
+            r#"{"il":1,"succ":0}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"sort":1}"#,
+            r#"{"ie":2,"const":{"name":3,"us":[]}}"#,
+            r#"{"axiom":{"name":3,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":2,"all":[1]}}"#,
+            // Only the SECOND long target mismatches!
+            r#"{"thm":{"name":2,"levelParams":[],"type":1,"value":2,"all":[2]}}"#,
+        ],
+        &[&t_long_a, &t_long_b],
+    );
+    let (m2l, d2l) = make_manifest(&proof_2long, Some(&stmt_2long), &[&t_long_a, &t_long_b]);
+    let a2l = analyze_export(&proof_2long).unwrap();
+    let cmp_err_2l = compare_exports(&proof_2long, &stmt_2long).unwrap_err();
+    assert_eq!(cmp_err_2l.target_index(), Some(1));
+    let f2l = AnalysisFacts::from_in_process(
+        &m2l,
+        d2l,
+        &proof_2long,
+        Ok(&a2l),
+        Err(&cmp_err_2l),
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+    let f2l_json = f2l.to_worker_json().unwrap();
+    let f2l_dec = AnalysisFacts::from_worker_json_bytes(f2l_json.as_bytes()).unwrap();
+    assert_eq!(f2l, f2l_dec);
+    let krino_check::facts::AnalysisRunState::Completed {
+        comparison_targets, ..
+    } = f2l_dec.state()
+    else {
+        panic!("completed");
+    };
+    assert!(matches!(
+        comparison_targets[0],
+        krino_check::facts::TargetComparisonFact::AbortedBySiblingFailure {
+            failing_target_index: 1,
+            ..
+        }
+    ));
+    assert!(matches!(
+        comparison_targets[1],
+        krino_check::facts::TargetComparisonFact::Mismatch { .. }
+    ));
+
+    // Swapping target_name_sha256 between the two identical-prefix >512-char targets fails as TargetMismatch.
+    let sha_a = sha256(t_long_a.as_bytes()).to_hex();
+    let sha_b = sha256(t_long_b.as_bytes()).to_hex();
+    let swapped_2l = f2l_json
+        .replacen(&sha_a, "__TMP_SHA__", 1)
+        .replacen(&sha_b, &sha_a, 1)
+        .replacen("__TMP_SHA__", &sha_b, 1);
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(swapped_2l.as_bytes())
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::TargetMismatch
+    );
+}
+
+#[test]
+fn honest_real_export_round_trip_covers_truncation_keywords_root_num_and_quoted_legacy() {
+    // Build a single honest export exercising EVERY tricky legitimate name & bound
+    // simultaneously: >32 assumptions (35), >128 export non-standard axioms (135),
+    // >512-char name, root-numeric 505-char name (display truncated, con_ron untruncated),
+    // root-numeric 600-char name (both truncated), single reserved keyword `Prop`,
+    // root numeric `[Num(42), Str("ax")]`, and single-segment quoted `«Lean.ofReduceBool»`
+    // (NOT legacy native!).
+    let mut lines: Vec<String> = Vec::new();
+    let mut next_in = 1usize;
+    let mut used_ax_ids: Vec<usize> = Vec::new();
+    let mut push_name = |body: String| {
+        let id = next_in;
+        next_in += 1;
+        lines.push(format!(r#"{{"in":{id},{body}}}"#));
+        id
+    };
+
+    // 1. Reserved keyword single-segment axiom `Prop`
+    let id_kw = push_name(r#""str":{"pre":0,"str":"Prop"}"#.to_string());
+    used_ax_ids.push(id_kw);
+    // 2. Root numeric `[Num(42), Str("ax")]`
+    let id_num42 = push_name(r#""num":{"pre":0,"i":42}"#.to_string());
+    let id_root_num = push_name(format!(r#""str":{{"pre":{id_num42},"str":"ax"}}"#));
+    used_ax_ids.push(id_root_num);
+    // 3. Single-segment quoted `Lean.ofReduceBool` (NOT legacy native!)
+    let id_quoted_leg = push_name(r#""str":{"pre":0,"str":"Lean.ofReduceBool"}"#.to_string());
+    used_ax_ids.push(id_quoted_leg);
+    // 4. Plain >512-char axiom name (both display and con_ron truncated identically)
+    let long_plain = "p".repeat(600);
+    let id_long_plain = push_name(format!(r#""str":{{"pre":0,"str":"{long_plain}"}}"#));
+    used_ax_ids.push(id_long_plain);
+    // 5. Root-numeric 505-char name: display truncated (`[anonymous].7.qqq...`), con_ron NOT truncated (`7.qqq...`)!
+    let id_num7 = push_name(r#""num":{"pre":0,"i":7}"#.to_string());
+    let mid_505 = "q".repeat(505);
+    let id_root_num_asym = push_name(format!(r#""str":{{"pre":{id_num7},"str":"{mid_505}"}}"#));
+    used_ax_ids.push(id_root_num_asym);
+    // 6. Root-numeric 600-char name: BOTH display and con_ron truncated with `[anonymous].` offset!
+    let long_600 = "r".repeat(600);
+    let id_root_num_both = push_name(format!(r#""str":{{"pre":{id_num7},"str":"{long_600}"}}"#));
+    used_ax_ids.push(id_root_num_both);
+    // 7. 30 more ordinary custom axioms so target has 36 (>32) assumptions
+    for i in 0..30usize {
+        let id = push_name(format!(r#""str":{{"pre":0,"str":"used_ax_{i:02}"}}"#));
+        used_ax_ids.push(id);
+    }
+    // 8. 105 unused axioms so total export_non_standard_axioms = 141 (>128)
+    let mut unused_ax_ids = Vec::new();
+    for i in 0..105usize {
+        let id = push_name(format!(r#""str":{{"pre":0,"str":"unused_ax_{i:03}"}}"#));
+        unused_ax_ids.push(id);
+    }
+    let id_target = push_name(r#""str":{"pre":0,"str":"HonestT"}"#.to_string());
+
+    // Expressions
+    lines.push(r#"{"ie":0,"sort":0}"#.into());
+    let mut next_ie = 1usize;
+    let mut const_ies = Vec::new();
+    for &ax_id in &used_ax_ids {
+        lines.push(format!(
+            r#"{{"ie":{next_ie},"const":{{"name":{ax_id},"us":[]}}}}"#
+        ));
+        const_ies.push(next_ie);
+        next_ie += 1;
+    }
+    let mut acc_ie = const_ies[0];
+    for &cie in &const_ies[1..] {
+        lines.push(format!(
+            r#"{{"ie":{next_ie},"app":{{"fn":{acc_ie},"arg":{cie}}}}}"#
+        ));
+        acc_ie = next_ie;
+        next_ie += 1;
+    }
+
+    // Declarations
+    for &ax_id in used_ax_ids.iter().chain(&unused_ax_ids) {
+        lines.push(format!(
+            r#"{{"axiom":{{"name":{ax_id},"levelParams":[],"type":0,"isUnsafe":false}}}}"#
+        ));
+    }
+    lines.push(format!(
+        r#"{{"thm":{{"name":{id_target},"levelParams":[],"type":0,"value":{acc_ie},"all":[{id_target}]}}}}"#
+    ));
+
+    let stmt = parse_export(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"HonestT"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+            r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":2,"levelParams":[],"type":0,"value":1,"all":[2]}}"#,
+        ],
+        &["HonestT"],
+    );
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let proof = parse_export(&refs, &["HonestT"]);
+    let (manifest, seal_digest) = make_manifest(&proof, Some(&stmt), &["HonestT"]);
+    let analysis = analyze_export(&proof).unwrap();
+    let cmp = compare_exports(&proof, &stmt).unwrap();
+    let facts = AnalysisFacts::from_in_process(
+        &manifest,
+        seal_digest,
+        &proof,
+        Ok(&analysis),
+        Ok(&cmp),
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+
+    // Must encode and decode cleanly with zero false-positive rejections!
+    let json = facts.to_worker_json().unwrap();
+    let decoded = AnalysisFacts::from_worker_json_bytes(json.as_bytes()).unwrap();
+    assert_eq!(facts, decoded);
+    assert_eq!(decoded.to_worker_json().unwrap(), json);
+
+    let krino_check::facts::AnalysisRunState::Completed {
+        proof_analysis:
+            krino_check::facts::ProofAnalysisOutcome::Computed {
+                targets,
+                export_non_standard_axioms,
+            },
+        ..
+    } = decoded.state()
+    else {
+        panic!("computed");
+    };
+    let tf = &targets[0];
+    assert!(tf.has_custom_other());
+    assert!(!tf.has_legacy_native());
+    assert!(tf.assumptions().is_truncated());
+    assert!(tf.assumptions().any_name_truncated());
+    assert_eq!(tf.assumptions().total_count(), 36);
+    assert!(export_non_standard_axioms.is_truncated());
+    assert_eq!(export_non_standard_axioms.total_count(), 141);
+
+    // Also test a small untruncated export containing ONLY the special-name axioms
+    // (Prop, [Num(42), Str("ax")], «Lean.ofReduceBool», and asymmetric root-numeric 505-char)
+    // so every single one appears inside the visible untruncated entries slice and passes strict decode!
+    let small_lines = [
+        r#"{"in":1,"str":{"pre":0,"str":"Prop"}}"#.to_string(),
+        r#"{"in":2,"num":{"pre":0,"i":42}}"#.to_string(),
+        r#"{"in":3,"str":{"pre":2,"str":"ax"}}"#.to_string(),
+        r#"{"in":4,"str":{"pre":0,"str":"Lean.ofReduceBool"}}"#.to_string(),
+        r#"{"in":5,"num":{"pre":0,"i":7}}"#.to_string(),
+        format!(r#"{{"in":6,"str":{{"pre":5,"str":"{mid_505}"}}}}"#),
+        r#"{"in":7,"str":{"pre":0,"str":"HonestT"}}"#.to_string(),
+        r#"{"ie":0,"sort":0}"#.to_string(),
+        r#"{"ie":1,"const":{"name":1,"us":[]}}"#.to_string(),
+        r#"{"ie":2,"const":{"name":3,"us":[]}}"#.to_string(),
+        r#"{"ie":3,"const":{"name":4,"us":[]}}"#.to_string(),
+        r#"{"ie":4,"const":{"name":6,"us":[]}}"#.to_string(),
+        r#"{"ie":5,"app":{"fn":1,"arg":2}}"#.to_string(),
+        r#"{"ie":6,"app":{"fn":5,"arg":3}}"#.to_string(),
+        r#"{"ie":7,"app":{"fn":6,"arg":4}}"#.to_string(),
+        r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#.to_string(),
+        r#"{"axiom":{"name":3,"levelParams":[],"type":0,"isUnsafe":false}}"#.to_string(),
+        r#"{"axiom":{"name":4,"levelParams":[],"type":0,"isUnsafe":false}}"#.to_string(),
+        r#"{"axiom":{"name":6,"levelParams":[],"type":0,"isUnsafe":false}}"#.to_string(),
+        r#"{"thm":{"name":7,"levelParams":[],"type":0,"value":7,"all":[7]}}"#.to_string(),
+    ];
+    let small_refs: Vec<&str> = small_lines.iter().map(String::as_str).collect();
+    let small_proof = parse_export(&small_refs, &["HonestT"]);
+    let (sm, sd) = make_manifest(&small_proof, Some(&stmt), &["HonestT"]);
+    let sa = analyze_export(&small_proof).unwrap();
+    let sc = compare_exports(&small_proof, &stmt).unwrap();
+    let sf = AnalysisFacts::from_in_process(
+        &sm,
+        sd,
+        &small_proof,
+        Ok(&sa),
+        Ok(&sc),
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+    let sf_json = sf.to_worker_json().unwrap();
+    let sf_dec = AnalysisFacts::from_worker_json_bytes(sf_json.as_bytes()).unwrap();
+    assert_eq!(sf, sf_dec);
+    let krino_check::facts::AnalysisRunState::Completed {
+        proof_analysis: krino_check::facts::ProofAnalysisOutcome::Computed { targets: st, .. },
+        ..
+    } = sf_dec.state()
+    else {
+        panic!("computed");
+    };
+    assert!(!st[0].has_legacy_native());
+    assert!(st[0].has_custom_other());
+    assert!(st[0].assumptions().any_name_truncated());
+    let names: Vec<(&str, &str)> = st[0]
+        .assumptions()
+        .entries()
+        .iter()
+        .map(|e| (e.name().as_str(), e.con_ron_name().as_str()))
+        .collect();
+    assert!(names.contains(&("\u{00AB}Prop\u{00BB}", "Prop")));
+    assert!(names.contains(&("[anonymous].42.ax", "42.ax")));
+    assert!(names.contains(&(
+        "\u{00AB}Lean.ofReduceBool\u{00BB}",
+        "\u{00AB}Lean.ofReduceBool\u{00BB}"
+    )));
+}
+
+struct ScratchDir(PathBuf);
+impl ScratchDir {
+    fn new(tag: &str) -> Self {
+        static CTR: AtomicU64 = AtomicU64::new(0);
+        let n = CTR.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        Self(dir)
+    }
+}
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn handoff_two_step_snapshot_and_export_load_error_path_redaction() {
+    let sentinel = "krino-secret-host-path-sentinel-98765";
+    let root = ScratchDir::new(sentinel);
+    let bundle_dir = root.0.join("bundle");
+    let private_dir = root.0.join("private");
+    fs::create_dir(&bundle_dir).unwrap();
+    fs::create_dir(&private_dir).unwrap();
+
+    let proof_bytes = build_export_bytes(&[
+        r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":0,"all":[1]}}"#,
+    ]);
+    let stmt_bytes = build_export_bytes(&[
+        r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#,
+        r#"{"in":2,"str":{"pre":0,"str":"T"}}"#,
+        r#"{"ie":0,"sort":0}"#,
+        r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+        r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+        r#"{"thm":{"name":2,"levelParams":[],"type":0,"value":1,"all":[2]}}"#,
+    ]);
+    let sealed = seal_export_bundle(&SealBundleRequest {
+        output_dir: &bundle_dir,
+        proof_filename: "proof.ndjson",
+        proof_bytes: &proof_bytes,
+        statement: Some(("statement.ndjson", &stmt_bytes)),
+        targets: &["T"],
+        rewrite_spans: None,
+        source_sha256: sha256(b"theorem T : Prop := Prop\n"),
+        exporter_sha256: sha256(b"exporter"),
+        compile_job_id: 7,
+        limits: ExportLimits::default(),
+    })
+    .unwrap();
+    let handoff = open_for_check(
+        &sealed.manifest_path,
+        &bundle_dir,
+        &private_dir,
+        sealed.seal_digest,
+        ExportLimits::default(),
+    )
+    .unwrap();
+
+    // 1. Two-step ProofAnalysisSnapshot::from_handoff -> drop(proof_export) -> compare_handoff -> from_in_process_parts
+    //    matches single-step AnalysisFacts::from_handoff byte-for-byte.
+    let (proof_export, analysis) =
+        analyze_handoff_proof(&handoff, ExportLimits::default()).unwrap();
+    let snapshot = ProofAnalysisSnapshot::from_handoff(
+        &handoff,
+        &proof_export,
+        ProofAnalysisInput::Computed(&analysis),
+    )
+    .unwrap();
+    let single_cmp = compare_handoff(&handoff, ExportLimits::default()).unwrap();
+    let via_single = AnalysisFacts::from_handoff(
+        &handoff,
+        &proof_export,
+        Ok(&analysis),
+        Ok(&single_cmp),
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+    drop(proof_export);
+    let two_step_cmp = compare_handoff(&handoff, ExportLimits::default()).unwrap();
+    let via_parts = AnalysisFacts::from_in_process_parts(
+        snapshot,
+        ComparisonInput::Computed(&two_step_cmp),
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+    assert_eq!(via_single, via_parts);
+
+    // 2. Tamper private statement copy -> compare_handoff returns ExportLoad error whose
+    //    raw message contains the sentinel host path, while AnalysisFacts JSON MUST NOT leak it!
+    let stmt_path = handoff.statement_path().unwrap().to_path_buf();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stmt_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut bad_stmt = stmt_bytes.clone();
+    bad_stmt.push(b'\n');
+    fs::write(&stmt_path, &bad_stmt).unwrap();
+    let stmt_err = compare_handoff(&handoff, ExportLimits::default()).unwrap_err();
+    assert!(
+        stmt_err.message().contains(sentinel),
+        "sanity check: raw ExportLoad error contains host path"
+    );
+    let (proof_export2, analysis2) =
+        analyze_handoff_proof(&handoff, ExportLimits::default()).unwrap();
+    let stmt_err_facts = AnalysisFacts::from_handoff(
+        &handoff,
+        &proof_export2,
+        Ok(&analysis2),
+        Err(&stmt_err),
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+    let stmt_err_json = stmt_err_facts.to_worker_json().unwrap();
+    assert!(
+        !stmt_err_json.contains(sentinel),
+        "statement ExportLoad note leaked host path: {stmt_err_json}"
+    );
+    assert!(AnalysisFacts::from_worker_json_bytes(stmt_err_json.as_bytes()).is_ok());
+
+    // 3. Tamper private proof copy -> analyze_handoff_proof returns ExportLoad error containing
+    //    host path, while AnalysisFacts JSON MUST NOT leak it!
+    let proof_path = handoff.proof_path().to_path_buf();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&proof_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut bad_proof = proof_bytes.clone();
+    bad_proof.push(b'\n');
+    fs::write(&proof_path, &bad_proof).unwrap();
+    let proof_err = analyze_handoff_proof(&handoff, ExportLimits::default()).unwrap_err();
+    assert!(
+        proof_err.message().contains(sentinel),
+        "sanity check: raw proof ExportLoad error contains host path"
+    );
+    let proof_err_facts = AnalysisFacts::from_handoff(
+        &handoff,
+        &proof_export2,
+        Err(&proof_err),
+        Err(&stmt_err),
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap();
+    let proof_err_json = proof_err_facts.to_worker_json().unwrap();
+    assert!(
+        !proof_err_json.contains(sentinel),
+        "proof ExportLoad note leaked host path: {proof_err_json}"
+    );
+    assert!(AnalysisFacts::from_worker_json_bytes(proof_err_json.as_bytes()).is_ok());
 }
