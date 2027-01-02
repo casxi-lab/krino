@@ -390,15 +390,13 @@ fn format_stderr_snippet(stderr_buf: &Arc<Mutex<Vec<u8>>>) -> String {
     }
     let text = String::from_utf8_lossy(&guard);
     let mut out = String::new();
-    let mut count = 0usize;
     let mut truncated = false;
-    for ch in text.chars().flat_map(char::escape_debug) {
+    for (count, ch) in text.chars().flat_map(char::escape_debug).enumerate() {
         if count >= MAX_STDERR_SNIPPET_CHARS {
             truncated = true;
             break;
         }
         out.push(ch);
-        count += 1;
     }
     if truncated {
         out.push_str("...");
