@@ -1304,7 +1304,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_con_ron: 0,
             want_con_ron_substrs: &["accepted"],
             want_con_ron_cmp: 1,
-            want_con_ron_cmp_substrs: &["is not justified by the solution", "target_thm"],
+            want_con_ron_cmp_substrs: &["axiom target_thm is not justified by the solution"],
         },
         CompareRow {
             label: "compare_def_sorry",
@@ -1341,7 +1341,10 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_con_ron: 0,
             want_con_ron_substrs: &["accepted"],
             want_con_ron_cmp: 1,
-            want_con_ron_cmp_substrs: &["is not justified by the solution", "k"],
+            want_con_ron_cmp_substrs: &[
+                "axiom tk is not justified by the solution",
+                "its type reads k",
+            ],
         },
         CompareRow {
             label: "compare_opaque_diff",

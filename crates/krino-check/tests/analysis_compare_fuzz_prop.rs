@@ -1752,21 +1752,18 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
             let deep_name = parent;
             let t_name = 130usize;
             ls.push(format!(r#"{{"in":{t_name},"str":{{"pre":0,"str":"T"}}}}"#));
-            ls.push(r#"{"il":1,"succ":0}"#.into());
             ls.push(r#"{"ie":0,"sort":0}"#.into());
             ls.push(r#"{"ie":1,"const":{"name":1,"us":[]}}"#.into());
             let mut next_e = 2usize;
             let mut acc = 0usize;
-            for k in 0..128usize {
+            for _ in 0..128usize {
                 let c_id = next_e;
                 next_e += 1;
-                // Distinct `Const` node per occurrence (alternating level args
-                // is unnecessary for `ExprId` distinctness, and each has its own
-                // `ExprId` so `canonical_expr_digest` hashes the full name chain
-                // 128 separate times).
-                let us = if k % 2 == 0 { "[]" } else { "[0]" };
+                // Distinct `Const` node per occurrence: each carries its own
+                // `ExprId`, so `canonical_expr_digest` encodes the full
+                // 128-component name chain 128 separate times.
                 ls.push(format!(
-                    r#"{{"ie":{c_id},"const":{{"name":{deep_name},"us":{us}}}}}"#
+                    r#"{{"ie":{c_id},"const":{{"name":{deep_name},"us":[]}}}}"#
                 ));
                 let a_id = next_e;
                 next_e += 1;

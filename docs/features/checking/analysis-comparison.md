@@ -686,10 +686,11 @@ standing `cargo xtask check` by design), and `MAX_EXPORT_BYTES = 256 MiB`
 
 Under this analytical model (not empirically measured above `~4 MiB` per side /
 `7.5 MiB` combined and excluding allocator fragmentation overhead):
-- Typical `bv_decide` density fits comfortably within a `512 MiB` worker limit
-  at `80.2 MiB` on both sides (`~181 MiB`) and at `256 MiB` single-large proof
-  with a small statement (`~389 MiB` parse peak, provided the standalone proof
-  export from `analyze_handoff_proof` is dropped before `compare_handoff`).
+- Typical `bv_decide` density is estimated to fit within a `512 MiB` worker
+  limit at `80.2 MiB` on both sides (`~181 MiB`) and at `256 MiB` single-large
+  proof with a small statement (`~389 MiB` parse peak, provided the standalone
+  proof export from `analyze_handoff_proof` is dropped before
+  `compare_handoff`).
 - Typical-density dual `256 MiB` exports (`~643 MiB`) and app-dense dual
   `256 MiB` exports (`~674 MiB`) exceed `512 MiB`.
 - Adversarial `256 MiB` inputs are **not** bounded to a small multiple of raw
