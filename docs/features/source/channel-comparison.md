@@ -23,9 +23,9 @@ memory budgets, and never produce proof-checking verdicts.
     with `-Dserver.reportDelayMs=0` (`100.6 MiB` vs `45.9 MiB`).
   - Under the separate default `200 ms` report-debounce configuration used in
     the cold-start benchmark, first minimal elaboration measured `300 ms` vs
-    `146 ms` (a `~154 ms` difference as measured, of which Channel A includes
-    `200 ms` of fixed report debounce; cold start was not measured with
-    `-Dserver.reportDelayMs=0`).
+    `146 ms` (~`154 ms` apart as measured); Channel A's `300 ms` figure
+    includes the fixed `200 ms` report debounce, and cold start was not
+    measured with `-Dserver.reportDelayMs=0`.
   - A future device runtime requirement for child processes, pipes, and
     multithreading.
 - **Implementation status:** Channel selection is settled; the interactive
