@@ -324,7 +324,7 @@ pub fn con_ron_reports_zero_declarations(bounded_stdout: &str) -> bool {
 /// Classifies one `con-ron` run strictly from process/job termination status,
 /// using `bounded_stdout` solely to reject an exit-0 zero-declaration run.
 ///
-/// When `status` is [`CheckerProcessStatus::Exited(0)`] and this function
+/// When `status` is [`CheckerProcessStatus::Exited`]`(0)` and this function
 /// returns [`ConRonOutcome::Error`], callers that need to record a structured
 /// `ZeroDeclarations` diagnostic should also call
 /// [`con_ron_reports_zero_declarations`] to confirm that cause.

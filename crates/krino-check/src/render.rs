@@ -73,6 +73,13 @@ impl BoundedText {
     pub fn omitted_chars(&self) -> usize {
         self.omitted_chars
     }
+    pub(crate) fn from_parts(text: String, truncated: bool, omitted_chars: usize) -> Self {
+        Self {
+            text,
+            truncated,
+            omitted_chars,
+        }
+    }
 }
 
 /// Minimal deterministic human-display rendering of a target proposition
@@ -260,7 +267,11 @@ fn is_reserved_render_keyword(seg: &str) -> bool {
     )
 }
 
-fn write_name_components(w: &mut BoundedWriter, comps: &[NameComponent<'_>]) {
+fn write_name_components_mode(
+    w: &mut BoundedWriter,
+    comps: &[NameComponent<'_>],
+    embed_disambig: bool,
+) {
     if comps.is_empty() {
         return w.push_str("[anonymous]");
     }
@@ -274,19 +285,24 @@ fn write_name_components(w: &mut BoundedWriter, comps: &[NameComponent<'_>]) {
         }
         match c {
             NameComponent::Str(s)
-                if is_display_id_shaped(s) && !(single && is_reserved_render_keyword(s)) =>
+                if is_display_id_shaped(s)
+                    && !(embed_disambig && single && is_reserved_render_keyword(s)) =>
             {
                 w.push_str(s);
             }
             NameComponent::Str(s) => write_escaped_quoted(w, s, '\u{00AB}', '\u{00BB}'),
             NameComponent::Num(n) => {
-                if i == 0 {
+                if embed_disambig && i == 0 {
                     w.push_str("[anonymous].");
                 }
                 w.push_str(&n.to_string());
             }
         }
     }
+}
+
+fn write_name_components(w: &mut BoundedWriter, comps: &[NameComponent<'_>]) {
+    write_name_components_mode(w, comps, true);
 }
 
 /// Renders a hierarchical Lean name safely with a character cap of `max_chars`
@@ -296,13 +312,118 @@ pub fn render_name_components_bounded(
     max_chars: usize,
 ) -> BoundedText {
     let mut w = BoundedWriter::new(max_chars, false);
-    write_name_components(&mut w, comps);
+    write_name_components_mode(&mut w, comps, true);
     w.finish(true)
 }
 
 /// Renders a [`NameId`] inside `export` safely using [`MAX_RENDERED_NAME_CHARS`].
 pub fn render_name_bounded(export: &ParsedExport, id: NameId) -> BoundedText {
     render_name_components_bounded(&export.name_components(id), MAX_RENDERED_NAME_CHARS)
+}
+
+/// Renders a hierarchical Lean name using `con-ron`'s standalone name format
+/// (matching `render_name_components_bounded` except without quoting the eight
+/// proposition keywords and without prefixing root numeric components with
+/// `[anonymous].`).
+pub fn render_name_con_ron_components_bounded(
+    comps: &[NameComponent<'_>],
+    max_chars: usize,
+) -> BoundedText {
+    let mut w = BoundedWriter::new(max_chars, false);
+    write_name_components_mode(&mut w, comps, false);
+    w.finish(true)
+}
+
+/// Renders a [`NameId`] inside `export` in `con-ron`'s standalone name format
+/// using [`MAX_RENDERED_NAME_CHARS`].
+pub fn render_name_con_ron_bounded(export: &ParsedExport, id: NameId) -> BoundedText {
+    render_name_con_ron_components_bounded(&export.name_components(id), MAX_RENDERED_NAME_CHARS)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OwnedNameComponent {
+    Str(String),
+    Num(u64),
+}
+
+fn parse_quoted_segment(rem: &str) -> Option<(String, &str)> {
+    let mut s = rem.strip_prefix('\u{00AB}')?;
+    let mut out = String::new();
+    while let Some(ch) = s.chars().next() {
+        s = &s[ch.len_utf8()..];
+        if ch == '\u{00BB}' {
+            return Some((out, s));
+        }
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix('\\') {
+            out.push('\\');
+            s = rest;
+        } else if let Some((hex, rest)) = s.strip_prefix("u{").and_then(|r| r.split_once('}')) {
+            if !(4..=6).contains(&hex.len()) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(char::from_u32(u32::from_str_radix(hex, 16).ok()?)?);
+            s = rest;
+        } else {
+            return None;
+        }
+    }
+    None
+}
+
+/// Inverts an untruncated [`render_name_components_bounded`] string back into
+/// its exact [`OwnedNameComponent`] sequence, rejecting non-canonical syntax.
+pub(crate) fn parse_rendered_display_name(text: &str) -> Option<Vec<OwnedNameComponent>> {
+    if text == "[anonymous]" {
+        return Some(Vec::new());
+    }
+    let (anon_prefix, mut rem) = match text.strip_prefix("[anonymous].") {
+        Some(rest) => (true, rest),
+        None => (false, text),
+    };
+    let mut comps = Vec::new();
+    loop {
+        if rem.is_empty() {
+            return None;
+        }
+        if rem.starts_with('\u{00AB}') {
+            let (seg, rest) = parse_quoted_segment(rem)?;
+            comps.push(OwnedNameComponent::Str(seg));
+            rem = rest;
+        } else {
+            let (seg, rest) = rem
+                .split_once('.')
+                .map_or((rem, ""), |(h, _)| (h, &rem[h.len()..]));
+            if seg.is_empty() {
+                return None;
+            }
+            comps.push(if crate::json::is_nat_decimal(seg) {
+                OwnedNameComponent::Num(seg.parse::<u64>().ok()?)
+            } else {
+                OwnedNameComponent::Str(seg.to_string())
+            });
+            rem = rest;
+        }
+        let Some(rest) = rem.strip_prefix('.') else {
+            break;
+        };
+        rem = rest;
+    }
+    if matches!(comps.first(), Some(OwnedNameComponent::Num(_))) != anon_prefix {
+        return None;
+    }
+    let borrowed: Vec<NameComponent<'_>> = comps
+        .iter()
+        .map(|c| match c {
+            OwnedNameComponent::Str(s) => NameComponent::Str(s.as_str()),
+            OwnedNameComponent::Num(n) => NameComponent::Num(*n),
+        })
+        .collect();
+    let rerendered = render_name_components_bounded(&borrowed, MAX_RENDERED_NAME_CHARS);
+    (!rerendered.is_truncated() && rerendered.as_str() == text).then_some(comps)
 }
 
 fn write_level(w: &mut BoundedWriter, export: &ParsedExport, root: LevelId) {

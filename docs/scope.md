@@ -11,8 +11,10 @@ JCS/SHA-256 `krino.seal/0` sealing, safe private handoff opening and
 reverification, `.olean` path/magic rejection, pure-byte statement-side
 source rewriting and verification, proof-side axiom/`sorryAx`/`_native`/legacy-native
 and `krino.canon/0` standard-axiom digest analysis, statement-side comparison
-and bounded safe proposition rendering, and dual-checker pins, exit-code
-classification, synthesis, and binary staging), `krino-check-runner` (serial
+and bounded safe proposition rendering, dual-checker pins, exit-code
+classification, synthesis, and binary staging, and pure-data acceptance policy
+resolution, cross-process analysis facts, and exhaustive verdict evaluation),
+`krino-check-runner` (serial
 host dual-checker and single-checker orchestration over `CheckedHandoff` and
 `krino-job`), `krino-export` (bounded proof-side and
 independent statement-side export orchestration over `krino-job`),

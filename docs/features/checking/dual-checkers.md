@@ -7,8 +7,12 @@ The combined checker verdict is `Accepted` if and only if both checkers accept
 the sealed proof-side export and post-check handoff reverification succeeds.
 This verdict is not the final acceptance decision: proof-side axiom analysis
 and statement-side comparison are separate stages implemented in `krino-check`
-(see [Proof analysis and statement comparison](analysis-comparison.md)), while
-the acceptance policy remains a separate planned stage.
+(see [Proof analysis and statement comparison](analysis-comparison.md)), and
+acceptance policy resolution and the exhaustive verdict combination table are
+implemented in `krino-check` (see
+[Acceptance policy, verdicts, and check records](policy-record-staleness.md)),
+while check-record serialization, staleness evaluation, and the host trusted-base
+declaration remain planned.
 
 This document specifies the pinned binary contract, exact command-line
 invocations, exit-code classification rules, the exhaustive 5x4 six-state
@@ -48,7 +52,13 @@ rules, and the host trust boundary.
   legacy-native, and standard-axiom canonical digest analysis, statement-side
   comparison, and minimal proposition and safe-name rendering; see
   [Proof analysis and statement comparison](analysis-comparison.md).
-- Planned: acceptance policy evaluation.
+- Implemented in `crates/krino-check/src/policy.rs`,
+  `crates/krino-check/src/facts.rs`, and `crates/krino-check/src/verdict.rs`:
+  pure-data acceptance policies, three-layer meet resolution, cross-process
+  analysis facts, and the exhaustive nine-level verdict combination table; see
+  [Acceptance policy, verdicts, and check records](policy-record-staleness.md).
+- Planned: check-record serialization, staleness evaluation, host trusted-base
+  declaration, and isolated analysis-worker execution.
 
 ## Pinned Binaries and Dynamic Libraries
 

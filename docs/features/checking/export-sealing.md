@@ -20,8 +20,12 @@ comparison, and bounded safe proposition rendering (`analyze`, `compare`,
 `render`; see
 [Proof analysis and statement comparison](analysis-comparison.md)), as well as
 untrusted host dual-checker orchestration and pinned-toolchain frozen-sample
-end-to-end checker runs (`krino-check-runner`). Acceptance policy evaluation
-remains planned.
+end-to-end checker runs (`krino-check-runner`), plus pure-data acceptance
+policy resolution, cross-process analysis facts, and the exhaustive verdict
+combination table (`policy`, `facts`, `verdict`; see
+[Acceptance policy, verdicts, and check records](policy-record-staleness.md)).
+Check-record serialization, staleness evaluation, and the host trusted-base
+declaration remain planned.
 
 ## Trust boundary
 
@@ -640,8 +644,12 @@ KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path c
   analysis, statement-side comparison (including verifying that depended-on
   definitions match between proof and statement exports), and bounded safe
   proposition rendering are implemented in `krino-check`; see
-  [Proof analysis and statement comparison](analysis-comparison.md). Acceptance
-  policy evaluation remains planned. See [Scope](../../scope.md),
+  [Proof analysis and statement comparison](analysis-comparison.md). Pure-data
+  acceptance policy resolution, cross-process analysis facts, and the exhaustive
+  verdict combination table are implemented in `krino-check`; see
+  [Acceptance policy, verdicts, and check records](policy-record-staleness.md).
+  Check-record serialization, staleness evaluation, and the host trusted-base
+  declaration remain planned. See [Scope](../../scope.md),
   [Repository layout](../../layout.md), and
   [Third-party code and data](../../third-party.md).
 - Sealed manifests currently accept only uncompressed exports

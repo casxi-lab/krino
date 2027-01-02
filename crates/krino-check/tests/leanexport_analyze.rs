@@ -645,6 +645,17 @@ fn pinned_toolchain_axiom_analysis_matches_collect_axioms_and_verifies_all_class
             StandardAxiomKind::Propext,
         ]
     );
+    let std_export_ns: Vec<String> = std_analysis
+        .export_declared_non_standard_axioms()
+        .iter()
+        .map(|&id| dotted_name(&std_parsed, id))
+        .collect();
+    for std_name in ["propext", "Classical.choice", "Quot.sound"] {
+        assert!(
+            !std_export_ns.iter().any(|n| n == std_name),
+            "genuine standard axiom {std_name} must be excluded from export_declared_non_standard_axioms"
+        );
+    }
 
     // 3. Native, fake native, custom, unused custom, and three legacy native axioms.
     let inline_cases: &[(&str, &str, &str, &[&str])] = &[
@@ -713,6 +724,11 @@ fn pinned_toolchain_axiom_analysis_matches_collect_axioms_and_verifies_all_class
         let parsed =
             parse_export_stream(&mut Cursor::new(bytes), targets, ExportLimits::default()).unwrap();
         let analysis = analyze_export(&parsed).unwrap();
+        let export_ns: Vec<String> = analysis
+            .export_declared_non_standard_axioms()
+            .iter()
+            .map(|&id| dotted_name(&parsed, id))
+            .collect();
         match label {
             "native_decide" => {
                 let t = &analysis.targets()[0];
@@ -723,6 +739,11 @@ fn pinned_toolchain_axiom_analysis_matches_collect_axioms_and_verifies_all_class
                     .map(|&n| dotted_name(&parsed, n))
                     .collect();
                 assert_eq!(names, vec!["uses_native._native.native_decide.ax_1_1"]);
+                assert!(
+                    export_ns
+                        .iter()
+                        .any(|n| n == "uses_native._native.native_decide.ax_1_1")
+                );
             }
             "decide_plus_native" => {
                 let t = &analysis.targets()[0];
@@ -733,6 +754,11 @@ fn pinned_toolchain_axiom_analysis_matches_collect_axioms_and_verifies_all_class
                     .map(|&n| dotted_name(&parsed, n))
                     .collect();
                 assert_eq!(names, vec!["uses_decide_native._native.decide.ax_1_1"]);
+                assert!(
+                    export_ns
+                        .iter()
+                        .any(|n| n == "uses_decide_native._native.decide.ax_1_1")
+                );
             }
             "fake_native" => {
                 let t = &analysis.targets()[0];
@@ -743,6 +769,11 @@ fn pinned_toolchain_axiom_analysis_matches_collect_axioms_and_verifies_all_class
                     .map(|&n| dotted_name(&parsed, n))
                     .collect();
                 assert_eq!(names, vec!["fake_decl._native.native_decide.ax_1_1"]);
+                assert!(
+                    export_ns
+                        .iter()
+                        .any(|n| n == "fake_decl._native.native_decide.ax_1_1")
+                );
             }
             "custom_axiom" => {
                 let t = &analysis.targets()[0];
@@ -751,6 +782,7 @@ fn pinned_toolchain_axiom_analysis_matches_collect_axioms_and_verifies_all_class
                 assert_eq!(dotted_name(&parsed, t.other()[0].name()), "my_custom_ax");
                 assert!(!t.other()[0].impersonated_standard());
                 assert!(!t.other()[0].legacy_native());
+                assert!(export_ns.iter().any(|n| n == "my_custom_ax"));
             }
             "unused_custom" => {
                 let ok_t = analysis
@@ -765,6 +797,7 @@ fn pinned_toolchain_axiom_analysis_matches_collect_axioms_and_verifies_all_class
                     dotted_name(&parsed, unused_t.other()[0].name()),
                     "unused_ax"
                 );
+                assert!(export_ns.iter().any(|n| n == "unused_ax"));
             }
             "legacy_trust_compiler" | "legacy_of_reduce_nat" | "legacy_of_reduce_bool" => {
                 let t = &analysis.targets()[0];
@@ -773,6 +806,13 @@ fn pinned_toolchain_axiom_analysis_matches_collect_axioms_and_verifies_all_class
                 assert_eq!(t.other().len(), 1);
                 assert!(t.other()[0].legacy_native());
                 assert!(!t.other()[0].impersonated_standard());
+                let expected_name = match label {
+                    "legacy_trust_compiler" => "Lean.trustCompiler",
+                    "legacy_of_reduce_nat" => "Lean.ofReduceNat",
+                    "legacy_of_reduce_bool" => "Lean.ofReduceBool",
+                    _ => unreachable!(),
+                };
+                assert!(export_ns.iter().any(|n| n == expected_name));
             }
             _ => unreachable!(),
         }
