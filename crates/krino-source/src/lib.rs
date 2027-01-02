@@ -1,24 +1,40 @@
 //! Source snapshots, LF-only text ingestion, unified UTF-8 byte-range position
-//! conversion, and virtual-module segment mapping for krino.
-//!
-//! Every internal position in `krino-source` is represented as a half-open
-//! UTF-8 byte range `[start, end)` against a [`NormalizedSource`] snapshot
-//! (valid UTF-8 using LF line endings only), with both endpoints guaranteed to
-//! fall on Unicode scalar-value boundaries. All conversions between UTF-8 byte
-//! ranges, LSP UTF-16 positions, Lean `--json` codepoint positions, and
-//! virtual-module unit segments go through the single converter in [`position`]
-//! and [`segment`].
+//! conversion, problem directory loading, deterministic virtual-module assembly,
+//! and bounded JSON/LSP framing for krino.
 
 #![forbid(unsafe_code)]
 
+pub mod json;
+pub mod lsp;
 pub mod position;
+pub mod problem;
 pub mod segment;
 mod sha256;
 pub mod text;
 
+pub use json::{
+    JsonError, JsonLimits, JsonNumber, JsonValue, MAX_JSON_DEPTH, MAX_JSON_NODES,
+    MAX_JSON_STRING_BYTES, MAX_LSP_FRAME_BYTES, parse_json_bytes, parse_json_bytes_with_limits,
+};
+pub use lsp::{
+    FileProgressKind, FileProgressNotification, FileProgressRange, LspError,
+    MAX_DIAGNOSTICS_PER_UNIT, MAX_LSP_HEADER_LINE_BYTES, MAX_LSP_HEADER_LINES,
+    PublishDiagnosticsNotification, RawLspDiagnostic, parse_file_progress, parse_lsp_position,
+    parse_lsp_range, parse_publish_diagnostics, read_lsp_frame, read_lsp_frame_with_limits,
+    write_lsp_frame,
+};
 pub use position::{
     ByteRange, LeanJsonPosition, LeanJsonRange, LenientAdjustment, LenientResult, LspPosition,
     LspRange, PositionError, SourceIndex,
+};
+pub use problem::{
+    ALLOWED_BOOL_OPTIONS, ALLOWED_NAT_OPTIONS, AssembledModule, AttributedDiagnostic,
+    AttributedDiagnosticsBatch, DiagnosticBucket, DiagnosticOwner, HEADER_PREAMBLE_SENTINEL,
+    HEADER_SENTINEL, LeanOption, LeanOptionValue, MAX_HEADER_IMPORTS, MAX_HEADER_OPTIONS,
+    MAX_MANIFEST_BYTES, PROBLEM_MANIFEST_SCHEMA_VERSION, ProblemError, ProblemHeader,
+    ProblemManifest, ProblemSnapshot, ProblemUnit, SyntheticAttribution, UNIT_SEPARATOR,
+    UnitAssemblyBounds, UnitManifestEntry, assemble_problem, attribute_diagnostics,
+    parse_problem_manifest,
 };
 pub use segment::{
     ModuleSegment, SegmentKind, SegmentTable, UnitByteOffset, UnitByteRange, UnitId,

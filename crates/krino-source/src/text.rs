@@ -251,4 +251,9 @@ impl NormalizedSource {
     pub const fn crlf_count(&self) -> usize {
         self.crlf_count
     }
+
+    /// Original pre-normalization byte length (`text().len() + crlf_count()`).
+    pub fn raw_byte_len(&self) -> usize {
+        self.text().len().saturating_add(self.crlf_count)
+    }
 }
