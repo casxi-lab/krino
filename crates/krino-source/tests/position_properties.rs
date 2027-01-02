@@ -1,5 +1,6 @@
-//! Fixed-seed, zero-dependency A1 property tests for `krino-source` position
-//! conversions, virtual-module segment tables, and LF-only source ingestion.
+//! Fixed-seed, zero-dependency tests for `krino-source`: A1 property tests
+//! for position conversions and virtual-module segment tables, plus A0 tests
+//! for LF-only source ingestion.
 //!
 //! The independent reference oracle below is implemented directly on Rust's
 //! standard library (`str::char_indices`, `char::encode_utf16`,
@@ -512,10 +513,9 @@ fn prop_lenient_clamps_oob_to_line_end_never_crosses_lf() {
     ));
     let rev_lenient = reg_idx.lsp_range_to_utf8_lenient(rev_lsp);
     assert_eq!(rev_lenient.value, ByteRange::new(3, 16).unwrap());
-    assert!(
-        rev_lenient
-            .adjustments
-            .contains(&LenientAdjustment::ReversedRangeSwapped { start: 16, end: 3 })
+    assert_eq!(
+        rev_lenient.adjustments,
+        vec![LenientAdjustment::ReversedRangeSwapped { start: 16, end: 3 }]
     );
 
     let mut rng = Rng::new(SEED_STRICT_LENIENT ^ 0x55aa);
@@ -709,27 +709,27 @@ fn prop_lenient_utf8_offset_and_range_conversions_and_adjustments() {
     )
     .unwrap();
 
-    // Reversed Lean --json range with line 0 and OOB column clamps & swaps cleanly.
+    // Reversed Lean --json range with line 0 and OOB column clamps & swaps in
+    // deterministic order: start endpoint first, end endpoint second, swap last.
     let j_rev = LeanJsonRange::new(LeanJsonPosition::new(4, 99), LeanJsonPosition::new(0, 0));
     let j_utf8 = vmod.source().lean_json_range_to_utf8_lenient(j_rev);
     let expected_line4_end = u1_start + u1_txt.len() - 1;
+    let line4_cp = u1_txt.trim_end_matches('\n').chars().count() as u32;
     assert_eq!(j_utf8.value, ByteRange::new(0, expected_line4_end).unwrap());
-    assert!(
-        j_utf8
-            .adjustments
-            .contains(&LenientAdjustment::JsonLineZeroClamped)
-    );
-    assert!(
-        j_utf8
-            .adjustments
-            .iter()
-            .any(|a| matches!(a, LenientAdjustment::ColumnClampedToLineEnd { line: 4, .. }))
-    );
-    assert!(
-        j_utf8
-            .adjustments
-            .iter()
-            .any(|a| matches!(a, LenientAdjustment::ReversedRangeSwapped { .. }))
+    assert_eq!(
+        j_utf8.adjustments,
+        vec![
+            LenientAdjustment::ColumnClampedToLineEnd {
+                line: 4,
+                requested_column: 99,
+                line_length: line4_cp,
+            },
+            LenientAdjustment::JsonLineZeroClamped,
+            LenientAdjustment::ReversedRangeSwapped {
+                start: expected_line4_end,
+                end: 0,
+            },
+        ]
     );
 
     // Lenient LSP range inside unit 1 (line 3, mid-surrogate col 5 -> col 6, OOB col 99 -> line end).
@@ -973,6 +973,15 @@ fn normalized_source_accepts_lf_normalizes_crlf_and_rejects_lone_cr() {
         })
     );
 
+    // Standalone CR after a CRLF line reports the incremented 1-based line number.
+    assert_eq!(
+        NormalizedSource::ingest_unit_bytes(b"a\r\nb\rc"),
+        Err(SourceTextError::StandaloneCarriageReturn {
+            byte_offset: 4,
+            line: 2,
+        })
+    );
+
     // Invalid UTF-8 rejected.
     assert_eq!(
         NormalizedSource::ingest_unit_bytes(&[b'x', 0x80, b'\n']),
@@ -985,10 +994,18 @@ fn normalized_source_accepts_lf_normalizes_crlf_and_rejects_lone_cr() {
         max_bytes: 16,
         max_line_bytes: 8,
     };
-    // Exact total bytes == 16 accepted, 17 rejected.
+    // Exact total bytes == 16 accepted, 17 rejected (measured on raw input
+    // before CRLF normalization: 17 raw bytes -> 16 normalized bytes still fails).
     assert!(NormalizedSource::ingest_bytes(b"1234567\n12345678", small).is_ok());
     assert_eq!(
         NormalizedSource::ingest_bytes(b"1234567\n1234567\n1", small),
+        Err(SourceTextError::ExceedsMaxBytes {
+            len: 17,
+            max_bytes: 16,
+        })
+    );
+    assert_eq!(
+        NormalizedSource::ingest_bytes(b"1234567\r\n1234567\n", small),
         Err(SourceTextError::ExceedsMaxBytes {
             len: 17,
             max_bytes: 16,
@@ -1166,6 +1183,18 @@ fn segment_table_rejects_gaps_overlaps_and_mismatched_lengths() {
         Err(PositionError::InvalidSegmentTable { .. })
     ));
 
+    // Overlapping virtual ranges rejected.
+    assert!(matches!(
+        SegmentTable::new(
+            10,
+            vec![
+                ModuleSegment::header(ByteRange::new(0, 5).unwrap()),
+                ModuleSegment::synthetic(ByteRange::new(3, 10).unwrap()),
+            ]
+        ),
+        Err(PositionError::InvalidSegmentTable { .. })
+    ));
+
     // Directly adjacent unit segments with no intervening non-unit segment rejected.
     assert!(matches!(
         SegmentTable::new(
@@ -1276,6 +1305,61 @@ fn segment_table_rejects_gaps_overlaps_and_mismatched_lengths() {
                 UnitByteRange::new(u1, ByteRange::new(0, 3).unwrap()),
             ],
         }
+    );
+
+    // Header + synthetic span with no touched units maps to CrossBoundary with empty touched_units.
+    let hdr_synth_table = SegmentTable::new(
+        8,
+        vec![
+            ModuleSegment::header(ByteRange::new(0, 4).unwrap()),
+            ModuleSegment::synthetic(ByteRange::new(4, 8).unwrap()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        hdr_synth_table
+            .virtual_range_to_mapping(ByteRange::new(2, 6).unwrap())
+            .unwrap(),
+        VirtualRangeMapping::CrossBoundary {
+            virtual_range: ByteRange::new(2, 6).unwrap(),
+            touched_units: vec![],
+        }
+    );
+
+    // Non-zero unit_start roundtrip and lower-bound UnitOffsetOutOfBounds check.
+    let shifted_table = SegmentTable::new(
+        10,
+        vec![
+            ModuleSegment::header(ByteRange::new(0, 4).unwrap()),
+            ModuleSegment::unit(ByteRange::new(4, 10).unwrap(), u0.clone(), 3),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        shifted_table.unit_offset_to_virtual(&UnitByteOffset::new(u0.clone(), 2)),
+        Err(PositionError::UnitOffsetOutOfBounds {
+            unit: "u0".to_owned(),
+            offset: 2,
+        })
+    );
+    assert_eq!(
+        shifted_table
+            .unit_offset_to_virtual(&UnitByteOffset::new(u0.clone(), 5))
+            .unwrap(),
+        6
+    );
+    assert_eq!(
+        shifted_table.virtual_offset_to_unit(6).unwrap(),
+        Some(UnitByteOffset::new(u0.clone(), 5))
+    );
+    assert_eq!(
+        shifted_table
+            .virtual_range_to_mapping(ByteRange::new(5, 9).unwrap())
+            .unwrap(),
+        VirtualRangeMapping::SingleUnit(UnitByteRange::new(
+            u0.clone(),
+            ByteRange::new(4, 8).unwrap()
+        ))
     );
 
     // VirtualModuleIndex rejects mismatched virtual_len vs source.len().

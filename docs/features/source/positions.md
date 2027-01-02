@@ -77,8 +77,10 @@ the LF-only snapshot rule above.
 
 ## Public interface and example
 
-All coordinate conversions are exposed as paired `*_strict` and `*_lenient`
-methods on `SourceIndex` and `VirtualModuleIndex`:
+All `SourceIndex` coordinate conversions and `VirtualModuleIndex` range-mapping
+entry points are exposed as paired `*_strict` and `*_lenient` methods;
+unit-to-LSP helpers are strict-only, and `SegmentTable` mapping methods are
+exact byte-offset operations:
 
 - `SourceIndex`: `utf8_offset_to_{lsp,lean_json}_{strict,lenient}`,
   `utf8_range_to_{lsp,lean_json}_{strict,lenient}`,
@@ -144,8 +146,8 @@ assert_eq!(&snap.text()[after_f..], " := Nat\n");
 - `SourceIndex` assumes coordinate counts fit in `u32` (inputs exceeding
   `u32::MAX` lines or columns return `PositionError::CoordinateOverflow`).
 - Problem-level assembly, `MAX_PROBLEM_BYTES`, and `MAX_PROBLEM_UNITS`
-  enforcement live in the subsequent assembly module rather than single-unit
-  ingestion.
+  enforcement are not enforced yet; problem assembly in `krino-source` is
+  planned.
 
 ## Verification
 
@@ -160,9 +162,12 @@ assert_eq!(&snap.text()[after_f..], " := Nat\n");
   - `prop_lenient_clamps_oob_to_line_end_never_crosses_lf`
   - `prop_lenient_utf8_offset_and_range_conversions_and_adjustments`
   - `prop_virtual_module_segment_table_bidirectional_roundtrip`
-  - `normalized_source_accepts_lf_normalizes_crlf_and_rejects_lone_cr`
   - `segment_table_rejects_gaps_overlaps_and_mismatched_lengths`
-  - `sha256::tests::fips_180_4_and_block_boundary_vectors` (unit test)
+- **A0 source-ingestion and digest tests**:
+  - `normalized_source_accepts_lf_normalizes_crlf_and_rejects_lone_cr`
+    ([position_properties.rs](../../../crates/krino-source/tests/position_properties.rs))
+  - `sha256::tests::fips_180_4_and_block_boundary_vectors`
+    ([sha256.rs](../../../crates/krino-source/src/sha256.rs))
 - **Pinned-toolchain multi-byte end-to-end test**
   ([position_e2e_lean.rs](../../../crates/krino-source/tests/position_e2e_lean.rs),
   `#[ignore = "requires pinned Lean toolchain"]`):

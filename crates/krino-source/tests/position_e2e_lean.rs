@@ -63,8 +63,9 @@ mod linux_e2e {
         }
     }
 
-    /// Ensures the spawned `lean --server` child is always terminated and reaped
-    /// even if an assertion panics mid-test or the server ignores `exit`.
+    /// Ensures the spawned `lean --server` or `lean --json` child is always
+    /// terminated and reaped even if an assertion panics mid-test or the server
+    /// ignores `exit`.
     struct ChildGuard(Option<Child>);
 
     impl ChildGuard {
@@ -280,7 +281,7 @@ mod linux_e2e {
         // Build a 2-unit virtual module containing 𝔽 (4B UTF-8 / 2 UTF-16),
         // ℕ (3B UTF-8 / 1 UTF-16), and combining `a\u{0301}` (3B UTF-8 / 2 UTF-16)
         // on the exact same line preceding the failing identifier.
-        // Unit 1 uses `abbrev` so `OfNat` resolves cleanly with zero diagnostics.
+        // Unit 1 uses `abbrev` so `OfNat` resolves cleanly with zero errors.
         let unit1_raw = "abbrev \u{1d53d} := Nat\r\ndef \u{2115}_ok : \u{1d53d} := 1\r\n";
         let unit2_raw = concat!(
             "def check_unicode : \u{1d53d} := let _ := \"\u{1d53d} \u{2115} a\u{0301}\"; ",

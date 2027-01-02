@@ -234,11 +234,12 @@ pub enum PositionError {
     /// A unit identifier was empty or invalid.
     InvalidUnitId,
     /// A segment table specification was malformed (gap, overlap, length
-    /// mismatch, or out-of-order segment).
+    /// mismatch, out-of-order segment, duplicate unit identifier, or directly
+    /// adjacent unit segments).
     InvalidSegmentTable { detail: String },
     /// A unit identifier was not present in the segment table.
     UnknownUnit { unit: String },
-    /// A unit-local offset or range was outside the unit's mapped segments.
+    /// A unit-local offset or range was outside the unit's mapped segment.
     UnitOffsetOutOfBounds { unit: String, offset: usize },
 }
 
