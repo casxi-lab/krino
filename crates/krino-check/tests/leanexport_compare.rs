@@ -327,6 +327,12 @@ fn core_corpus_and_unfinished_statement_compare() {
                     .all(|c| !is_display_unsafe_char(c))
             );
             assert!(t_res.compared_dep_count() > 0);
+            if want == "Same.equivalence" {
+                assert_eq!(
+                    t_res.proposition().text().as_str(),
+                    "((Equivalence.{1} ((Prod.{0, 0} Nat) Nat)) Same)"
+                );
+            }
         }
     }
 
@@ -400,7 +406,7 @@ theorem sig_with_proof (a : Nat) (h : a < 5) :
     let c2 = compare_handoff(&h2, ExportLimits::default()).expect("sig_proof_heavy must match");
     assert_eq!(c2.targets()[0].outcome(), CompareOutcome::Match);
 
-    // Multi-target mutual dependency (`dep_thm` signature uses `base_thm`, both rewritten).
+    // Multi-target cross-target dependency (`dep_thm` signature uses `base_thm`, both rewritten).
     let multi_dep = r#"theorem base_thm (n : Nat) : n + 0 = n := Nat.add_zero n
 
 theorem dep_thm (n : Nat) : (fun (_ : n + 0 = n) => n + 0) (base_thm n) = n := by

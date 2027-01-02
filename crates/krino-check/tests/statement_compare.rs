@@ -68,9 +68,9 @@ impl Drop for TempDirGuard {
 
 #[test]
 fn catalogue_and_comparison_state_separation() {
-    assert_eq!(ALL_COMPARE_ERROR_KINDS.len(), 23);
+    assert_eq!(ALL_COMPARE_ERROR_KINDS.len(), 24);
     let uniq: HashSet<_> = ALL_COMPARE_ERROR_KINDS.iter().copied().collect();
-    assert_eq!(uniq.len(), 23);
+    assert_eq!(uniq.len(), 24);
     for &k in ALL_COMPARE_ERROR_KINDS {
         assert!(!k.to_string().is_empty());
     }
@@ -168,65 +168,117 @@ fn shared_parametric_subexpr_and_level_never_leak_across_declarations() {
     .unwrap_err();
     assert_eq!(err_val.kind(), CompareErrorKind::DefValueMismatch);
     assert_eq!(err_val.subject().unwrap().as_str(), "D2");
+
+    // Dual-target parametric memo reset: `T1.{u,v}` and `T2` share the exact
+    // same parametric type `Sort (max (u+1) v)` with no constant dependencies;
+    // statement side swaps `T2`'s `levelParams` to `[v, u]` -> MUST reject
+    // `TargetTypeMismatch` with `target() == "T2"`.
+    let dual_p = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"u"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"v"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"T1"}}"#,
+            r#"{"in":4,"str":{"pre":0,"str":"T2"}}"#,
+            r#"{"il":1,"param":1}"#,
+            r#"{"il":2,"param":2}"#,
+            r#"{"il":3,"succ":1}"#,
+            r#"{"il":4,"max":[3,2]}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"sort":4}"#,
+            r#"{"thm":{"name":3,"levelParams":[1,2],"type":1,"value":0,"all":[3]}}"#,
+            r#"{"thm":{"name":4,"levelParams":[1,2],"type":1,"value":0,"all":[4]}}"#,
+        ],
+        &["T1", "T2"],
+    );
+    let dual_s = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"u"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"v"}}"#,
+            r#"{"in":4,"str":{"pre":0,"str":"T1"}}"#,
+            r#"{"in":5,"str":{"pre":0,"str":"T2"}}"#,
+            r#"{"il":1,"param":2}"#,
+            r#"{"il":2,"param":3}"#,
+            r#"{"il":3,"succ":1}"#,
+            r#"{"il":4,"max":[3,2]}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+            r#"{"ie":2,"sort":4}"#,
+            r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":4,"levelParams":[2,3],"type":2,"value":1,"all":[4]}}"#,
+            r#"{"thm":{"name":5,"levelParams":[3,2],"type":2,"value":1,"all":[5]}}"#,
+        ],
+        &["T1", "T2"],
+    );
+    let err_t2 = compare_exports(&dual_p, &dual_s).unwrap_err();
+    assert_eq!(err_t2.kind(), CompareErrorKind::TargetTypeMismatch);
+    assert_eq!(err_t2.target().unwrap().as_str(), "T2");
+    assert_eq!(err_t2.subject().unwrap().as_str(), "T2");
 }
 
 #[test]
 fn union_find_bounds_duplicate_uninterned_ground_dag_strictly_linearly() {
-    // 40-layer binary DAG with TWO distinct un-interned identical copies per
-    // layer on both sides, with copies cross-wired (`A_i = App(A_{i-1}, B_{i-1})`,
-    // `B_i = App(B_{i-1}, A_{i-1})`, and statement side swapped `A_i <-> B_i`),
-    // plus a parallel 40-layer duplicate-copy universe level `Max` DAG.
+    // 40-layer binary DAG with FIVE distinct un-interned identical copies per
+    // layer on both sides, wired with distinct coprime strides (`(i, i+1 mod 5)`
+    // on proof vs `(i, 2i+1 mod 5)` on statement) so naive `(p, s)` pair
+    // memoization explores ~630 pairs (> `E_p + E_s` ~ 410) whereas union-find
+    // stays strictly linear (`<= E_p + E_s`), for both expr and level DAGs.
     const LAYERS: usize = 40;
-    let build = |swap: bool, is_stmt: bool| {
+    const COPIES: usize = 5;
+    let build = |is_stmt: bool| {
         let mut lines = vec![
             r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#.to_string(),
             r#"{"in":2,"str":{"pre":0,"str":"T"}}"#.to_string(),
-            r#"{"il":1,"succ":0}"#.to_string(),
-            r#"{"il":2,"succ":0}"#.to_string(),
         ];
-        let mut prev_la = 1usize;
-        let mut prev_lb = 2usize;
-        let mut next_l = 3usize;
-        for _ in 0..LAYERS {
-            let la = next_l;
-            let lb = next_l + 1;
-            next_l += 2;
-            if !swap {
-                lines.push(format!(r#"{{"il":{la},"max":[{prev_la},{prev_lb}]}}"#));
-                lines.push(format!(r#"{{"il":{lb},"max":[{prev_lb},{prev_la}]}}"#));
-            } else {
-                lines.push(format!(r#"{{"il":{la},"max":[{prev_lb},{prev_la}]}}"#));
-                lines.push(format!(r#"{{"il":{lb},"max":[{prev_la},{prev_lb}]}}"#));
-            }
-            prev_la = la;
-            prev_lb = lb;
+        let mut prev_l = Vec::with_capacity(COPIES);
+        let mut next_l = 1usize;
+        for _ in 0..COPIES {
+            lines.push(format!(r#"{{"il":{next_l},"succ":0}}"#));
+            prev_l.push(next_l);
+            next_l += 1;
         }
-        lines.push(format!(r#"{{"ie":0,"sort":{prev_la}}}"#));
-        lines.push(format!(r#"{{"ie":1,"sort":{prev_lb}}}"#));
-        let mut prev_ea = 0usize;
-        let mut prev_eb = 1usize;
-        let mut next_e = 2usize;
         for _ in 0..LAYERS {
-            let ea = next_e;
-            let eb = next_e + 1;
-            next_e += 2;
-            if !swap {
+            let mut cur_l = Vec::with_capacity(COPIES);
+            for i in 0..COPIES {
+                let id = next_l;
+                next_l += 1;
+                let rhs = if !is_stmt {
+                    (i + 1) % COPIES
+                } else {
+                    (2 * i + 1) % COPIES
+                };
                 lines.push(format!(
-                    r#"{{"ie":{ea},"app":{{"fn":{prev_ea},"arg":{prev_eb}}}}}"#
+                    r#"{{"il":{id},"max":[{},{}]}}"#,
+                    prev_l[i], prev_l[rhs]
                 ));
-                lines.push(format!(
-                    r#"{{"ie":{eb},"app":{{"fn":{prev_eb},"arg":{prev_ea}}}}}"#
-                ));
-            } else {
-                lines.push(format!(
-                    r#"{{"ie":{ea},"app":{{"fn":{prev_eb},"arg":{prev_ea}}}}}"#
-                ));
-                lines.push(format!(
-                    r#"{{"ie":{eb},"app":{{"fn":{prev_ea},"arg":{prev_eb}}}}}"#
-                ));
+                cur_l.push(id);
             }
-            prev_ea = ea;
-            prev_eb = eb;
+            prev_l = cur_l;
+        }
+        let mut prev_e = Vec::with_capacity(COPIES);
+        let mut next_e = 0usize;
+        for &lid in &prev_l {
+            lines.push(format!(r#"{{"ie":{next_e},"sort":{lid}}}"#));
+            prev_e.push(next_e);
+            next_e += 1;
+        }
+        for _ in 0..LAYERS {
+            let mut cur_e = Vec::with_capacity(COPIES);
+            for i in 0..COPIES {
+                let id = next_e;
+                next_e += 1;
+                let rhs = if !is_stmt {
+                    (i + 1) % COPIES
+                } else {
+                    (2 * i + 1) % COPIES
+                };
+                lines.push(format!(
+                    r#"{{"ie":{id},"app":{{"fn":{},"arg":{}}}}}"#,
+                    prev_e[i], prev_e[rhs]
+                ));
+                cur_e.push(id);
+            }
+            prev_e = cur_e;
         }
         let sorry_e = next_e;
         lines.push(format!(
@@ -235,12 +287,13 @@ fn union_find_bounds_duplicate_uninterned_ground_dag_strictly_linearly() {
         lines.push(r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#.into());
         let val = if is_stmt { sorry_e } else { 0 };
         lines.push(format!(
-            r#"{{"thm":{{"name":2,"levelParams":[],"type":{prev_ea},"value":{val},"all":[2]}}}}"#
+            r#"{{"thm":{{"name":2,"levelParams":[],"type":{},"value":{val},"all":[2]}}}}"#,
+            prev_e[0]
         ));
         parse_owned(&lines, &["T"])
     };
-    let proof = build(false, false);
-    let stmt = build(true, true);
+    let proof = build(false);
+    let stmt = build(true);
     let cmp = compare_exports(&proof, &stmt).expect("duplicate-copy DAG must match");
     assert!(
         cmp.expr_comparison_steps() <= proof.expr_count() + stmt.expr_count(),
@@ -570,11 +623,48 @@ fn target_list_and_hole_validation_and_level_param_checks() {
     assert_eq!(err_miss_single.subject().unwrap().as_str(), "Missing");
     assert_eq!(err_miss_single.target().unwrap().as_str(), "Missing");
 
-    // Dotted missing target must split components (`Foo.bar`, NOT `\u{00AB}Foo.bar\u{00BB}`).
+    // Dotted missing target must split components (`Foo.bar`, NOT `\u{00AB}Foo.bar\u{00BB}`),
+    // and decimal segments matching `u64` must render as `NameComponent::Num`
+    // identically whether missing on both sides, missing only on statement side,
+    // or duplicated.
     let err_miss_dotted = compare_export_targets(&valid_p, &valid_s, &["Foo.bar"]).unwrap_err();
     assert_eq!(err_miss_dotted.kind(), CompareErrorKind::MissingTarget);
     assert_eq!(err_miss_dotted.subject().unwrap().as_str(), "Foo.bar");
     assert_eq!(err_miss_dotted.target().unwrap().as_str(), "Foo.bar");
+
+    let err_miss_num_both = compare_export_targets(&valid_p, &valid_s, &["Foo.1"]).unwrap_err();
+    assert_eq!(err_miss_num_both.kind(), CompareErrorKind::MissingTarget);
+    assert_eq!(err_miss_num_both.subject().unwrap().as_str(), "Foo.1");
+    assert_eq!(err_miss_num_both.target().unwrap().as_str(), "Foo.1");
+
+    let proof_with_foo1 = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"Foo"}}"#,
+            r#"{"in":2,"num":{"pre":1,"i":1}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"x"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"thm":{"name":2,"levelParams":[],"type":0,"value":0,"all":[2]}}"#,
+        ],
+        &["Foo.1"],
+    );
+    let err_miss_num_stmt =
+        compare_export_targets(&proof_with_foo1, &valid_s, &["Foo.1"]).unwrap_err();
+    assert_eq!(err_miss_num_stmt.kind(), CompareErrorKind::MissingTarget);
+    assert_eq!(err_miss_num_stmt.target(), err_miss_num_both.target());
+    assert_eq!(err_miss_num_stmt.subject(), err_miss_num_both.subject());
+
+    let err_dup_num = compare_export_targets(&valid_p, &valid_s, &["Foo.1", "Foo.1"]).unwrap_err();
+    assert_eq!(err_dup_num.kind(), CompareErrorKind::DuplicateTarget);
+    assert!(err_dup_num.message().contains("Foo.1"));
+    assert!(!err_dup_num.message().contains('\u{00AB}'));
+
+    let err_big_num =
+        compare_export_targets(&valid_p, &valid_s, &["Foo.999999999999999999999999"]).unwrap_err();
+    assert_eq!(err_big_num.kind(), CompareErrorKind::MissingTarget);
+    assert_eq!(
+        err_big_num.subject().unwrap().as_str(),
+        "Foo.\u{00AB}999999999999999999999999\u{00BB}"
+    );
 
     let stmt_only_a = parse(
         &[
@@ -588,6 +678,23 @@ fn target_list_and_hole_validation_and_level_param_checks() {
         ],
         &["A"],
     );
+    // Name present in name table (`x`) but undeclared on proof side and on statement side.
+    let err_undecl_p = compare_export_targets(&proof_with_foo1, &stmt_only_a, &["x"]).unwrap_err();
+    assert_eq!(err_undecl_p.kind(), CompareErrorKind::MissingTarget);
+    assert_eq!(err_undecl_p.target().unwrap().as_str(), "x");
+    assert_eq!(err_undecl_p.subject().unwrap().as_str(), "x");
+    let proof_decl_x = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"x"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":0,"all":[1]}}"#,
+        ],
+        &["x"],
+    );
+    let err_undecl_s = compare_export_targets(&proof_decl_x, &stmt_only_a, &["x"]).unwrap_err();
+    assert_eq!(err_undecl_s.kind(), CompareErrorKind::MissingTarget);
+    assert_eq!(err_undecl_s.target().unwrap().as_str(), "x");
+    assert_eq!(err_undecl_s.subject().unwrap().as_str(), "x");
     let err_miss_stmt = compare_export_targets(&valid_p, &stmt_only_a, &["B"]).unwrap_err();
     assert_eq!(err_miss_stmt.kind(), CompareErrorKind::MissingTarget);
     assert_eq!(err_miss_stmt.target().unwrap().as_str(), "B");
@@ -760,10 +867,70 @@ fn target_list_and_hole_validation_and_level_param_checks() {
         ],
         &["A"],
     );
-    assert_eq!(
-        compare_exports(&dep_und_p, &dep_und_s).unwrap_err().kind(),
-        CompareErrorKind::UndeclaredLevelParam
+    let err_dep_und = compare_exports(&dep_und_p, &dep_und_s).unwrap_err();
+    assert_eq!(err_dep_und.kind(), CompareErrorKind::UndeclaredLevelParam);
+    assert!(err_dep_und.message().starts_with("proof: "));
+
+    // Closure-only declarations (`only_proof` and `only_stmt`) reached via
+    // differing `def` values MUST still validate their `levelParams` before
+    // `DefValueMismatch`.
+    let only_p_bad = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"u"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"D"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"OnlyP"}}"#,
+            r#"{"in":4,"str":{"pre":0,"str":"A"}}"#,
+            r#"{"il":1,"param":1}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"sort":1}"#,
+            r#"{"ie":2,"const":{"name":2,"us":[]}}"#,
+            r#"{"ie":3,"const":{"name":3,"us":[]}}"#,
+            r#"{"axiom":{"name":3,"levelParams":[],"type":1,"isUnsafe":false}}"#,
+            r#"{"def":{"name":2,"levelParams":[],"type":0,"value":3,"hints":"opaque","safety":"safe","all":[2]}}"#,
+            r#"{"thm":{"name":4,"levelParams":[],"type":2,"value":0,"all":[4]}}"#,
+        ],
+        &["A"],
     );
+    let err_only_p = compare_exports(&only_p_bad, &dep_und_s).unwrap_err();
+    assert_eq!(err_only_p.kind(), CompareErrorKind::UndeclaredLevelParam);
+    assert_eq!(err_only_p.subject().unwrap().as_str(), "OnlyP");
+    assert!(err_only_p.message().starts_with("proof: "));
+
+    let clean_p_for_only_s = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"D"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"A"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+            r#"{"def":{"name":1,"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"safe","all":[1]}}"#,
+            r#"{"thm":{"name":2,"levelParams":[],"type":1,"value":0,"all":[2]}}"#,
+        ],
+        &["A"],
+    );
+    let only_s_bad = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"u"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"D"}}"#,
+            r#"{"in":4,"str":{"pre":0,"str":"OnlyS"}}"#,
+            r#"{"in":5,"str":{"pre":0,"str":"A"}}"#,
+            r#"{"il":1,"param":2}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+            r#"{"ie":2,"sort":1}"#,
+            r#"{"ie":3,"const":{"name":3,"us":[]}}"#,
+            r#"{"ie":4,"const":{"name":4,"us":[]}}"#,
+            r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":4,"levelParams":[],"type":2,"isUnsafe":false}}"#,
+            r#"{"def":{"name":3,"levelParams":[],"type":0,"value":4,"hints":"opaque","safety":"safe","all":[3]}}"#,
+            r#"{"thm":{"name":5,"levelParams":[],"type":3,"value":1,"all":[5]}}"#,
+        ],
+        &["A"],
+    );
+    let err_only_s = compare_exports(&clean_p_for_only_s, &only_s_bad).unwrap_err();
+    assert_eq!(err_only_s.kind(), CompareErrorKind::UndeclaredLevelParam);
+    assert_eq!(err_only_s.subject().unwrap().as_str(), "OnlyS");
+    assert!(err_only_s.message().starts_with("statement: "));
 
     // TargetLevelParamsMismatch:
     let lp1_p = parse(
@@ -898,7 +1065,7 @@ fn shared_dependency_comparison_rules_and_ordering() {
             r#""kind":"lift""#,
             CompareErrorKind::QuotKindMismatch,
         ),
-        // InductiveMismatch (extra ctor / field / rec rhs).
+        // InductiveMismatch (`isRec`, ctor `numFields`, rec `rhs`).
         (
             "I",
             31,
@@ -928,6 +1095,143 @@ fn shared_dependency_comparison_rules_and_ordering() {
         let err = compare_exports(&ep, &parse_owned(&ls, &["T"])).unwrap_err();
         assert_eq!(err.kind(), want, "case {subj} {old}");
         assert_eq!(err.subject().unwrap().as_str(), subj, "subject {subj}");
+    }
+
+    // Inductive with an extra constructor `I.c2` on statement side (and symmetric
+    // proof-side extra constructor) MUST report `InductiveMismatch(I)` rather
+    // than falling through to `DepOnlyInStatement`/`DepOnlyInProof`.
+    let make_extra_ctor = |is_stmt: bool| {
+        let mut ls = if is_stmt {
+            stmt_ok.clone()
+        } else {
+            base.iter().map(|s| (*s).to_string()).collect()
+        };
+        ls.insert(11, r#"{"in":12,"str":{"pre":7,"str":"c2"}}"#.into());
+        let ind_idx = ls
+            .iter()
+            .position(|l| l.starts_with(r#"{"inductive":"#))
+            .unwrap();
+        ls[ind_idx] = r#"{"inductive":{"types":[{"name":7,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[7],"ctors":[8,12],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":8,"levelParams":[],"type":0,"induct":7,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false},{"name":12,"levelParams":[],"type":0,"induct":7,"cidx":1,"numParams":0,"numFields":0,"isUnsafe":false}],"recs":[{"name":9,"levelParams":[],"type":0,"all":[7],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":2,"rules":[{"ctor":8,"nfields":0,"rhs":0},{"ctor":12,"nfields":0,"rhs":0}],"k":false,"isUnsafe":false}]}}"#.into();
+        parse_owned(&ls, &["T"])
+    };
+    let es_extra_ctor = make_extra_ctor(true);
+    let err_s_ctor = compare_exports(&ep, &es_extra_ctor).unwrap_err();
+    assert_eq!(err_s_ctor.kind(), CompareErrorKind::InductiveMismatch);
+    assert_eq!(err_s_ctor.subject().unwrap().as_str(), "I");
+    let ep_extra_ctor = make_extra_ctor(false);
+    let err_p_ctor = compare_exports(&ep_extra_ctor, &es).unwrap_err();
+    assert_eq!(err_p_ctor.kind(), CompareErrorKind::InductiveMismatch);
+    assert_eq!(err_p_ctor.subject().unwrap().as_str(), "I");
+
+    // Mutating only `all` on `I` (same ctor count, different name list).
+    let mut ls_all = stmt_ok.clone();
+    ls_all[31] = ls_all[31].replacen(r#""all":[7],"ctors":[8]"#, r#""all":[7,11],"ctors":[8]"#, 1);
+    let err_all = compare_exports(&ep, &parse_owned(&ls_all, &["T"])).unwrap_err();
+    assert_eq!(err_all.kind(), CompareErrorKind::InductiveMismatch);
+    assert_eq!(err_all.subject().unwrap().as_str(), "I");
+}
+
+#[test]
+fn expr_and_level_comparison_rejects_every_single_field_difference() {
+    // Table-driven single-field mismatch matrix guarding every branch of
+    // `exprs_equal` and `levels_equal` (`BVar`, `StrVal`, `Proj.idx`/`typeName`/
+    // `struct`, `Const` level arity/elements, `LetE` ty/val/body, `Succ`,
+    // `Max`/`Imax` both operands).
+    let make = |is_stmt: bool, ty_expr: usize| {
+        let val = if is_stmt { 1 } else { 0 };
+        parse(
+            &[
+                r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#,
+                r#"{"in":2,"str":{"pre":0,"str":"x"}}"#,
+                r#"{"in":3,"str":{"pre":0,"str":"P"}}"#,
+                r#"{"in":4,"str":{"pre":0,"str":"Q"}}"#,
+                r#"{"in":5,"str":{"pre":0,"str":"S"}}"#,
+                r#"{"in":6,"str":{"pre":0,"str":"S2"}}"#,
+                r#"{"in":7,"str":{"pre":0,"str":"Char"}}"#,
+                r#"{"in":8,"str":{"pre":7,"str":"ofNat"}}"#,
+                r#"{"in":9,"str":{"pre":0,"str":"String"}}"#,
+                r#"{"in":10,"str":{"pre":9,"str":"ofList"}}"#,
+                r#"{"in":11,"str":{"pre":0,"str":"u"}}"#,
+                r#"{"in":12,"str":{"pre":0,"str":"v"}}"#,
+                r#"{"in":13,"str":{"pre":0,"str":"T"}}"#,
+                r#"{"il":1,"succ":0}"#,
+                r#"{"il":2,"succ":1}"#,
+                r#"{"il":3,"max":[0,1]}"#,
+                r#"{"il":4,"max":[0,0]}"#,
+                r#"{"il":5,"max":[1,0]}"#,
+                r#"{"il":6,"imax":[0,1]}"#,
+                r#"{"il":7,"imax":[0,0]}"#,
+                r#"{"il":8,"imax":[1,0]}"#,
+                r#"{"ie":0,"sort":0}"#,
+                r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
+                r#"{"ie":2,"const":{"name":3,"us":[0]}}"#,
+                r#"{"ie":3,"const":{"name":4,"us":[]}}"#,
+                r#"{"ie":4,"bvar":0}"#,
+                r#"{"ie":5,"bvar":1}"#,
+                r#"{"ie":6,"forallE":{"name":2,"type":0,"body":4,"binderInfo":"default"}}"#,
+                r#"{"ie":7,"forallE":{"name":2,"type":0,"body":6,"binderInfo":"default"}}"#,
+                r#"{"ie":8,"forallE":{"name":2,"type":0,"body":5,"binderInfo":"default"}}"#,
+                r#"{"ie":9,"forallE":{"name":2,"type":0,"body":8,"binderInfo":"default"}}"#,
+                r#"{"ie":10,"strVal":"hi"}"#,
+                r#"{"ie":11,"strVal":"bye"}"#,
+                r#"{"ie":12,"proj":{"typeName":5,"idx":0,"struct":2}}"#,
+                r#"{"ie":13,"proj":{"typeName":5,"idx":1,"struct":2}}"#,
+                r#"{"ie":14,"proj":{"typeName":6,"idx":0,"struct":2}}"#,
+                r#"{"ie":15,"proj":{"typeName":5,"idx":0,"struct":3}}"#,
+                r#"{"ie":16,"const":{"name":3,"us":[0,0]}}"#,
+                r#"{"ie":17,"const":{"name":3,"us":[1]}}"#,
+                r#"{"ie":18,"letE":{"name":2,"type":0,"value":2,"body":2,"nondep":false}}"#,
+                r#"{"ie":19,"letE":{"name":2,"type":3,"value":2,"body":2,"nondep":false}}"#,
+                r#"{"ie":20,"letE":{"name":2,"type":0,"value":3,"body":2,"nondep":false}}"#,
+                r#"{"ie":21,"letE":{"name":2,"type":0,"value":2,"body":3,"nondep":false}}"#,
+                r#"{"ie":22,"sort":1}"#,
+                r#"{"ie":23,"sort":2}"#,
+                r#"{"ie":24,"sort":3}"#,
+                r#"{"ie":25,"sort":4}"#,
+                r#"{"ie":26,"sort":5}"#,
+                r#"{"ie":27,"sort":6}"#,
+                r#"{"ie":28,"sort":7}"#,
+                r#"{"ie":29,"sort":8}"#,
+                r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+                r#"{"axiom":{"name":3,"levelParams":[11,12],"type":0,"isUnsafe":false}}"#,
+                r#"{"axiom":{"name":4,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+                r#"{"axiom":{"name":5,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+                r#"{"axiom":{"name":6,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+                r#"{"axiom":{"name":8,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+                r#"{"axiom":{"name":10,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+                &format!(
+                    r#"{{"thm":{{"name":13,"levelParams":[],"type":{ty_expr},"value":{val},"all":[13]}}}}"#
+                ),
+            ],
+            &["T"],
+        )
+    };
+    let pairs: &[(&str, usize, usize)] = &[
+        ("bvar_idx", 7, 9),
+        ("strval_content", 10, 11),
+        ("proj_idx", 12, 13),
+        ("proj_type_name", 12, 14),
+        ("proj_struct_expr", 12, 15),
+        ("const_level_arity", 2, 16),
+        ("const_level_elem", 2, 17),
+        ("lete_ty", 18, 19),
+        ("lete_val", 18, 20),
+        ("lete_body", 18, 21),
+        ("level_succ", 22, 23),
+        ("level_max_rhs", 24, 25),
+        ("level_max_lhs", 26, 25),
+        ("level_imax_rhs", 27, 28),
+        ("level_imax_lhs", 29, 28),
+    ];
+    for &(label, p_ty, s_ty) in pairs {
+        let ep = make(false, p_ty);
+        assert!(
+            compare_exports(&ep, &make(true, p_ty)).is_ok(),
+            "ctrl {label}"
+        );
+        let err = compare_exports(&ep, &make(true, s_ty)).unwrap_err();
+        assert_eq!(err.kind(), CompareErrorKind::TargetTypeMismatch, "{label}");
+        assert_eq!(err.target().unwrap().as_str(), "T", "{label}");
     }
 }
 
@@ -997,14 +1301,70 @@ fn render_safety_escaping_disambiguation_and_truncation() {
     assert!(!is_display_unsafe_char('a'));
     assert!(!is_display_unsafe_char(' '));
     assert!(!is_display_unsafe_char('\u{00A1}'));
-    assert!(is_display_id_shaped("Nat"));
-    assert!(!is_display_id_shaped("1"));
-    assert!(!is_display_id_shaped("a.b"));
-    assert!(!is_display_id_shaped("False#0"));
+    // Lean 4.37.1 finite `isIdFirst`/`isIdRest` boundary checks:
+    for bare in [
+        "Nat",
+        "add_comm",
+        "_private",
+        "get?",
+        "get!",
+        "getElem?",
+        "x'",
+        "\u{03B1}\u{2081}",
+        "\u{2115}",
+        "\u{00C0}",
+        "\u{00FF}",
+        "\u{0100}",
+        "\u{017F}",
+        "\u{0391}",
+        "\u{03A9}",
+        "\u{03B1}",
+        "\u{03C9}",
+        "\u{03CA}",
+        "\u{03FB}",
+        "\u{1F00}",
+        "\u{1FFE}",
+        "\u{2100}",
+        "\u{214F}",
+        "\u{1D49C}",
+        "\u{1D59F}",
+        "a\u{2080}\u{2089}\u{2090}\u{209C}\u{1D62}\u{1D6A}\u{2C7C}",
+    ] {
+        assert!(is_display_id_shaped(bare), "expected bare id: {bare:?}");
+    }
+    for quoted in [
+        "",
+        "1",
+        "a.b",
+        "False#0",
+        "Nat\u{3164}",
+        "False\u{115F}",
+        "False\u{1160}",
+        "False\u{FFA0}",
+        "N\u{0430}t",
+        "\u{05D0}",
+        "\u{0627}",
+        "\u{03BB}",
+        "\u{03A0}",
+        "\u{03A3}",
+        "\u{00D7}",
+        "\u{00F7}",
+        "x\u{00B2}",
+        "\u{4E2D}",
+        "!a",
+        "?a",
+        "\u{2081}a",
+    ] {
+        assert!(
+            !is_display_id_shaped(quoted),
+            "expected quoted segment: {quoted:?}"
+        );
+    }
 
     // 2. Collision resistance: `Name.num(1)` vs `Name.str("1")`,
-    // `Name.str("a.b")` vs `Name.str("a").str("b")`, backslash & guillemet escapes,
-    // single-segment reserved keywords, and root-`Num` `[anonymous].` prefixing.
+    // `Name.str("a.b")` vs `Name.str("a").str("b")`, backslash & uppercase
+    // `\u{00BB}` escapes, single-segment reserved keywords, and root-`Num`
+    // `[anonymous].` prefixing.
     let n_num = render_name_components_bounded(&[NameComponent::Num(1)], 512);
     let n_str = render_name_components_bounded(&[NameComponent::Str("1")], 512);
     let n_anon_str_num = render_name_components_bounded(
@@ -1032,9 +1392,10 @@ fn render_safety_escaping_disambiguation_and_truncation() {
     assert_eq!(n_hier.as_str(), "a.b");
     assert_ne!(n_dot, n_hier);
     let esc = render_name_components_bounded(&[NameComponent::Str("a\\b\u{00BB}c")], 512);
-    assert_eq!(esc.as_str(), "\u{00AB}a\\\\b\\\u{00BB}c\u{00BB}");
+    assert_eq!(esc.as_str(), "\u{00AB}a\\\\b\\u{00BB}c\u{00BB}");
 
-    // 3. Exact 512-char name truncation boundary.
+    // 3. Exact 512-char name truncation boundary & atomic escape truncation
+    // (never cuts `\u{202E}` mid-sequence and drops all subsequent chars).
     let exact = "a".repeat(MAX_RENDERED_NAME_CHARS);
     let r_exact =
         render_name_components_bounded(&[NameComponent::Str(&exact)], MAX_RENDERED_NAME_CHARS);
@@ -1046,6 +1407,13 @@ fn render_safety_escaping_disambiguation_and_truncation() {
     assert!(r_over.is_truncated());
     assert_eq!(r_over.omitted_chars(), 7);
     assert!(r_over.as_str().ends_with("\u{2026}[7 more characters]"));
+    let atomic_trunc = render_name_components_bounded(&[NameComponent::Str("a\u{202E}bc")], 5);
+    assert!(atomic_trunc.is_truncated());
+    assert_eq!(atomic_trunc.omitted_chars(), 3);
+    assert_eq!(
+        atomic_trunc.as_str(),
+        "\u{00AB}a\u{2026}[3 more characters]"
+    );
 
     // 4. Binder & built-in disambiguation in rendered propositions:
     // (a) swapped inner/outer `forall x, forall x, P x`;
@@ -1196,7 +1564,7 @@ fn render_safety_escaping_disambiguation_and_truncation() {
             .chars()
             .all(|c| !is_display_unsafe_char(c))
     );
-    assert!(r_bidi.text().as_str().contains("\\u{202e}"));
+    assert!(r_bidi.text().as_str().contains("\\u{202E}"));
     assert!(r_bidi.text().as_str().contains("\\u{2066}"));
     assert_eq!(
         render_name_bounded(&exp, exp.resolve_target("Outer").unwrap()).as_str(),
@@ -1210,7 +1578,88 @@ fn render_safety_escaping_disambiguation_and_truncation() {
         "(forall (x#0 : Prop), (let x#1 : x#0 := x#0 in x#1))"
     );
 
-    // 5. Exponential shared DAG stops immediately at 4096 chars.
+    // Additional syntax coverage: nested `forall`/`fun` binder-type scope,
+    // `proj`, `max`/`imax`/`(u + 2)`, free `bvar#free`, >64-char binder cap,
+    // and `StrVal` containing `"` and `\`.
+    let long_binder = "b".repeat(80);
+    let syn_exp = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"x"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"u"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"v"}}"#,
+            r#"{"in":4,"str":{"pre":0,"str":"S"}}"#,
+            r#"{"in":5,"str":{"pre":0,"str":"Char"}}"#,
+            r#"{"in":6,"str":{"pre":5,"str":"ofNat"}}"#,
+            r#"{"in":7,"str":{"pre":0,"str":"String"}}"#,
+            r#"{"in":8,"str":{"pre":7,"str":"ofList"}}"#,
+            &format!(r#"{{"in":9,"str":{{"pre":0,"str":"{long_binder}"}}}}"#),
+            r#"{"in":10,"str":{"pre":0,"str":"ForallScope"}}"#,
+            r#"{"in":11,"str":{"pre":0,"str":"FunScope"}}"#,
+            r#"{"in":12,"str":{"pre":0,"str":"ProjExpr"}}"#,
+            r#"{"in":13,"str":{"pre":0,"str":"LevelsExpr"}}"#,
+            r#"{"in":14,"str":{"pre":0,"str":"FreeBVar"}}"#,
+            r#"{"in":15,"str":{"pre":0,"str":"LongBinder"}}"#,
+            r#"{"in":16,"str":{"pre":0,"str":"StrQuotes"}}"#,
+            r#"{"il":1,"param":2}"#,
+            r#"{"il":2,"param":3}"#,
+            r#"{"il":3,"succ":1}"#,
+            r#"{"il":4,"succ":3}"#,
+            r#"{"il":5,"max":[4,2]}"#,
+            r#"{"il":6,"imax":[1,5]}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"bvar":0}"#,
+            r#"{"ie":2,"forallE":{"name":1,"type":1,"body":1,"binderInfo":"default"}}"#,
+            r#"{"ie":3,"forallE":{"name":1,"type":0,"body":2,"binderInfo":"default"}}"#,
+            r#"{"ie":4,"lam":{"name":1,"type":1,"body":1,"binderInfo":"default"}}"#,
+            r#"{"ie":5,"lam":{"name":1,"type":0,"body":4,"binderInfo":"default"}}"#,
+            r#"{"ie":6,"proj":{"typeName":4,"idx":2,"struct":0}}"#,
+            r#"{"ie":7,"sort":6}"#,
+            r#"{"ie":8,"forallE":{"name":9,"type":0,"body":1,"binderInfo":"default"}}"#,
+            r#"{"ie":9,"strVal":"a\"b\\c"}"#,
+            r#"{"axiom":{"name":4,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":6,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":8,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":10,"levelParams":[],"type":3,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":11,"levelParams":[],"type":5,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":12,"levelParams":[],"type":6,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":13,"levelParams":[2,3],"type":7,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":14,"levelParams":[],"type":1,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":15,"levelParams":[],"type":8,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":16,"levelParams":[],"type":9,"isUnsafe":false}}"#,
+        ],
+        &["ForallScope"],
+    );
+    let txt_of = |name: &str| {
+        render_target_proposition(&syn_exp, syn_exp.resolve_target(name).unwrap())
+            .unwrap()
+            .text()
+            .as_str()
+            .to_string()
+    };
+    assert_eq!(
+        txt_of("ForallScope"),
+        "(forall (x#0 : Prop), (forall (x#1 : x#0), x#1))"
+    );
+    assert_eq!(
+        txt_of("FunScope"),
+        "(fun (x#0 : Prop) => (fun (x#1 : x#0) => x#1))"
+    );
+    assert_eq!(txt_of("ProjExpr"), "proj(S, 2, Prop)");
+    assert_eq!(txt_of("LevelsExpr"), "Sort imax(u, max((u + 2), v))");
+    assert_eq!(txt_of("FreeBVar"), "bvar#free(0)");
+    assert_eq!(
+        txt_of("LongBinder"),
+        format!(
+            "(forall ({}\u{2026}[16 more characters]#0 : Prop), {}\u{2026}[16 more characters]#0)",
+            "b".repeat(64),
+            "b".repeat(64)
+        )
+    );
+    assert_eq!(txt_of("StrQuotes"), "\"a\\u{0022}b\\\\c\"");
+
+    // 5. Exponential shared DAG stops immediately at 4096 chars (exact
+    // `4096 + 12` when unescaped, `omitted_chars() == 0`), plus atomic stop
+    // when the 4096 cap falls mid-escape.
     let mut dag = vec![
         r#"{"in":1,"str":{"pre":0,"str":"P"}}"#.to_string(),
         r#"{"in":2,"str":{"pre":0,"str":"Big"}}"#.to_string(),
@@ -1230,8 +1679,45 @@ fn render_safety_escaping_disambiguation_and_truncation() {
     let r_big =
         render_target_proposition(&exp_dag, exp_dag.resolve_target("Big").unwrap()).unwrap();
     assert!(r_big.text().is_truncated());
+    assert_eq!(r_big.text().omitted_chars(), 0);
     assert!(r_big.text().as_str().ends_with("\u{2026}[truncated]"));
-    assert!(r_big.text().as_str().chars().count() <= MAX_RENDERED_PROPOSITION_CHARS + 16);
+    assert_eq!(
+        r_big.text().as_str().chars().count(),
+        MAX_RENDERED_PROPOSITION_CHARS + 12
+    );
+
+    // Cap landing mid-`\u{202E}` inside a proposition StrVal must never split
+    // the escape sequence or write subsequent shorter characters.
+    let mid_esc_str = format!(
+        "{}\u{202E}z",
+        "a".repeat(MAX_RENDERED_PROPOSITION_CHARS - 4)
+    );
+    let mid_exp = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"Char"}}"#,
+            r#"{"in":2,"str":{"pre":1,"str":"ofNat"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"String"}}"#,
+            r#"{"in":4,"str":{"pre":3,"str":"ofList"}}"#,
+            r#"{"in":5,"str":{"pre":0,"str":"MidEsc"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            &format!(r#"{{"ie":1,"strVal":"{mid_esc_str}"}}"#),
+            r#"{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":4,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":5,"levelParams":[],"type":1,"isUnsafe":false}}"#,
+        ],
+        &["MidEsc"],
+    );
+    let r_mid =
+        render_target_proposition(&mid_exp, mid_exp.resolve_target("MidEsc").unwrap()).unwrap();
+    assert!(r_mid.text().is_truncated());
+    assert_eq!(
+        r_mid.text().as_str(),
+        format!(
+            "\"{}\u{2026}[truncated]",
+            "a".repeat(MAX_RENDERED_PROPOSITION_CHARS - 4)
+        )
+    );
+    assert!(r_mid.text().as_str().chars().count() < MAX_RENDERED_PROPOSITION_CHARS + 12);
 
     // 6. Standalone `render_target_proposition` errors (`MissingTarget`,
     // `DuplicateLevelParam`, `UndeclaredLevelParam`).
@@ -1419,6 +1905,9 @@ fn stmt_has_sorry_and_statement_closure_cover_every_expr_and_decl_edge() {
             r#"{"in":12,"str":{"pre":10,"str":"rec"}}"#.into(),
             r#"{"in":13,"str":{"pre":0,"str":"T"}}"#.into(),
             r#"{"in":14,"str":{"pre":0,"str":"Alt"}}"#.into(),
+            r#"{"in":15,"str":{"pre":0,"str":"DefWrap"}}"#.into(),
+            r#"{"in":16,"str":{"pre":0,"str":"Empty"}}"#.into(),
+            r#"{"in":17,"str":{"pre":16,"str":"rec"}}"#.into(),
             r#"{"ie":0,"sort":0}"#.into(),
             r#"{"ie":1,"const":{"name":1,"us":[]}}"#.into(),
             r#"{"ie":2,"const":{"name":8,"us":[]}}"#.into(),
@@ -1438,6 +1927,8 @@ fn stmt_has_sorry_and_statement_closure_cover_every_expr_and_decl_edge() {
             r#"{"ie":16,"strVal":"s"}"#.into(),
             r#"{"ie":17,"const":{"name":9,"us":[]}}"#.into(),
             r#"{"ie":18,"const":{"name":10,"us":[]}}"#.into(),
+            r#"{"ie":19,"const":{"name":15,"us":[]}}"#.into(),
+            r#"{"ie":20,"const":{"name":16,"us":[]}}"#.into(),
             r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#.into(),
             r#"{"axiom":{"name":14,"levelParams":[],"type":0,"isUnsafe":false}}"#.into(),
         ];
@@ -1446,33 +1937,40 @@ fn stmt_has_sorry_and_statement_closure_cover_every_expr_and_decl_edge() {
         ls.push(format!(r#"{{"def":{{"name":5,"levelParams":[],"type":0,"value":{},"hints":"opaque","safety":"safe","all":[5]}}}}"#, v_for("Char.ofNat")));
         ls.push(format!(r#"{{"def":{{"name":7,"levelParams":[],"type":0,"value":{},"hints":"opaque","safety":"safe","all":[7]}}}}"#, v_for("String.ofList")));
         ls.push(format!(r#"{{"def":{{"name":8,"levelParams":[],"type":0,"value":{},"hints":"opaque","safety":"safe","all":[8]}}}}"#, v_for("Bad")));
+        ls.push(r#"{"def":{"name":15,"levelParams":[],"type":0,"value":2,"hints":"opaque","safety":"safe","all":[15]}}"#.into());
         ls.push(r#"{"opaque":{"name":9,"levelParams":[],"type":0,"value":2,"all":[9],"isUnsafe":false}}"#.into());
         ls.push(r#"{"inductive":{"types":[{"name":10,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[10],"ctors":[11],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}],"ctors":[{"name":11,"levelParams":[],"type":0,"induct":10,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}],"recs":[{"name":12,"levelParams":[],"type":0,"all":[10],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{"ctor":11,"nfields":0,"rhs":2}],"k":false,"isUnsafe":false}]}}"#.into());
+        ls.push(format!(
+            r#"{{"inductive":{{"types":[{{"name":16,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[16],"ctors":[],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}}],"ctors":[],"recs":[{{"name":17,"levelParams":[],"type":{},"all":[16],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":0,"rules":[],"k":false,"isUnsafe":false}}]}}}}"#,
+            v_for("Empty.rec")
+        ));
         let val = if is_stmt { 1 } else { 0 };
         ls.push(format!(
             r#"{{"thm":{{"name":13,"levelParams":[],"type":{root_ty},"value":{val},"all":[13]}}}}"#
         ));
         parse_owned(&ls, &["T"])
     };
-    let edge_cases: &[(usize, &str)] = &[
-        (4, "Bad"),
-        (5, "Bad"),
-        (6, "Bad"),
-        (7, "Bad"),
-        (8, "Bad"),
-        (9, "Bad"),
-        (10, "Bad"),
-        (11, "Bad"),
-        (12, "Bad"),
-        (13, "Bad"),
-        (14, "Bad"),
-        (15, "Nat"),
-        (16, "Char.ofNat"),
-        (16, "String.ofList"),
-        (17, "Bad"),
-        (18, "Bad"),
+    let edge_cases: &[(usize, &str, CompareErrorKind)] = &[
+        (4, "Bad", CompareErrorKind::DefValueMismatch),
+        (5, "Bad", CompareErrorKind::DefValueMismatch),
+        (6, "Bad", CompareErrorKind::DefValueMismatch),
+        (7, "Bad", CompareErrorKind::DefValueMismatch),
+        (8, "Bad", CompareErrorKind::DefValueMismatch),
+        (9, "Bad", CompareErrorKind::DefValueMismatch),
+        (10, "Bad", CompareErrorKind::DefValueMismatch),
+        (11, "Bad", CompareErrorKind::DefValueMismatch),
+        (12, "Bad", CompareErrorKind::DefValueMismatch),
+        (13, "Bad", CompareErrorKind::DefValueMismatch),
+        (14, "Bad", CompareErrorKind::DefValueMismatch),
+        (15, "Nat", CompareErrorKind::DefValueMismatch),
+        (16, "Char.ofNat", CompareErrorKind::DefValueMismatch),
+        (16, "String.ofList", CompareErrorKind::DefValueMismatch),
+        (17, "Bad", CompareErrorKind::DefValueMismatch),
+        (18, "Bad", CompareErrorKind::DefValueMismatch),
+        (19, "Bad", CompareErrorKind::DefValueMismatch),
+        (20, "Empty.rec", CompareErrorKind::DepTypeMismatch),
     ];
-    for &(root_ty, target_dep) in edge_cases {
+    for &(root_ty, target_dep, want_kind) in edge_cases {
         let ep = build_edge(false, root_ty, target_dep);
         let es_ok = build_edge(true, root_ty, "");
         assert!(
@@ -1481,7 +1979,7 @@ fn stmt_has_sorry_and_statement_closure_cover_every_expr_and_decl_edge() {
         );
         let es_bad = build_edge(true, root_ty, target_dep);
         let err = compare_exports(&ep, &es_bad).unwrap_err();
-        assert_eq!(err.kind(), CompareErrorKind::DefValueMismatch);
+        assert_eq!(err.kind(), want_kind);
         assert_eq!(err.subject().unwrap().as_str(), target_dep);
     }
 }
@@ -1580,9 +2078,10 @@ fn multi_target_error_attribution_and_verified_shared_skip() {
     assert_eq!(both.targets().len(), 2);
     assert_eq!(both.targets()[0].compared_dep_count(), 1);
     assert_eq!(both.targets()[1].compared_dep_count(), 1);
-    assert!(
-        both.expr_comparison_steps() < 2 * single.expr_comparison_steps(),
-        "expected verified_shared skip: both={} single={}",
+    assert_eq!(
+        both.expr_comparison_steps(),
+        single.expr_comparison_steps(),
+        "expected verified_shared skip to avoid re-comparing SharedParam: both={} single={}",
         both.expr_comparison_steps(),
         single.expr_comparison_steps()
     );
@@ -1637,7 +2136,7 @@ fn compare_handoff_valid_missing_statement_and_tampered_statement() {
     assert_eq!(cmp.targets()[0].outcome(), CompareOutcome::Match);
 
     // 2. Tamper with the statement copy inside CheckedHandoff -> single-pass
-    // load rejects with `ExportLoad(DigestMismatch)` (even with identical file size).
+    // load rejects with `ExportLoad(DigestMismatch)` attributed to `statement:`.
     let stmt_copy = handoff.statement_path().expect("stmt path").to_path_buf();
     let mut tampered = stmt_bytes.clone();
     assert!(tampered.ends_with(b"\n"));
@@ -1652,6 +2151,43 @@ fn compare_handoff_valid_missing_statement_and_tampered_statement() {
     assert_eq!(
         err_tamper.kind(),
         CompareErrorKind::ExportLoad(ExportLoadErrorKind::DigestMismatch)
+    );
+    assert!(
+        err_tamper.message().starts_with("statement: "),
+        "expected statement attribution, got {:?}",
+        err_tamper.message()
+    );
+
+    // 2b. Tamper with the proof copy inside a fresh CheckedHandoff -> rejects
+    // with `ExportLoad(DigestMismatch)` attributed to `proof:`.
+    let chk_proof_dir = dir.0.join("chk-proof-tamper");
+    fs::create_dir(&chk_proof_dir).expect("mkdir chk-proof-tamper");
+    let handoff_p = open_for_check(
+        &sealed.manifest_path,
+        &sealed_dual,
+        &chk_proof_dir,
+        sealed.seal_digest,
+        ExportLimits::default(),
+    )
+    .expect("open dual for proof tamper");
+    let proof_copy = handoff_p.proof_path().to_path_buf();
+    let mut tampered_p = proof_bytes.clone();
+    let p_at = tampered_p
+        .windows(4)
+        .position(|w| w == b"sort")
+        .expect("sort present");
+    tampered_p[p_at] = b'S';
+    fs::remove_file(&proof_copy).expect("unlink readonly proof copy");
+    fs::write(&proof_copy, &tampered_p).expect("write tampered proof copy");
+    let err_p_tamper = compare_handoff(&handoff_p, ExportLimits::default()).unwrap_err();
+    assert_eq!(
+        err_p_tamper.kind(),
+        CompareErrorKind::ExportLoad(ExportLoadErrorKind::DigestMismatch)
+    );
+    assert!(
+        err_p_tamper.message().starts_with("proof: "),
+        "expected proof attribution, got {:?}",
+        err_p_tamper.message()
     );
 
     // 3. Proof-only sealed bundle -> `MissingStatementExport`.
