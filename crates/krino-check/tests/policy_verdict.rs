@@ -5142,6 +5142,304 @@ fn worker_json_rejects_cross_list_class_name_statement_and_canonical_contradicti
             .kind(),
         FactsErrorKind::TargetMismatch
     );
+
+    // Isolated guard tests (each bypasses every other check so only one guard catches it):
+    // (1) Partition count identity alone: truncated 32 distinct entries with assumptions.total_count=35
+    //     vs axioms.total_count=40 (all other flags/counts zero, export total_count=40).
+    let mut v40_part = krino_check::json::parse_json(&f40.to_worker_json().unwrap(), 64).unwrap();
+    if let JsonValue::Object(ref mut root) = v40_part
+        && let Some(JsonValue::Object(state)) = root.get_mut("state")
+        && let Some(JsonValue::Object(pa)) = state.get_mut("proof_analysis")
+        && let Some(JsonValue::Array(targets)) = pa.get_mut("targets")
+        && let JsonValue::Object(t0) = &mut targets[0]
+        && let Some(JsonValue::Object(asmp)) = t0.get_mut("assumptions")
+    {
+        asmp.insert("total_count".into(), JsonValue::Number("35".into()));
+    }
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(&encode_raw(v40_part))
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // (2) Element-wise projection check alone: axioms=[ax_a, ax_b], assumptions=[ax_b, ax_a]
+    //     (same total_count=2, distinct names, valid export full set).
+    let mut v_rev = krino_check::json::parse_json(&valid_ab, 64).unwrap();
+    if let JsonValue::Object(ref mut root) = v_rev
+        && let Some(JsonValue::Object(state)) = root.get_mut("state")
+        && let Some(JsonValue::Object(pa)) = state.get_mut("proof_analysis")
+        && let Some(JsonValue::Array(targets)) = pa.get_mut("targets")
+        && let JsonValue::Object(t0) = &mut targets[0]
+        && let Some(JsonValue::Object(asmp)) = t0.get_mut("assumptions")
+        && let Some(JsonValue::Array(entries)) = asmp.get_mut("entries")
+    {
+        entries.reverse();
+    }
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(&encode_raw(v_rev))
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // (3) Duplicate untruncated name rejection alone: axioms=[ax_a, ax_a] AND assumptions=[ax_a, ax_a]
+    //     (passes partition count 2==2 and element projection).
+    let mut v_dup = krino_check::json::parse_json(&valid_ab, 64).unwrap();
+    if let JsonValue::Object(ref mut root) = v_dup
+        && let Some(JsonValue::Object(state)) = root.get_mut("state")
+        && let Some(JsonValue::Object(pa)) = state.get_mut("proof_analysis")
+        && let Some(JsonValue::Array(targets)) = pa.get_mut("targets")
+        && let JsonValue::Object(t0) = &mut targets[0]
+    {
+        if let Some(JsonValue::Object(ax)) = t0.get_mut("axioms")
+            && let Some(JsonValue::Array(entries)) = ax.get_mut("entries")
+        {
+            entries[1] = entries[0].clone();
+        }
+        if let Some(JsonValue::Object(asmp)) = t0.get_mut("assumptions")
+            && let Some(JsonValue::Array(entries)) = asmp.get_mut("entries")
+        {
+            entries[1] = entries[0].clone();
+        }
+    }
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(&encode_raw(v_dup))
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // (4) assumption_kind_matches_name alone: truncated axioms=[Classical.choice, ax_00..ax_30]
+    //     (32 entries, total_count=33) while assumptions=[ax_00..ax_30, Lean.ofReduceBool]
+    //     (32 entries, total_count=32): index 31 never passes through parse_axiom_fact.
+    let choice_hex = expected_standard_axiom_digest(StandardAxiomKind::ClassicalChoice).to_hex();
+    let mut ax_32_with_choice = vec![j_obj(vec![
+        ("canonical_digest", JsonValue::String(choice_hex)),
+        (
+            "class",
+            j_obj(vec![
+                ("kind", JsonValue::String("standard".into())),
+                ("standard", JsonValue::String("Classical.choice".into())),
+            ]),
+        ),
+        ("con_ron_name", j_bt("Classical.choice", false, 0)),
+        ("name", j_bt("Classical.choice", false, 0)),
+    ])];
+    let mut asmp_32_bad_tail = Vec::new();
+    let mut ens_32_bad_tail = vec![j_obj(vec![
+        ("con_ron_name", j_bt("Lean.ofReduceBool", false, 0)),
+        ("display_name", j_bt("Lean.ofReduceBool", false, 0)),
+    ])];
+    for i in 0..31usize {
+        let nm = format!("ax_{i:02}");
+        let dig = sha256(nm.as_bytes()).to_hex();
+        ax_32_with_choice.push(j_obj(vec![
+            ("canonical_digest", JsonValue::String(dig.clone())),
+            (
+                "class",
+                j_obj(vec![
+                    ("impersonated_standard", JsonValue::Bool(false)),
+                    ("kind", JsonValue::String("other".into())),
+                    ("legacy_native", JsonValue::Bool(false)),
+                ]),
+            ),
+            ("con_ron_name", j_bt(&nm, false, 0)),
+            ("name", j_bt(&nm, false, 0)),
+        ]));
+        asmp_32_bad_tail.push(j_obj(vec![
+            ("canonical_digest", JsonValue::String(dig)),
+            ("con_ron_name", j_bt(&nm, false, 0)),
+            ("kind", JsonValue::String("custom".into())),
+            ("name", j_bt(&nm, false, 0)),
+        ]));
+        ens_32_bad_tail.push(j_obj(vec![
+            ("con_ron_name", j_bt(&nm, false, 0)),
+            ("display_name", j_bt(&nm, false, 0)),
+        ]));
+    }
+    asmp_32_bad_tail.push(j_obj(vec![
+        (
+            "canonical_digest",
+            JsonValue::String(sha256(b"leg-tail").to_hex()),
+        ),
+        ("con_ron_name", j_bt("Lean.ofReduceBool", false, 0)),
+        ("kind", JsonValue::String("custom".into())),
+        ("name", j_bt("Lean.ofReduceBool", false, 0)),
+    ]));
+    let raw_tail_kind = wrap_root(
+        binding.statement_sha256(),
+        j_obj(vec![
+            (
+                "export_non_standard_axioms",
+                j_obj(vec![
+                    ("entries", JsonValue::Array(ens_32_bad_tail)),
+                    ("full_sequence_sha256", JsonValue::Null),
+                    ("total_count", JsonValue::Number("32".into())),
+                    ("truncated", JsonValue::Bool(false)),
+                ]),
+            ),
+            ("kind", JsonValue::String("computed".into())),
+            (
+                "targets",
+                JsonValue::Array(vec![j_obj(vec![
+                    (
+                        "assumptions",
+                        j_obj(vec![
+                            ("any_name_truncated", JsonValue::Bool(false)),
+                            ("entries", JsonValue::Array(asmp_32_bad_tail)),
+                            ("full_sequence_sha256", JsonValue::Null),
+                            ("total_count", JsonValue::Number("32".into())),
+                            ("truncated", JsonValue::Bool(false)),
+                        ]),
+                    ),
+                    (
+                        "axioms",
+                        j_obj(vec![
+                            ("entries", JsonValue::Array(ax_32_with_choice)),
+                            (
+                                "full_sequence_sha256",
+                                JsonValue::String(sha256(b"seq33").to_hex()),
+                            ),
+                            ("total_count", JsonValue::Number("33".into())),
+                            ("truncated", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                    ("has_custom_other", JsonValue::Bool(true)),
+                    ("has_impersonated_standard", JsonValue::Bool(false)),
+                    ("has_legacy_native", JsonValue::Bool(false)),
+                    ("has_native", JsonValue::Bool(false)),
+                    ("has_sorry_ax", JsonValue::Bool(false)),
+                    (
+                        "impersonated_standard_con_ron_names",
+                        JsonValue::Array(Vec::new()),
+                    ),
+                    ("legacy_native_con_ron_names", JsonValue::Array(Vec::new())),
+                    ("sorry_direct_users", empty_bounded()),
+                    (
+                        "standard_axioms_used",
+                        JsonValue::Array(vec![JsonValue::String("Classical.choice".into())]),
+                    ),
+                    ("target", j_bt("T", false, 0)),
+                    (
+                        "target_name_sha256",
+                        JsonValue::String(sha256(b"T").to_hex()),
+                    ),
+                ])]),
+            ),
+        ]),
+        match_cmp(),
+    );
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(&raw_tail_kind)
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
+
+    // (5) impersonated_standard_con_ron_names allowlist alone: truncated axioms=[ax_00..ax_31]
+    //     (total_count=33, truncated=true) while impersonated_standard_con_ron_names=["bar"]
+    //     never appears inside axioms.entries (so parse_axiom_fact never sees "bar").
+    let mut ax_32_only_cus = Vec::new();
+    let mut asmp_32_only_cus = Vec::new();
+    let mut ens_33_with_bar = Vec::new();
+    for i in 0..32usize {
+        let nm = format!("ax_{i:02}");
+        let dig = sha256(nm.as_bytes()).to_hex();
+        ax_32_only_cus.push(j_obj(vec![
+            ("canonical_digest", JsonValue::String(dig.clone())),
+            (
+                "class",
+                j_obj(vec![
+                    ("impersonated_standard", JsonValue::Bool(false)),
+                    ("kind", JsonValue::String("other".into())),
+                    ("legacy_native", JsonValue::Bool(false)),
+                ]),
+            ),
+            ("con_ron_name", j_bt(&nm, false, 0)),
+            ("name", j_bt(&nm, false, 0)),
+        ]));
+        asmp_32_only_cus.push(j_obj(vec![
+            ("canonical_digest", JsonValue::String(dig)),
+            ("con_ron_name", j_bt(&nm, false, 0)),
+            ("kind", JsonValue::String("custom".into())),
+            ("name", j_bt(&nm, false, 0)),
+        ]));
+        ens_33_with_bar.push(j_obj(vec![
+            ("con_ron_name", j_bt(&nm, false, 0)),
+            ("display_name", j_bt(&nm, false, 0)),
+        ]));
+    }
+    ens_33_with_bar.push(j_obj(vec![
+        ("con_ron_name", j_bt("bar", false, 0)),
+        ("display_name", j_bt("bar", false, 0)),
+    ]));
+    let raw_bar_allowlist = wrap_root(
+        binding.statement_sha256(),
+        j_obj(vec![
+            (
+                "export_non_standard_axioms",
+                j_obj(vec![
+                    ("entries", JsonValue::Array(ens_33_with_bar)),
+                    ("full_sequence_sha256", JsonValue::Null),
+                    ("total_count", JsonValue::Number("33".into())),
+                    ("truncated", JsonValue::Bool(false)),
+                ]),
+            ),
+            ("kind", JsonValue::String("computed".into())),
+            (
+                "targets",
+                JsonValue::Array(vec![j_obj(vec![
+                    (
+                        "assumptions",
+                        j_obj(vec![
+                            ("any_name_truncated", JsonValue::Bool(false)),
+                            ("entries", JsonValue::Array(asmp_32_only_cus)),
+                            ("full_sequence_sha256", JsonValue::Null),
+                            ("total_count", JsonValue::Number("32".into())),
+                            ("truncated", JsonValue::Bool(false)),
+                        ]),
+                    ),
+                    (
+                        "axioms",
+                        j_obj(vec![
+                            ("entries", JsonValue::Array(ax_32_only_cus)),
+                            (
+                                "full_sequence_sha256",
+                                JsonValue::String(sha256(b"seq33b").to_hex()),
+                            ),
+                            ("total_count", JsonValue::Number("33".into())),
+                            ("truncated", JsonValue::Bool(true)),
+                        ]),
+                    ),
+                    ("has_custom_other", JsonValue::Bool(true)),
+                    ("has_impersonated_standard", JsonValue::Bool(true)),
+                    ("has_legacy_native", JsonValue::Bool(false)),
+                    ("has_native", JsonValue::Bool(false)),
+                    ("has_sorry_ax", JsonValue::Bool(false)),
+                    (
+                        "impersonated_standard_con_ron_names",
+                        JsonValue::Array(vec![j_bt("bar", false, 0)]),
+                    ),
+                    ("legacy_native_con_ron_names", JsonValue::Array(Vec::new())),
+                    ("sorry_direct_users", empty_bounded()),
+                    ("standard_axioms_used", JsonValue::Array(Vec::new())),
+                    ("target", j_bt("T", false, 0)),
+                    (
+                        "target_name_sha256",
+                        JsonValue::String(sha256(b"T").to_hex()),
+                    ),
+                ])]),
+            ),
+        ]),
+        match_cmp(),
+    );
+    assert_eq!(
+        AnalysisFacts::from_worker_json_bytes(&raw_bar_allowlist)
+            .unwrap_err()
+            .kind(),
+        FactsErrorKind::InconsistentFlags
+    );
 }
 
 #[test]
