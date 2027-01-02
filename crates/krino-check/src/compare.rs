@@ -240,19 +240,22 @@ fn render_dotted_target(label: &str) -> BoundedText {
 
 impl Error for CompareError {}
 
-fn compare_load_error(side: &str, err: ExportLoadError) -> CompareError {
+fn format_load_error(side: Option<&str>, err: ExportLoadError) -> CompareError {
     let bounded = render::truncate_diagnostic_text(err.message(), render::MAX_RENDERED_NAME_CHARS);
-    CompareError::bare(
-        CompareErrorKind::ExportLoad(err.kind()),
-        format!("{side}: {}", bounded.as_str()),
-    )
+    let msg = match side {
+        Some(s) => format!("{s}: {}", bounded.as_str()),
+        None => bounded.as_str().to_owned(),
+    };
+    CompareError::bare(CompareErrorKind::ExportLoad(err.kind()), msg)
+}
+
+fn compare_load_error(side: &str, err: ExportLoadError) -> CompareError {
+    format_load_error(Some(side), err)
 }
 
 impl From<ExportLoadError> for CompareError {
     fn from(err: ExportLoadError) -> Self {
-        let bounded =
-            render::truncate_diagnostic_text(err.message(), render::MAX_RENDERED_NAME_CHARS);
-        Self::bare(CompareErrorKind::ExportLoad(err.kind()), bounded.as_str())
+        format_load_error(None, err)
     }
 }
 
@@ -466,13 +469,19 @@ fn compute_stmt_has_sorry_const(stmt: &ParsedExport) -> Vec<bool> {
 /// `rec.rules[i].rhs`), `proj.typeName`, and implicit literals, while treating
 /// referenced `thm`/`axiom`/`quot` declarations by type only.
 fn collect_statement_closure(
+    side: &str,
     export: &ParsedExport,
     root_ty: ExprId,
 ) -> Result<Vec<NameId>, CompareError> {
     use CompareErrorKind as E;
     let (mut walk, mut visited) = (DeclWalk::new(export), vec![false; export.expr_count()]);
     let (mut stack, mut deps) = (vec![root_ty], Vec::new());
-    let miss = |l| CompareError::bare(E::UndeclaredConstant, format!("missing implicit {l}"));
+    let miss = |l| {
+        CompareError::bare(
+            E::UndeclaredConstant,
+            format!("{side}: missing implicit {l}"),
+        )
+    };
     loop {
         while let Some(eid) = stack.pop() {
             if std::mem::replace(&mut visited[eid.raw() as usize], true) {
@@ -519,7 +528,7 @@ fn collect_statement_closure(
                 E::UndeclaredConstant,
                 export,
                 cid,
-                "undeclared constant",
+                format!("{side}: undeclared constant"),
             ));
         };
         deps.push(cid);
@@ -1103,8 +1112,8 @@ impl<'a> CompareCtx<'a> {
             return err(E::TargetTypeMismatch, "target theorem type differs");
         }
 
-        let proof_deps = collect_statement_closure(self.proof, p_decl.ty())?;
-        let stmt_deps = collect_statement_closure(self.stmt, s_decl.ty())?;
+        let proof_deps = collect_statement_closure("proof", self.proof, p_decl.ty())?;
+        let stmt_deps = collect_statement_closure("statement", self.stmt, s_decl.ty())?;
         let mut proof_by_joint = vec![None; self.joint.count()];
         for &cid in &proof_deps {
             proof_by_joint[self.joint.proof(ProofNameId(cid)).0 as usize] = Some(ProofNameId(cid));
@@ -1374,23 +1383,32 @@ mod tests {
             let r = check_combined_u32_tables(args.0, args.1, args.2, args.3, args.4, args.5);
             assert_eq!(r.unwrap_err().kind(), E::IndexOverflow);
         }
-        // `EpochUnionFind::reset` wraparound at `u32::MAX`.
+        // `EpochUnionFind::reset` wraparound at `u32::MAX` (pre-existing epoch 1
+        // equivalence must also be invalidated via `epoch.fill(0)`).
         let mut uf = EpochUnionFind::new(4);
+        assert!(uf.union_if_distinct(2, 3) && uf.find(2) == uf.find(3));
         uf.cur_epoch = u32::MAX;
         assert!(uf.union_if_distinct(0, 1) && uf.find(0) == uf.find(1));
         uf.reset();
-        assert!(uf.cur_epoch == 1 && uf.find(0) != uf.find(1));
-        // Bounded truncation in `From<ExportLoadError>`.
-        let huge = format!("bad key {}\u{202E}", "k".repeat(800));
-        let cmp_err: CompareError =
-            ExportLoadError::new(ExportLoadErrorKind::DigestMismatch, huge).into();
-        assert!(cmp_err.message().ends_with(" more characters]"));
+        assert!(uf.cur_epoch == 1 && uf.find(0) != uf.find(1) && uf.find(2) != uf.find(3));
+        // Bounded truncation & unsafe-char escaping on `compare_load_error`
+        // (and `From<ExportLoadError>` sharing `format_load_error`), with
+        // U+202E inside the first 512 chars so escaping is exercised directly.
+        let huge = format!("bad\u{202E}key {}", "k".repeat(800));
+        let load_err = ExportLoadError::new(ExportLoadErrorKind::DigestMismatch, huge.clone());
+        let side_err = compare_load_error("proof", load_err);
+        assert!(side_err.message().starts_with("proof: bad\\u{202E}key "));
+        assert!(side_err.message().ends_with(" more characters]"));
         assert!(
-            cmp_err
+            side_err
                 .message()
                 .chars()
                 .all(|c| !render::is_display_unsafe_char(c))
         );
+        let cmp_err: CompareError =
+            ExportLoadError::new(ExportLoadErrorKind::DigestMismatch, huge).into();
+        assert!(cmp_err.message().starts_with("bad\\u{202E}key "));
+        assert!(cmp_err.message().ends_with(" more characters]"));
     }
 
     #[test]
