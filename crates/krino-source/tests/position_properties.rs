@@ -194,11 +194,11 @@ fn oracle_lean_json_to_offset(text: &str, pos: LeanJsonPosition) -> Option<usize
     let lines = oracle_split_lines(text);
     let line = lines.get((pos.line - 1) as usize)?;
     let mut cp_col = 0u32;
-    for (rel_byte, _) in line.content.char_indices() {
-        if cp_col == pos.column {
+    for (idx, (rel_byte, _)) in line.content.char_indices().enumerate() {
+        if idx == pos.column as usize {
             return Some(line.start + rel_byte);
         }
-        cp_col += 1;
+        cp_col = (idx as u32) + 1;
     }
     if pos.column == cp_col {
         Some(line.content_end)

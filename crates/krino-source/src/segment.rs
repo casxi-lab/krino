@@ -277,8 +277,9 @@ impl SegmentTable {
             return Ok(None);
         }
 
-        // First look for a segment strictly containing `virtual_offset` (`start <= off < end`),
-        // or a zero-length unit segment whose `start == end == virtual_offset`.
+        // Locate the first segment whose exclusive end exceeds `virtual_offset`.
+        // (Zero-length unit segments at `virtual_offset` are skipped here and
+        // handled by the preceding-unit boundary check below.)
         let pos = self
             .segments
             .partition_point(|s| s.virtual_range.end() <= virtual_offset);

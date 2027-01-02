@@ -60,7 +60,7 @@ impl ByteRange {
 
     /// Slices `text` using this range after verifying bounds and UTF-8
     /// character boundaries.
-    pub fn slice<'a>(self, text: &'a str) -> Result<&'a str, PositionError> {
+    pub fn slice(self, text: &str) -> Result<&str, PositionError> {
         validate_utf8_offset(text, self.start)?;
         validate_utf8_offset(text, self.end)?;
         Ok(&text[self.start..self.end])
@@ -794,12 +794,10 @@ impl SourceIndex {
         }
 
         let line_text = &self.text[span.start..span.content_end];
-        let mut cp_acc = 0u32;
-        for (rel_byte, _) in line_text.char_indices() {
-            if cp_acc == pos.column {
+        for (cp_acc, (rel_byte, _)) in line_text.char_indices().enumerate() {
+            if cp_acc == pos.column as usize {
                 return Ok(span.start + rel_byte);
             }
-            cp_acc += 1;
         }
         Ok(span.content_end)
     }
