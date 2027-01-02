@@ -554,7 +554,7 @@ impl AcceptanceEvaluation {
 /// Top-level outcome returned by [`evaluate_acceptance`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvaluationOutcome {
-    Evaluated(AcceptanceEvaluation),
+    Evaluated(Box<AcceptanceEvaluation>),
     Cancelled,
 }
 
@@ -669,7 +669,7 @@ fn summarize_and_finish(
 
     let any_discrepancy = targets.iter().any(|t| t.checker_analyzer_discrepancy);
     let effective = policy.effective();
-    EvaluationOutcome::Evaluated(AcceptanceEvaluation {
+    EvaluationOutcome::Evaluated(Box::new(AcceptanceEvaluation {
         policy_name: effective.name.clone(),
         policy_version: effective.version,
         policy_digest: policy.digest(),
@@ -680,7 +680,7 @@ fn summarize_and_finish(
         checker_analyzer_discrepancy: any_discrepancy,
         targets,
         overall,
-    })
+    }))
 }
 
 fn push_reason_if(reasons: &mut Vec<NotMetReason>, condition: bool, reason: NotMetReason) {

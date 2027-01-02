@@ -183,8 +183,8 @@ impl CheckerRunFacts {
 pub enum DualCheckRunState {
     Completed {
         synthesis: SynthesisResult,
-        con_ron: CheckerRunFacts,
-        leanchecker_paranoid: CheckerRunFacts,
+        con_ron: Box<CheckerRunFacts>,
+        leanchecker_paranoid: Box<CheckerRunFacts>,
     },
     Invalidated {
         detail: String,
@@ -263,8 +263,8 @@ impl DualCheckFacts {
             platform,
             state: DualCheckRunState::Completed {
                 synthesis,
-                con_ron,
-                leanchecker_paranoid,
+                con_ron: Box::new(con_ron),
+                leanchecker_paranoid: Box::new(leanchecker_paranoid),
             },
         })
     }

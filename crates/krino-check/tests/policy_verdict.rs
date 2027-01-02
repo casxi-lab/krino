@@ -777,44 +777,45 @@ fn policy_partial_order_meet_and_three_layer_resolution() {
     // All 5 Inline LoosensDefault cases (including "choice'") fall back on document
     // layer with rejected_document_policy, and abort on restricted layer!
     let restricted_no_rel = named_spec(POLICY_RESTRICTED_NO_RELATIVE);
-    let cases: [(&str, Box<dyn Fn(&mut InlinePolicyInput)>, Vec<&'static str>); 6] = [
+    type InlineMutator = fn(&mut InlinePolicyInput);
+    let cases: [(&str, InlineMutator, &[&'static str]); 6] = [
         (
             "bad_axiom",
-            Box::new(|p| p.allowed_axioms.push("choice'".to_string())),
-            vec!["allowed_axioms"],
+            |p| p.allowed_axioms.push("choice'".to_string()),
+            &["allowed_axioms"],
         ),
         (
             "missing_checker",
-            Box::new(|p| {
+            |p| {
                 p.require_checkers.remove(&CheckerKind::ConRon);
-            }),
-            vec!["require_checkers"],
+            },
+            &["require_checkers"],
         ),
         (
             "allow_admitted",
-            Box::new(|p| p.forbid_admitted = false),
-            vec!["forbid_admitted"],
+            |p| p.forbid_admitted = false,
+            &["forbid_admitted"],
         ),
         (
             "allow_native",
-            Box::new(|p| p.forbid_native = false),
-            vec!["forbid_native"],
+            |p| p.forbid_native = false,
+            &["forbid_native"],
         ),
         (
             "skip_stmt",
-            Box::new(|p| p.require_statement_match = false),
-            vec!["require_statement_match"],
+            |p| p.require_statement_match = false,
+            &["require_statement_match"],
         ),
         (
             "all_five",
-            Box::new(|p| {
+            |p| {
                 p.allowed_axioms.push("sorryAx".to_string());
                 p.require_checkers.clear();
                 p.forbid_admitted = false;
                 p.forbid_native = false;
                 p.require_statement_match = false;
-            }),
-            vec![
+            },
+            &[
                 "allowed_axioms",
                 "require_checkers",
                 "forbid_admitted",
@@ -832,7 +833,7 @@ fn policy_partial_order_meet_and_three_layer_resolution() {
             resolve_policy(None, Some(&spec)),
             Err(PolicyError::LoosensDefault {
                 name: format!("doc.{label}"),
-                fields: expected_fields.clone(),
+                fields: expected_fields.to_vec(),
             })
         );
         // Document layer MUST reject and fall back to meet(default, restricted).
@@ -1177,15 +1178,16 @@ fn pin_verification_negatives_for_accepted_and_declined() {
         ),
     ] {
         let syn = synthesize(con_ron_out, ParanoidOutcome::Accepted);
-        let mutations: [Box<dyn Fn(&mut CheckerRunFacts, &mut CheckerRunFacts)>; 8] = [
-            Box::new(|c, _| c.pinned_revision = None),
-            Box::new(|c, _| c.pinned_revision = Some("0000000".into())),
-            Box::new(|c, _| c.verified_binary_sha256 = None),
-            Box::new(|c, _| c.verified_binary_sha256 = Some(sha256(b"fake-con-ron"))),
-            Box::new(|_, p| p.pinned_revision = None),
-            Box::new(|_, p| p.pinned_revision = Some("1111111".into())),
-            Box::new(|_, p| p.verified_binary_sha256 = None),
-            Box::new(|_, p| p.verified_binary_sha256 = Some(sha256(b"fake-paranoid"))),
+        type PinMutator = fn(&mut CheckerRunFacts, &mut CheckerRunFacts);
+        let mutations: [PinMutator; 8] = [
+            |c, _| c.pinned_revision = None,
+            |c, _| c.pinned_revision = Some("0000000".into()),
+            |c, _| c.verified_binary_sha256 = None,
+            |c, _| c.verified_binary_sha256 = Some(sha256(b"fake-con-ron")),
+            |_, p| p.pinned_revision = None,
+            |_, p| p.pinned_revision = Some("1111111".into()),
+            |_, p| p.verified_binary_sha256 = None,
+            |_, p| p.verified_binary_sha256 = Some(sha256(b"fake-paranoid")),
         ];
         for mutate in &mutations {
             let (cr_exit, cr_sig) = con_ron_exit_status(con_ron_out);
