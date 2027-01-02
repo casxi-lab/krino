@@ -341,10 +341,14 @@ use krino_check::seal::CheckedHandoff;
 
 fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, ComparisonState), String> {
     let limits = ExportLimits::default();
-    // Drop the proof `ParsedExport` immediately via `_` so `compare_handoff`
-    // holds only two exports in memory at once rather than three.
-    let (_, analysis) =
+    // Extract any rendered axiom or `sorryAx` direct-user names needed for
+    // downstream records (via `render_name_bounded(&proof_export, id)`) before
+    // dropping `proof_export`, because `NameId` values belong to the
+    // `ParsedExport` that produced them. Dropping `proof_export` before
+    // `compare_handoff` keeps peak memory to two exports rather than three.
+    let (proof_export, analysis) =
         analyze_handoff_proof(handoff, limits).map_err(|e| e.to_string())?;
+    drop(proof_export);
     let comparison = compare_handoff(handoff, limits).map_err(|e| e.to_string())?;
     assert_eq!(comparison.scope(), ComparisonScope::AllManifestTargets);
     assert!(comparison.targets().iter().all(|t| t.outcome() == CompareOutcome::Match));
@@ -459,11 +463,12 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
     targets).
   - **The 256 MiB stream cap alone does not bound peak memory to a small
     multiple of raw input bytes.** Adversarial format 3.1.0 inputs (such as
-    minimal `24 B/expr` lines or `43 B/name` distinct numeric names on both
-    sides) can exceed `1.2 GiB` to `2.4 GiB` in memory under `MAX_EXPORT_BYTES
-    = 256 MiB`; enclosing host and device jobs must enforce a hard worker
-    memory limit and report resource-budget exhaustion rather than emitting a
-    check conclusion when that limit is exceeded.
+    minimal `24 B/expr` lines, `27 B` empty-string `strVal` lines, or
+    `43 B/name` distinct numeric names on both sides) can exceed `1.2 GiB` to
+    `2.7 GiB` (and higher for chained names) in memory under
+    `MAX_EXPORT_BYTES = 256 MiB`; enclosing host and device jobs must enforce
+    a hard worker memory limit and report resource-budget exhaustion rather
+    than emitting a check conclusion when that limit is exceeded.
   - On a mutable host filesystem, `analyze_handoff_proof` and `compare_handoff`
     inherit the host-side TOCTOU boundary documented in
     [Export and sealing](export-sealing.md).
@@ -627,8 +632,16 @@ and `buckets(n) = next_pow2(max(4, ceil(8n/7)))` (0 for `n = 0`):
   and per-target closure / `sorryAx` topological pass (`~3 * E_p + 2 * N_p` B).
 - **`CompareCtx` working set (`N_j <= N_p + N_s`, `E_tot = E_p + E_s`,
   `L_tot = L_p + L_s`):**
-  - `JointNames::build()` uses a transient `~110 * N_j` B hash/children table
-    that is dropped *before* the union-find tables are allocated; steady-state
+  - `JointNames::build()` holds transient tables that are dropped *before* the
+    union-find tables are allocated. Under exact power-of-two `Vec`/hashbrown
+    capacities and flat root-children layout: `nodes: Vec<Option<(u32,
+    JointSeg)>>` (`32 B * cap(N_j)`), `intern: HashMap<(u32, JointSeg), u32>`
+    (`41 B * buckets(N_j)`), `children: Vec<Vec<u32>>` headers (`24 B * N_j`)
+    plus flat `children[0]` storage (`4 B * cap(N_j)`),
+    `proof_to_joint` + `stmt_to_joint` + `ranks` + DFS `stack`
+    (`4 B * (N_p + N_s + 2 * N_j)`), and cloned string-segment heap bytes
+    (`2 * (s_p * N_p + s_s * N_s)` when `s > 0`; chained hierarchical names
+    increase per-node `children` allocations slightly further). Steady-state
     `JointNames` holds `4 * (N_p + N_s + N_j) <= 8 * (N_p + N_s)` B.
   - `LevelParamMask` (both sides) + validation/sorry flags:
     `(E_tot + L_tot) + (N_p + N_s + N_j + E_s)` B.
@@ -676,13 +689,13 @@ standing `cargo xtask check` by design), and `MAX_EXPORT_BYTES = 256 MiB`
 
 | Scenario (raw proof + stmt) | Per-side `N / L / E / D` (`C_l = 0`) | Retained both (pow2) | Parse peak | `CompareCtx` total (`UF` / `JointNames` build peak) | Overall analytical peak |
 | --- | --- | --- | --- | --- | --- |
-| `bv_decide_sat` single-large (`80.2 + 0.57 MiB`) | Proof `64,384 / 145 / 1,506,426 / 9,801` (`s=12`); Stmt `quotient` | `59.4 MiB` | `101.0 MiB` | `90.8 MiB` (`UF 26.0`, `JN 66.3`) | `~101.0 MiB` |
-| `bv_decide_sat` dual-large (`80.2 + 80.2 MiB`) | Both `64,384 / 145 / 1,506,426 / 9,801` (`s=12`) | `117.3 MiB` | `159.6 MiB` | `181.3 MiB` (`UF 51.7`, `JN 130.8`) | `~181.3 MiB` |
-| `256 MiB` single-large (`bv_decide` density, `256.0 + 0.57 MiB`) | Proof `205,437 / 463 / 4,806,724 / 31,273` (`s=12`); Stmt `quotient` | `220.1 MiB` | `388.7 MiB` | `320.1 MiB` (`UF 82.7`, `JN 241.8`) | `~388.7 MiB` |
-| `256 MiB` dual-large (`bv_decide` density, `256.0 + 256.0 MiB`) | Both `205,437 / 463 / 4,806,724 / 31,273` (`s=12`) | `438.8 MiB` | `608.1 MiB` | `643.0 MiB` (`UF 165.0`, `JN 481.9`) | `~643.0 MiB` |
-| `256 MiB` dual app-dense (`~38 B/expr`, `256.0 + 256.0 MiB`) | Both `100 / 1 / 7,064,090 / 10` (`s=12`) | `384.0 MiB` | `552.0 MiB` | `673.7 MiB` (`UF 242.5`, `JN 384.0`) | `~673.7 MiB` |
-| `256 MiB` dual adversarial expr (`24 B/expr`, `256.0 + 256.0 MiB`) | Both `100 / 1 / 11,184,810 / 10` (`s=12`) | `768.0 MiB` | `1,104.0 MiB` | `1,226.7 MiB` (`UF 384.0`, `JN 768.0`) | `~1,226.7 MiB` (`~1.20 GiB`) |
-| `256 MiB` dual adversarial name (`43 B/num name`, `256.0 + 256.0 MiB`) | Both `6,242,685 / 1 / 100 / 10` (`s=0`) | `1,168.0 MiB` | `1,200.0 MiB` | `1,382.3 MiB` (`UF 0.0`, **`JN 2,477.8`**) | **`~2,477.8 MiB` (`~2.42 GiB`)** |
+| `bv_decide_sat` single-large (`80.2 + 0.57 MiB`) | Proof `64,384 / 145 / 1,506,426 / 9,801` (`s=12`); Stmt `quotient` | `59.4 MiB` | `101.0 MiB` | `90.8 MiB` (`UF 26.0`, `JN 72.8`) | `~101.0 MiB` |
+| `bv_decide_sat` dual-large (`80.2 + 80.2 MiB`) | Both `64,384 / 145 / 1,506,426 / 9,801` (`s=12`) | `117.3 MiB` | `159.6 MiB` | `181.3 MiB` (`UF 51.7`, `JN 139.4`) | `~181.3 MiB` |
+| `256 MiB` single-large (`bv_decide` density, `256.0 + 0.57 MiB`) | Proof `205,437 / 463 / 4,806,724 / 31,273` (`s=12`); Stmt `quotient` | `220.1 MiB` | `388.7 MiB` | `320.1 MiB` (`UF 82.7`, `JN 251.2`) | `~388.7 MiB` |
+| `256 MiB` dual-large (`bv_decide` density, `256.0 + 256.0 MiB`) | Both `205,437 / 463 / 4,806,724 / 31,273` (`s=12`) | `438.8 MiB` | `608.1 MiB` | `643.0 MiB` (`UF 165.0`, `JN 500.8`) | `~643.0 MiB` |
+| `256 MiB` dual app-dense (`~38 B/expr`, `256.0 + 256.0 MiB`) | Both `100 / 1 / 7,064,090 / 10` (`s=12`) | `384.0 MiB` | `552.0 MiB` | `673.7 MiB` (`UF 242.5`, `JN 384.1`) | `~673.7 MiB` |
+| `256 MiB` dual adversarial expr (`24 B/expr`, `256.0 + 256.0 MiB`) | Both `100 / 1 / 11,184,810 / 10` (`s=12`) | `768.0 MiB` | `1,104.0 MiB` | `1,226.7 MiB` (`UF 384.0`, `JN 768.1`) | `~1,226.7 MiB` (`~1.20 GiB`) |
+| `256 MiB` dual adversarial name (`43 B/num name`, `256.0 + 256.0 MiB`) | Both `6,242,685 / 1 / 100 / 10` (`s=0`) | `1,168.0 MiB` | `1,200.0 MiB` | `1,382.3 MiB` (`UF 0.0`, **`JN 2,828.7`**) | **`~2,828.7 MiB` (`~2.76 GiB`)** |
 
 Under this analytical model (not empirically measured above `~4 MiB` per side /
 `7.5 MiB` combined and excluding allocator fragmentation overhead):
@@ -694,11 +707,15 @@ Under this analytical model (not empirically measured above `~4 MiB` per side /
 - Typical-density dual `256 MiB` exports (`~643 MiB`) and app-dense dual
   `256 MiB` exports (`~674 MiB`) exceed `512 MiB`.
 - Adversarial `256 MiB` inputs are **not** bounded to a small multiple of raw
-  file size: shortest `24 B/expr` lines (`{"ie":...,"sort":0}`) reach
-  `~1.20 GiB`, and distinct `43 B/name` numeric names reach `~2.42 GiB` during
-  `JointNames::build()`. Enclosing host and device jobs must therefore enforce
-  an external memory limit and report resource-budget exhaustion (never a check
-  conclusion) when that limit is exceeded.
+  file size: the two adversarial rows above are illustrative examples rather
+  than strict upper bounds -- shortest `24 B/expr` lines (`{"ie":...,"sort":0}`)
+  reach `~1.20 GiB` (while `27 B` empty-string `strVal` lines reach even higher
+  because each literal also allocates a `24 B` `str_vals` entry), and distinct
+  `43 B/name` numeric names reach `~2.76 GiB` during `JointNames::build()`
+  (and slightly higher for chained hierarchical names). Enclosing host and
+  device jobs must therefore enforce an external memory limit and report
+  resource-budget exhaustion (never a check conclusion) when that limit is
+  exceeded.
 
 In standing `cargo xtask check` runs on hosted `ubuntu-24.04-arm` CI,
 `leanexport_conron_crosscheck.rs` and `analysis_compare_fuzz_prop.rs` verify
@@ -716,8 +733,10 @@ test case per process (`--exact --test-threads=1`) against the dedicated
 
 Downstream end-to-end regression suites can reuse the following minimal,
 self-contained Lean 4.37.1 source and format 3.1.0 export recipes (each with an
-explicit theorem `Target` whose statement references the tested helper where
-applicable) to verify that the full export, sealing, dual-checker,
+explicit theorem `Target` list whose statement references the tested helper
+where applicable; in the inline table cells below, `;` denotes newlines
+separating top-level Lean 4 declarations in a `.lean` file, not inline Lean
+command separators) to verify that the full export, sealing, dual-checker,
 axiom-analysis, statement-comparison, and acceptance policy pipeline rejects
 the unsafe proof classes listed below:
 
@@ -725,13 +744,13 @@ the unsafe proof classes listed below:
 | --- | --- | --- | --- |
 | Unfinished target (`sorryAx`) | `later` | `theorem later : True := sorry` | Statement comparison returns `Match`; proof-side analysis reports `AxiomClass::SorryAx` with `direct_users = [later]` |
 | Both-sides `sorry` helper `def` | `uses_broken` | `def broken : Nat := sorry; theorem uses_broken : broken = broken := rfl` (`broken` placed before theorem) | Statement comparison returns `Match`; proof-side analysis reports `AxiomClass::SorryAx` with `direct_users = [broken]` |
-| Line-shifted `sorry` or `panic!` `def` | `uses_shifted` | Multi-line rewritten theorem followed by `def shifted : Nat := sorry` (or `panic! "boom"`) and `theorem uses_shifted : shifted = shifted := rfl` (statement references `shifted`) | Statement comparison fails closed with `DefValueMismatch(shifted)` |
+| Line-shifted `sorry` or `panic!` `def` | `multi_line_t`, `uses_shifted` (both targets required) | Multi-line rewritten theorem `theorem multi_line_t : 1 + 1 = 2 := by` (followed by indented lines `have h1 : 1 = 1 := rfl`, `have h2 : 2 = 2 := rfl`, `rfl`), then on later lines `def shifted : Nat := sorry` (or `panic! "boom"`) and `theorem uses_shifted : shifted = shifted := rfl` (exact test pattern in `crates/krino-check/tests/leanexport_compare.rs`; both targets must be requested so statement rewriting collapses `multi_line_t` and shifts `shifted`'s line number) | Statement comparison fails closed with `DefValueMismatch(shifted)` |
 | `native_decide` / `decide +native` | `t` | `theorem t : 2 + 2 = 4 := by native_decide` (or `by decide +native`) | Proof-side analysis reports `AxiomClass::Native` (report-only; policy must reject) |
 | Custom axiom | `t` | `axiom my_custom_ax : False; theorem t : False := my_custom_ax` | Proof-side analysis reports `AxiomClass::Other` (`my_custom_ax`) |
 | Fake `_native` axiom | `uses_fake` | `axiom fake_decl._native.native_decide.ax_1_1 : False; theorem uses_fake : False := fake_decl._native.native_decide.ax_1_1` | Proof-side analysis reports `AxiomClass::Native` (report-only; never allowlisted) |
 | Legacy-native axioms (checker-accepted) | `uses_trust` / `uses_red_nat` / `uses_red_bool` | `axiom Lean.trustCompiler : True; theorem uses_trust : True := Lean.trustCompiler`; or `opaque Lean.reduceNat : Nat -> Nat := fun x => x; axiom Lean.ofReduceNat : forall a b : Nat, Lean.reduceNat a = b -> a = b; theorem uses_red_nat (a b : Nat) (h : Lean.reduceNat a = b) : a = b := Lean.ofReduceNat a b h` (and `Bool` analogue `Lean.reduceBool` / `Lean.ofReduceBool`) | Both `con-ron` and `leanchecker-paranoid` exit `0`; `krino-check` flags `AxiomClass::Other { impersonated_standard: false, legacy_native: true }` so policy must reject |
-| Impersonated `propext` (wrong type or tampered `Iff`) | `bad` / `uses_bogus_propext` | Generated 3.1.0 `axiom propext : False; theorem bad : False := propext`, or zero-field `BogusIff` renamed to `Iff` under `propext` with `theorem uses_bogus_propext : True = False := ...` | `leanchecker-paranoid` exits `0`; `krino-check` flags `AxiomClass::Other { impersonated_standard: true, .. }` |
-| Recursor-rule-only axiom | `uses_rec_rule` | Generated 3.1.0 inductive `UnitR` whose `UnitR.rec.rules[0].rhs` references `hidden_rec_ax` and `theorem uses_rec_rule : UnitR := UnitR.mk` | Proof-side analysis reports `AxiomClass::Other` for `hidden_rec_ax` |
+| Impersonated `propext` (wrong type or tampered `Iff`) | `bad` / `uses_bogus_propext` | Generated 3.1.0 `axiom propext : False; theorem bad : False := propext`; or Lean source `inductive BogusIff (a b : Prop) : Prop where \| intro : BogusIff a b; axiom fake_propext {a b : Prop} : BogusIff a b -> a = b; theorem uses_bogus_propext : True = False := fake_propext BogusIff.intro` exported and renamed `"BogusIff"` -> `"Iff"` and `"fake_propext"` -> `"propext"` (full generators in `crates/krino-check/tests/leanexport_conron_crosscheck.rs`, rows 17--18) | `leanchecker-paranoid` exits `0`; `krino-check` flags `AxiomClass::Other { impersonated_standard: true, .. }` |
+| Recursor-rule-only axiom | `uses_rec_rule` | Generated 3.1.0 export with `axiom hidden_rec_ax.{u} : forall (A : Sort u), A -> A`, inductive `UnitR` (`UnitR.mk`) whose `UnitR.rec.rules[0].rhs` is `fun motive mk => hidden_rec_ax.{u} (motive UnitR.mk) mk`, and `theorem uses_rec_rule : UnitR := UnitR.mk` (full generator in `crates/krino-check/tests/leanexport_conron_crosscheck.rs`, row 19) | Proof-side analysis reports `AxiomClass::Other` for `hidden_rec_ax` |
 | Swapped theorem statement | `target_thm` | Proof `theorem target_thm : True := trivial` vs statement `theorem target_thm : False := sorry` | Statement comparison rejects with `TargetTypeMismatch(target_thm)` |
 | Hollowed-out `def := sorry` (`con-ron --compare` accepts) | `uses_helper` | Proof `def helper_val (n : Nat) : Nat := n + 1; theorem uses_helper (n : Nat) : helper_val n = n + 1 := rfl` vs statement `def helper_val (n : Nat) : Nat := sorry; theorem uses_helper (n : Nat) : helper_val n = n + 1 := sorry` | `con-ron --compare` exits `0`; `krino-check` rejects with `DefValueMismatch(helper_val)` |
 | Same-hints `def` value change | `tk` | Proof `def k : Nat := 1; theorem tk : k = k := rfl` vs statement `def k : Nat := 2; theorem tk : k = k := sorry` (both `regular(2)`) | Statement comparison rejects with `DefValueMismatch(k)` |
@@ -804,8 +823,8 @@ the unsafe proof classes listed below:
   exhaustive sweep over all `1,112,064` Unicode scalar values asserting exact
   per-scalar set equality against independent Lean 4.37.1 `isIdFirst` (`935`),
   `isIdRest` (`981`), and `con-ron` `display_unsafe_char` (`253`) tables,
-  strict disjointness, and all 26 outer-boundary exclusions plus `5,000`
-  randomized adversarial strings; 60-layer 5-copy/layer exponential DAG plus
+  strict disjointness, and 25 adjacent outer-boundary exclusions plus `U+3164`
+  and `5,000` randomized adversarial strings; 60-layer 5-copy/layer exponential DAG plus
   all four worst-case complexity boundaries (scaled execution of (1) 128
   distinct `Const` nodes on a 128-component name chain and (2) `propext` over a
   24-member mutual inductive block verifying `O(B^2)` bundle-digest sensitivity
