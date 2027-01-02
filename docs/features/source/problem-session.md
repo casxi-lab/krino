@@ -129,12 +129,20 @@ inserts `section _krino_hdr\nend _krino_hdr\n` after the header and
     theorem; silent diagnostics count toward the `256 KiB` per-notification
     limit at `~258 B` each, so a module exceeding `~1,015` proved theorems
     triggers `ServerNotification::Overflowed`).
-  - **Unclosed block comment (`/-`)**: swallows the separator and all following
-    units to EOF; Lean emits `unterminated comment` at EOF (attributed to the
-    final unit) and following units are never elaborated.
-  - **Unclosed string literal (`"`)**: swallows the separator and following
-    units to EOF; Lean emits `unterminated string literal` at the opening quote
-    (attributed to the offending unit) and following units are never elaborated.
+  - **Unclosed block comment (`/-`)**: swallows the separator and following
+    units; without a closing `-/` later in the file, Lean emits
+    `unterminated comment` at EOF (attributed to the final unit) and following
+    units are never elaborated. If a later unit contains `-/`, the comment
+    closes there and swallows intervening declarations without error.
+  - **Unclosed string literal (`"`)**: if no later `"` appears in subsequent
+    units, Lean emits `unterminated string literal` at the opening quote
+    (attributed to the offending unit) without consuming past the command, so
+    column-0 recovery lands on `section _krino_sep` and subsequent units still
+    elaborate. If a later unit contains `"`, the string closes there and
+    swallows the separator and intervening declarations with zero non-silent
+    diagnostics. Therefore, for both unclosed comments and unclosed strings (as
+    well as `#exit`), absence of errors does **not** prove a unit was
+    elaborated.
   - **Unclosed `section` / `namespace`**: Lean permits open scopes at
     end-of-input, and `section _krino_sep` / `end _krino_sep` closes only
     itself, so open `section` variables and `namespace` prefixes propagate into

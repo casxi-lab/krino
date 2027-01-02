@@ -215,14 +215,64 @@ mod linux_e2e {
         while Instant::now() < deadline {
             session.poll().expect("poll");
             notifs.extend(session.drain_notifications());
+            let mut matched = None;
             for settled in session.drain_settled() {
-                if settled.request_id == req_id {
-                    return (settled, notifs);
+                if settled.request_id == req_id && matched.is_none() {
+                    matched = Some(settled);
+                } else {
+                    panic!(
+                        "unexpected settled response {} while waiting for single request {req_id}",
+                        settled.request_id
+                    );
                 }
+            }
+            if let Some(settled) = matched {
+                return (settled, notifs);
             }
             thread::sleep(Duration::from_millis(10));
         }
         panic!("timed out waiting for request {req_id} to settle");
+    }
+
+    fn wait_for_two_settled(
+        session: &mut HostSourceElabSession<HostMonotonicClock>,
+        req_a: ElabRequestId,
+        req_b: ElabRequestId,
+        timeout: Duration,
+    ) -> (SettledSourceResponse, SettledSourceResponse, Instant) {
+        let deadline = Instant::now() + timeout;
+        let (mut got_a, mut got_b, mut b_settled_at) = (None, None, None);
+        while Instant::now() < deadline {
+            session.poll().expect("poll");
+            let _ = session.drain_notifications();
+            for settled in session.drain_settled() {
+                if settled.request_id == req_a && got_a.is_none() {
+                    got_a = Some(settled);
+                } else if settled.request_id == req_b && got_b.is_none() {
+                    b_settled_at = Some(Instant::now());
+                    got_b = Some(settled);
+                } else {
+                    panic!(
+                        "unexpected settled response {} while waiting for ({req_a}, {req_b})",
+                        settled.request_id
+                    );
+                }
+            }
+            match (got_a, got_b, b_settled_at) {
+                (Some(a), Some(b), Some(t_b)) => return (a, b, t_b),
+                (a, b, t) => {
+                    got_a = a;
+                    got_b = b;
+                    b_settled_at = t;
+                }
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!(
+            "timed out waiting for ({req_a}, {req_b}) to settle (got_a={}, got_b={})",
+            got_a.is_some(),
+            got_b.is_some()
+        );
     }
 
     fn wait_for_non_empty_progress(
@@ -623,8 +673,10 @@ mod linux_e2e {
             b3.diagnostics
         );
 
-        // 4. Unclosed string literal swallows separator and u2; Lean reports `unterminated string
-        //    literal` at the opening quote in `u1`, and `u2` produces zero diagnostics.
+        // 4a. Unclosed string literal with NO later `"` in subsequent units: Lean reports
+        //     `unterminated string literal` at the opening quote in `u1` without consuming past
+        //     the command, so column-0 recovery lands on `section _krino_sep` and `u2` elaborates
+        //     and reports its own `Type mismatch`.
         let p4 = make_problem(
             &["Init"],
             &[
@@ -634,8 +686,9 @@ mod linux_e2e {
         );
         let s4 = sess.apply_source_edit(&p4).unwrap();
         let (r4, n4) = wait_for_settled(&mut sess, s4.request_id, STEP_TIMEOUT);
-        let _ = assert_completed_no_error(&r4, "cross-unit 4");
-        let d4 = latest_diags_for_version(&n4, 4).expect("case unclosed_string expected diags");
+        let _ = assert_completed_no_error(&r4, "cross-unit 4a");
+        let d4 = latest_diags_for_version(&n4, s4.source_version as i64)
+            .expect("case unclosed_string expected diags");
         let b4 = attribute_diagnostics(&s4.assembled, &d4).expect("attr unclosed_string");
         assert!(
             b4.diagnostics.iter().any(|ad| {
@@ -643,41 +696,76 @@ mod linux_e2e {
                     && ad.raw.message.contains("unterminated string")
                     && matches!(
                         &ad.owner,
-                        DiagnosticOwner::Unit { range, .. } if range.unit.as_str() == "u1"
+                        DiagnosticOwner::Unit {
+                            range,
+                            attribution: SyntheticAttribution::Exact
+                        } if range.unit.as_str() == "u1"
                     )
             }),
             "expected unclosed string diagnostic attributed to u1, got: {:?}",
             b4.diagnostics
         );
         assert!(
-            !b4.diagnostics.iter().any(|ad| matches!(
-                &ad.owner,
-                DiagnosticOwner::Unit { range, .. } if range.unit.as_str() == "u2"
-            )),
-            "swallowed u2 should have no diagnostics, got: {:?}",
+            b4.diagnostics.iter().any(|ad| {
+                ad.raw.severity == Some(1)
+                    && ad.raw.message.contains("Type mismatch")
+                    && matches!(
+                        &ad.owner,
+                        DiagnosticOwner::Unit {
+                            range,
+                            attribution: SyntheticAttribution::Exact
+                        } if range.unit.as_str() == "u2"
+                    )
+            }),
+            "expected u2 to recover at separator and report its own Type mismatch, got: {:?}",
             b4.diagnostics
         );
 
+        // 4b. Unclosed string literal WITH a later `"` in `u2`: the string closes inside `u2`,
+        //     swallowing `section _krino_sep` and `u2`'s deliberate error with zero non-silent
+        //     diagnostics (showing that absence of errors does not prove a unit elaborated).
+        let p4b = make_problem(
+            &["Init"],
+            &[
+                ("u1", "def c4a : String := \"unclosed"),
+                ("u2", "theorem hidden : False := trivial -- \"\n"),
+            ],
+        );
+        let s4b = sess.apply_source_edit(&p4b).unwrap();
+        let (r4b, n4b) = wait_for_settled(&mut sess, s4b.request_id, STEP_TIMEOUT);
+        let _ = assert_completed_no_error(&r4b, "cross-unit 4b");
+        assert_clean_diagnostics(&n4b, s4b.source_version as i64, "cross-unit 4b");
+        let d4b = latest_diags_for_version(&n4b, s4b.source_version as i64)
+            .expect("case unclosed_string_closed expected diags");
+        assert!(
+            !d4b.diagnostics
+                .iter()
+                .any(|d| d.message.contains("Type mismatch")),
+            "swallowed u2 must not report Type mismatch, got: {:?}",
+            d4b.diagnostics
+        );
+
         // 5. Unclosed `section` and `namespace`: Lean 4 allows open scopes at EOI (`elabEoi`),
-        //    and `section _krino_sep / end _krino_sep` closes only itself, so both `variable`
-        //    and `namespace` leak into `u2` with zero diagnostics.
+        //    and `section _krino_sep / end _krino_sep` closes only itself, so both signature-used
+        //    section `variable` and `namespace` propagate into `u2` with zero non-silent
+        //    diagnostics.
         let p5 = make_problem(
             &["Init"],
             &[
                 (
                     "u1",
-                    "section UnclosedSec\nvariable (h_leak : True)\nnamespace UnclosedNs\ndef c5a := 1\n",
+                    "section UnclosedSec\nvariable (n_leak : Nat)\nnamespace UnclosedNs\ndef c5a := 1\n",
                 ),
                 (
                     "u2",
-                    "theorem after_u1 : True := h_leak\nexample : True := _root_.UnclosedNs.after_u1\n",
+                    "theorem after_u1 : n_leak = n_leak := rfl\nexample : (1 : Nat) = 1 := _root_.UnclosedNs.after_u1 1\n",
                 ),
             ],
         );
         let s5 = sess.apply_source_edit(&p5).unwrap();
         let (r5, n5) = wait_for_settled(&mut sess, s5.request_id, STEP_TIMEOUT);
         let _ = assert_completed_no_error(&r5, "cross-unit 5");
-        assert_clean_diagnostics(&n5, 5, "cross-unit 5");
+        assert_clean_diagnostics(&n5, s5.source_version as i64, "cross-unit 5");
 
         // 6. `#exit` in `u1` emits a severity-2 warning attributed to `u1` and halts elaboration
         //    as a terminal command so `u2`'s deliberate error is never elaborated.
@@ -691,7 +779,8 @@ mod linux_e2e {
         let s6 = sess.apply_source_edit(&p6).unwrap();
         let (r6, n6) = wait_for_settled(&mut sess, s6.request_id, STEP_TIMEOUT);
         let _ = assert_completed_no_error(&r6, "cross-unit 6");
-        let d6 = latest_diags_for_version(&n6, 6).expect("case hash_exit expected diags");
+        let d6 = latest_diags_for_version(&n6, s6.source_version as i64)
+            .expect("case hash_exit expected diags");
         let b6 = attribute_diagnostics(&s6.assembled, &d6).expect("attr hash_exit");
         assert!(
             b6.diagnostics.iter().any(|ad| {
@@ -718,7 +807,7 @@ mod linux_e2e {
         let s_rec = sess.apply_source_edit(&p_rec).unwrap();
         let (r_rec, n_rec) = wait_for_settled(&mut sess, s_rec.request_id, STEP_TIMEOUT);
         let _ = assert_completed_no_error(&r_rec, "cross-unit recovery");
-        assert_clean_diagnostics(&n_rec, 7, "cross-unit recovery");
+        assert_clean_diagnostics(&n_rec, s_rec.source_version as i64, "cross-unit recovery");
 
         let _ = sess.close();
     }
@@ -900,9 +989,9 @@ mod linux_e2e {
                 &[("u1", &slow_u1), ("u2", "theorem b2 : 1 + 1 = 2 := rfl\n")],
             );
             let sb2 = sess.apply_source_edit(&pb2).unwrap();
-            let (rb1, _) = wait_for_settled(&mut sess, sb1.request_id, STEP_TIMEOUT);
+            let (rb1, rb2, _) =
+                wait_for_two_settled(&mut sess, sb1.request_id, sb2.request_id, STEP_TIMEOUT);
             assert_eq!(rb1.outcome, ElabRequestOutcome::Superseded);
-            let (rb2, _) = wait_for_settled(&mut sess, sb2.request_id, STEP_TIMEOUT);
             assert_eq!(assert_completed_no_error(&rb2, "tier B1 v2"), pid1);
             assert!(
                 !sess
@@ -930,10 +1019,10 @@ mod linux_e2e {
                 ],
             );
             let ss2 = sess.apply_source_edit(&ps2).unwrap();
-            let (rs1, _) = wait_for_settled(&mut sess, ss1.request_id, STEP_TIMEOUT);
+            let (rs1, rs2, t_v2_done) =
+                wait_for_two_settled(&mut sess, ss1.request_id, ss2.request_id, STEP_TIMEOUT);
+            let dt_v2 = t_v2_done.saturating_duration_since(t_edit);
             assert_eq!(rs1.outcome, ElabRequestOutcome::Superseded);
-            let (rs2, _) = wait_for_settled(&mut sess, ss2.request_id, STEP_TIMEOUT);
-            let dt_v2 = t_edit.elapsed();
             assert_eq!(assert_completed_no_error(&rs2, "tier B2 v2"), pid1);
             assert!(
                 dt_v2 < Duration::from_millis(2500),
@@ -1009,6 +1098,7 @@ mod linux_e2e {
                 thread::sleep(Duration::from_millis(10));
             }
             assert!(saw_lost, "expected IncrementalStateLost(HungRequest)");
+            let _ = sess.drain_settled();
             assert_eq!(sess.terminated_workers().len(), 1);
             let old_job = sess.terminated_workers()[0].0;
             let old_rec = sess.host_record(old_job).expect("old host record");
