@@ -309,6 +309,27 @@ fn extract_reported_t(text: &str) -> Option<String> {
     None
 }
 
+fn summarize_con_ron_reason(run: &ConRonRun) -> String {
+    let raw = if run.exit_code == 0 {
+        run.stdout.trim()
+    } else if !run.stderr.trim().is_empty() {
+        run.stderr.trim()
+    } else {
+        run.stdout.trim()
+    };
+    let mut out = String::new();
+    for ch in raw.chars().take(180) {
+        if ch == '\n' || ch == '\r' || ch == '\t' {
+            out.push(' ');
+        } else if ch.is_ascii() && !ch.is_ascii_control() {
+            out.push(ch);
+        } else {
+            out.push_str(&format!("\\u{{{:04X}}}", ch as u32));
+        }
+    }
+    out
+}
+
 fn dotted_name(export: &ParsedExport, id: krino_check::export::NameId) -> String {
     export
         .name_components(id)
@@ -463,54 +484,103 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         (p_path, proof_bytes, s_path, stmt_bytes)
     };
 
-    let core_single: &[(&str, &str, &str, &[StandardAxiomKind], bool)] = &[
-        (
-            "induction",
-            "XCInd",
-            "total_append",
-            &[
+    struct CoreSingleCase<'a> {
+        sample: &'a str,
+        stem: &'a str,
+        module: &'a str,
+        target: &'a str,
+        want_std: &'a [StandardAxiomKind],
+        is_sorry: bool,
+    }
+
+    let core_single: &[CoreSingleCase<'_>] = &[
+        CoreSingleCase {
+            sample: "core_induction",
+            stem: "induction",
+            module: "XCInd",
+            target: "total_append",
+            want_std: &[
                 StandardAxiomKind::ClassicalChoice,
                 StandardAxiomKind::QuotSound,
                 StandardAxiomKind::Propext,
             ],
-            false,
-        ),
-        ("indexed", "XCIdx", "Vec.length_toList", &[], false),
-        (
-            "quotient",
-            "XCQuot",
-            "Same.equivalence",
-            &[
+            is_sorry: false,
+        },
+        CoreSingleCase {
+            sample: "core_indexed",
+            stem: "indexed",
+            module: "XCIdx",
+            target: "Vec.length_toList",
+            want_std: &[],
+            is_sorry: false,
+        },
+        CoreSingleCase {
+            sample: "core_quotient_equiv",
+            stem: "quotient",
+            module: "XCQuot",
+            target: "Same.equivalence",
+            want_std: &[
                 StandardAxiomKind::ClassicalChoice,
                 StandardAxiomKind::QuotSound,
                 StandardAxiomKind::Propext,
             ],
-            false,
-        ),
-        (
-            "quotient",
-            "XCQuot",
-            "Difference.shift",
-            &[
+            is_sorry: false,
+        },
+        CoreSingleCase {
+            sample: "core_quotient_shift",
+            stem: "quotient",
+            module: "XCQuot",
+            target: "Difference.shift",
+            want_std: &[
                 StandardAxiomKind::ClassicalChoice,
                 StandardAxiomKind::QuotSound,
                 StandardAxiomKind::Propext,
             ],
-            false,
-        ),
-        ("numbers", "XCNum", "factors_of_mersenne_67", &[], false),
-        ("numbers", "XCNum", "remainder", &[], false),
-        (
-            "recursion",
-            "XCRec",
-            "euclid_zero",
-            &[StandardAxiomKind::QuotSound, StandardAxiomKind::Propext],
-            false,
-        ),
-        ("unfinished", "XCUnf", "later", &[], true),
+            is_sorry: false,
+        },
+        CoreSingleCase {
+            sample: "core_numbers_mersenne",
+            stem: "numbers",
+            module: "XCNum",
+            target: "factors_of_mersenne_67",
+            want_std: &[],
+            is_sorry: false,
+        },
+        CoreSingleCase {
+            sample: "core_numbers_remainder",
+            stem: "numbers",
+            module: "XCNum",
+            target: "remainder",
+            want_std: &[],
+            is_sorry: false,
+        },
+        CoreSingleCase {
+            sample: "core_recursion",
+            stem: "recursion",
+            module: "XCRec",
+            target: "euclid_zero",
+            want_std: &[StandardAxiomKind::QuotSound, StandardAxiomKind::Propext],
+            is_sorry: false,
+        },
+        CoreSingleCase {
+            sample: "unfinished_later",
+            stem: "unfinished",
+            module: "XCUnf",
+            target: "later",
+            want_std: &[],
+            is_sorry: true,
+        },
     ];
 
-    for (i, &(stem, module, target, want_std, is_sorry)) in core_single.iter().enumerate() {
+    for (i, case) in core_single.iter().enumerate() {
+        let &CoreSingleCase {
+            sample,
+            stem,
+            module,
+            target,
+            want_std,
+            is_sorry,
+        } = case;
         let tag = format!("core-{}", i + 1);
         let (p_path, p_bytes, s_path, s_bytes) = export_core_pair(stem, module, &[target], &tag);
         let p_exp = parse_bytes(&p_bytes, &[target]);
@@ -551,14 +621,25 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             );
         } else {
             assert_eq!(cr.exit_code, 0, "con-ron on {target}: {}", cr.stderr);
+            assert!(
+                cr.stdout.contains("accepted"),
+                "con-ron stdout on {target}: {}",
+                cr.stdout
+            );
             assert_eq!(
                 crc.exit_code, 0,
                 "con-ron --compare on {target}: {}",
                 crc.stderr
             );
+            let want_just = format!("theorem {target} justified by the solution");
+            assert!(
+                crc.stdout.contains(&want_just),
+                "con-ron --compare stdout missing {want_just:?} on {target}: {}",
+                crc.stdout
+            );
         }
         println!(
-            "XCHECK_ROW row={} sample=core_{stem} target={target} axioms={} cmp=Match con_ron=exit{}(ms={},t={}) con_ron_cmp=exit{}(ms={},t={})",
+            "XCHECK_ROW row={} sample={sample} target={target} axioms={} cmp=Match con_ron=exit{}(ms={},t={}) con_ron_cmp=exit{}(ms={},t={}) con_ron_msg={:?} con_ron_cmp_msg={:?}",
             rows_checked + 1,
             format_axiom_summary(&p_exp, rec),
             cr.exit_code,
@@ -567,6 +648,8 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             crc.exit_code,
             crc.elapsed_ms,
             crc.reported_t.as_deref().unwrap_or("-"),
+            summarize_con_ron_reason(&cr),
+            summarize_con_ron_reason(&crc),
         );
         rows_checked += 1;
     }
@@ -600,8 +683,36 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
                 .iter()
                 .all(|t| t.outcome() == CompareOutcome::Match)
         );
-        assert_eq!(tc.run_con_ron(&p_path).exit_code, 0);
-        assert_eq!(tc.run_con_ron_compare(&s_path, &p_path).exit_code, 0);
+        let cr = tc.run_con_ron(&p_path);
+        let crc = tc.run_con_ron_compare(&s_path, &p_path);
+        assert_eq!(cr.exit_code, 0, "quotient dual con-ron: {}", cr.stderr);
+        assert!(
+            cr.stdout.contains("accepted"),
+            "quotient dual stdout: {}",
+            cr.stdout
+        );
+        assert_eq!(
+            crc.exit_code, 0,
+            "quotient dual con-ron --compare: {}",
+            crc.stderr
+        );
+        assert!(
+            crc.stdout
+                .contains("theorem Same.equivalence justified by the solution")
+                && crc
+                    .stdout
+                    .contains("theorem Difference.shift justified by the solution"),
+            "quotient dual compare stdout: {}",
+            crc.stdout
+        );
+        println!(
+            "XCHECK_DUAL sample=core_quotient_dual targets=Same.equivalence,Difference.shift cmp=Match con_ron=exit{}(ms={}) con_ron_cmp=exit{}(ms={}) con_ron_cmp_msg={:?}",
+            cr.exit_code,
+            cr.elapsed_ms,
+            crc.exit_code,
+            crc.elapsed_ms,
+            summarize_con_ron_reason(&crc),
+        );
 
         // Largest core corpus bundle (~3.96 MiB proof): verify compact heap retention.
         assert!(
@@ -650,8 +761,36 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         }
         let cmp = compare_exports(&p_exp, &s_exp).expect("numbers dual compare");
         assert_eq!(cmp.targets().len(), 2);
-        assert_eq!(tc.run_con_ron(&p_path).exit_code, 0);
-        assert_eq!(tc.run_con_ron_compare(&s_path, &p_path).exit_code, 0);
+        let cr = tc.run_con_ron(&p_path);
+        let crc = tc.run_con_ron_compare(&s_path, &p_path);
+        assert_eq!(cr.exit_code, 0, "numbers dual con-ron: {}", cr.stderr);
+        assert!(
+            cr.stdout.contains("accepted"),
+            "numbers dual stdout: {}",
+            cr.stdout
+        );
+        assert_eq!(
+            crc.exit_code, 0,
+            "numbers dual con-ron --compare: {}",
+            crc.stderr
+        );
+        assert!(
+            crc.stdout
+                .contains("theorem factors_of_mersenne_67 justified by the solution")
+                && crc
+                    .stdout
+                    .contains("theorem remainder justified by the solution"),
+            "numbers dual compare stdout: {}",
+            crc.stdout
+        );
+        println!(
+            "XCHECK_DUAL sample=core_numbers_dual targets=factors_of_mersenne_67,remainder cmp=Match con_ron=exit{}(ms={}) con_ron_cmp=exit{}(ms={}) con_ron_cmp_msg={:?}",
+            cr.exit_code,
+            cr.elapsed_ms,
+            crc.exit_code,
+            crc.elapsed_ms,
+            summarize_con_ron_reason(&crc),
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -677,7 +816,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             targets: &["uses_native"],
             want_summary: "Native[uses_native._native.native_decide.ax_1_1]",
             want_exit: 2,
-            want_substr: "native_decide",
+            want_substr: "apparently added by the `native_decide` tactic",
         },
         InlineAxiomCase {
             label: "decide_plus_native",
@@ -686,7 +825,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             targets: &["uses_decide_native"],
             want_summary: "Native[uses_decide_native._native.decide.ax_1_1]",
             want_exit: 2,
-            want_substr: "decide +native",
+            want_substr: "apparently added by the `decide +native` tactic",
         },
         InlineAxiomCase {
             label: "fake_native",
@@ -695,7 +834,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             targets: &["uses_fake"],
             want_summary: "Native[fake_decl._native.native_decide.ax_1_1]",
             want_exit: 2,
-            want_substr: "native_decide",
+            want_substr: "apparently added by the `native_decide` tactic",
         },
         InlineAxiomCase {
             label: "custom_axiom",
@@ -704,7 +843,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             targets: &["uses_custom"],
             want_summary: "Other[my_custom_ax]",
             want_exit: 2,
-            want_substr: "non-standard axiom",
+            want_substr: "non-standard axiom (my_custom_ax)",
         },
         InlineAxiomCase {
             label: "unused_custom_axiom",
@@ -713,7 +852,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             targets: &["ok_thm", "unused_ax"],
             want_summary: "Empty",
             want_exit: 2,
-            want_substr: "non-standard axiom",
+            want_substr: "non-standard axiom (unused_ax)",
         },
         InlineAxiomCase {
             label: "legacy_trust_compiler",
@@ -785,12 +924,13 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             "con-ron output missing {want_substr:?} on {label}: {combined:?}"
         );
         println!(
-            "XCHECK_ROW row={} sample={label} target={} axioms={want_summary} cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=-",
+            "XCHECK_ROW row={} sample={label} target={} axioms={want_summary} cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=- con_ron_msg={:?}",
             rows_checked + 1,
             targets[0],
             cr.exit_code,
             cr.elapsed_ms,
             cr.reported_t.as_deref().unwrap_or("-"),
+            summarize_con_ron_reason(&cr),
         );
         rows_checked += 1;
     }
@@ -859,12 +999,18 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         );
         let cr = tc.run_con_ron(&p_path);
         assert_eq!(cr.exit_code, 2, "spoof1 con-ron: {}", cr.stderr);
+        assert!(
+            cr.stderr.contains("standard axiom shape mismatch"),
+            "spoof1 con-ron stderr missing shape mismatch: {}",
+            cr.stderr
+        );
         println!(
-            "XCHECK_ROW row={} sample=spoof_propext_type target=bad axioms=Other[propext,impersonated_standard] cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=-",
+            "XCHECK_ROW row={} sample=spoof_propext_type target=bad axioms=Other[propext,impersonated_standard] cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=- con_ron_msg={:?}",
             rows_checked + 1,
             cr.exit_code,
             cr.elapsed_ms,
             cr.reported_t.as_deref().unwrap_or("-"),
+            summarize_con_ron_reason(&cr),
         );
         rows_checked += 1;
     }
@@ -894,18 +1040,25 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         );
         let cr = tc.run_con_ron(&p_path);
         assert_eq!(cr.exit_code, 2, "spoof2 con-ron: {}", cr.stderr);
+        assert!(
+            cr.stderr.contains("standard axiom shape mismatch"),
+            "spoof2 con-ron stderr missing shape mismatch: {}",
+            cr.stderr
+        );
         println!(
-            "XCHECK_ROW row={} sample=spoof_propext_dep target=uses_bogus_propext axioms=Other[propext,impersonated_standard] cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=-",
+            "XCHECK_ROW row={} sample=spoof_propext_dep target=uses_bogus_propext axioms=Other[propext,impersonated_standard] cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=- con_ron_msg={:?}",
             rows_checked + 1,
             cr.exit_code,
             cr.elapsed_ms,
             cr.reported_t.as_deref().unwrap_or("-"),
+            summarize_con_ron_reason(&cr),
         );
         rows_checked += 1;
     }
 
-    // Row 19: kernel-well-typed generated 3.1.0 export where `hidden_rec_ax`
-    // appears ONLY inside `UnitR.rec.rules[0].rhs`.
+    // Row 19: valid format 3.1.0 export whose recursor-rule `rhs` is
+    // type-correct (not kernel-generated) and where `hidden_rec_ax` appears
+    // ONLY inside `UnitR.rec.rules[0].rhs`.
     {
         let d = tmp.path().join("gen-rec-rule");
         fs::create_dir(&d).unwrap();
@@ -996,16 +1149,17 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         let cr = tc.run_con_ron(&p_path);
         assert_eq!(cr.exit_code, 2, "rec_rule_only con-ron: {}", cr.stderr);
         assert!(
-            cr.stderr.contains("hidden_rec_ax"),
-            "expected hidden_rec_ax in con-ron stderr: {}",
+            cr.stderr.contains("non-standard axiom (hidden_rec_ax)"),
+            "expected non-standard axiom (hidden_rec_ax) in con-ron stderr: {}",
             cr.stderr
         );
         println!(
-            "XCHECK_ROW row={} sample=rec_rule_only_axiom target=uses_rec_rule axioms=Other[hidden_rec_ax] cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=-",
+            "XCHECK_ROW row={} sample=rec_rule_only_axiom target=uses_rec_rule axioms=Other[hidden_rec_ax] cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=- con_ron_msg={:?}",
             rows_checked + 1,
             cr.exit_code,
             cr.elapsed_ms,
             cr.reported_t.as_deref().unwrap_or("-"),
+            summarize_con_ron_reason(&cr),
         );
         rows_checked += 1;
     }
@@ -1035,7 +1189,9 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         want_axioms: &'a str,
         want_cmp: WantCompare,
         want_con_ron: i32,
+        want_con_ron_substrs: &'a [&'a str],
         want_con_ron_cmp: i32,
+        want_con_ron_cmp_substrs: &'a [&'a str],
     }
 
     let compare_rows = [
@@ -1057,7 +1213,9 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_axioms: "Standard[Classical.choice,Quot.sound,propext]",
             want_cmp: WantCompare::Match,
             want_con_ron: 0,
+            want_con_ron_substrs: &["accepted"],
             want_con_ron_cmp: 0,
+            want_con_ron_cmp_substrs: &["theorem sig_with_proof justified by the solution"],
         },
         CompareRow {
             label: "compare_sig_proof_heavy",
@@ -1078,7 +1236,9 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_axioms: "Standard[propext]",
             want_cmp: WantCompare::Match,
             want_con_ron: 0,
+            want_con_ron_substrs: &["accepted"],
             want_con_ron_cmp: 0,
+            want_con_ron_cmp_substrs: &["theorem sig_proof_heavy justified by the solution"],
         },
         CompareRow {
             label: "compare_multi_dep",
@@ -1094,7 +1254,12 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_axioms: "Empty",
             want_cmp: WantCompare::Match,
             want_con_ron: 0,
+            want_con_ron_substrs: &["accepted"],
             want_con_ron_cmp: 0,
+            want_con_ron_cmp_substrs: &[
+                "theorem base_thm justified by the solution",
+                "theorem dep_thm justified by the solution",
+            ],
         },
         CompareRow {
             label: "compare_multi_match",
@@ -1120,7 +1285,12 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_axioms: "Empty",
             want_cmp: WantCompare::Match,
             want_con_ron: 0,
+            want_con_ron_substrs: &["accepted"],
             want_con_ron_cmp: 0,
+            want_con_ron_cmp_substrs: &[
+                "theorem aaa justified by the solution",
+                "theorem bbb justified by the solution",
+            ],
         },
         CompareRow {
             label: "compare_swapped_stmt",
@@ -1132,7 +1302,9 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_axioms: "Empty",
             want_cmp: WantCompare::Reject(CompareErrorKind::TargetTypeMismatch, "target_thm"),
             want_con_ron: 0,
+            want_con_ron_substrs: &["accepted"],
             want_con_ron_cmp: 1,
+            want_con_ron_cmp_substrs: &["is not justified by the solution", "target_thm"],
         },
         CompareRow {
             label: "compare_def_sorry",
@@ -1150,7 +1322,12 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_axioms: "Empty",
             want_cmp: WantCompare::Reject(CompareErrorKind::DefValueMismatch, "helper_val"),
             want_con_ron: 0,
+            want_con_ron_substrs: &["accepted"],
             want_con_ron_cmp: 0,
+            want_con_ron_cmp_substrs: &[
+                "def helper_val justified by the solution",
+                "theorem uses_helper justified by the solution",
+            ],
         },
         CompareRow {
             label: "compare_def_val_diff",
@@ -1162,7 +1339,9 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_axioms: "Empty",
             want_cmp: WantCompare::Reject(CompareErrorKind::DefValueMismatch, "k"),
             want_con_ron: 0,
+            want_con_ron_substrs: &["accepted"],
             want_con_ron_cmp: 1,
+            want_con_ron_cmp_substrs: &["is not justified by the solution", "k"],
         },
         CompareRow {
             label: "compare_opaque_diff",
@@ -1180,7 +1359,9 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_axioms: "Empty",
             want_cmp: WantCompare::Reject(CompareErrorKind::OpaqueValueMismatch, "secret_num"),
             want_con_ron: 0,
+            want_con_ron_substrs: &["accepted"],
             want_con_ron_cmp: 0,
+            want_con_ron_cmp_substrs: &["theorem about_secret justified by the solution"],
         },
         CompareRow {
             label: "compare_both_def_sorry",
@@ -1192,7 +1373,9 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_axioms: "SorryAx[direct:broken]",
             want_cmp: WantCompare::Match,
             want_con_ron: 2,
+            want_con_ron_substrs: &["sorryAx"],
             want_con_ron_cmp: 2,
+            want_con_ron_cmp_substrs: &["sorryAx"],
         },
         CompareRow {
             label: "compare_stmt_not_hole",
@@ -1204,11 +1387,17 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             want_axioms: "Empty",
             want_cmp: WantCompare::Reject(CompareErrorKind::StatementNotAHole, "exact_thm"),
             want_con_ron: 0,
+            want_con_ron_substrs: &["accepted"],
             want_con_ron_cmp: 0,
+            want_con_ron_cmp_substrs: &["0 axioms justified by the solution"],
         },
     ];
 
     let mut inferred_mismatches: Vec<String> = Vec::new();
+    let mut record_inferred = |msg: String| {
+        eprintln!("INFERRED_MISMATCH: {msg}");
+        inferred_mismatches.push(msg);
+    };
     for row in &compare_rows {
         let p_dir = tmp.path().join(format!("cmp-p-{}", row.label));
         let s_dir = tmp.path().join(format!("cmp-s-{}", row.label));
@@ -1237,7 +1426,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         assert_axioms_match_collect(&p_exp, rec, &lean_set, row.label);
         let got_axioms = format_axiom_summary(&p_exp, rec);
         if got_axioms != row.want_axioms {
-            inferred_mismatches.push(format!(
+            record_inferred(format!(
                 "{}: axioms got={got_axioms} want={} (Lean.collectAxioms={lean_set:?})",
                 row.label, row.want_axioms
             ));
@@ -1251,7 +1440,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         }
 
         // (b) Statement-side comparison.
-        match row.want_cmp {
+        let cmp_summary = match row.want_cmp {
             WantCompare::Match => {
                 let cmp = compare_exports(&p_exp, &s_exp)
                     .unwrap_or_else(|e| panic!("expected Match on {}, got {e}", row.label));
@@ -1260,6 +1449,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
                         .iter()
                         .all(|t| t.outcome() == CompareOutcome::Match)
                 );
+                "Match".to_string()
             }
             WantCompare::Reject(want_kind, want_subj) => {
                 let err = match compare_exports(&p_exp, &s_exp) {
@@ -1273,23 +1463,42 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
                     "compare subject on {}",
                     row.label
                 );
+                format!("Reject({:?}({want_subj}))", err.kind())
             }
-        }
+        };
 
         // (c) `con-ron` on proof export & (d) `con-ron --compare` on (stmt, proof).
         let cr = tc.run_con_ron(&p_path);
+        let cr_combined = format!("{}{}", cr.stdout, cr.stderr);
         if cr.exit_code != row.want_con_ron {
-            inferred_mismatches.push(format!(
+            record_inferred(format!(
                 "{}: con-ron exit got={} want={} stdout={:?} stderr={:?}",
                 row.label, cr.exit_code, row.want_con_ron, cr.stdout, cr.stderr
             ));
         }
+        for &sub in row.want_con_ron_substrs {
+            if !cr_combined.contains(sub) {
+                record_inferred(format!(
+                    "{}: con-ron output missing {sub:?} stdout={:?} stderr={:?}",
+                    row.label, cr.stdout, cr.stderr
+                ));
+            }
+        }
         let crc = tc.run_con_ron_compare(&s_path, &p_path);
+        let crc_combined = format!("{}{}", crc.stdout, crc.stderr);
         if crc.exit_code != row.want_con_ron_cmp {
-            inferred_mismatches.push(format!(
+            record_inferred(format!(
                 "{}: con-ron --compare exit got={} want={} stdout={:?} stderr={:?}",
                 row.label, crc.exit_code, row.want_con_ron_cmp, crc.stdout, crc.stderr
             ));
+        }
+        for &sub in row.want_con_ron_cmp_substrs {
+            if !crc_combined.contains(sub) {
+                record_inferred(format!(
+                    "{}: con-ron --compare output missing {sub:?} stdout={:?} stderr={:?}",
+                    row.label, crc.stdout, crc.stderr
+                ));
+            }
         }
 
         // Large statement-side export memory check (`sig_with_proof`: ~3.76 MiB stmt).
@@ -1327,7 +1536,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             );
         }
         println!(
-            "XCHECK_ROW row={} sample={} target={} axioms={} con_ron=exit{}(ms={},t={}) con_ron_cmp=exit{}(ms={},t={})",
+            "XCHECK_ROW row={} sample={} target={} axioms={} cmp={cmp_summary} con_ron=exit{}(ms={},t={}) con_ron_cmp=exit{}(ms={},t={}) con_ron_msg={:?} con_ron_cmp_msg={:?}",
             rows_checked + 1,
             row.label,
             row.focus_target,
@@ -1338,6 +1547,8 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             crc.exit_code,
             crc.elapsed_ms,
             crc.reported_t.as_deref().unwrap_or("-"),
+            summarize_con_ron_reason(&cr),
+            summarize_con_ron_reason(&crc),
         );
         rows_checked += 1;
     }
