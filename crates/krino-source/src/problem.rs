@@ -8,8 +8,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+compile_error!("O_NOFOLLOW flag must be defined for this Linux architecture");
 use std::path::{Path, PathBuf};
 
 use crate::json::truncate_for_error;
@@ -358,6 +365,28 @@ impl ProblemUnit {
         if let Some(rel) = &relative_path {
             validate_relative_lean_path(rel)?;
         }
+        let raw_len = source.raw_byte_len();
+        if raw_len > MAX_UNIT_BYTES {
+            return Err(ProblemError::SourceText {
+                context: format!("unit '{id}'"),
+                error: SourceTextError::ExceedsMaxBytes {
+                    len: raw_len,
+                    max_bytes: MAX_UNIT_BYTES,
+                },
+            });
+        }
+        for (idx, line) in source.text().split('\n').enumerate() {
+            if line.len() > MAX_LINE_BYTES {
+                return Err(ProblemError::SourceText {
+                    context: format!("unit '{id}'"),
+                    error: SourceTextError::LineExceedsMaxBytes {
+                        line: (idx + 1) as u32,
+                        len: line.len(),
+                        max_line_bytes: MAX_LINE_BYTES,
+                    },
+                });
+            }
+        }
         Ok(Self {
             id,
             relative_path,
@@ -390,14 +419,6 @@ impl ProblemSnapshot {
         header: ProblemHeader,
         units: Vec<ProblemUnit>,
     ) -> Result<Self, ProblemError> {
-        Self::from_parts_with_raw_total(header, units, None)
-    }
-
-    fn from_parts_with_raw_total(
-        header: ProblemHeader,
-        units: Vec<ProblemUnit>,
-        raw_total_override: Option<usize>,
-    ) -> Result<Self, ProblemError> {
         if units.is_empty() {
             return Err(ProblemError::EmptyUnits);
         }
@@ -409,7 +430,7 @@ impl ProblemSnapshot {
             });
         }
         let mut seen = BTreeSet::new();
-        let mut norm_total = header.preamble().map_or(0, |p| p.text().len());
+        let mut total_raw_bytes = header.preamble().map_or(0, NormalizedSource::raw_byte_len);
         let mut digest_in = Vec::new();
         for imp in header.imports() {
             digest_in.extend_from_slice(format!("import:{imp}\n").as_bytes());
@@ -430,14 +451,13 @@ impl ProblemSnapshot {
                     detail: "duplicate unit id".to_owned(),
                 });
             }
-            norm_total = norm_total.saturating_add(unit.source().text().len());
+            total_raw_bytes = total_raw_bytes.saturating_add(unit.source().raw_byte_len());
             digest_in.extend_from_slice(b"unit:");
             digest_in.extend_from_slice(unit.id().as_str().as_bytes());
             digest_in.push(b':');
             digest_in.extend_from_slice(unit.source().snapshot_sha256());
             digest_in.push(b'\n');
         }
-        let total_raw_bytes = raw_total_override.unwrap_or(norm_total).max(norm_total);
         if total_raw_bytes > MAX_PROBLEM_BYTES {
             return Err(ProblemError::LimitExceeded {
                 what: "problem bytes",
@@ -458,7 +478,10 @@ impl ProblemSnapshot {
         let manifest_bytes =
             read_bounded_no_symlink(&dir_clean.join("problem.toml"), MAX_MANIFEST_BYTES)?;
         let manifest = parse_problem_manifest(&manifest_bytes)?;
-        let mut total_raw = manifest.header.preamble().map_or(0, |p| p.text().len());
+        let mut total_raw = manifest
+            .header
+            .preamble()
+            .map_or(0, NormalizedSource::raw_byte_len);
         let mut units = Vec::with_capacity(manifest.units.len());
         for entry in manifest.units {
             let path = resolve_safe_relative_path(&dir_clean, &entry.file)?;
@@ -482,7 +505,7 @@ impl ProblemSnapshot {
                 source,
             });
         }
-        Self::from_parts_with_raw_total(manifest.header, units, Some(total_raw))
+        Self::from_parts(manifest.header, units)
     }
 
     pub fn load_single_file(path: &Path, header: ProblemHeader) -> Result<Self, ProblemError> {
@@ -497,9 +520,6 @@ impl ProblemSnapshot {
             })?;
         validate_relative_lean_path(&rel)?;
         let raw = read_bounded_no_symlink(path, MAX_UNIT_BYTES)?;
-        let total_raw = raw
-            .len()
-            .saturating_add(header.preamble().map_or(0, |p| p.text().len()));
         let source = NormalizedSource::ingest_bytes(&raw, SourceTextLimits::UNIT_DEFAULT).map_err(
             |error| ProblemError::SourceText {
                 context: path.display().to_string(),
@@ -507,7 +527,7 @@ impl ProblemSnapshot {
             },
         )?;
         let unit = ProblemUnit::new("main", Some(rel), source)?;
-        Self::from_parts_with_raw_total(header, vec![unit], Some(total_raw))
+        Self::from_parts(header, vec![unit])
     }
 
     pub fn header(&self) -> &ProblemHeader {
@@ -531,6 +551,7 @@ impl ProblemSnapshot {
 pub enum SyntheticAttribution {
     Exact,
     AttachedToPrecedingUnitEnd,
+    ExtendsIntoSeparator,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -632,6 +653,26 @@ impl AssembledModule {
                     && virtual_range.end() <= self.header_sentinel_range.end()
                 {
                     return Ok(DiagnosticOwner::Header { virtual_range });
+                }
+                if touched_units.len() == 1
+                    && virtual_range.start() >= self.header_sentinel_range.end()
+                    && let Some(idx) = self
+                        .unit_bounds
+                        .iter()
+                        .position(|b| b.id == touched_units[0].unit)
+                {
+                    let bound = &self.unit_bounds[idx];
+                    let before_next_unit = self
+                        .unit_bounds
+                        .get(idx + 1)
+                        .is_none_or(|next| virtual_range.end() <= next.unit_virtual_range.start());
+                    if virtual_range.start() >= bound.unit_virtual_range.start() && before_next_unit
+                    {
+                        return Ok(DiagnosticOwner::Unit {
+                            range: touched_units[0].clone(),
+                            attribution: SyntheticAttribution::ExtendsIntoSeparator,
+                        });
+                    }
                 }
                 Ok(DiagnosticOwner::CrossBoundary {
                     virtual_range,
@@ -816,6 +857,9 @@ fn validate_lean_module_name(module: &str) -> Result<(), ProblemError> {
 fn validate_manifest_unit_id(raw: &str) -> Result<UnitId, ProblemError> {
     if raw.is_empty()
         || raw.len() > 128
+        || raw == "."
+        || raw == ".."
+        || raw.starts_with('-')
         || !raw
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -823,7 +867,8 @@ fn validate_manifest_unit_id(raw: &str) -> Result<UnitId, ProblemError> {
         return Err(ProblemError::InvalidField {
             field: "unit id",
             value: truncate_for_error(raw),
-            detail: "must be 1..=128 ASCII [A-Za-z0-9_.-] bytes".to_owned(),
+            detail: "must be 1..=128 ASCII [A-Za-z0-9_.-] bytes, not '.', '..', or leading '-'"
+                .to_owned(),
         });
     }
     UnitId::new(raw).map_err(|_| ProblemError::InvalidField {
@@ -842,8 +887,12 @@ fn validate_relative_lean_path(raw: &str) -> Result<(), ProblemError> {
     if raw.is_empty() || raw.len() > 512 {
         return Err(err("path must be 1..=512 bytes"));
     }
-    if raw.contains('\0') || raw.contains('\\') || raw.bytes().any(|b| b < 0x20) {
-        return Err(err("forbidden control char or backslash"));
+    if raw.contains('\0')
+        || raw.contains('\\')
+        || raw.contains(':')
+        || raw.bytes().any(|b| b < 0x20)
+    {
+        return Err(err("forbidden control char, ':', or backslash"));
     }
     if raw.starts_with('/') || raw.ends_with('/') {
         return Err(err(
@@ -923,12 +972,15 @@ fn read_bounded_no_symlink(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Pro
             io_err(e.to_string())
         }
     })?;
-    if !file
-        .metadata()
-        .map_err(|e| io_err(e.to_string()))?
-        .is_file()
-    {
+    let fmeta = file.metadata().map_err(|e| io_err(e.to_string()))?;
+    if !fmeta.is_file() {
         return Err(io_err("path is not a regular file".to_owned()));
+    }
+    #[cfg(unix)]
+    if fmeta.dev() != meta.dev() || fmeta.ino() != meta.ino() {
+        return Err(io_err(
+            "file changed between symlink check and open".to_owned(),
+        ));
     }
     let mut buf = Vec::with_capacity(max_bytes.min(4096));
     file.take(max_bytes.saturating_add(1) as u64)

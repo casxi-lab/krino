@@ -63,7 +63,9 @@ logo, a commit hook, the repository checks in `xtask/`, and six packages in
 `crates/`: `krino-job`, which runs jobs on a Linux host for development;
 `krino-source`, which provides LF-only source text ingestion, unified UTF-8
 byte-range position conversion across LSP UTF-16, Lean `--json` codepoint, and
-virtual-module segment coordinates, and fixed-seed property tests;
+virtual-module segment coordinates with fixed-seed property tests, `problem.toml`
+problem directories, deterministic virtual-module assembly with diagnostic
+attribution, and bounded zero-dependency JSON/LSP framing;
 `krino-check`, which verifies export headers, streaming format 3.1.0 closure,
 single-pass retained export loading, canonical JCS/SHA-256 sealing, safe
 private check handoff, `.olean` rejection, pure-byte statement-side source

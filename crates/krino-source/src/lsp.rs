@@ -70,11 +70,18 @@ pub fn read_lsp_frame<R: BufRead>(reader: &mut R) -> Result<Option<JsonValue>, L
     read_lsp_frame_with_limits(reader, JsonLimits::DEFAULT)
 }
 
-/// Reads one bounded LSP frame under explicit [`JsonLimits`].
+/// Reads one bounded LSP frame under explicit [`JsonLimits`] (clamped to
+/// [`JsonLimits::DEFAULT`] ceilings).
+///
+/// Stream synchronization contract: only when `Err(LspError::Json(_))` is
+/// returned has the full `Content-Length` frame body already been consumed so
+/// the reader remains aligned at the next frame header; on any other error the
+/// stream must be treated as desynchronized and closed.
 pub fn read_lsp_frame_with_limits<R: BufRead>(
     reader: &mut R,
     limits: JsonLimits,
 ) -> Result<Option<JsonValue>, LspError> {
+    let limits = limits.clamped();
     let mut content_length: Option<usize> = None;
     let mut header_lines = 0usize;
     let mut line_buf = Vec::new();
@@ -316,6 +323,13 @@ pub fn parse_publish_diagnostics(
             Some(fr) => Some(parse_lsp_range(fr)?),
         };
         let severity = opt_u32(item, "severity", "diagnostic")?;
+        if let Some(s) = severity
+            && !(1..=4).contains(&s)
+        {
+            return Err(LspError::Protocol(format!(
+                "invalid diagnostic.severity {s}"
+            )));
+        }
         let message = item
             .get("message")
             .and_then(JsonValue::as_str)

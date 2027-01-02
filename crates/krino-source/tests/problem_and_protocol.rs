@@ -15,11 +15,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use krino_source::{
     ByteRange, DiagnosticBucket, DiagnosticOwner, FileProgressKind, HEADER_PREAMBLE_SENTINEL,
     HEADER_SENTINEL, JsonError, JsonLimits, JsonValue, LeanOption, LeanOptionValue,
-    LenientAdjustment, LspError, LspPosition, LspRange, MAX_DIAGNOSTICS_PER_UNIT,
-    MAX_JSON_STRING_BYTES, MAX_LINE_BYTES, MAX_LSP_HEADER_LINE_BYTES, MAX_LSP_HEADER_LINES,
-    MAX_MANIFEST_BYTES, MAX_PROBLEM_BYTES, MAX_PROBLEM_UNITS, MAX_UNIT_BYTES, NormalizedSource,
-    ProblemError, ProblemHeader, ProblemSnapshot, ProblemUnit, PublishDiagnosticsNotification,
-    RawLspDiagnostic, SyntheticAttribution, UNIT_SEPARATOR, UnitId, assemble_problem,
+    LenientAdjustment, LspError, LspPosition, LspRange, MAX_DIAGNOSTICS_PER_UNIT, MAX_JSON_NODES,
+    MAX_JSON_STRING_BYTES, MAX_LINE_BYTES, MAX_LSP_FRAME_BYTES, MAX_LSP_HEADER_LINE_BYTES,
+    MAX_LSP_HEADER_LINES, MAX_MANIFEST_BYTES, MAX_PROBLEM_BYTES, MAX_PROBLEM_UNITS, MAX_UNIT_BYTES,
+    NormalizedSource, ProblemError, ProblemHeader, ProblemSnapshot, ProblemUnit,
+    PublishDiagnosticsNotification, RawLspDiagnostic, SegmentKind, SourceTextError,
+    SourceTextLimits, SyntheticAttribution, UNIT_SEPARATOR, UnitId, assemble_problem,
     attribute_diagnostics, parse_file_progress, parse_json_bytes, parse_json_bytes_with_limits,
     parse_problem_manifest, parse_publish_diagnostics, read_lsp_frame, read_lsp_frame_with_limits,
     write_lsp_frame,
@@ -33,7 +34,7 @@ impl TempDir {
     fn new(label: &str) -> Self {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("krino-src-4a-{label}-{}-{seq}", std::process::id()));
+            std::env::temp_dir().join(format!("krino-source-{label}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).expect("create temp dir");
         Self(path)
@@ -515,28 +516,64 @@ fn load_dir_rejects_symlinks_including_trailing_slash_root() {
         Err(ProblemError::Io { .. })
     ));
 
+    // Root symlink tests MUST point at a completely valid problem directory so
+    // the assertions genuinely exercise `ensure_regular_dir` rather than failing on a
+    // symlinked manifest inside the target.
+    let valid_root = dir.0.join("valid_root");
+    fs::create_dir(&valid_root).unwrap();
+    fs::write(
+        valid_root.join("problem.toml"),
+        "schema_version = 1\n[[units]]\nid = \"u1\"\nfile = \"u1.lean\"\n",
+    )
+    .unwrap();
+    fs::write(valid_root.join("u1.lean"), "def ok := 1\n").unwrap();
+    assert!(
+        ProblemSnapshot::load_dir(&valid_root).is_ok(),
+        "valid_root must load cleanly before testing symlinked root"
+    );
+
     let link_root = dir.0.join("root-link");
-    symlink(&d3, &link_root).unwrap();
+    symlink(&valid_root, &link_root).unwrap();
+    for candidate in [
+        link_root.clone(),
+        PathBuf::from(format!("{}/", link_root.display())),
+        PathBuf::from(format!("{}/.", link_root.display())),
+    ] {
+        match ProblemSnapshot::load_dir(&candidate) {
+            Err(ProblemError::Io { detail, .. }) => {
+                assert!(
+                    detail.contains("problem root must be a regular directory"),
+                    "unexpected Io detail for {}: {detail}",
+                    candidate.display()
+                );
+            }
+            other => panic!(
+                "expected regular-directory Io error for {}, got {other:?}",
+                candidate.display()
+            ),
+        }
+    }
+
+    // load_single_file also rejects symlinks.
+    let single_link = dir.0.join("single_link.lean");
+    symlink(valid_root.join("u1.lean"), &single_link).unwrap();
     assert!(matches!(
-        ProblemSnapshot::load_dir(&link_root),
-        Err(ProblemError::Io { .. })
-    ));
-    let trailing = PathBuf::from(format!("{}/", link_root.display()));
-    assert!(matches!(
-        ProblemSnapshot::load_dir(&trailing),
-        Err(ProblemError::Io { .. })
-    ));
-    let trailing_dot = PathBuf::from(format!("{}/.", link_root.display()));
-    assert!(matches!(
-        ProblemSnapshot::load_dir(&trailing_dot),
-        Err(ProblemError::Io { .. })
+        ProblemSnapshot::load_single_file(&single_link, ProblemHeader::default()),
+        Err(ProblemError::Io { detail, .. }) if detail.contains("regular file")
     ));
 }
 
 #[test]
 fn size_limits_enforced_at_exact_boundaries() {
     assert!(NormalizedSource::ingest_unit_bytes(&vec![b'a'; MAX_LINE_BYTES]).is_ok());
-    assert!(NormalizedSource::ingest_unit_bytes(&vec![b'a'; MAX_LINE_BYTES + 1]).is_err());
+    assert!(matches!(
+        NormalizedSource::ingest_unit_bytes(&vec![b'a'; MAX_LINE_BYTES + 1]),
+        Err(SourceTextError::LineExceedsMaxBytes {
+            line: 1,
+            len,
+            max_line_bytes,
+        }) if len == MAX_LINE_BYTES + 1 && max_line_bytes == MAX_LINE_BYTES
+    ));
 
     let mut one_mib = Vec::with_capacity(MAX_UNIT_BYTES);
     let line_chunk = [b'x'; 1023];
@@ -548,7 +585,139 @@ fn size_limits_enforced_at_exact_boundaries() {
     let u_src = NormalizedSource::ingest_unit_bytes(&one_mib).expect("exact 1 MiB unit");
     let mut over_one_mib = one_mib.clone();
     over_one_mib.push(b'a');
-    assert!(NormalizedSource::ingest_unit_bytes(&over_one_mib).is_err());
+    assert!(matches!(
+        NormalizedSource::ingest_unit_bytes(&over_one_mib),
+        Err(SourceTextError::ExceedsMaxBytes { len, max_bytes })
+            if len == MAX_UNIT_BYTES + 1 && max_bytes == MAX_UNIT_BYTES
+    ));
+
+    // ProblemUnit::new cannot be bypassed via wider SourceTextLimits (unit 1 MiB & line 16 KiB).
+    let wide = SourceTextLimits {
+        max_bytes: MAX_PROBLEM_BYTES,
+        max_line_bytes: MAX_LINE_BYTES * 2,
+    };
+    let wide_over_unit = NormalizedSource::ingest_bytes(&over_one_mib, wide).unwrap();
+    assert!(matches!(
+        ProblemUnit::new("u_big", None, wide_over_unit),
+        Err(ProblemError::SourceText {
+            error: SourceTextError::ExceedsMaxBytes { len, max_bytes },
+            ..
+        }) if len == MAX_UNIT_BYTES + 1 && max_bytes == MAX_UNIT_BYTES
+    ));
+    let wide_over_line =
+        NormalizedSource::ingest_bytes(&vec![b'z'; MAX_LINE_BYTES + 1], wide).unwrap();
+    assert!(matches!(
+        ProblemUnit::new("u_long", None, wide_over_line),
+        Err(ProblemError::SourceText {
+            error: SourceTextError::LineExceedsMaxBytes { line: 1, len, max_line_bytes },
+            ..
+        }) if len == MAX_LINE_BYTES + 1 && max_line_bytes == MAX_LINE_BYTES
+    ));
+
+    // ProblemUnit::new & validate_manifest_unit_id reject '.', '..', leading '-', and ':' in paths.
+    for bad_id in [".", "..", "-flag"] {
+        assert!(matches!(
+            ProblemUnit::new(
+                bad_id,
+                None,
+                NormalizedSource::ingest_unit_bytes(b"a\n").unwrap()
+            ),
+            Err(ProblemError::InvalidField {
+                field: "unit id",
+                ..
+            })
+        ));
+    }
+    assert!(matches!(
+        ProblemUnit::new(
+            "u1",
+            Some("C:/escape.lean".into()),
+            NormalizedSource::ingest_unit_bytes(b"a\n").unwrap()
+        ),
+        Err(ProblemError::InvalidField {
+            field: "unit path",
+            ..
+        })
+    ));
+
+    // from_parts counts raw CRLF bytes identically to load_dir (8 * 1 MiB CRLF = 8 MiB > 4 MiB).
+    let crlf_one_mib = "\r\n".repeat(MAX_UNIT_BYTES / 2);
+    let crlf_unit = NormalizedSource::ingest_unit_bytes(crlf_one_mib.as_bytes()).unwrap();
+    assert_eq!(crlf_unit.text().len(), MAX_UNIT_BYTES / 2);
+    assert_eq!(crlf_unit.crlf_count(), MAX_UNIT_BYTES / 2);
+    let five_crlf: Vec<ProblemUnit> = (0..5)
+        .map(|i| ProblemUnit::new(&format!("c{i}"), None, crlf_unit.clone()).unwrap())
+        .collect();
+    assert!(matches!(
+        ProblemSnapshot::from_parts(ProblemHeader::default(), five_crlf),
+        Err(ProblemError::LimitExceeded { what: "problem bytes", found, max })
+            if found == 5 * MAX_UNIT_BYTES && max == MAX_PROBLEM_BYTES
+    ));
+    let four_crlf: Vec<ProblemUnit> = (0..4)
+        .map(|i| ProblemUnit::new(&format!("c{i}"), None, crlf_unit.clone()).unwrap())
+        .collect();
+    let snap_crlf = ProblemSnapshot::from_parts(ProblemHeader::default(), four_crlf).unwrap();
+    assert_eq!(snap_crlf.total_raw_bytes(), MAX_PROBLEM_BYTES);
+
+    // Exact 256 units accepted; manifest line > 16 KiB rejected; load_dir 1 MiB & 4 MiB caps.
+    let mut m256 = String::from("schema_version = 1\n");
+    for i in 0..MAX_PROBLEM_UNITS {
+        m256.push_str(&format!("[[units]]\nid = \"u{i}\"\nfile = \"u.lean\"\n"));
+    }
+    assert_eq!(
+        parse_problem_manifest(m256.as_bytes())
+            .unwrap()
+            .units()
+            .len(),
+        MAX_PROBLEM_UNITS
+    );
+    let over_line_manifest = format!("schema_version = 1\n# {}\n", "x".repeat(MAX_LINE_BYTES));
+    assert!(matches!(
+        parse_problem_manifest(over_line_manifest.as_bytes()),
+        Err(ProblemError::SourceText {
+            error: SourceTextError::LineExceedsMaxBytes { .. },
+            ..
+        })
+    ));
+
+    let d_lim = TempDir::new("dir-limits");
+    fs::write(
+        d_lim.0.join("problem.toml"),
+        "schema_version = 1\n[[units]]\nid = \"u0\"\nfile = \"u0.lean\"\n",
+    )
+    .unwrap();
+    fs::write(d_lim.0.join("u0.lean"), &one_mib).unwrap();
+    assert_eq!(
+        ProblemSnapshot::load_dir(&d_lim.0)
+            .unwrap()
+            .total_raw_bytes(),
+        MAX_UNIT_BYTES
+    );
+    fs::write(d_lim.0.join("u0.lean"), &over_one_mib).unwrap();
+    assert!(matches!(
+        ProblemSnapshot::load_dir(&d_lim.0),
+        Err(ProblemError::SourceText {
+            error: SourceTextError::ExceedsMaxBytes { .. },
+            ..
+        })
+    ));
+
+    let d4 = TempDir::new("dir-4mib");
+    let mut m5 = String::from("schema_version = 1\n");
+    for i in 0..5 {
+        m5.push_str(&format!("[[units]]\nid = \"u{i}\"\nfile = \"u{i}.lean\"\n"));
+        fs::write(
+            d4.0.join(format!("u{i}.lean")),
+            if i < 4 { &one_mib[..] } else { b"x" },
+        )
+        .unwrap();
+    }
+    fs::write(d4.0.join("problem.toml"), m5).unwrap();
+    assert!(matches!(
+        ProblemSnapshot::load_dir(&d4.0),
+        Err(ProblemError::LimitExceeded { what: "problem bytes", found, max })
+            if found == MAX_PROBLEM_BYTES + 1 && max == MAX_PROBLEM_BYTES
+    ));
 
     let make_units = |extra: bool| {
         let mut units: Vec<ProblemUnit> = (0..4)
@@ -574,6 +743,180 @@ fn size_limits_enforced_at_exact_boundaries() {
 }
 
 #[test]
+fn assembly_layouts_segment_tables_and_extends_into_separator_attribution() {
+    // 1. Verify actual SegmentTable output (kinds, contiguity, coverage) across layouts:
+    //    preamble without trailing newline, imports-only, and single empty unit.
+    let h_pre = ProblemHeader::new(vec!["Init".into()], vec![], Some(b"open Nat")).unwrap();
+    let s_pre = ProblemSnapshot::from_parts(
+        h_pre,
+        vec![
+            ProblemUnit::new(
+                "u1",
+                None,
+                NormalizedSource::ingest_unit_bytes(b"theorem a : True :=").unwrap(),
+            )
+            .unwrap(),
+            ProblemUnit::new(
+                "u2",
+                None,
+                NormalizedSource::ingest_unit_bytes(b"theorem b : True := trivial").unwrap(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let asm_pre = assemble_problem(&s_pre).unwrap();
+    let segs = asm_pre.index().segments().segments();
+    assert_eq!(segs.first().unwrap().virtual_range.start(), 0);
+    assert_eq!(
+        segs.last().unwrap().virtual_range.end(),
+        asm_pre.text().len()
+    );
+    for pair in segs.windows(2) {
+        assert_eq!(pair[0].virtual_range.end(), pair[1].virtual_range.start());
+    }
+    assert_eq!(segs[0].kind, SegmentKind::Header);
+    assert_eq!(segs[1].kind, SegmentKind::Synthetic); // _krino_pre
+    assert_eq!(segs[2].kind, SegmentKind::Header); // preamble + inserted \n
+    assert!(
+        asm_pre.text()[segs[2].virtual_range.start()..segs[2].virtual_range.end()].ends_with('\n')
+    );
+    assert_eq!(segs[3].kind, SegmentKind::Synthetic); // _krino_hdr
+    assert_eq!(segs[4].kind, SegmentKind::Unit(UnitId::new("u1").unwrap()));
+    assert_eq!(segs[5].kind, SegmentKind::Synthetic); // \n + _krino_sep
+    assert_eq!(segs[6].kind, SegmentKind::Unit(UnitId::new("u2").unwrap()));
+    assert_eq!(segs[7].kind, SegmentKind::Synthetic); // trailing \n after last unit
+
+    // Last-unit trailing synthetic newline attributes to u2's exact EOF point.
+    let last_nl_start = segs[7].virtual_range.start();
+    let u2_len = s_pre.units()[1].source().text().len();
+    assert_eq!(
+        asm_pre
+            .attribute_virtual_range(ByteRange::new(last_nl_start, last_nl_start + 1).unwrap())
+            .unwrap(),
+        DiagnosticOwner::Unit {
+            range: krino_source::UnitByteRange::new(
+                UnitId::new("u2").unwrap(),
+                ByteRange::point(u2_len)
+            ),
+            attribution: SyntheticAttribution::AttachedToPrecedingUnitEnd,
+        }
+    );
+
+    // Incomplete `theorem a : True :=` WITHOUT trailing newline: range starting at `:=` end
+    // inside synthetic separator -> AttachedToPrecedingUnitEnd with exact EOF point.
+    let u1_end_no_nl = asm_pre.unit_bounds()[0].unit_virtual_range.end();
+    let sep_tok_end = asm_pre.text().find("section _krino_sep").unwrap() + "section".len();
+    let owner_no_nl = asm_pre
+        .attribute_virtual_range(ByteRange::new(u1_end_no_nl, sep_tok_end).unwrap())
+        .unwrap();
+    assert_eq!(
+        owner_no_nl,
+        DiagnosticOwner::Unit {
+            range: krino_source::UnitByteRange::new(
+                UnitId::new("u1").unwrap(),
+                ByteRange::point("theorem a : True :=".len())
+            ),
+            attribution: SyntheticAttribution::AttachedToPrecedingUnitEnd,
+        }
+    );
+
+    // Incomplete `theorem a : True :=` WITH trailing newline: Lean's error spans from
+    // unit's trailing `\n` through `section` -> ExtendsIntoSeparator attributed to u1!
+    let s_nl = ProblemSnapshot::from_parts(
+        ProblemHeader::new(vec!["Init".into()], vec![], None).unwrap(),
+        vec![
+            ProblemUnit::new(
+                "u1",
+                None,
+                NormalizedSource::ingest_unit_bytes(b"theorem a : True :=\n").unwrap(),
+            )
+            .unwrap(),
+            ProblemUnit::new(
+                "u2",
+                None,
+                NormalizedSource::ingest_unit_bytes(b"theorem b : True := trivial\n").unwrap(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let asm_nl = assemble_problem(&s_nl).unwrap();
+    let u1_vr = asm_nl.unit_bounds()[0].unit_virtual_range;
+    let sep_end_nl = asm_nl.text().find("section _krino_sep").unwrap() + "section".len();
+    let nl_byte = u1_vr.end() - 1;
+    let owner_with_nl = asm_nl
+        .attribute_virtual_range(ByteRange::new(nl_byte, sep_end_nl).unwrap())
+        .unwrap();
+    assert_eq!(
+        owner_with_nl,
+        DiagnosticOwner::Unit {
+            range: krino_source::UnitByteRange::new(
+                UnitId::new("u1").unwrap(),
+                ByteRange::new("theorem a : True :=".len(), "theorem a : True :=\n".len()).unwrap()
+            ),
+            attribution: SyntheticAttribution::ExtendsIntoSeparator,
+        }
+    );
+
+    // Single empty unit & imports-only header assemble cleanly with valid segment table.
+    let s_empty = ProblemSnapshot::from_parts(
+        ProblemHeader::new(vec!["Init".into()], vec![], None).unwrap(),
+        vec![
+            ProblemUnit::new(
+                "empty",
+                None,
+                NormalizedSource::ingest_unit_bytes(b"").unwrap(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let asm_empty = assemble_problem(&s_empty).unwrap();
+    assert_eq!(asm_empty.unit_bounds()[0].unit_byte_len, 0);
+    assert!(asm_empty.text().starts_with("import Init\n"));
+    assert!(asm_empty.text().contains(HEADER_SENTINEL));
+
+    // When the next unit is empty and a span crosses past it into the following separator,
+    // touched_units still contains only u1, yet attribution MUST stay CrossBoundary.
+    let s_mid_empty = ProblemSnapshot::from_parts(
+        ProblemHeader::new(vec!["Init".into()], vec![], None).unwrap(),
+        vec![
+            ProblemUnit::new(
+                "u1",
+                None,
+                NormalizedSource::ingest_unit_bytes(b"theorem a : True := trivial\n").unwrap(),
+            )
+            .unwrap(),
+            ProblemUnit::new(
+                "u2",
+                None,
+                NormalizedSource::ingest_unit_bytes(b"").unwrap(),
+            )
+            .unwrap(),
+            ProblemUnit::new(
+                "u3",
+                None,
+                NormalizedSource::ingest_unit_bytes(b"theorem c : True := trivial\n").unwrap(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let asm_me = assemble_problem(&s_mid_empty).unwrap();
+    let u1_start_me = asm_me.unit_bounds()[0].unit_virtual_range.start();
+    let u2_pos_me = asm_me.unit_bounds()[1].unit_virtual_range.start();
+    let past_empty_u2 = u2_pos_me + 5;
+    assert!(past_empty_u2 < asm_me.unit_bounds()[2].unit_virtual_range.start());
+    assert!(matches!(
+        asm_me
+            .attribute_virtual_range(ByteRange::new(u1_start_me, past_empty_u2).unwrap())
+            .unwrap(),
+        DiagnosticOwner::CrossBoundary { touched_units, .. } if touched_units.len() == 1
+    ));
+}
+
+#[test]
 fn diagnostic_attribution_full_range_adjustments_and_typed_buckets() {
     // Deliberately name unit 1 "_header" to prove DiagnosticBucket::Unit("_header")
     // cannot collide with DiagnosticBucket::Header.
@@ -584,7 +927,7 @@ fn diagnostic_attribution_full_range_adjustments_and_typed_buckets() {
             ProblemUnit::new(
                 "_header",
                 None,
-                NormalizedSource::ingest_unit_bytes(b"theorem a : True := by\n").unwrap(),
+                NormalizedSource::ingest_unit_bytes(b"theorem a : True :=\n").unwrap(),
             )
             .unwrap(),
             ProblemUnit::new(
@@ -600,6 +943,7 @@ fn diagnostic_attribution_full_range_adjustments_and_typed_buckets() {
     assert!(asm.text().contains(UNIT_SEPARATOR));
 
     let u1_start = asm.unit_bounds()[0].unit_virtual_range.start();
+    let u1_len = asm.unit_bounds()[0].unit_byte_len;
     let u2_start = asm.unit_bounds()[1].unit_virtual_range.start();
     let sep_pos = asm.text().find("section _krino_sep").unwrap();
     let u1_lsp = asm
@@ -640,7 +984,7 @@ fn diagnostic_attribution_full_range_adjustments_and_typed_buckets() {
                 is_silent: None,
                 lean_tags: vec![],
             },
-            // Out-of-bounds column -> adjustments recorded on AttributedDiagnostic.
+            // Out-of-bounds column -> adjustments recorded and owner verified.
             RawLspDiagnostic {
                 range: LspRange::new(
                     LspPosition::new(u1_lsp.start.line, 999),
@@ -659,19 +1003,29 @@ fn diagnostic_attribution_full_range_adjustments_and_typed_buckets() {
         &batch.diagnostics[0].owner,
         DiagnosticOwner::CrossBoundary { touched_units, .. } if touched_units.len() == 2
     ));
-    assert!(matches!(
-        &batch.diagnostics[1].owner,
+    assert_eq!(
+        batch.diagnostics[1].owner,
         DiagnosticOwner::Unit {
-            range,
-            attribution: SyntheticAttribution::AttachedToPrecedingUnitEnd
-        } if range.unit.as_str() == "_header"
-    ));
+            range: krino_source::UnitByteRange::new(
+                UnitId::new("_header").unwrap(),
+                ByteRange::point(u1_len)
+            ),
+            attribution: SyntheticAttribution::AttachedToPrecedingUnitEnd,
+        }
+    );
     assert!(
         batch.diagnostics[2]
             .adjustments
             .iter()
             .any(|a| matches!(a, LenientAdjustment::ColumnClampedToLineEnd { .. }))
     );
+    assert!(matches!(
+        &batch.diagnostics[2].owner,
+        DiagnosticOwner::Unit {
+            range,
+            attribution: SyntheticAttribution::Exact
+        } if range.unit.as_str() == "_header"
+    ));
 
     // 2. Typed bucket overflow on unit "_header" stays distinct from DiagnosticBucket::Header.
     let total_diags = MAX_DIAGNOSTICS_PER_UNIT + 5;
@@ -935,5 +1289,194 @@ fn bounded_json_and_lsp_framing_enforce_all_frozen_caps() {
             ),
         ])),
         Err(LspError::Protocol(_))
+    ));
+
+    // End-to-end LSP frame -> parse_publish_diagnostics with populated Lean 4.37.1-shaped diagnostics.
+    let e2e_diag_body = concat!(
+        r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"#,
+        r#""uri":"file:///work/Problem.lean","version":3,"diagnostics":[{"#,
+        r#""range":{"start":{"line":4,"character":2},"end":{"line":4,"character":9}},"#,
+        r#""fullRange":{"start":{"line":4,"character":2},"end":{"line":6,"character":1}},"#,
+        r#""severity":1,"message":"type mismatch","isSilent":false,"leanTags":[1]"#,
+        r#"},{"range":{"start":{"line":7,"character":0},"end":{"line":7,"character":2}},"#,
+        r#""severity":3,"message":"Goals accomplished!","isSilent":true,"leanTags":[2]"#,
+        r#"}]}}"#
+    );
+    let e2e_frame = format!(
+        "Content-Length: {}\r\n\r\n{e2e_diag_body}",
+        e2e_diag_body.len()
+    );
+    let decoded_frame = read_lsp_frame(&mut Cursor::new(e2e_frame.as_bytes()))
+        .unwrap()
+        .unwrap();
+    let parsed_notif = parse_publish_diagnostics(decoded_frame.get("params").unwrap()).unwrap();
+    assert_eq!(parsed_notif.uri, "file:///work/Problem.lean");
+    assert_eq!(parsed_notif.version, Some(3));
+    assert_eq!(parsed_notif.diagnostics.len(), 2);
+    assert_eq!(
+        parsed_notif.diagnostics[0].range,
+        LspRange::new(LspPosition::new(4, 2), LspPosition::new(4, 9))
+    );
+    assert_eq!(
+        parsed_notif.diagnostics[0].full_range,
+        Some(LspRange::new(
+            LspPosition::new(4, 2),
+            LspPosition::new(6, 1)
+        ))
+    );
+    assert_eq!(parsed_notif.diagnostics[0].severity, Some(1));
+    assert_eq!(parsed_notif.diagnostics[0].message, "type mismatch");
+    assert_eq!(parsed_notif.diagnostics[0].is_silent, Some(false));
+    assert_eq!(parsed_notif.diagnostics[0].lean_tags, vec![1]);
+    assert_eq!(parsed_notif.diagnostics[1].severity, Some(3));
+    assert_eq!(parsed_notif.diagnostics[1].is_silent, Some(true));
+    assert_eq!(parsed_notif.diagnostics[1].lean_tags, vec![2]);
+
+    // Invalid diagnostic severity (0, 5), invalid position (negative, float, > u32), non-int version.
+    for bad_sev in [0u64, 5u64] {
+        assert!(matches!(
+            parse_publish_diagnostics(&jobj(vec![
+                ("uri", JsonValue::String("file:///a.lean".into())),
+                (
+                    "diagnostics",
+                    JsonValue::Array(vec![jobj(vec![
+                        (
+                            "range",
+                            jobj(vec![
+                                (
+                                    "start",
+                                    jobj(vec![
+                                        ("line", JsonValue::uint(0)),
+                                        ("character", JsonValue::uint(0))
+                                    ])
+                                ),
+                                (
+                                    "end",
+                                    jobj(vec![
+                                        ("line", JsonValue::uint(0)),
+                                        ("character", JsonValue::uint(1))
+                                    ])
+                                ),
+                            ]),
+                        ),
+                        ("severity", JsonValue::uint(bad_sev)),
+                        ("message", JsonValue::String("bad".into())),
+                    ])]),
+                ),
+            ])),
+            Err(LspError::Protocol(_))
+        ));
+    }
+    for bad_pos in [
+        r#"{"line":-1,"character":0}"#,
+        r#"{"line":1.5,"character":0}"#,
+        r#"{"line":4294967296,"character":0}"#,
+    ] {
+        let v = parse_json_bytes(bad_pos.as_bytes()).unwrap();
+        assert!(matches!(
+            krino_source::parse_lsp_position(&v),
+            Err(LspError::Protocol(_))
+        ));
+    }
+    let bad_ver =
+        parse_json_bytes(br#"{"uri":"file:///a.lean","version":1.5,"diagnostics":[]}"#).unwrap();
+    assert!(matches!(
+        parse_publish_diagnostics(&bad_ver),
+        Err(LspError::Protocol(_))
+    ));
+
+    // Malformed JSON numbers, lone surrogates, unescaped control chars, truncated UTF-8, ESC escape.
+    for bad_json in [
+        b"01".as_slice(),
+        b"-",
+        b"1.",
+        b"1e",
+        b"1e999",
+        b"NaN",
+        br#""\uD83D""#,
+        br#""\uDE00""#,
+        b"\"a\x01b\"",
+    ] {
+        assert!(
+            matches!(parse_json_bytes(bad_json), Err(JsonError::Syntax { .. })),
+            "expected Syntax error for {:?}",
+            bad_json
+        );
+    }
+    assert!(matches!(
+        parse_json_bytes(&[b'"', 0xF0, 0x9F, b'"']),
+        Err(JsonError::InvalidUtf8 { .. })
+    ));
+    match parse_json_bytes(br#"{"\u001b[2J":1,"\u001b[2J":2}"#) {
+        Err(JsonError::DuplicateKey { key }) => {
+            assert!(
+                !key.contains('\x1b'),
+                "control char leaked unescaped: {key:?}"
+            );
+            assert!(key.contains("\\u{1b}"));
+        }
+        other => panic!("expected escaped DuplicateKey, got {other:?}"),
+    }
+    // Streaming escape stops before splitting a multi-char escape sequence at the 64-byte cap.
+    let boundary_key = format!("{}\\u001b", "a".repeat(62));
+    let boundary_json = format!(r#"{{"{boundary_key}":1,"{boundary_key}":2}}"#);
+    match parse_json_bytes(boundary_json.as_bytes()) {
+        Err(JsonError::DuplicateKey { key }) => {
+            assert_eq!(key, format!("{}...", "a".repeat(62)));
+        }
+        other => panic!("expected intact boundary truncation, got {other:?}"),
+    }
+
+    // JsonLimits cannot be relaxed beyond frozen DEFAULT ceilings.
+    let relaxed = JsonLimits {
+        max_bytes: usize::MAX,
+        max_depth: 10_000,
+        max_string_bytes: usize::MAX,
+        max_nodes: usize::MAX,
+    };
+    assert_eq!(relaxed.clamped(), JsonLimits::DEFAULT);
+    assert!(matches!(
+        read_lsp_frame_with_limits(
+            &mut Cursor::new(format!("Content-Length: {}\r\n\r\n", MAX_LSP_FRAME_BYTES + 1).as_bytes()),
+            relaxed
+        ),
+        Err(LspError::FrameTooLarge { len, max_bytes })
+            if len == MAX_LSP_FRAME_BYTES + 1 && max_bytes == MAX_LSP_FRAME_BYTES
+    ));
+
+    // Malformed Content-Length headers and write_lsp_frame > 16 MiB.
+    for bad_cl in [
+        b"Content-Length: abc\r\n\r\n{}".as_slice(),
+        b"Content-Length: +2\r\n\r\n{}",
+        b"Content-Length: 99999999999999999999999999999\r\n\r\n{}",
+    ] {
+        assert!(matches!(
+            read_lsp_frame(&mut Cursor::new(bad_cl)),
+            Err(LspError::InvalidHeader(_))
+        ));
+    }
+    let big_arr = JsonValue::Array(vec![JsonValue::String("a".repeat(1_000_000)); 17]);
+    let mut sink = Vec::new();
+    assert!(matches!(
+        write_lsp_frame(&mut sink, &big_arr),
+        Err(LspError::FrameTooLarge { max_bytes, .. }) if max_bytes == MAX_LSP_FRAME_BYTES
+    ));
+
+    // Production MAX_JSON_NODES boundary: exact 262_144 ok, 262_145 rejected.
+    let mut exact_nodes = String::with_capacity(MAX_JSON_NODES * 2 + 2);
+    exact_nodes.push('[');
+    for i in 0..(MAX_JSON_NODES - 1) {
+        if i > 0 {
+            exact_nodes.push(',');
+        }
+        exact_nodes.push('0');
+    }
+    exact_nodes.push(']');
+    assert!(parse_json_bytes(exact_nodes.as_bytes()).is_ok());
+    exact_nodes.pop();
+    exact_nodes.push_str(",0]");
+    assert!(matches!(
+        parse_json_bytes(exact_nodes.as_bytes()),
+        Err(JsonError::TooManyNodes { max_nodes }) if max_nodes == MAX_JSON_NODES
     ));
 }

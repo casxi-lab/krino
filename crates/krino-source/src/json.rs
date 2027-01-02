@@ -23,26 +23,35 @@ pub const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 ///
 /// Prevents unbounded heap amplification from adversarial compact frames while
 /// leaving headroom for large diagnostic and goal payloads (to be calibrated
-/// against real goal snapshots when goal decoding is added). At this cap,
-/// worst-case heap usage depends on shape — flat numeric arrays (`[0,...]`)
-/// allocate far less per node than single-key objects (`[{"a":0},...]`), where
-/// each `BTreeMap` allocates a full leaf node (~83 MiB on 64-bit hosts).
+/// against real goal snapshots when goal decoding is added). Measured peak
+/// heap usage on 64-bit macOS aarch64 (excluding up to 16 MiB frame buffer and
+/// string contents): `~12.0 MiB` for flat `[0,...]`, `~31.6 MiB` for 63-deep
+/// nested arrays, `~83.1 MiB` for flat single-key objects `[{"a":0},...]`, and
+/// `~155.9 MiB` for 63-deep single-key object chains (1.48 MiB payload).
 pub const MAX_JSON_NODES: usize = 262_144;
 
 const ERROR_PREVIEW_BYTES: usize = 64;
 
 pub(crate) fn truncate_for_error(raw: &str) -> String {
-    if raw.len() <= ERROR_PREVIEW_BYTES {
-        return raw.to_owned();
+    let mut out = String::with_capacity(raw.len().min(ERROR_PREVIEW_BYTES + 3));
+    for ch in raw.chars() {
+        let mut piece = String::with_capacity(10);
+        for ec in ch.escape_debug() {
+            piece.push(ec);
+        }
+        if out.len() + piece.len() > ERROR_PREVIEW_BYTES {
+            out.push_str("...");
+            return out;
+        }
+        out.push_str(&piece);
     }
-    let mut end = ERROR_PREVIEW_BYTES;
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", &raw[..end])
+    out
 }
 
 /// Size, nesting, and node-count bounds enforced while parsing JSON payloads.
+///
+/// All fields are clamped to [`Self::DEFAULT`] ceilings at parse time so
+/// callers cannot relax frozen untrusted-input bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JsonLimits {
     pub max_bytes: usize,
@@ -58,6 +67,32 @@ impl JsonLimits {
         max_string_bytes: MAX_JSON_STRING_BYTES,
         max_nodes: MAX_JSON_NODES,
     };
+
+    /// Clamps every limit to the frozen [`Self::DEFAULT`] upper bound.
+    pub const fn clamped(self) -> Self {
+        Self {
+            max_bytes: if self.max_bytes < Self::DEFAULT.max_bytes {
+                self.max_bytes
+            } else {
+                Self::DEFAULT.max_bytes
+            },
+            max_depth: if self.max_depth < Self::DEFAULT.max_depth {
+                self.max_depth
+            } else {
+                Self::DEFAULT.max_depth
+            },
+            max_string_bytes: if self.max_string_bytes < Self::DEFAULT.max_string_bytes {
+                self.max_string_bytes
+            } else {
+                Self::DEFAULT.max_string_bytes
+            },
+            max_nodes: if self.max_nodes < Self::DEFAULT.max_nodes {
+                self.max_nodes
+            } else {
+                Self::DEFAULT.max_nodes
+            },
+        }
+    }
 }
 
 /// Typed error returned by the bounded strict JSON parser.
@@ -288,6 +323,7 @@ pub fn parse_json_bytes_with_limits(
     bytes: &[u8],
     limits: JsonLimits,
 ) -> Result<JsonValue, JsonError> {
+    let limits = limits.clamped();
     if bytes.len() > limits.max_bytes {
         return Err(JsonError::ExceedsMaxBytes {
             len: bytes.len(),
