@@ -27,6 +27,7 @@ use krino_job::{
 
 use crate::json::{
     JsonError, JsonValue, MAX_LSP_FRAME_BYTES, parse_json_bytes, truncate_for_error,
+    truncate_for_error_with_limit,
 };
 use crate::lsp::{
     FileProgressNotification, LspError, PublishDiagnosticsNotification,
@@ -51,6 +52,8 @@ pub const MAX_BLOB_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Frozen upper bound on a single async notification file (`256 KiB`).
 pub const MAX_NOTIFICATION_FILE_BYTES: usize = 256 * 1024;
+
+const TRANSPORT_ERROR_PREVIEW_BYTES: usize = 256;
 
 /// Maximum raw UTF-8 assembled virtual-module blob size (`MAX_PROBLEM_BYTES`
 /// plus bounded header and unit-separator assembly overhead, `4.25 MiB`).
@@ -123,7 +126,10 @@ impl BlobDescriptor {
             parts.next().unwrap_or(""),
         );
         let safe_raw = truncate_for_error(raw);
-        if ver != "v1" || parts.next().is_some() || kind.is_empty() || !is_safe_flat_name(filename)
+        if ver != "v1"
+            || parts.next().is_some()
+            || !matches!(kind, "req" | "src" | "resp")
+            || !is_safe_flat_name(filename)
         {
             return Err(SourceSessionError::Protocol(format!(
                 "malformed blob descriptor '{safe_raw}'"
@@ -705,6 +711,9 @@ impl SourceElabTransport {
             .iter()
             .map(|(job, msg)| format!("incarnation {job}: {msg}"))
             .collect();
+        for (job, msg) in self.inner.incarnation_cleanup_errors() {
+            errs.push(format!("incarnation {job} session dir: {msg}"));
+        }
         if let Err(err) = self.inner.cleanup() {
             errs.push(format!("transport root cleanup: {err}"));
         }
@@ -771,46 +780,62 @@ impl ElabTransport for SourceElabTransport {
     }
 
     fn poll_responses(&mut self) -> Result<Vec<ElabResponse>, String> {
-        let mut responses = self.inner.poll_responses()?;
+        let mut responses = self
+            .inner
+            .poll_responses()
+            .map_err(|e| truncate_for_error_with_limit(&e, TRANSPORT_ERROR_PREVIEW_BYTES))?;
         for resp in &mut responses {
-            if let ElabResponseKind::Ok { payload, .. } = &resp.kind {
-                if !self.in_flight_ids.contains(&resp.id) {
-                    resp.kind = ElabResponseKind::ProtocolError(format!(
-                        "unexpected response id {}",
-                        resp.id
-                    ));
-                    continue;
+            match &mut resp.kind {
+                ElabResponseKind::ProtocolError(msg) => {
+                    *msg = truncate_for_error_with_limit(msg, TRANSPORT_ERROR_PREVIEW_BYTES);
                 }
-                match BlobDescriptor::decode(payload) {
-                    Ok(desc) => {
-                        let expected_name = format!("resp-blob-{}.json", resp.id.get());
-                        if desc.filename != expected_name {
-                            resp.kind = ElabResponseKind::ProtocolError(format!(
-                                "response blob filename '{}' does not match expected '{expected_name}'",
-                                truncate_for_error(&desc.filename)
-                            ));
-                            continue;
+                ElabResponseKind::Ok { payload, .. } => {
+                    if !self.in_flight_ids.contains(&resp.id) {
+                        resp.kind = ElabResponseKind::ProtocolError(format!(
+                            "unexpected response id {}",
+                            resp.id
+                        ));
+                        continue;
+                    }
+                    match BlobDescriptor::decode(payload) {
+                        Ok(desc) => {
+                            if desc.kind != "resp" {
+                                resp.kind = ElabResponseKind::ProtocolError(format!(
+                                    "response blob has unexpected kind '{}'",
+                                    truncate_for_error(&desc.kind)
+                                ));
+                                continue;
+                            }
+                            let expected_name = format!("resp-blob-{}.json", resp.id.get());
+                            if desc.filename != expected_name {
+                                resp.kind = ElabResponseKind::ProtocolError(format!(
+                                    "response blob filename '{}' does not match expected '{expected_name}'",
+                                    truncate_for_error(&desc.filename)
+                                ));
+                                continue;
+                            }
+                            let Some(dir) = self.blobs.active_dir() else {
+                                resp.kind =
+                                    ElabResponseKind::ProtocolError("no active blobs dir".into());
+                                continue;
+                            };
+                            let verified = read_verified_blob(dir, &desc, MAX_LSP_FRAME_BYTES);
+                            self.blobs.remove_blob_file(&desc.filename);
+                            match verified {
+                                Ok(val) => {
+                                    self.verified_resp_bodies.insert(resp.id, val);
+                                }
+                                Err(err) => {
+                                    resp.kind = ElabResponseKind::ProtocolError(err.to_string());
+                                }
+                            }
                         }
-                        let Some(dir) = self.blobs.active_dir() else {
-                            resp.kind =
-                                ElabResponseKind::ProtocolError("no active blobs dir".into());
-                            continue;
-                        };
-                        let verified = read_verified_blob(dir, &desc, MAX_LSP_FRAME_BYTES);
-                        self.blobs.remove_blob_file(&desc.filename);
-                        match verified {
-                            Ok(val) => {
-                                self.verified_resp_bodies.insert(resp.id, val);
-                            }
-                            Err(err) => {
-                                resp.kind = ElabResponseKind::ProtocolError(err.to_string());
-                            }
+                        Err(err) => {
+                            resp.kind = ElabResponseKind::ProtocolError(err.to_string());
                         }
                     }
-                    Err(err) => {
-                        resp.kind = ElabResponseKind::ProtocolError(err.to_string());
-                    }
                 }
+                ElabResponseKind::Cancelled => {}
             }
         }
         Ok(responses)
@@ -1015,8 +1040,9 @@ impl SourceElabSession {
     /// `finish_incarnation`), already-decoded notifications remain queued for
     /// [`Self::drain_notifications`]. Subsequent `poll` calls continue driving
     /// the underlying [`JobLayer`] (so budgets, cancel deadlines, and pending
-    /// settlements still progress) and return the same latched error until
-    /// [`Self::close`] is called.
+    /// settlements still progress), returning a session-layer error first if
+    /// `InteractiveElabSession::poll` fails and otherwise returning the latched
+    /// notification error until [`Self::close`] is called.
     pub fn poll<B: JobBackend, C: JobClock>(
         &mut self,
         layer: &mut JobLayer<B, C>,

@@ -454,6 +454,22 @@ fn poll_host_requests_and_cancels<W: Write>(
     worker_pid: u32,
     incremental_seq: u64,
 ) -> Result<(), String> {
+    // List cancel-* BEFORE reading latest-source-version.txt AND BEFORE listing
+    // req-*:
+    // 1. The host always atomically updates latest-source-version.txt before
+    //    advance_versions emits superseding cancel-* files, so reading the
+    //    version marker after listing cancel-* guarantees any superseding
+    //    cancel observes the newer version.
+    // 2. The host always writes req-N before cancel-N, so listing cancel-*
+    //    before req-* and applying cancels only after loading req-* guarantees
+    //    every listed cancel-N finds its target in pending_reqs or in_flight
+    //    (or the target already settled) and never drops a cancel for a
+    //    request not yet listed.
+    let cancel_files = list_numbered_files(&cli.session_dir, "cancel-");
+    if let Some(ver) = read_latest_source_version(&cli.blobs_dir) {
+        *latest_source_version = (*latest_source_version).max(ver);
+    }
+
     for (_, req_path) in list_numbered_files(&cli.session_dir, "req-") {
         let Ok(raw) = fs::read_to_string(&req_path) else {
             continue;
@@ -507,14 +523,6 @@ fn poll_host_requests_and_cancels<W: Write>(
         });
     }
 
-    // List cancel-* BEFORE reading latest-source-version.txt: the host always
-    // atomically writes latest-source-version.txt before advance_versions emits
-    // superseding cancel-* files, so reading the version marker afterward
-    // guarantees any superseding cancel observes the newer version.
-    let cancel_files = list_numbered_files(&cli.session_dir, "cancel-");
-    if let Some(ver) = read_latest_source_version(&cli.blobs_dir) {
-        *latest_source_version = (*latest_source_version).max(ver);
-    }
     for (_, cancel_path) in cancel_files {
         let Ok(raw) = fs::read_to_string(&cancel_path) else {
             continue;

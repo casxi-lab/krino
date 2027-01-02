@@ -17,10 +17,10 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
   scoped only to its own session; enforcing a cross-session concurrency limit
   across multiple interactive sessions requires sharing a single caller-owned
   `JobLayer<QuotaBackend<HostBackend>, C>` with `SourceElabSession`. On `close`,
-  `HostBackend` writes `shutdown.txt` and then immediately signals `SIGTERM` and
-  tears down the scope via `cgroup.kill`, so the worker's LSP `shutdown`/`exit`
-  handshake is best-effort while full process-tree reclamation is guaranteed by
-  `cgroup.kill`.
+  `HostElabTransport::send_graceful_shutdown` writes `shutdown.txt` and then
+  `HostBackend` immediately signals `SIGTERM` and tears down the scope via
+  `cgroup.kill`, so the worker's LSP `shutdown`/`exit` handshake is best-effort
+  while full process-tree reclamation is guaranteed by `cgroup.kill`.
 - **Worker threads, tick cap, and conditional memory bounds**:
   `krino-source-worker` reads `lean --server` stdout on a dedicated LSP reader
   thread and drains stderr continuously on a second dedicated thread capped at
@@ -31,9 +31,10 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
   returns without waiting). Each main-loop tick processes at most `128` inbound
   frames before re-checking shutdown, host requests, cancellations, and child
   liveness. Writes to `lean --server` stdin can still block if the child stops
-  reading its pipe, bounded by `request_cancel_grace_ns` (`HungRequest`
-  teardown). The `mpsc::channel` from the reader thread to the main loop has no
-  message-count cap; `HostBackend` applies a cgroup `MemoryMax` limit **only**
+  reading its pipe; once a request is cancelled or superseded, that stall is
+  bounded by `request_cancel_grace_ns` (`HungRequest` teardown), and otherwise
+  only by an explicit wall-time budget if configured. The `mpsc::channel` from
+  the reader thread to the main loop has no message-count cap; `HostBackend`
   when `JobBudget::memory_hard_bytes` is `Some(...)`. Because `JobBudget::new`
   defaults `memory_hard_bytes` to `None`, neither the reader-to-main channel nor
   background elaboration threads have a cgroup memory cap by default; callers
@@ -62,15 +63,21 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
 - **Per-incarnation blob directory (`blobs-inc-<job_id>/`)**:
   `SourceElabTransport` creates a private `0o700` sibling directory alongside
   `HostElabTransport`'s `inc-<job_id>/` in `begin_incarnation` (rejecting any
-  pre-existing directory, file, or symlink at that path so an incarnation never
-  adopts pre-populated contents) and cleans it on `finish_incarnation`, restart,
-  close, and `Drop`. Cleanup errors are recorded and returned from
+  pre-existing directory, file, or symlink at `blobs-inc-<job_id>/` so the blob
+  directory never adopts pre-populated contents; `inc-<job_id>/` creation is
+  managed by `krino-job`'s `HostElabTransport`, which currently accepts an
+  existing directory) and cleans it on `finish_incarnation`, restart, close, and
+  `Drop`. Cleanup errors from `blobs-inc-<job_id>/`, `inc-<job_id>/`, and root
+  directory removal are recorded and returned from
   `SourceElabSession::cleanup_transport` and `HostSourceElabSession::close` (via
   `HostCloseReport { job_records, cleanup_errors }`) rather than silenced. Every
   blob is read via `krino_job::read_regular_file_bounded` without following
   symlinks and verified against its byte length and SHA-256 digest before use.
-  Untrusted strings echoed in protocol errors or `Overflowed.method` are
-  debug-escaped and truncated to `64` bytes. Assembled source text is stored as
+  Untrusted values echoed in descriptor/notification protocol errors or
+  `Overflowed.method` are debug-escaped and truncated to `64` bytes; transport
+  response/poll errors returned from `HostElabTransport` are debug-escaped and
+  truncated to `256` bytes so filenames and error kinds remain readable while
+  preventing terminal control-sequence injection. Assembled source text is stored as
   a separate raw UTF-8 file (`src-blob-<seq>.txt`, up to
   `MAX_ASSEMBLED_TEXT_BYTES = 4.25 MiB`) referenced by descriptor from
   `req-blob-<seq>.json` so multi-megabyte problems never hit the `1 MiB` JSON
@@ -124,9 +131,10 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
     each file is read; if any notification file fails protocol or limit checks
     (including during `finish_incarnation`), the error is latched. Subsequent
     `poll` calls continue driving the underlying `JobLayer` (so budgets, cancel
-    deadlines, and pending settlements still progress) while returning the same
-    latched error—and `apply_source_edit` and `cancel_request` also return it—
-    until `close`.
+    deadlines, and pending settlements still progress), returning a
+    session-layer error first if `InteractiveElabSession::poll` fails and
+    otherwise returning the latched notification error—while `apply_source_edit`
+    and `cancel_request` also return the latched error—until `close`.
   - **Fatal worker exit vs. `lean --worker` crash**: Framing corruption
     (malformed header, frame length `> 16 MiB`, truncated EOF, invalid JSON
     syntax, malformed JSON-RPC response, null-`id` error, or missing `params`),
@@ -222,12 +230,20 @@ atomically writes `blobs-inc-<job_id>/latest-source-version.txt`, and calls
 `submit_request` fails after `advance_versions` succeeded, only the written
 blobs are removed while the advanced version remains aligned with the session.
 On the worker side, `krino-source-worker` polls host requests and cancellations
-during both the `initialize` handshake loop and the main loop, listing
-`cancel-*.txt` **before** reading `latest-source-version.txt`: because the host
-always updates the version marker before `advance_versions` emits any
-superseding `cancel-*.txt`, any superseding cancel observed by the worker is
-guaranteed to read the newer version, separating explicit user cancellation from
-version superseding without races:
+during both the `initialize` handshake loop and the main loop. Each poll lists
+`cancel-*.txt` **before** reading `latest-source-version.txt` and **before**
+listing `req-*.txt`, loads all listed requests, and only then applies the listed
+cancellations:
+
+- Because the host always updates `latest-source-version.txt` before
+  `advance_versions` emits any superseding `cancel-*.txt`, reading the version
+  marker after listing `cancel-*.txt` guarantees any superseding cancel observes
+  the newer version.
+- Because the host always writes `req-<id>.txt` before `cancel-<id>.txt`,
+  listing `cancel-*.txt` before `req-*.txt` and applying cancellations after
+  loading requests guarantees every listed `cancel-<id>.txt` finds its target in
+  the pending queue or in-flight map (or the target already settled), preventing
+  dropped cancellations during both handshake and steady-state polling.
 
 1. **User cancel (queued or finishing within grace)**: if the request has not
    yet been forwarded to `lean --server` (including while the initial
@@ -247,11 +263,12 @@ version superseding without races:
    wait (whether marked `superseded` or already `user_cancelled`) and
    immediately writes `status=cancelled` (meaning the worker is no longer
    waiting on the old request, not claiming that old elaboration stopped). If a
-   superseding edit is itself cancelled while still queued, any orphaned
+   superseding cancel is observed before the newer request file arrives—or if
+   the superseding edit is itself cancelled while still queued—any remaining
    in-flight `superseded` wait is settled immediately with `$/cancelRequest` and
-   `status=cancelled` so it cannot trip `HungRequest`. Unchanged prefix commands
-   reuse snapshots without triggering `HungRequest`; any lingering background
-   elaboration thread remains bounded only by configured cgroup memory (when
+   `status=cancelled` when the pending queue is empty so it cannot trip
+   `HungRequest`. Unchanged prefix commands reuse snapshots without triggering
+   `HungRequest`; any lingering background elaboration thread remains bounded
    `memory_hard_bytes` is `Some(_)`) and worker lifetime budgets.
 3. **Cancel grace exceeded (`HungRequest` teardown)**: because tier 1 never
    fabricates `cancelled`, any forwarded user cancel whose remaining elaboration
