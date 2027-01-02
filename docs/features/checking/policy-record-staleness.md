@@ -107,10 +107,10 @@ their strictest (`krino.default`) values, `evaluate_acceptance` does not branch
 on those four fields and unconditionally applies the strictest semantics.
 
 `ExecutionPlatform` (`platform` in `DualCheckFacts`) is caller-asserted and is
-not authenticated by `krino-check`. Host release `0.1` has no execution path
-that can legitimately assert `DeviceIsolated`; Check Record v0 (planned in
-`record.rs`) fixes `platform = "host-unisolated"` and must fail closed on
-`DeviceIsolated` facts rather than rewriting them as host.
+not authenticated by `krino-check`. The current host implementation has no
+execution path that can legitimately assert `DeviceIsolated`; Check Record v0
+(planned in `record.rs`) fixes `platform = "host-unisolated"` and must fail
+closed on `DeviceIsolated` facts rather than rewriting them as host.
 
 ### Canonical policy digest
 
@@ -147,29 +147,53 @@ isolated analysis/comparison execution and verdict evaluation:
   variants; `AnalysisUnavailableKind::from_analysis_error_kind` maps all 8
   `AnalysisErrorKind` variants wildcard-free.
 - **Validated constructors**:
-  - `AnalysisFacts::from_in_process` and `AnalysisFacts::from_in_process_inputs`
-    verify that `seal_digest` equals the recomputed canonical JCS digest of
-    `manifest` and that `proof_export.summary()` (`sha256`, `bytes`, `lines`)
-    matches `manifest.proof`, rejecting mismatches with
-    `FactsErrorKind::SealMismatch`. Because `ExportAnalysis` and
-    `ExportComparison` do not embed export digests, the caller must still
-    ensure both were computed from `proof_export` and the statement-side export
-    of the same sealed handoff.
+  - `SealBinding::from_manifest` and `SealBinding::from_handoff` recompute the
+    canonical JCS digest of the manifest and reject mismatches with
+    `FactsErrorKind::SealMismatch`.
+  - `ProofAnalysisSnapshot::from_handoff` / `from_in_process` and
+    `AnalysisFacts::from_handoff` / `from_in_process` / `from_in_process_parts`
+    verify `seal_digest`, `proof_export.summary()` (`sha256`, `bytes`, `lines`),
+    `ExportAnalysis::proof_sha256()`, and `ExportComparison` / `CompareError`
+    proof and statement digests against the sealed manifest
+    (`FactsErrorKind::SealMismatch` on mismatch). The two-step
+    `ProofAnalysisSnapshot` + `from_in_process_parts` path allows workers to
+    render proof-side names and drop `ParsedExport` before statement
+    comparison. When `statement_sha256` is `None`, only `Unavailable`
+    comparison facts are permitted (`InconsistentFlags` otherwise).
   - `DualCheckFacts::from_synthesized` verifies checker kinds
-    (`CheckerMismatch`) and exit-status consistency (`InconsistentFlags`):
-    either checker reporting `Accepted` must have `exit_code == Some(0)`,
-    `signal == None`, and `zero_declarations == false`; `con-ron` reporting
-    `Declined` must have `exit_code == Some(2)` and `signal == None`.
+    (`CheckerMismatch`), exit-status consistency, and untruncated `stderr`
+    digests (`InconsistentFlags`): `con-ron` `Accepted` requires exit `0`, no
+    signal, `zero_declarations == false`, and `stdout_truncated == false`;
+    `con-ron` `Declined` requires exit `2` and no signal; `con-ron` `Rejected`
+    and `leanchecker-paranoid` `NotAccepted` require exit `1` and no signal;
+    `leanchecker-paranoid` `Accepted` requires exit `0`, no signal, and
+    `zero_declarations == false`; `ResourceExhausted` requires
+    `exit_code == None` and `signal == None`; `Error` is intentionally
+    unconstrained because host commit-gate failure can demote an exit-`0` run
+    to `Error`. For both checkers, `stderr_sha256` is computed over the
+    runner-retained `stderr` text, and `stderr_truncated == false` requires
+    `sha256(stderr.as_bytes()) == stderr_sha256`.
+  - `DualCheckFacts::invalidated` and `AnalysisFacts::invalidated` accept
+    `&SealError` and retain only its path-free `SealErrorKind`;
+    `DualCheckFacts::runner_error` accepts only the closed
+    `DualCheckRunnerErrorKind` enum (no free-form strings or host paths).
 - **Strict codec**: `AnalysisFacts::from_worker_json_bytes` enforces the 3 MiB
   ceiling, rejects CR bytes, non-canonical JSON, duplicate/unknown/missing
-  keys, unknown schemas, out-of-cap lists and text bounds, invalid digests,
-  mismatched per-target names (`targets[i].target` must match the rendered
-  `seal_binding.targets()[i]`), inconsistent pre-truncation flags, non-truncated
-  `export_non_standard_axioms` missing any target's `sorryAx` or non-truncated
-  non-standard axiom names, and any `comparison_targets` shape other than the
-  three legal whole-run outcomes: all `Match`, all `Unavailable`, or exactly
-  one `Mismatch` with every remaining target `AbortedBySiblingFailure` naming
-  that failing target and mismatch kind.
+  keys, unknown schemas, out-of-cap lists and text bounds (including exact
+  truncation suffixes), invalid digests, mismatched per-target rendered names
+  and full-name SHA-256 digests (`target_name_sha256`), non-canonical or
+  mismatched `(display_name, con_ron_name)` pairs, axiom classes or assumption
+  kinds inconsistent with untruncated names (reusing `analyze.rs` rules),
+  cross-list partition count and projection mismatches between `axioms` and
+  `assumptions`, duplicate untruncated names, closures exceeding
+  `export_non_standard_axioms.total_count`, standard axioms conflicting with
+  impersonated or export non-standard lists, non-`Unavailable` comparison
+  facts when `statement_sha256` is `null`, non-canonical encodings (verified by
+  exact byte-for-byte `to_worker_json()` round-trip), and any
+  `comparison_targets` shape other than the three legal whole-run outcomes: all
+  `Match`, all `Unavailable`, or exactly one `Mismatch` with every remaining
+  target `AbortedBySiblingFailure` naming that failing target index, name, and
+  mismatch kind.
 
 ## Exhaustive verdict combination table
 
@@ -218,7 +242,7 @@ nine-level precedence order:
 | 10 | `DisallowedStandardAxiom(StandardAxiomKind)` | Target uses a standard axiom absent from `policy.allowed_axioms` |
 | 11 | `NativeAxiomPresent` | Target closure depends on a `_native` axiom |
 | 12 | `CustomAxiomPresent` | Target closure depends on an ordinary custom axiom |
-| 13 | `AssumptionsIncomplete` | Target assumptions list or any assumption name was truncated |
+| 13 | `AssumptionsIncomplete` | Target assumptions list or any assumption name was truncated (when `con-ron` names a visible prefix entry within the first 32 assumptions; naming an axiom omitted past the cap of 32 falls back to `CheckerDeclined`) |
 | 14 | `RelativeDisallowedByPolicy` | Policy sets `admit_relative = false` |
 | 15 | `ExportDeclinedByOtherDeclaration` | `con-ron` declined on a non-standard declaration outside this target's closure |
 | 16 | `CheckerDeclined` | `con-ron` declined and the cause could not be safely attributed |
@@ -256,13 +280,27 @@ if all six conditions hold simultaneously:
 
 Because `con-ron` scans an export sequentially and stops on the first declined
 declaration, a multi-target export containing two targets with different custom
-axioms (or one clean target alongside an unused custom axiom or `sorryAx`) can
+axioms (or one clean target alongside an unused custom axiom or another
+declaration using `sorryAx`) can
 cause `con-ron` to decline on a declaration outside another target's closure.
 When the export-wide non-standard axiom list is complete (`!truncated`) and the
 declined axiom belongs to the same export outside the target's closure (and,
 for `NonStandardAxiom`, the target's assumptions list was not truncated), the
 target is classified as `NotMet` with `ExportDeclinedByOtherDeclaration` and
 `checker_analyzer_discrepancy = false`.
+
+The anchored decline-stderr parser recognizes the three pinned `con-ron`
+decline forms (`NonStandardAxiom`, `SorryAxUse`, and
+`StandardAxiomShapeMismatch` for `propext`/`Classical.choice`). Three other
+upstream decline lines (`quotient soundness axiom mismatch` for deformed
+`Quot.sound`, `unsupported Lean.trustCompiler shape`, and
+`unsupported compiler-trust axiom environment` for deformed
+`Lean.ofReduceNat`/`Lean.ofReduceBool`) and inductive-block `sorryAx` lines
+where the constructor name differs from the enclosing `[at inductive <Head>]`
+name currently fall back to `Unrecognized` -> `CheckerDeclined` (preserving
+`NotMet` and the target's primary blocker reason such as
+`ImpersonatedStandardAxiom`, `LegacyNativeAxiom`, or `SorryAxPresent`, with
+`checker_analyzer_discrepancy = false`).
 
 `checker_analyzer_discrepancy` is evaluated independently of whether a target
 lands in Level 7 (`StatementMismatch`), Level 8 (`ComparisonUnavailable` /
@@ -276,7 +314,8 @@ to `true` only on genuine unexpected disagreements:
 - `CombinedVerdict::Accepted` while proof-side analysis reports `has_sorry_ax`,
   `has_impersonated_standard`, `has_native`, or `has_custom_other` (legacy-native
   axioms alone keep `checker_analyzer_discrepancy = false` because `con-ron`
-  intentionally exits `0` on them).
+  intentionally exits `0` on them when their declaration shape matches its pin,
+  and declines with exit `2` when their shape does not match).
 - `CombinedVerdict::Declined` with a recognized `NonStandardAxiom`,
   `SorryAxUse`, or `StandardAxiomShapeMismatch` line whose named axiom is absent
   from a complete, non-truncated `export_non_standard_axioms` list.
@@ -290,7 +329,11 @@ carries the deduplicated, deterministically sorted union of target assumptions.
 
 `MetToken`, `RelativeToken`, `TargetEvaluation`, and `AcceptanceEvaluation`
 keep all fields private so external callers cannot mint live policy-met or
-relative outcomes directly (enforced by `compile_fail,E0451` doctests).
+relative outcomes directly (enforced by `compile_fail,E0451` doctests). Because
+`MetToken` and `RelativeToken` implement `Clone`, downstream consumers —
+including the planned check-record builder — must accept only
+`AcceptanceEvaluation` (never bare `TargetAcceptance` or `OverallAcceptance`
+enum values) as the live trust boundary.
 `StoredTargetAcceptance` and `StoredOverallAcceptance` support one-way
 projection (`to_stored()`) for persistence and intentionally provide no
 conversion back into live tokens.

@@ -5,7 +5,8 @@ use std::collections::{BTreeSet, HashSet};
 
 use crate::analyze::{
     AnalysisError, AnalysisErrorKind, AxiomClass, ExportAnalysis, StandardAxiomKind,
-    TargetAxiomAnalysis, expected_standard_axiom_digest,
+    TargetAxiomAnalysis, expected_standard_axiom_digest, has_native_segment,
+    is_legacy_native_axiom_name, match_standard_axiom_name,
 };
 use crate::checker::{CheckerKind, ConRonOutcome, ParanoidOutcome, SynthesisResult};
 use crate::compare::{CompareError, CompareErrorKind, ExportComparison};
@@ -13,12 +14,13 @@ use crate::export::{NameComponent, ParsedExport, is_valid_target_name};
 use crate::jcs::{self, JCS_MAX_SAFE_INT};
 use crate::json::{JsonObj, JsonValue, is_nat_decimal};
 use crate::render::{
-    BoundedText, MAX_RENDERED_NAME_CHARS, MAX_RENDERED_PROPOSITION_CHARS, is_display_unsafe_char,
-    render_name_bounded, render_name_components_bounded, render_name_con_ron_bounded,
-    truncate_diagnostic_text,
+    BoundedText, MAX_RENDERED_NAME_CHARS, MAX_RENDERED_PROPOSITION_CHARS, OwnedNameComponent,
+    is_display_unsafe_char, parse_rendered_display_name, render_name_bounded,
+    render_name_components_bounded, render_name_con_ron_bounded,
+    render_name_con_ron_components_bounded, truncate_diagnostic_text,
 };
-use crate::seal::SealManifest;
-use crate::sha256::{Digest, Sha256};
+use crate::seal::{CheckedHandoff, SealError, SealErrorKind, SealManifest};
+use crate::sha256::{Digest, Sha256, sha256};
 
 pub const ANALYSIS_WORKER_RESULT_SCHEMA: &str = "krino.analysis-worker-result/0";
 pub const MAX_RECORD_TARGETS: usize = 64;
@@ -28,8 +30,19 @@ pub const MAX_SORRY_USERS_PER_TARGET: usize = 32;
 pub const MAX_EXPORT_NON_STANDARD_AXIOMS: usize = 128;
 pub const MAX_ANALYSIS_RESULT_BYTES: usize = 3 * 1024 * 1024;
 const MAX_SAFE_U64: u64 = JCS_MAX_SAFE_INT as u64;
-const MAX_TRUNC_SUFFIX_CHARS: usize = 64;
 const SEQ_DIGEST_DOMAIN: &[u8] = b"krino.facts-seq/0\0";
+
+define_str_enum!(
+    "Controlled host dual-checker runner failure code (no host paths).",
+    DualCheckRunnerErrorKind,
+    ALL_DUAL_CHECK_RUNNER_ERROR_KINDS,
+    3,
+    {
+        InvalidConfig => "invalid_config",
+        UnwiredDispatch => "unwired_dispatch",
+        JobLayerError => "job_layer_error",
+    }
+);
 
 define_str_enum!(
     "Execution isolation platform (caller-asserted; not authenticated by `krino-check`).",
@@ -127,14 +140,24 @@ impl SealBinding {
     }
 
     /// Constructs a validated [`SealBinding`] from a [`SealManifest`] and its
-    /// canonical `seal_digest`.
+    /// canonical `seal_digest`, recomputing the canonical JCS manifest digest
+    /// and rejecting mismatches with [`FactsErrorKind::SealMismatch`].
     pub fn from_manifest(manifest: &SealManifest, seal_digest: Digest) -> Result<Self, FactsError> {
+        let (_, computed) = manifest
+            .to_canonical_json()
+            .map_err(|e| ferr(F::InvalidField, e.to_string()))?;
+        req(seal_digest == computed, F::SealMismatch)?;
         Self::new(
             seal_digest,
             manifest.proof.sha256,
             manifest.statement.as_ref().map(|s| s.sha256),
             manifest.targets.clone(),
         )
+    }
+
+    /// Constructs a validated [`SealBinding`] directly from a [`CheckedHandoff`].
+    pub fn from_handoff(handoff: &CheckedHandoff) -> Result<Self, FactsError> {
+        Self::from_manifest(handoff.manifest(), handoff.seal_digest())
     }
 
     pub const fn seal_digest(&self) -> Digest {
@@ -162,7 +185,12 @@ pub struct CheckerRunFacts {
     pub zero_declarations: bool,
     pub stdout_sha256: Digest,
     pub stdout_truncated: bool,
+    /// Runner-retained `stderr` text (possibly truncated at the runner's drain cap).
     pub stderr: String,
+    /// SHA-256 digest computed over the runner-retained `stderr` text (not raw
+    /// pre-capture bytes when `stderr_truncated` is `true`). When
+    /// `stderr_truncated` is `false`, [`DualCheckFacts::from_synthesized`]
+    /// verifies `sha256(stderr.as_bytes()) == stderr_sha256`.
     pub stderr_sha256: Digest,
     pub stderr_truncated: bool,
     pub argv_sanitized: Vec<String>,
@@ -187,10 +215,10 @@ pub enum DualCheckRunState {
         leanchecker_paranoid: Box<CheckerRunFacts>,
     },
     Invalidated {
-        detail: String,
+        error_kind: SealErrorKind,
     },
     RunnerError {
-        detail: String,
+        kind: DualCheckRunnerErrorKind,
     },
     Cancelled,
 }
@@ -220,10 +248,16 @@ pub struct DualCheckFacts {
 
 impl DualCheckFacts {
     /// Constructs completed dual-checker facts from a live [`SynthesisResult`]
-    /// and both per-checker fact records, validating checker kinds and exit
-    /// status consistency (`Accepted` requires exit `0`, no signal, and
-    /// `zero_declarations == false`; `con-ron` `Declined` requires exit `2`
-    /// and no signal).
+    /// and both per-checker fact records, validating checker kinds, exit-status
+    /// consistency, and untruncated `stderr` digests:
+    /// - `con-ron` `Accepted`: exit `0`, no signal, `!zero_declarations`, `!stdout_truncated`.
+    /// - `con-ron` `Declined`: exit `2`, no signal.
+    /// - `con-ron` `Rejected` / `leanchecker-paranoid` `NotAccepted`: exit `1`, no signal.
+    /// - `leanchecker-paranoid` `Accepted`: exit `0`, no signal, `!zero_declarations`.
+    /// - Either `ResourceExhausted`: `exit_code == None` and `signal == None`.
+    /// - `Error` is intentionally unconstrained because host commit-gate failure
+    ///   can demote an exit-`0` run to `Error`.
+    /// - For both checkers, `!stderr_truncated` requires `sha256(stderr) == stderr_sha256`.
     pub fn from_synthesized(
         seal_binding: SealBinding,
         platform: ExecutionPlatform,
@@ -241,11 +275,14 @@ impl DualCheckFacts {
                 con_ron.exit_code == Some(0)
                     && con_ron.signal.is_none()
                     && !con_ron.zero_declarations
+                    && !con_ron.stdout_truncated
             }
             ConRonOutcome::Declined => con_ron.exit_code == Some(2) && con_ron.signal.is_none(),
-            ConRonOutcome::Rejected | ConRonOutcome::ResourceExhausted | ConRonOutcome::Error => {
-                true
+            ConRonOutcome::Rejected => con_ron.exit_code == Some(1) && con_ron.signal.is_none(),
+            ConRonOutcome::ResourceExhausted => {
+                con_ron.exit_code.is_none() && con_ron.signal.is_none()
             }
+            ConRonOutcome::Error => true,
         };
         let paranoid_ok = match synthesis.leanchecker_paranoid() {
             ParanoidOutcome::Accepted => {
@@ -253,11 +290,20 @@ impl DualCheckFacts {
                     && leanchecker_paranoid.signal.is_none()
                     && !leanchecker_paranoid.zero_declarations
             }
-            ParanoidOutcome::NotAccepted
-            | ParanoidOutcome::ResourceExhausted
-            | ParanoidOutcome::Error => true,
+            ParanoidOutcome::NotAccepted => {
+                leanchecker_paranoid.exit_code == Some(1) && leanchecker_paranoid.signal.is_none()
+            }
+            ParanoidOutcome::ResourceExhausted => {
+                leanchecker_paranoid.exit_code.is_none() && leanchecker_paranoid.signal.is_none()
+            }
+            ParanoidOutcome::Error => true,
         };
-        req(con_ron_ok && paranoid_ok, F::InconsistentFlags)?;
+        let stderr_ok = (con_ron.stderr_truncated
+            || sha256(con_ron.stderr.as_bytes()) == con_ron.stderr_sha256)
+            && (leanchecker_paranoid.stderr_truncated
+                || sha256(leanchecker_paranoid.stderr.as_bytes())
+                    == leanchecker_paranoid.stderr_sha256);
+        req(con_ron_ok && paranoid_ok && stderr_ok, F::InconsistentFlags)?;
         Ok(Self {
             seal_binding,
             platform,
@@ -269,31 +315,32 @@ impl DualCheckFacts {
         })
     }
 
+    /// Records a post-check seal invalidation using only the path-free
+    /// [`SealErrorKind`] of `error`.
     pub fn invalidated(
         seal_binding: SealBinding,
         platform: ExecutionPlatform,
-        detail: impl Into<String>,
+        error: &SealError,
     ) -> Self {
         Self {
             seal_binding,
             platform,
             state: DualCheckRunState::Invalidated {
-                detail: detail.into(),
+                error_kind: error.kind(),
             },
         }
     }
 
+    /// Records a host dual-checker runner failure using a closed path-free code.
     pub fn runner_error(
         seal_binding: SealBinding,
         platform: ExecutionPlatform,
-        detail: impl Into<String>,
+        kind: DualCheckRunnerErrorKind,
     ) -> Self {
         Self {
             seal_binding,
             platform,
-            state: DualCheckRunState::RunnerError {
-                detail: detail.into(),
-            },
+            state: DualCheckRunState::RunnerError { kind },
         }
     }
 
@@ -591,6 +638,7 @@ impl BoundedAssumptionList {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TargetAxiomFacts {
     target: BoundedText,
+    target_name_sha256: Digest,
     standard_axioms_used: BTreeSet<StandardAxiomKind>,
     has_sorry_ax: bool,
     has_impersonated_standard: bool,
@@ -607,6 +655,10 @@ pub struct TargetAxiomFacts {
 impl TargetAxiomFacts {
     pub fn target(&self) -> &BoundedText {
         &self.target
+    }
+    /// SHA-256 of the full untruncated raw target name string from `seal_binding.targets()`.
+    pub const fn target_name_sha256(&self) -> Digest {
+        self.target_name_sha256
     }
     pub fn standard_axioms_used(&self) -> &BTreeSet<StandardAxiomKind> {
         &self.standard_axioms_used
@@ -656,6 +708,7 @@ pub enum TargetComparisonFact {
         note: BoundedText,
     },
     AbortedBySiblingFailure {
+        failing_target_index: usize,
         failing_target: BoundedText,
         failing_kind: CompareMismatchKind,
     },
@@ -738,15 +791,135 @@ fn trunc_note(s: &str) -> BoundedText {
     truncate_diagnostic_text(s, MAX_RENDERED_NAME_CHARS)
 }
 
-impl AnalysisFacts {
-    /// Builds [`AnalysisFacts`] from in-process `analyze` and `compare` results
-    /// after checking that `manifest`, `seal_digest`, and `proof_export` match
-    /// (`FactsErrorKind::SealMismatch` otherwise).
+/// Validated proof-side analysis snapshot detached from [`ParsedExport`].
+///
+/// Allows isolated workers to finish proof-side axiom analysis and name
+/// rendering, drop `ParsedExport` to cap peak memory, run statement comparison,
+/// and then assemble [`AnalysisFacts`] via [`AnalysisFacts::from_in_process_parts`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofAnalysisSnapshot {
+    seal_binding: SealBinding,
+    expected_targets: Vec<BoundedText>,
+    proof_analysis: ProofAnalysisOutcome,
+}
+
+impl ProofAnalysisSnapshot {
+    /// Builds a validated proof-analysis snapshot directly from a [`CheckedHandoff`]
+    /// and its retained `proof_export`.
+    pub fn from_handoff(
+        handoff: &CheckedHandoff,
+        proof_export: &ParsedExport,
+        analysis: ProofAnalysisInput<'_>,
+    ) -> Result<Self, FactsError> {
+        Self::from_in_process(
+            handoff.manifest(),
+            handoff.seal_digest(),
+            proof_export,
+            analysis,
+        )
+    }
+
+    /// Builds a validated proof-analysis snapshot from a [`SealManifest`], its
+    /// `seal_digest`, and `proof_export`.
     ///
-    /// Note that [`ExportAnalysis`] and [`ExportComparison`] do not embed
-    /// export SHA-256 digests, so the caller remains responsible for ensuring
-    /// both values were computed from `proof_export` and the statement-side
-    /// export of the same sealed handoff.
+    /// Prefer [`Self::from_handoff`] when a live [`CheckedHandoff`] is in scope;
+    /// this entry point supports callers holding only a parsed manifest and
+    /// retained proof export. Verifies `seal_digest`, `proof_export` digest/size/lines,
+    /// and `ExportAnalysis::proof_sha256()` against `manifest.proof`.
+    pub fn from_in_process(
+        manifest: &SealManifest,
+        seal_digest: Digest,
+        proof_export: &ParsedExport,
+        analysis: ProofAnalysisInput<'_>,
+    ) -> Result<Self, FactsError> {
+        let seal_binding = SealBinding::from_manifest(manifest, seal_digest)?;
+        let summary = proof_export.summary();
+        req(
+            summary.sha256 == manifest.proof.sha256
+                && summary.bytes == manifest.proof.bytes
+                && summary.lines == manifest.proof.lines,
+            F::SealMismatch,
+        )?;
+        if let ProofAnalysisInput::Computed(export_analysis) = analysis {
+            req(
+                export_analysis.proof_sha256() == manifest.proof.sha256,
+                F::SealMismatch,
+            )?;
+        }
+        let expected_targets: Vec<BoundedText> = seal_binding
+            .targets()
+            .iter()
+            .map(|target| {
+                proof_export.resolve_target(target).map_or_else(
+                    || render_dotted(target),
+                    |id| render_name_bounded(proof_export, id),
+                )
+            })
+            .collect();
+        let proof_analysis = build_proof_outcome(&seal_binding, proof_export, analysis)?;
+        Ok(Self {
+            seal_binding,
+            expected_targets,
+            proof_analysis,
+        })
+    }
+
+    pub fn seal_binding(&self) -> &SealBinding {
+        &self.seal_binding
+    }
+}
+
+impl AnalysisFacts {
+    /// Builds [`AnalysisFacts`] directly from a [`CheckedHandoff`], retained
+    /// `proof_export`, and in-process `analyze`/`compare` results.
+    pub fn from_handoff(
+        handoff: &CheckedHandoff,
+        proof_export: &ParsedExport,
+        analysis: Result<&ExportAnalysis, &AnalysisError>,
+        comparison: Result<&ExportComparison, &CompareError>,
+        memory_enforcement: MemoryEnforcementStatus,
+    ) -> Result<Self, FactsError> {
+        Self::from_in_process(
+            handoff.manifest(),
+            handoff.seal_digest(),
+            proof_export,
+            analysis,
+            comparison,
+            memory_enforcement,
+        )
+    }
+
+    /// Combines a validated [`ProofAnalysisSnapshot`] (produced before dropping
+    /// `proof_export`) with statement comparison results, verifying that
+    /// `comparison` digests match the snapshot's [`SealBinding`] and rejecting
+    /// non-`Unavailable` comparison states when `statement_sha256` is `None`.
+    pub fn from_in_process_parts(
+        snapshot: ProofAnalysisSnapshot,
+        comparison: ComparisonInput<'_>,
+        memory_enforcement: MemoryEnforcementStatus,
+    ) -> Result<Self, FactsError> {
+        let comparison_targets = build_cmp_targets(
+            &snapshot.seal_binding,
+            &snapshot.expected_targets,
+            comparison,
+        )?;
+        Ok(Self {
+            seal_binding: snapshot.seal_binding,
+            memory_enforcement,
+            state: AnalysisRunState::Completed {
+                proof_analysis: snapshot.proof_analysis,
+                comparison_targets,
+            },
+        })
+    }
+
+    /// Builds [`AnalysisFacts`] from a [`SealManifest`], `seal_digest`,
+    /// `proof_export`, and in-process `analyze` and `compare` results after
+    /// verifying cryptographic digest binding across all inputs
+    /// (`FactsErrorKind::SealMismatch` on any mismatch).
+    ///
+    /// Prefer [`Self::from_handoff`] or [`ProofAnalysisSnapshot::from_handoff`] +
+    /// [`Self::from_in_process_parts`] when holding a live [`CheckedHandoff`].
     pub fn from_in_process(
         manifest: &SealManifest,
         seal_digest: Digest,
@@ -765,15 +938,10 @@ impl AnalysisFacts {
         )
     }
 
-    /// Builds [`AnalysisFacts`] from in-process proof-analysis and comparison
-    /// inputs after verifying `manifest`, `seal_digest`, and `proof_export`
-    /// (`sha256`, `bytes`, `lines`) refer to the same sealed proof export
-    /// (`FactsErrorKind::SealMismatch` otherwise).
-    ///
-    /// Note that [`ExportAnalysis`] and [`ExportComparison`] do not carry
-    /// export SHA-256 digests, so the caller must ensure both were produced
-    /// from `proof_export` and the statement-side export of the same sealed
-    /// handoff.
+    /// Builds [`AnalysisFacts`] from a [`SealManifest`], `seal_digest`,
+    /// `proof_export`, and explicit proof-analysis/comparison inputs, verifying
+    /// `seal_digest`, `proof_export`, `ExportAnalysis::proof_sha256()`, and
+    /// `ExportComparison`/`CompareError` digests against `manifest`.
     pub fn from_in_process_inputs(
         manifest: &SealManifest,
         seal_digest: Digest,
@@ -782,37 +950,9 @@ impl AnalysisFacts {
         comparison: ComparisonInput<'_>,
         memory_enforcement: MemoryEnforcementStatus,
     ) -> Result<Self, FactsError> {
-        let (_, computed_seal_digest) = manifest
-            .to_canonical_json()
-            .map_err(|e| ferr(F::InvalidField, e.to_string()))?;
-        req(seal_digest == computed_seal_digest, F::SealMismatch)?;
-        let summary = proof_export.summary();
-        req(
-            summary.sha256 == manifest.proof.sha256
-                && summary.bytes == manifest.proof.bytes
-                && summary.lines == manifest.proof.lines,
-            F::SealMismatch,
-        )?;
-        let seal_binding = SealBinding::from_manifest(manifest, seal_digest)?;
-        let expected: Vec<BoundedText> = seal_binding
-            .targets()
-            .iter()
-            .map(|target| {
-                proof_export.resolve_target(target).map_or_else(
-                    || render_dotted(target),
-                    |id| render_name_bounded(proof_export, id),
-                )
-            })
-            .collect();
-        let state = AnalysisRunState::Completed {
-            proof_analysis: build_proof_outcome(&seal_binding, proof_export, analysis)?,
-            comparison_targets: build_cmp_targets(&expected, comparison)?,
-        };
-        Ok(Self {
-            seal_binding,
-            memory_enforcement,
-            state,
-        })
+        let snapshot =
+            ProofAnalysisSnapshot::from_in_process(manifest, seal_digest, proof_export, analysis)?;
+        Self::from_in_process_parts(snapshot, comparison, memory_enforcement)
     }
 
     pub fn cancelled(
@@ -826,16 +966,18 @@ impl AnalysisFacts {
         }
     }
 
+    /// Records a post-check seal invalidation on the analysis side using only
+    /// the path-free [`SealErrorKind`] of `error`.
     pub fn invalidated(
         seal_binding: SealBinding,
-        note: &str,
+        error: &SealError,
         memory_enforcement: MemoryEnforcementStatus,
     ) -> Self {
         Self {
             seal_binding,
             memory_enforcement,
             state: AnalysisRunState::Invalidated {
-                note: trunc_note(note),
+                note: trunc_note(&error.kind().to_string()),
             },
         }
     }
@@ -907,12 +1049,18 @@ impl AnalysisFacts {
         let memory_enforcement =
             root.enum_field("memory_enforcement", MemoryEnforcementStatus::from_str_name)?;
         let seal_binding = parse_seal_binding(root.take("seal_binding")?)?;
-        let state = parse_run_state(root.take("state")?, seal_binding.targets())?;
-        Ok(Self {
+        let state = parse_run_state(
+            root.take("state")?,
+            seal_binding.targets(),
+            seal_binding.statement_sha256().is_some(),
+        )?;
+        let result = Self {
             seal_binding,
             memory_enforcement,
             state,
-        })
+        };
+        req(result.to_worker_json()?.as_bytes() == raw, F::NotCanonical)?;
+        Ok(result)
     }
 
     fn to_json_value(&self) -> JsonValue {
@@ -985,12 +1133,17 @@ fn build_proof_outcome(
             )?;
             let mut targets = Vec::with_capacity(expected_len);
             for (index, target_analysis) in export_analysis.targets().iter().enumerate() {
-                let expected_id = proof_export.resolve_target(&seal_binding.targets()[index]);
+                let raw_target = &seal_binding.targets()[index];
+                let expected_id = proof_export.resolve_target(raw_target);
                 req(
                     expected_id == Some(target_analysis.target()),
                     F::TargetMismatch,
                 )?;
-                targets.push(build_target_facts(proof_export, target_analysis));
+                targets.push(build_target_facts(
+                    proof_export,
+                    target_analysis,
+                    raw_target,
+                ));
             }
             let export_non_standard_axioms = build_export_ns(
                 proof_export,
@@ -1001,10 +1154,17 @@ fn build_proof_outcome(
                 export_non_standard_axioms,
             })
         }
-        ProofAnalysisInput::Error(err) => Ok(ProofAnalysisOutcome::Unavailable {
-            kind: AnalysisUnavailableKind::from_analysis_error_kind(err.kind()),
-            note: trunc_note(err.message()),
-        }),
+        ProofAnalysisInput::Error(err) => {
+            let note = if matches!(err.kind(), AnalysisErrorKind::ExportLoad(_)) {
+                trunc_note(&err.kind().to_string())
+            } else {
+                trunc_note(err.message())
+            };
+            Ok(ProofAnalysisOutcome::Unavailable {
+                kind: AnalysisUnavailableKind::from_analysis_error_kind(err.kind()),
+                note,
+            })
+        }
         ProofAnalysisInput::Unavailable { kind, note } => Ok(ProofAnalysisOutcome::Unavailable {
             kind,
             note: trunc_note(note),
@@ -1013,6 +1173,7 @@ fn build_proof_outcome(
 }
 
 fn build_cmp_targets(
+    seal_binding: &SealBinding,
     expected: &[BoundedText],
     input: ComparisonInput<'_>,
 ) -> Res<Vec<TargetComparisonFact>> {
@@ -1029,6 +1190,17 @@ fn build_cmp_targets(
     match input {
         ComparisonInput::Unavailable { kind, note } => Ok(make_unavail(kind, note)),
         ComparisonInput::Computed(comparison) => {
+            let Some(stmt_sha) = seal_binding.statement_sha256() else {
+                return Err(ferr(
+                    F::InconsistentFlags,
+                    "computed comparison requires sealed statement_sha256",
+                ));
+            };
+            req(
+                comparison.proof_sha256() == seal_binding.proof_sha256()
+                    && comparison.statement_sha256() == stmt_sha,
+                F::SealMismatch,
+            )?;
             req(comparison.targets().len() == count, F::TargetCountMismatch)?;
             let mut out = Vec::with_capacity(count);
             for (index, target_cmp) in comparison.targets().iter().enumerate() {
@@ -1043,21 +1215,47 @@ fn build_cmp_targets(
             Ok(out)
         }
         ComparisonInput::Error(err) => {
+            if let Some(p) = err.proof_sha256() {
+                req(p == seal_binding.proof_sha256(), F::SealMismatch)?;
+            }
+            if let Some(s) = err.statement_sha256() {
+                req(Some(s) == seal_binding.statement_sha256(), F::SealMismatch)?;
+            }
             let mismatch_kind = match classify_compare_error_kind(err.kind()) {
                 Ok(kind) => kind,
-                Err(unavail) => return Ok(make_unavail(unavail, err.message())),
+                Err(unavail) => {
+                    let msg = if matches!(err.kind(), CompareErrorKind::ExportLoad(_)) {
+                        err.kind().to_string()
+                    } else {
+                        err.message().to_string()
+                    };
+                    return Ok(make_unavail(unavail, &msg));
+                }
             };
-            let bad_index = err
-                .target()
-                .and_then(|failing| expected.iter().position(|t| t == failing));
-            let Some(bad) = bad_index else {
-                return Ok(make_unavail(
-                    CompareUnavailableKind::WorkerFailed,
-                    err.message(),
+            let Some(stmt_sha) = seal_binding.statement_sha256() else {
+                return Err(ferr(
+                    F::InconsistentFlags,
+                    "semantic comparison mismatch requires sealed statement_sha256",
                 ));
             };
+            req(
+                err.proof_sha256() == Some(seal_binding.proof_sha256())
+                    && err.statement_sha256() == Some(stmt_sha),
+                F::SealMismatch,
+            )?;
+            let Some(bad) = err.target_index() else {
+                return Err(ferr(
+                    F::InconsistentFlags,
+                    "semantic comparison mismatch missing target_index",
+                ));
+            };
+            req(
+                bad < count && err.target() == Some(&expected[bad]),
+                F::TargetMismatch,
+            )?;
             let sibling_abort = TargetComparisonFact::AbortedBySiblingFailure {
-                failing_target: err.target().expect("failing target").clone(),
+                failing_target_index: bad,
+                failing_target: expected[bad].clone(),
                 failing_kind: mismatch_kind,
             };
             let mut out = vec![sibling_abort; count];
@@ -1155,7 +1353,11 @@ fn feed_export_ns(hasher: &mut Sha256, entry: &ExportNonStandardAxiomEntry) {
     );
 }
 
-fn build_target_facts(export: &ParsedExport, target: &TargetAxiomAnalysis) -> TargetAxiomFacts {
+fn build_target_facts(
+    export: &ParsedExport,
+    target: &TargetAxiomAnalysis,
+    raw_target_name: &str,
+) -> TargetAxiomFacts {
     let mut standard_axioms_used = BTreeSet::new();
     let mut has_sorry_ax = false;
     let mut has_impersonated_standard = false;
@@ -1256,6 +1458,7 @@ fn build_target_facts(export: &ParsedExport, target: &TargetAxiomAnalysis) -> Ta
 
     TargetAxiomFacts {
         target: render_name_bounded(export, target.target()),
+        target_name_sha256: sha256(raw_target_name.as_bytes()),
         standard_axioms_used,
         has_sorry_ax,
         has_impersonated_standard,
@@ -1394,6 +1597,7 @@ fn target_facts_json(target: &TargetAxiomFacts) -> JsonValue {
         "sorry_direct_users" => jlist(&target.sorry_direct_users, jbt),
         "standard_axioms_used" => jarr(std_names.into_iter().map(jstr)),
         "target" => jbt(&target.target),
+        "target_name_sha256" => jstr(target.target_name_sha256.to_hex()),
     )
 }
 
@@ -1420,11 +1624,13 @@ fn cmp_fact_json(fact: &TargetComparisonFact) -> JsonValue {
             "subject" => subject.as_ref().map_or(JsonValue::Null, jbt),
         ),
         TargetComparisonFact::AbortedBySiblingFailure {
+            failing_target_index,
             failing_target,
             failing_kind,
         } => jmap!(
             "failing_kind" => jstr(failing_kind.as_str()),
             "failing_target" => jbt(failing_target),
+            "failing_target_index" => jnum(*failing_target_index as u64),
             "kind" => jstr("aborted_by_sibling_failure"),
         ),
         TargetComparisonFact::Unavailable { kind, note } => jmap!(
@@ -1455,7 +1661,7 @@ fn parse_digest_val(val: JsonValue) -> Res<Digest> {
 }
 
 fn parse_name_val(val: JsonValue) -> Res<BoundedText> {
-    parse_bounded_text(val, MAX_RENDERED_NAME_CHARS)
+    parse_bounded_text(val, MAX_RENDERED_NAME_CHARS, true)
 }
 
 impl Obj {
@@ -1516,18 +1722,29 @@ fn kind_of(val: &JsonValue) -> Res<&str> {
     }
 }
 
-fn parse_bounded_text(val: JsonValue, max_chars: usize) -> Res<BoundedText> {
+fn parse_bounded_text(val: JsonValue, max_chars: usize, exact_count: bool) -> Res<BoundedText> {
     let mut o = obj(val, "text truncated omitted_chars")?;
     let text = o.str_field("text")?;
     let truncated = o.bool_field("truncated")?;
     let omitted = usize::try_from(o.u64_field("omitted_chars")?)
         .map_err(|_| ferr(F::InvalidField, "omitted_chars"))?;
-    req(truncated || omitted == 0, F::InconsistentFlags)?;
-    let limit = max_chars + if truncated { MAX_TRUNC_SUFFIX_CHARS } else { 0 };
-    req(
-        text.chars().count() <= limit && !text.chars().any(is_display_unsafe_char),
-        F::InvalidField,
-    )?;
+    req(!text.chars().any(is_display_unsafe_char), F::InvalidField)?;
+    if !truncated {
+        req(omitted == 0, F::InconsistentFlags)?;
+        req(text.chars().count() <= max_chars, F::InvalidField)?;
+    } else if exact_count {
+        let suffix = format!("\u{2026}[{omitted} more characters]");
+        let body = text
+            .strip_suffix(&suffix)
+            .ok_or_else(|| ferr(F::InconsistentFlags, "truncated text missing count suffix"))?;
+        req(body.chars().count() <= max_chars, F::InvalidField)?;
+    } else {
+        req(omitted == 0, F::InconsistentFlags)?;
+        let body = text
+            .strip_suffix("\u{2026}[truncated]")
+            .ok_or_else(|| ferr(F::InconsistentFlags, "truncated proposition missing suffix"))?;
+        req(body.chars().count() <= max_chars, F::InvalidField)?;
+    }
     Ok(BoundedText::from_parts(text, truncated, omitted))
 }
 
@@ -1540,7 +1757,11 @@ fn parse_seal_binding(val: JsonValue) -> Res<SealBinding> {
     SealBinding::new(seal_digest, proof_sha256, statement_sha256, targets)
 }
 
-fn parse_run_state(val: JsonValue, target_names: &[String]) -> Res<AnalysisRunState> {
+fn parse_run_state(
+    val: JsonValue,
+    target_names: &[String],
+    has_statement: bool,
+) -> Res<AnalysisRunState> {
     let expected_targets: Vec<BoundedText> =
         target_names.iter().map(|t| render_dotted(t)).collect();
     match kind_of(&val)? {
@@ -1557,13 +1778,17 @@ fn parse_run_state(val: JsonValue, target_names: &[String]) -> Res<AnalysisRunSt
         "completed" => {
             let mut o = obj(val, "kind proof_analysis comparison_targets")?;
             let proof_analysis =
-                parse_proof_analysis(o.take("proof_analysis")?, &expected_targets)?;
+                parse_proof_analysis(o.take("proof_analysis")?, target_names, &expected_targets)?;
             let comparison_targets = o.map_arr("comparison_targets", parse_comparison_fact)?;
             req(
                 comparison_targets.len() == expected_targets.len(),
                 F::TargetCountMismatch,
             )?;
-            validate_comparison_targets_shape(&comparison_targets, &expected_targets)?;
+            validate_comparison_targets_shape(
+                &comparison_targets,
+                &expected_targets,
+                has_statement,
+            )?;
             Ok(AnalysisRunState::Completed {
                 proof_analysis,
                 comparison_targets,
@@ -1576,13 +1801,18 @@ fn parse_run_state(val: JsonValue, target_names: &[String]) -> Res<AnalysisRunSt
 fn validate_comparison_targets_shape(
     comparison_targets: &[TargetComparisonFact],
     expected_targets: &[BoundedText],
+    has_statement: bool,
 ) -> Res<()> {
     if comparison_targets
         .iter()
+        .all(|f| matches!(f, TargetComparisonFact::Unavailable { .. }))
+    {
+        return Ok(());
+    }
+    req(has_statement, F::InconsistentFlags)?;
+    if comparison_targets
+        .iter()
         .all(|f| matches!(f, TargetComparisonFact::Match { .. }))
-        || comparison_targets
-            .iter()
-            .all(|f| matches!(f, TargetComparisonFact::Unavailable { .. }))
     {
         return Ok(());
     }
@@ -1608,12 +1838,15 @@ fn validate_comparison_targets_shape(
     let expected_target = &expected_targets[failing_index];
     for fact in comparison_targets {
         if let TargetComparisonFact::AbortedBySiblingFailure {
+            failing_target_index,
             failing_target,
             failing_kind,
         } = fact
         {
             req(
-                failing_target == expected_target && *failing_kind == expected_kind,
+                *failing_target_index == failing_index
+                    && failing_target == expected_target
+                    && *failing_kind == expected_kind,
                 F::InconsistentFlags,
             )?;
         }
@@ -1663,8 +1896,127 @@ fn parse_bounded<T>(
     finish_bounded(&mut o, cap, entries, false)
 }
 
+fn strip_exact_trunc_body(bt: &BoundedText) -> Option<&str> {
+    if !bt.is_truncated() {
+        return Some(bt.as_str());
+    }
+    let suffix = format!("\u{2026}[{} more characters]", bt.omitted_chars());
+    bt.as_str().strip_suffix(&suffix)
+}
+
+fn starts_with_num_segment(s: &str) -> bool {
+    let first = s.split('.').next().unwrap_or("");
+    is_nat_decimal(first)
+}
+
+fn borrow_components(owned: &[OwnedNameComponent]) -> Vec<NameComponent<'_>> {
+    owned
+        .iter()
+        .map(|c| match c {
+            OwnedNameComponent::Str(s) => NameComponent::Str(s.as_str()),
+            OwnedNameComponent::Num(n) => NameComponent::Num(*n),
+        })
+        .collect()
+}
+
+fn validate_name_pair(
+    display: &BoundedText,
+    con_ron: &BoundedText,
+) -> Res<Option<Vec<OwnedNameComponent>>> {
+    if !display.is_truncated() {
+        req(!con_ron.is_truncated(), F::InconsistentFlags)?;
+        let comps = parse_rendered_display_name(display.as_str())
+            .ok_or_else(|| ferr(F::InconsistentFlags, "non-canonical display name"))?;
+        let borrowed = borrow_components(&comps);
+        let expected_con_ron =
+            render_name_con_ron_components_bounded(&borrowed, MAX_RENDERED_NAME_CHARS);
+        req(&expected_con_ron == con_ron, F::InconsistentFlags)?;
+        return Ok(Some(comps));
+    }
+    let d_body = strip_exact_trunc_body(display)
+        .ok_or_else(|| ferr(F::InconsistentFlags, "missing truncation suffix"))?;
+    let c_body = strip_exact_trunc_body(con_ron)
+        .ok_or_else(|| ferr(F::InconsistentFlags, "missing truncation suffix"))?;
+    let anon_num_match = d_body.strip_prefix("[anonymous].").is_some_and(|rest| {
+        !rest.is_empty() && c_body.starts_with(rest) && starts_with_num_segment(c_body)
+    });
+    let pair_ok = if con_ron.is_truncated() {
+        display == con_ron || anon_num_match
+    } else {
+        anon_num_match
+    };
+    req(pair_ok, F::InconsistentFlags)?;
+    Ok(None)
+}
+
+fn axiom_class_matches_name(class: AxiomClass, comps: Option<&[OwnedNameComponent]>) -> bool {
+    let Some(owned) = comps else {
+        return matches!(
+            class,
+            AxiomClass::Native
+                | AxiomClass::Other {
+                    impersonated_standard: false,
+                    legacy_native: false,
+                }
+        );
+    };
+    let borrowed = borrow_components(owned);
+    if borrowed.as_slice() == [NameComponent::Str("sorryAx")] {
+        class == AxiomClass::SorryAx
+    } else if let Some(std_kind) = match_standard_axiom_name(&borrowed) {
+        class == AxiomClass::Standard(std_kind)
+            || class
+                == AxiomClass::Other {
+                    impersonated_standard: true,
+                    legacy_native: false,
+                }
+    } else if has_native_segment(&borrowed) {
+        class == AxiomClass::Native
+    } else if is_legacy_native_axiom_name(&borrowed) {
+        class
+            == AxiomClass::Other {
+                impersonated_standard: false,
+                legacy_native: true,
+            }
+    } else {
+        class
+            == AxiomClass::Other {
+                impersonated_standard: false,
+                legacy_native: false,
+            }
+    }
+}
+
+fn assumption_kind_matches_name(
+    kind: AssumptionKind,
+    comps: Option<&[OwnedNameComponent]>,
+) -> bool {
+    let Some(owned) = comps else {
+        return true;
+    };
+    let borrowed = borrow_components(owned);
+    if borrowed.as_slice() == [NameComponent::Str("sorryAx")]
+        || match_standard_axiom_name(&borrowed).is_some()
+        || is_legacy_native_axiom_name(&borrowed)
+    {
+        return false;
+    }
+    has_native_segment(&borrowed) == (kind == AssumptionKind::Native)
+}
+
+fn req_unique_untruncated<'a>(items: impl IntoIterator<Item = &'a BoundedText>) -> Res<()> {
+    let mut seen = HashSet::new();
+    for item in items {
+        if !item.is_truncated() {
+            req(seen.insert(item.as_str()), F::InconsistentFlags)?;
+        }
+    }
+    Ok(())
+}
+
 fn parse_proof_analysis(
     val: JsonValue,
+    raw_targets: &[String],
     expected_targets: &[BoundedText],
 ) -> Res<ProofAnalysisOutcome> {
     match kind_of(&val)? {
@@ -1683,17 +2035,28 @@ fn parse_proof_analysis(
                 targets.len() == expected_targets.len(),
                 F::TargetCountMismatch,
             )?;
-            for (target_facts, expected_name) in targets.iter().zip(expected_targets) {
-                req(target_facts.target() == expected_name, F::TargetMismatch)?;
+            for ((target_facts, expected_name), raw_name) in
+                targets.iter().zip(expected_targets).zip(raw_targets)
+            {
+                req(
+                    target_facts.target() == expected_name
+                        && target_facts.target_name_sha256() == sha256(raw_name.as_bytes()),
+                    F::TargetMismatch,
+                )?;
             }
             let mut export_obj = obj(o.take("export_non_standard_axioms")?, BOUNDED_KEYS)?;
             let entries = export_obj.map_arr("entries", |item| {
                 let mut e = obj(item, "display_name con_ron_name")?;
+                let display_name = e.name_field("display_name")?;
+                let con_ron_name = e.name_field("con_ron_name")?;
+                validate_name_pair(&display_name, &con_ron_name)?;
                 Ok(ExportNonStandardAxiomEntry {
-                    display_name: e.name_field("display_name")?,
-                    con_ron_name: e.name_field("con_ron_name")?,
+                    display_name,
+                    con_ron_name,
                 })
             })?;
+            req_unique_untruncated(entries.iter().map(|e| &e.display_name))?;
+            req_unique_untruncated(entries.iter().map(|e| &e.con_ron_name))?;
             let any_name_truncated = entries
                 .iter()
                 .any(|e| e.display_name.is_truncated() || e.con_ron_name.is_truncated());
@@ -1703,12 +2066,39 @@ fn parse_proof_analysis(
                 entries,
                 any_name_truncated,
             )?;
+            let mut all_std = BTreeSet::new();
+            let mut all_imp = HashSet::new();
+            for target_facts in &targets {
+                let target_ns = u64::from(target_facts.has_sorry_ax())
+                    .saturating_add(target_facts.impersonated_standard_con_ron_names().len() as u64)
+                    .saturating_add(target_facts.legacy_native_con_ron_names().len() as u64)
+                    .saturating_add(target_facts.assumptions().total_count());
+                req(
+                    target_ns <= export_non_standard_axioms.total_count(),
+                    F::InconsistentFlags,
+                )?;
+                for &std_kind in target_facts.standard_axioms_used() {
+                    all_std.insert(std_kind);
+                }
+                for name in target_facts.impersonated_standard_con_ron_names() {
+                    all_imp.insert(name.as_str());
+                }
+            }
+            for &std_kind in &all_std {
+                req(!all_imp.contains(std_kind.as_str()), F::InconsistentFlags)?;
+            }
             if !export_non_standard_axioms.is_truncated() {
                 let export_names: HashSet<&str> = export_non_standard_axioms
                     .entries()
                     .iter()
                     .map(|e| e.con_ron_name.as_str())
                     .collect();
+                for &std_kind in &all_std {
+                    req(
+                        !export_names.contains(std_kind.as_str()),
+                        F::InconsistentFlags,
+                    )?;
+                }
                 for target_facts in &targets {
                     if target_facts.has_sorry_ax() {
                         req(export_names.contains("sorryAx"), F::InconsistentFlags)?;
@@ -1777,7 +2167,12 @@ fn parse_axiom_fact(val: JsonValue) -> Res<AxiomFact> {
     let mut o = obj(val, "name con_ron_name class canonical_digest")?;
     let name = o.name_field("name")?;
     let con_ron_name = o.name_field("con_ron_name")?;
+    let comps = validate_name_pair(&name, &con_ron_name)?;
     let class = parse_axiom_class(o.take("class")?)?;
+    req(
+        axiom_class_matches_name(class, comps.as_deref()),
+        F::InconsistentFlags,
+    )?;
     let canonical_digest = o.opt_digest_field("canonical_digest")?;
     let digest_ok = match class {
         AxiomClass::SorryAx => canonical_digest.is_none(),
@@ -1796,16 +2191,36 @@ fn parse_axiom_fact(val: JsonValue) -> Res<AxiomFact> {
 }
 
 const TARGET_KEYS: &str = concat!(
-    "target standard_axioms_used has_sorry_ax has_impersonated_standard ",
+    "target target_name_sha256 standard_axioms_used has_sorry_ax has_impersonated_standard ",
     "has_legacy_native has_native has_custom_other ",
     "impersonated_standard_con_ron_names legacy_native_con_ron_names ",
     "axioms assumptions sorry_direct_users"
 );
 const ASSUMP_KEYS: &str = "entries total_count truncated any_name_truncated full_sequence_sha256";
 
+fn validate_strict_allowlist(
+    names: &[BoundedText],
+    has_flag: bool,
+    allowed: impl Fn(&str) -> bool,
+) -> Res<HashSet<&str>> {
+    req(
+        names.len() <= 3 && (!names.is_empty()) == has_flag,
+        F::InconsistentFlags,
+    )?;
+    req(
+        names
+            .iter()
+            .all(|n| !n.is_truncated() && allowed(n.as_str()))
+            && names.windows(2).all(|w| w[0].as_str() < w[1].as_str()),
+        F::InconsistentFlags,
+    )?;
+    Ok(names.iter().map(BoundedText::as_str).collect())
+}
+
 fn parse_target_facts(val: JsonValue) -> Res<TargetAxiomFacts> {
     let mut o = obj(val, TARGET_KEYS)?;
     let target = o.name_field("target")?;
+    let target_name_sha256 = o.digest_field("target_name_sha256")?;
     let mut standard_axioms_used = BTreeSet::new();
     for raw_name in o.map_arr("standard_axioms_used", parse_str_val)? {
         let kind = StandardAxiomKind::from_str_name(&raw_name)
@@ -1821,22 +2236,35 @@ fn parse_target_facts(val: JsonValue) -> Res<TargetAxiomFacts> {
     let impersonated_standard_con_ron_names =
         o.map_arr("impersonated_standard_con_ron_names", parse_name_val)?;
     let legacy_native_con_ron_names = o.map_arr("legacy_native_con_ron_names", parse_name_val)?;
-    req(
-        impersonated_standard_con_ron_names.len() <= 3
-            && (!impersonated_standard_con_ron_names.is_empty()) == has_impersonated_standard
-            && legacy_native_con_ron_names.len() <= 3
-            && (!legacy_native_con_ron_names.is_empty()) == has_legacy_native,
-        F::InconsistentFlags,
+    let imp_set = validate_strict_allowlist(
+        &impersonated_standard_con_ron_names,
+        has_impersonated_standard,
+        |s| StandardAxiomKind::from_str_name(s).is_some(),
     )?;
+    let leg_set =
+        validate_strict_allowlist(&legacy_native_con_ron_names, has_legacy_native, |s| {
+            parse_rendered_display_name(s)
+                .is_some_and(|c| is_legacy_native_axiom_name(&borrow_components(&c)))
+        })?;
+    for kind in &standard_axioms_used {
+        req(!imp_set.contains(kind.as_str()), F::InconsistentFlags)?;
+    }
 
     let axioms = parse_bounded(o.take("axioms")?, MAX_AXIOMS_PER_TARGET, parse_axiom_fact)?;
+    req_unique_untruncated(axioms.entries.iter().map(|e| &e.name))?;
+    req_unique_untruncated(axioms.entries.iter().map(|e| &e.con_ron_name))?;
     let mut assump_obj = obj(o.take("assumptions")?, ASSUMP_KEYS)?;
     let any_name_truncated = assump_obj.bool_field("any_name_truncated")?;
     let assump_entries = assump_obj.map_arr("entries", |item| {
         let mut eo = obj(item, "name con_ron_name kind canonical_digest")?;
         let name = eo.name_field("name")?;
         let con_ron_name = eo.name_field("con_ron_name")?;
+        let comps = validate_name_pair(&name, &con_ron_name)?;
         let kind = eo.enum_field("kind", AssumptionKind::from_str_name)?;
+        req(
+            assumption_kind_matches_name(kind, comps.as_deref()),
+            F::InconsistentFlags,
+        )?;
         let canonical_digest = eo.digest_field("canonical_digest")?;
         req(
             any_name_truncated || !(name.is_truncated() || con_ron_name.is_truncated()),
@@ -1849,6 +2277,8 @@ fn parse_target_facts(val: JsonValue) -> Res<TargetAxiomFacts> {
             canonical_digest,
         })
     })?;
+    req_unique_untruncated(assump_entries.iter().map(|e| &e.name))?;
+    req_unique_untruncated(assump_entries.iter().map(|e| &e.con_ron_name))?;
     let inner_assumptions = finish_bounded(
         &mut assump_obj,
         MAX_ASSUMPTIONS_PER_TARGET,
@@ -1860,31 +2290,74 @@ fn parse_target_facts(val: JsonValue) -> Res<TargetAxiomFacts> {
         MAX_SORRY_USERS_PER_TARGET,
         parse_name_val,
     )?;
+    req_unique_untruncated(sorry_direct_users.entries.iter())?;
 
     let mut seen_std = BTreeSet::new();
-    let (mut seen_sorry, mut seen_imp, mut seen_leg, mut seen_nat, mut seen_cus) =
-        (false, false, false, false, false);
+    let mut seen_imp_names = HashSet::new();
+    let mut seen_leg_names = HashSet::new();
+    let mut seen_sorry = false;
+    let mut projected = Vec::new();
     for entry in &axioms.entries {
         match entry.class {
             AxiomClass::Standard(kind) => {
                 seen_std.insert(kind);
             }
             AxiomClass::SorryAx => seen_sorry = true,
-            AxiomClass::Native => seen_nat = true,
+            AxiomClass::Native => projected.push((entry, AssumptionKind::Native)),
             AxiomClass::Other {
                 impersonated_standard: true,
                 ..
-            } => seen_imp = true,
+            } => {
+                req(
+                    imp_set.contains(entry.con_ron_name.as_str()),
+                    F::InconsistentFlags,
+                )?;
+                seen_imp_names.insert(entry.con_ron_name.as_str());
+            }
             AxiomClass::Other {
                 legacy_native: true,
                 ..
-            } => seen_leg = true,
+            } => {
+                req(
+                    leg_set.contains(entry.con_ron_name.as_str()),
+                    F::InconsistentFlags,
+                )?;
+                seen_leg_names.insert(entry.con_ron_name.as_str());
+            }
             AxiomClass::Other {
                 impersonated_standard: false,
                 legacy_native: false,
-            } => seen_cus = true,
+            } => projected.push((entry, AssumptionKind::Custom)),
         }
     }
+    req(
+        projected.len() <= inner_assumptions.entries.len(),
+        F::InconsistentFlags,
+    )?;
+    if !axioms.truncated {
+        req(
+            projected.len() == inner_assumptions.entries.len()
+                && !inner_assumptions.truncated
+                && seen_imp_names == imp_set
+                && seen_leg_names == leg_set,
+            F::InconsistentFlags,
+        )?;
+    }
+    for ((ax, expected_kind), asmp) in projected.iter().zip(&inner_assumptions.entries) {
+        req(
+            ax.name == asmp.name
+                && ax.con_ron_name == asmp.con_ron_name
+                && *expected_kind == asmp.kind
+                && ax.canonical_digest == Some(asmp.canonical_digest),
+            F::InconsistentFlags,
+        )?;
+    }
+    let expected_axiom_total = (standard_axioms_used.len() as u64)
+        .checked_add(u64::from(has_sorry_ax))
+        .and_then(|v| v.checked_add(impersonated_standard_con_ron_names.len() as u64))
+        .and_then(|v| v.checked_add(legacy_native_con_ron_names.len() as u64))
+        .and_then(|v| v.checked_add(inner_assumptions.total_count));
+
     let as_nat = inner_assumptions
         .entries
         .iter()
@@ -1898,20 +2371,11 @@ fn parse_target_facts(val: JsonValue) -> Res<TargetAxiomFacts> {
         .iter()
         .any(|e| e.name.is_truncated() || e.con_ron_name.is_truncated());
 
-    let flags_consistent = inner_assumptions.total_count <= axioms.total_count
+    let flags_consistent = expected_axiom_total == Some(axioms.total_count)
+        && inner_assumptions.total_count <= axioms.total_count
         && seen_std.is_subset(&standard_axioms_used)
         && (!seen_sorry || has_sorry_ax)
-        && (!seen_imp || has_impersonated_standard)
-        && (!seen_leg || has_legacy_native)
-        && (!seen_nat || has_native)
-        && (!seen_cus || has_custom_other)
-        && (axioms.truncated
-            || (seen_std == standard_axioms_used
-                && seen_sorry == has_sorry_ax
-                && seen_imp == has_impersonated_standard
-                && seen_leg == has_legacy_native
-                && seen_nat == has_native
-                && seen_cus == has_custom_other))
+        && (axioms.truncated || (seen_std == standard_axioms_used && seen_sorry == has_sorry_ax))
         && (!as_nat || has_native)
         && (!as_cus || has_custom_other)
         && (inner_assumptions.truncated
@@ -1924,6 +2388,7 @@ fn parse_target_facts(val: JsonValue) -> Res<TargetAxiomFacts> {
 
     Ok(TargetAxiomFacts {
         target,
+        target_name_sha256,
         standard_axioms_used,
         has_sorry_ax,
         has_impersonated_standard,
@@ -1952,6 +2417,7 @@ fn parse_comparison_fact(val: JsonValue) -> Res<TargetComparisonFact> {
                 proposition_text: parse_bounded_text(
                     o.take("proposition_text")?,
                     MAX_RENDERED_PROPOSITION_CHARS,
+                    false,
                 )?,
                 target_type_digest: o.digest_field("target_type_digest")?,
                 compared_dep_count: o.u64_field("compared_dep_count")?,
@@ -1966,8 +2432,11 @@ fn parse_comparison_fact(val: JsonValue) -> Res<TargetComparisonFact> {
             })
         }
         "aborted_by_sibling_failure" => {
-            let mut o = obj(val, "kind failing_target failing_kind")?;
+            let mut o = obj(val, "kind failing_target_index failing_target failing_kind")?;
+            let failing_target_index = usize::try_from(o.u64_field("failing_target_index")?)
+                .map_err(|_| ferr(F::InvalidField, "failing_target_index"))?;
             Ok(TargetComparisonFact::AbortedBySiblingFailure {
+                failing_target_index,
                 failing_target: o.name_field("failing_target")?,
                 failing_kind: o.enum_field("failing_kind", CompareMismatchKind::from_str_name)?,
             })

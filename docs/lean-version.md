@@ -89,10 +89,16 @@ against `toolchain/lean.toml` by `xtask/src/pins.rs`), `krino-export`
 orchestrates bounded proof-side and independent statement-side exports through
 `krino-job`, and `krino-check-runner` implements the host dual-checker and
 single-checker runners, worker protocol, and pinned-toolchain frozen-sample CI
-runs; acceptance policy evaluation remains planned; see
+runs; pure-data acceptance policy resolution, cross-process analysis facts, and
+the exhaustive verdict combination table are implemented in `krino-check`
+(`crates/krino-check/src/policy.rs`, `crates/krino-check/src/facts.rs`, and
+`crates/krino-check/src/verdict.rs`), while check-record serialization,
+staleness evaluation, and the host trusted-base declaration remain planned; see
 [Export and sealing](features/checking/export-sealing.md),
-[Dual proof checkers and synthesis](features/checking/dual-checkers.md), and
-[Proof analysis and statement comparison](features/checking/analysis-comparison.md). When
+[Dual proof checkers and synthesis](features/checking/dual-checkers.md),
+[Proof analysis and statement comparison](features/checking/analysis-comparison.md),
+and
+[Acceptance policy, check records, and staleness](features/checking/policy-record-staleness.md). When
 the release changes, the accepted format changes with it; two formats are never
 accepted at the same time.
 

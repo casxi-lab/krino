@@ -248,11 +248,18 @@ impl TargetAxiomAnalysis {
 /// represents an uncomputed or failed analysis.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportAnalysis {
+    proof_sha256: Digest,
     targets: Vec<TargetAxiomAnalysis>,
     export_declared_non_standard_axioms: Vec<NameId>,
 }
 
 impl ExportAnalysis {
+    /// SHA-256 digest of the [`ParsedExport`] from which this analysis was
+    /// computed.
+    pub const fn proof_sha256(&self) -> Digest {
+        self.proof_sha256
+    }
+
     /// Per-target analysis results in the exact order requested.
     pub fn targets(&self) -> &[TargetAxiomAnalysis] {
         &self.targets
@@ -472,6 +479,7 @@ fn analyze_target_ids(
     }
     let export_declared_non_standard_axioms = ctx.collect_export_non_standard_axioms()?;
     Ok(ExportAnalysis {
+        proof_sha256: export.summary().sha256,
         targets: out,
         export_declared_non_standard_axioms,
     })
@@ -764,10 +772,7 @@ impl AnalysisCtx<'_> {
                         canonical_digest: Some(digest),
                     });
                 }
-            } else if comps
-                .iter()
-                .any(|c| matches!(c, NameComponent::Str("_native")))
-            {
+            } else if has_native_segment(&comps) {
                 axioms.push(AxiomRecord {
                     name: ax_id,
                     class: AxiomClass::Native,
@@ -809,7 +814,7 @@ impl AnalysisCtx<'_> {
     }
 }
 
-fn match_standard_axiom_name(comps: &[NameComponent<'_>]) -> Option<StandardAxiomKind> {
+pub(crate) fn match_standard_axiom_name(comps: &[NameComponent<'_>]) -> Option<StandardAxiomKind> {
     match comps {
         [NameComponent::Str("propext")] => Some(StandardAxiomKind::Propext),
         [
@@ -823,7 +828,13 @@ fn match_standard_axiom_name(comps: &[NameComponent<'_>]) -> Option<StandardAxio
     }
 }
 
-fn is_legacy_native_axiom_name(comps: &[NameComponent<'_>]) -> bool {
+pub(crate) fn has_native_segment(comps: &[NameComponent<'_>]) -> bool {
+    comps
+        .iter()
+        .any(|c| matches!(c, NameComponent::Str("_native")))
+}
+
+pub(crate) fn is_legacy_native_axiom_name(comps: &[NameComponent<'_>]) -> bool {
     matches!(
         comps,
         [

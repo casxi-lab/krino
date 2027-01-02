@@ -71,7 +71,9 @@ attribution, bounded zero-dependency JSON/LSP framing, and managed interactive
 single-pass retained export loading, canonical JCS/SHA-256 sealing, safe
 private check handoff, `.olean` rejection, pure-byte statement-side source
 rewriting, proof-side axiom and standard-axiom canonical digest analysis,
-statement-side comparison, and bounded safe proposition rendering;
+statement-side comparison, bounded safe proposition rendering, pure-data
+acceptance policy resolution, cross-process analysis facts, and exhaustive
+verdict evaluation;
 `krino-check-runner`, which runs the pinned dual proof checkers (`con-ron` and
 `leanchecker-paranoid`) through `krino-job` on a Linux host for development;
 `krino-export`, which runs pinned `lean` and `leanexport` jobs through

@@ -80,7 +80,8 @@ fn parse_non_standard_line(body: &str) -> Option<ConRonDeclineParsed> {
     {
         is_ascii_digits(digits).then_some(None)?
     } else {
-        Some(split_fold_position(right.strip_prefix("[at axiom ")?)?).filter(|n| !n.is_empty())
+        let name = split_fold_position(right.strip_prefix("[at axiom ")?)?;
+        (!name.is_empty()).then_some(Some(name))?
     };
     let (name, tactic) = match left.strip_suffix(TACTIC_SUFFIX) {
         Some(without_suffix) => {
@@ -843,6 +844,10 @@ fn evaluate_level9_target(
             has_untruncated_name(impersonated_names, con_ron_name),
             export_contains_axiom(export_non_standard, con_ron_name),
         ),
+        // Defensive branch: on pinned `con-ron`, standard-axiom and legacy-native
+        // names are intercepted before `non_std_axiom_msg`, so this arm only fires
+        // on synthetic stderr; keeping it prevents misclassifying an in-closure
+        // impersonated or legacy-native axiom as `ExportDeclinedByOtherDeclaration`.
         ConRonDeclineParsed::NonStandardAxiom { con_ron_name, .. } => (
             has_untruncated_name(impersonated_names, con_ron_name)
                 || has_untruncated_name(legacy_names, con_ron_name),

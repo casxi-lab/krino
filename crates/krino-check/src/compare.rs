@@ -23,6 +23,7 @@ use crate::export::{
 };
 use crate::render::{self, BoundedText, RenderedProposition};
 use crate::seal::CheckedHandoff;
+use crate::sha256::Digest;
 
 macro_rules! id_newtype {
     ($($name:ident($inner:ty)),+ $(,)?) => {
@@ -81,6 +82,8 @@ impl TargetComparison {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportComparison {
     scope: ComparisonScope,
+    proof_sha256: Digest,
+    statement_sha256: Digest,
     targets: Vec<TargetComparison>,
     expr_comparison_steps: usize,
     level_comparison_steps: usize,
@@ -89,6 +92,14 @@ pub struct ExportComparison {
 impl ExportComparison {
     pub fn scope(&self) -> ComparisonScope {
         self.scope
+    }
+    /// SHA-256 digest of the proof-side [`ParsedExport`] compared.
+    pub const fn proof_sha256(&self) -> Digest {
+        self.proof_sha256
+    }
+    /// SHA-256 digest of the statement-side [`ParsedExport`] compared.
+    pub const fn statement_sha256(&self) -> Digest {
+        self.statement_sha256
     }
     pub fn targets(&self) -> &[TargetComparison] {
         &self.targets
@@ -157,23 +168,32 @@ define_compare_error_kind! {
     IndexOverflow => "combined export table size exceeds u32 index space",
 }
 
-/// Structured fail-closed error returned by statement comparison.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompareError {
+struct CompareErrorInner {
     kind: CompareErrorKind,
+    target_index: Option<usize>,
     target: Option<BoundedText>,
     subject: Option<BoundedText>,
+    proof_sha256: Option<Digest>,
+    statement_sha256: Option<Digest>,
     message: String,
 }
 
+/// Structured fail-closed error returned by statement comparison.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompareError(Box<CompareErrorInner>);
+
 impl CompareError {
     fn new(kind: CompareErrorKind, subject: Option<BoundedText>, msg: impl Into<String>) -> Self {
-        Self {
+        Self(Box::new(CompareErrorInner {
             kind,
+            target_index: None,
             target: None,
             subject,
+            proof_sha256: None,
+            statement_sha256: None,
             message: msg.into(),
-        }
+        }))
     }
     fn bare(kind: CompareErrorKind, msg: impl Into<String>) -> Self {
         Self::new(kind, None, msg)
@@ -186,38 +206,67 @@ impl CompareError {
     ) -> Self {
         Self::new(kind, Some(render::render_name_bounded(exp, id)), msg)
     }
-    fn with_target(mut self, target: BoundedText) -> Self {
-        self.target = Some(target);
+    fn with_target_at(mut self, index: usize, target: BoundedText) -> Self {
+        self.0.target_index = Some(index);
+        self.0.target = Some(target);
+        self
+    }
+    fn with_export_digests(mut self, proof: Digest, statement: Digest) -> Self {
+        self.0.proof_sha256 = Some(proof);
+        self.0.statement_sha256 = Some(statement);
+        self
+    }
+    fn with_optional_digests(mut self, proof: Option<Digest>, statement: Option<Digest>) -> Self {
+        self.0.proof_sha256 = proof;
+        self.0.statement_sha256 = statement;
         self
     }
     pub fn kind(&self) -> CompareErrorKind {
-        self.kind
+        self.0.kind
+    }
+    pub const fn target_index(&self) -> Option<usize> {
+        self.0.target_index
     }
     pub fn target(&self) -> Option<&BoundedText> {
-        self.target.as_ref()
+        self.0.target.as_ref()
     }
     pub fn subject(&self) -> Option<&BoundedText> {
-        self.subject.as_ref()
+        self.0.subject.as_ref()
+    }
+    pub const fn proof_sha256(&self) -> Option<Digest> {
+        self.0.proof_sha256
+    }
+    pub const fn statement_sha256(&self) -> Option<Digest> {
+        self.0.statement_sha256
     }
     pub fn message(&self) -> &str {
-        &self.message
+        &self.0.message
     }
 }
 
 impl fmt::Display for CompareError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match (&self.target, &self.subject) {
+        let inner = &*self.0;
+        match (&inner.target, &inner.subject) {
             (Some(t), Some(s)) if t != s => write!(
                 f,
                 "{} (target {}, subject {}): {}",
-                self.kind,
+                inner.kind,
                 t.as_str(),
                 s.as_str(),
-                self.message
+                inner.message
             ),
-            (_, Some(s)) => write!(f, "{} ({}): {}", self.kind, s.as_str(), self.message),
-            (Some(t), None) => write!(f, "{} (target {}): {}", self.kind, t.as_str(), self.message),
-            (None, None) => write!(f, "{}: {}", self.kind, self.message),
+            (_, Some(s)) => write!(f, "{} ({}): {}", inner.kind, s.as_str(), inner.message),
+            (Some(t), None) => {
+                write!(
+                    f,
+                    "{} (target {}): {}",
+                    inner.kind,
+                    t.as_str(),
+                    inner.message
+                )
+            }
+            (None, None) => write!(f, "{}: {}", inner.kind, inner.message),
         }
     }
 }
@@ -1171,6 +1220,8 @@ impl<'a> CompareCtx<'a> {
     fn finish(self, scope: ComparisonScope, targets: Vec<TargetComparison>) -> ExportComparison {
         ExportComparison {
             scope,
+            proof_sha256: self.proof.summary().sha256,
+            statement_sha256: self.stmt.summary().sha256,
             targets,
             expr_comparison_steps: self.expr_steps,
             level_comparison_steps: self.level_steps,
@@ -1211,13 +1262,15 @@ pub fn compare_exports(
     statement: &ParsedExport,
 ) -> Result<ExportComparison, CompareError> {
     use CompareErrorKind as E;
+    let (proof_sha, stmt_sha) = (proof.summary().sha256, statement.summary().sha256);
+    let stamp = |e: CompareError| e.with_export_digests(proof_sha, stmt_sha);
     if proof.targets().is_empty() || statement.targets().is_empty() {
-        return Err(CompareError::bare(
+        return Err(stamp(CompareError::bare(
             E::EmptyTargets,
             "both exports must declare targets",
-        ));
+        )));
     }
-    let mut ctx = CompareCtx::new(proof, statement)?;
+    let mut ctx = CompareCtx::new(proof, statement).map_err(stamp)?;
     if proof.targets().len() != statement.targets().len()
         || proof
             .targets()
@@ -1225,13 +1278,13 @@ pub fn compare_exports(
             .zip(statement.targets())
             .any(|(&p, &s)| ctx.joint.proof(ProofNameId(p)) != ctx.joint.stmt(StmtNameId(s)))
     {
-        return Err(CompareError::bare(
+        return Err(stamp(CompareError::bare(
             E::TargetListMismatch,
             "target lists differ",
-        ));
+        )));
     }
     let mut targets = Vec::with_capacity(proof.targets().len());
-    for (&p, &s) in proof.targets().iter().zip(statement.targets()) {
+    for (index, (&p, &s)) in proof.targets().iter().zip(statement.targets()).enumerate() {
         let target_text = render::render_name_bounded(statement, s);
         let res = ctx
             .compare_target(
@@ -1239,7 +1292,7 @@ pub fn compare_exports(
                 Some(ProofNameId(p)),
                 Some(StmtNameId(s)),
             )
-            .map_err(|e| e.with_target(target_text))?;
+            .map_err(|e| stamp(e.with_target_at(index, target_text)))?;
         targets.push(res);
     }
     Ok(ctx.finish(ComparisonScope::AllExportTargets, targets))
@@ -1252,11 +1305,13 @@ pub fn compare_export_targets(
     targets: &[&str],
 ) -> Result<ExportComparison, CompareError> {
     use CompareErrorKind as E;
+    let (proof_sha, stmt_sha) = (proof.summary().sha256, statement.summary().sha256);
+    let stamp = |e: CompareError| e.with_export_digests(proof_sha, stmt_sha);
     if targets.is_empty() {
-        return Err(CompareError::bare(
+        return Err(stamp(CompareError::bare(
             E::EmptyTargets,
             "requires at least one target",
-        ));
+        )));
     }
     let mut seen = HashSet::with_capacity(targets.len());
     for &t in targets {
@@ -1265,22 +1320,22 @@ pub fn compare_export_targets(
                 &[NameComponent::Str(t)],
                 render::MAX_RENDERED_NAME_CHARS,
             );
-            return Err(CompareError::bare(
+            return Err(stamp(CompareError::bare(
                 E::InvalidTarget,
                 format!("invalid target {}", safe.as_str()),
-            ));
+            )));
         }
         if !seen.insert(t) {
             let safe = render_dotted_target(t);
-            return Err(CompareError::bare(
+            return Err(stamp(CompareError::bare(
                 E::DuplicateTarget,
                 format!("duplicate target {}", safe.as_str()),
-            ));
+            )));
         }
     }
-    let mut ctx = CompareCtx::new(proof, statement)?;
+    let mut ctx = CompareCtx::new(proof, statement).map_err(stamp)?;
     let mut results = Vec::with_capacity(targets.len());
-    for &t in targets {
+    for (index, &t) in targets.iter().enumerate() {
         let (pid, sid) = (
             proof.resolve_target(t).map(ProofNameId),
             statement.resolve_target(t).map(StmtNameId),
@@ -1291,7 +1346,7 @@ pub fn compare_export_targets(
             .unwrap_or_else(|| render_dotted_target(t));
         let res = ctx
             .compare_target(t, pid, sid)
-            .map_err(|e| e.with_target(target_text))?;
+            .map_err(|e| stamp(e.with_target_at(index, target_text)))?;
         results.push(res);
     }
     Ok(ctx.finish(ComparisonScope::SelectedTargets, results))
@@ -1304,21 +1359,25 @@ pub fn compare_handoff(
     limits: ExportLimits,
 ) -> Result<ExportComparison, CompareError> {
     use CompareErrorKind as E;
+    let manifest = handoff.manifest();
+    let proof_sha = Some(manifest.proof.sha256);
+    let stmt_sha = manifest.statement.as_ref().map(|s| s.sha256);
+    let stamp = |e: CompareError| e.with_optional_digests(proof_sha, stmt_sha);
     if handoff.statement_path().is_none() {
-        return Err(CompareError::bare(
+        return Err(stamp(CompareError::bare(
             E::MissingStatementExport,
             "no statement export",
-        ));
+        )));
     }
-    let proof =
-        load_proof_from_handoff(handoff, limits).map_err(|e| compare_load_error("proof", e))?;
+    let proof = load_proof_from_handoff(handoff, limits)
+        .map_err(|e| stamp(compare_load_error("proof", e)))?;
     let Some(statement) = load_statement_from_handoff(handoff, limits)
-        .map_err(|e| compare_load_error("statement", e))?
+        .map_err(|e| stamp(compare_load_error("statement", e)))?
     else {
-        return Err(CompareError::bare(
+        return Err(stamp(CompareError::bare(
             E::MissingStatementExport,
             "no statement export",
-        ));
+        )));
     };
     let mut cmp = compare_exports(&proof, &statement)?;
     cmp.scope = ComparisonScope::AllManifestTargets;
