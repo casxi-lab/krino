@@ -35,7 +35,8 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
   bounded by `request_cancel_grace_ns` (`HungRequest` teardown), and otherwise
   only by an explicit wall-time budget if configured. The `mpsc::channel` from
   the reader thread to the main loop has no message-count cap; `HostBackend`
-  when `JobBudget::memory_hard_bytes` is `Some(...)`. Because `JobBudget::new`
+  applies a cgroup `MemoryMax` limit **only** when
+  `JobBudget::memory_hard_bytes` is `Some(...)`. Because `JobBudget::new`
   defaults `memory_hard_bytes` to `None`, neither the reader-to-main channel nor
   background elaboration threads have a cgroup memory cap by default; callers
   handling untrusted inputs should configure an explicit `memory_hard_bytes`
@@ -76,10 +77,11 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
   Untrusted values echoed in descriptor/notification protocol errors or
   `Overflowed.method` are debug-escaped and truncated to `64` bytes; transport
   response/poll errors returned from `HostElabTransport` are debug-escaped and
-  truncated to `256` bytes so filenames and error kinds remain readable while
-  preventing terminal control-sequence injection. Assembled source text is stored as
-  a separate raw UTF-8 file (`src-blob-<seq>.txt`, up to
-  `MAX_ASSEMBLED_TEXT_BYTES = 4.25 MiB`) referenced by descriptor from
+  truncated to `256` bytes to prevent terminal control-sequence injection while
+  keeping normal filenames and error kinds readable (an adversarial overlong
+  filename can still cause the trailing error detail to be truncated). Assembled
+  source text is stored as a separate raw UTF-8 file (`src-blob-<seq>.txt`, up
+  to `MAX_ASSEMBLED_TEXT_BYTES = 4.25 MiB`) referenced by descriptor from
   `req-blob-<seq>.json` so multi-megabyte problems never hit the `1 MiB` JSON
   string parser limit. Settled per-request blobs are removed immediately, and
   response blobs are accepted only for in-flight request IDs with exact filename
@@ -269,7 +271,8 @@ cancellations:
    `status=cancelled` when the pending queue is empty so it cannot trip
    `HungRequest`. Unchanged prefix commands reuse snapshots without triggering
    `HungRequest`; any lingering background elaboration thread remains bounded
-   `memory_hard_bytes` is `Some(_)`) and worker lifetime budgets.
+   only by configured cgroup memory (when `memory_hard_bytes` is `Some(_)`) and
+   worker lifetime budgets.
 3. **Cancel grace exceeded (`HungRequest` teardown)**: because tier 1 never
    fabricates `cancelled`, any forwarded user cancel whose remaining elaboration
    exceeds `request_cancel_grace_ns`—whether due to uncooperative `IO` or normal

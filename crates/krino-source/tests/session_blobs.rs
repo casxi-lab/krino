@@ -767,6 +767,47 @@ fn transport_rejects_unexpected_resp_id_mismatched_filename_and_preserves_comple
         blobs_dir.join(LATEST_SOURCE_VERSION_FILE).exists(),
         "mismatched filename must not delete latest-source-version.txt"
     );
+
+    // 2b. Active request ID 2 with valid resp-blob-2.json on disk, but descriptor kind == "req"
+    //     (!= "resp") -> ProtocolError("unexpected kind"), blob not accepted or deleted.
+    let req2 = krino_job::ElabRequest {
+        id: ElabRequestId::new(2).unwrap(),
+        source_version: 2,
+        payload: "req".to_owned(),
+    };
+    transport.send_request(&req2).unwrap();
+    let mut wrong_kind_desc = write_response_blob(
+        &blobs_dir,
+        2,
+        &json_obj(vec![("ok", JsonValue::Bool(true))]),
+    )
+    .unwrap();
+    wrong_kind_desc.kind = "req".to_owned();
+    write_file_atomic(
+        &inc_dir,
+        "resp-2.txt",
+        format!(
+            "id=2\nsource=2\npid=42\nseq=2\nstatus=ok\npayload={}\n",
+            wrong_kind_desc.encode()
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let resps2b = transport.poll_responses().unwrap();
+    assert_eq!(resps2b.len(), 1);
+    assert!(
+        matches!(
+            &resps2b[0].kind,
+            ElabResponseKind::ProtocolError(msg) if msg.contains("unexpected kind")
+        ),
+        "expected ProtocolError('unexpected kind') for kind != resp, got: {:?}",
+        resps2b[0].kind
+    );
+    assert_eq!(transport.verified_resp_body_count(), 0);
+    assert!(
+        blobs_dir.join(&wrong_kind_desc.filename).exists(),
+        "rejected non-resp descriptor must not delete blob file"
+    );
     transport.finish_incarnation(job);
     assert!(transport.cleanup_all().is_empty());
 
@@ -2132,9 +2173,13 @@ mod unix_worker_tests {
 
     #[test]
     fn worker_settles_orphan_superseded_and_user_cancelled_then_edited_without_hang() {
-        // Sub-case A: A is in-flight, B (v2) is submitted and immediately cancelled before
-        // dispatch -> BOTH A and B settle cancelled immediately without waiting for Lean's
-        // reply to A, and C (v3) completes on the same worker PID.
+        // Sub-case A: verifies that an in-flight superseded request (A) whose superseding edit
+        // (B, v2) is immediately cancelled, and a newly submitted request (req-4, v3) that is
+        // immediately user-cancelled, both settle without hanging while preserving the same worker
+        // PID for a subsequent edit (C, v4). Even with SIGSTOP synchronization, the worker may
+        // legitimately pause between listing cancel-* and req-*, so the mock accepts both valid
+        // interleavings (cancel-first vs. forward-first) and asserts strict per-path invariants
+        // while never replying to A's waitForDiagnostics request.
         {
             let root = TempDir::new("worker-edit-cancel-orphan");
             let inc_dir = root.0.join("inc-1");
@@ -2145,6 +2190,7 @@ mod unix_worker_tests {
 
             let (tx_wait1_seen, rx_wait1_seen) = std::sync::mpsc::channel();
             let (tx_cancel1_seen, rx_cancel1_seen) = std::sync::mpsc::channel();
+            let (tx_summary, rx_summary) = std::sync::mpsc::channel();
             let mock = FifoMockServer::new(&root.0, None);
             let server_handle = mock.spawn_handler(move |r, w| {
                 let init = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
@@ -2163,35 +2209,111 @@ mod unix_worker_tests {
                 let w1_id = wait1.get("id").and_then(JsonValue::as_u64).unwrap();
                 tx_wait1_seen.send(w1_id).unwrap();
 
-                // Expect $/cancelRequest for w1_id (NEVER reply to w1_id!).
-                let cancel1 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
-                assert_eq!(
-                    cancel1.get("method").and_then(JsonValue::as_str),
-                    Some("$/cancelRequest")
-                );
-                assert_eq!(
-                    cancel1
-                        .get("params")
-                        .and_then(|p| p.get("id"))
-                        .and_then(JsonValue::as_u64),
-                    Some(w1_id)
-                );
-                tx_cancel1_seen.send(()).unwrap();
+                let mut did_change_versions: Vec<i64> = Vec::new();
+                let mut wait_by_ver: std::collections::BTreeMap<i64, u64> =
+                    std::collections::BTreeMap::new();
+                let mut ver_by_wait_id: std::collections::BTreeMap<u64, i64> =
+                    std::collections::BTreeMap::new();
+                let mut cancelled_ids: Vec<u64> = Vec::new();
+                let mut replied_ids: Vec<u64> = Vec::new();
 
-                // Now handle C (v3) cleanly.
-                let change3 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
-                assert_eq!(
-                    change3.get("method").and_then(JsonValue::as_str),
-                    Some("textDocument/didChange")
-                );
-                let wait3 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
-                let w3_id = wait3.get("id").and_then(JsonValue::as_u64).unwrap();
-                send_raw_lsp_frame(
-                    w,
-                    format!(r#"{{"jsonrpc":"2.0","id":{w3_id},"result":{{}}}}"#).as_bytes(),
-                )
-                .unwrap();
-                while let Ok(Some(_)) = read_raw_lsp_frame(r) {}
+                while let Ok(Some(raw)) = read_raw_lsp_frame(r) {
+                    let msg = parse_json_bytes(&raw).unwrap();
+                    match msg.get("method").and_then(JsonValue::as_str) {
+                        Some("textDocument/didChange") => {
+                            let ver = msg
+                                .get("params")
+                                .and_then(|p| p.get("textDocument"))
+                                .and_then(|td| td.get("version"))
+                                .and_then(JsonValue::as_i64)
+                                .expect("didChange version");
+                            assert!(
+                                matches!(ver, 2 | 3 | 4),
+                                "unexpected didChange version {ver}"
+                            );
+                            assert!(
+                                did_change_versions.last().is_none_or(|&prev| ver > prev),
+                                "didChange versions must strictly increase: {did_change_versions:?} then {ver}"
+                            );
+                            did_change_versions.push(ver);
+                        }
+                        Some("textDocument/waitForDiagnostics") => {
+                            let wid = msg.get("id").and_then(JsonValue::as_u64).expect("wait id");
+                            let ver = msg
+                                .get("params")
+                                .and_then(|p| p.get("version"))
+                                .and_then(JsonValue::as_i64)
+                                .expect("wait version");
+                            assert_eq!(
+                                did_change_versions.last(),
+                                Some(&ver),
+                                "waitForDiagnostics v{ver} must follow didChange v{ver}"
+                            );
+                            assert!(
+                                wait_by_ver.insert(ver, wid).is_none(),
+                                "duplicate waitForDiagnostics for v{ver}"
+                            );
+                            ver_by_wait_id.insert(wid, ver);
+                            if ver == 4 {
+                                send_raw_lsp_frame(
+                                    w,
+                                    format!(r#"{{"jsonrpc":"2.0","id":{wid},"result":{{}}}}"#)
+                                        .as_bytes(),
+                                )
+                                .unwrap();
+                                replied_ids.push(wid);
+                            }
+                        }
+                        Some("$/cancelRequest") => {
+                            let cid = msg
+                                .get("params")
+                                .and_then(|p| p.get("id"))
+                                .and_then(JsonValue::as_u64)
+                                .expect("cancel id");
+                            cancelled_ids.push(cid);
+                            if cid == w1_id {
+                                // Never reply to w1_id: verifies orphan superseded settlement.
+                                tx_cancel1_seen.send(()).unwrap();
+                            } else if let Some(&ver) = ver_by_wait_id.get(&cid) {
+                                assert!(
+                                    matches!(ver, 2 | 3),
+                                    "unexpected $/cancelRequest for v{ver}"
+                                );
+                                send_raw_lsp_frame(
+                                    w,
+                                    format!(
+                                        r#"{{"jsonrpc":"2.0","id":{cid},"error":{{"code":-32800,"message":"Request cancelled"}}}}"#
+                                    )
+                                    .as_bytes(),
+                                )
+                                .unwrap();
+                                replied_ids.push(cid);
+                            } else {
+                                panic!("unexpected $/cancelRequest for unknown lsp id {cid}");
+                            }
+                        }
+                        Some("shutdown") => {
+                            if let Some(sid) = msg.get("id").and_then(JsonValue::as_u64) {
+                                let _ = send_raw_lsp_frame(
+                                    w,
+                                    format!(r#"{{"jsonrpc":"2.0","id":{sid},"result":null}}"#)
+                                        .as_bytes(),
+                                );
+                            }
+                        }
+                        Some("exit") => break,
+                        other => panic!("unexpected LSP method in Sub-case A: {other:?}"),
+                    }
+                }
+                tx_summary
+                    .send((
+                        w1_id,
+                        did_change_versions,
+                        wait_by_ver,
+                        cancelled_ids,
+                        replied_ids,
+                    ))
+                    .unwrap();
             });
 
             write_file_atomic(&blobs_dir, LATEST_SOURCE_VERSION_FILE, b"1\n").unwrap();
@@ -2201,8 +2323,8 @@ mod unix_worker_tests {
                 .recv_timeout(Duration::from_secs(10))
                 .expect("mock did not receive wait1");
 
-            // Pause worker (confirmed T state) so all four host files appear atomically in exact
-            // real host write order: version marker -> cancel-1 -> req-2 -> cancel-2.
+            // Pause worker (confirmed T state) and write host files in real host write order:
+            // version marker -> cancel-1 -> req-2 -> cancel-2.
             {
                 let pause = PausedChildGuard::pause(&child);
                 write_file_atomic(&blobs_dir, LATEST_SOURCE_VERSION_FILE, b"2\n").unwrap();
@@ -2228,8 +2350,7 @@ mod unix_worker_tests {
                 .recv_timeout(Duration::from_secs(5))
                 .expect("expected $/cancelRequest for orphaned superseded A");
 
-            // Also verify same-tick user cancel of a brand-new queued request (req-4 + cancel-4)
-            // settles immediately without forwarding didChange(v4) to the mock server.
+            // Verify user cancel of a newly written request (req-4, v3) also settles cleanly.
             {
                 let pause = PausedChildGuard::pause(&child);
                 write_file_atomic(&blobs_dir, LATEST_SOURCE_VERSION_FILE, b"3\n").unwrap();
@@ -2252,11 +2373,57 @@ mod unix_worker_tests {
                 Duration::from_secs(10),
             );
             assert!(resp3.contains("status=ok"), "resp3={resp3}");
-            assert_eq!(parse_pid(&resp1), parse_pid(&resp3));
+            let pid = parse_pid(&resp1);
+            assert_eq!(parse_pid(&resp2), pid);
+            assert_eq!(parse_pid(&resp4), pid);
+            assert_eq!(parse_pid(&resp3), pid);
 
             write_file_atomic(&inc_dir, "shutdown.txt", b"shutdown\n").unwrap();
             assert!(child.wait().unwrap().success());
             server_handle.join().unwrap();
+
+            let (w1_id, did_change_versions, wait_by_ver, cancelled_ids, replied_ids) = rx_summary
+                .recv_timeout(Duration::from_secs(5))
+                .expect("missing mock summary");
+            assert!(
+                !replied_ids.contains(&w1_id),
+                "w1 must never receive a reply yet still settle cancelled"
+            );
+            assert_eq!(
+                cancelled_ids.iter().filter(|&&id| id == w1_id).count(),
+                1,
+                "w1 must receive exactly one $/cancelRequest"
+            );
+            assert_eq!(
+                did_change_versions.last(),
+                Some(&4),
+                "final edit v4 must be forwarded last: {did_change_versions:?}"
+            );
+            assert!(
+                wait_by_ver.contains_key(&4),
+                "final edit v4 must forward waitForDiagnostics"
+            );
+            for ver in [2i64, 3i64] {
+                if did_change_versions.contains(&ver) {
+                    let wid = *wait_by_ver
+                        .get(&ver)
+                        .unwrap_or_else(|| panic!("forwarded didChange v{ver} missing wait"));
+                    assert_eq!(
+                        cancelled_ids.iter().filter(|&&id| id == wid).count(),
+                        1,
+                        "forward-first v{ver} must receive its own $/cancelRequest"
+                    );
+                    assert!(
+                        replied_ids.contains(&wid),
+                        "forward-first v{ver} must be answered only after $/cancelRequest"
+                    );
+                } else {
+                    assert!(
+                        !wait_by_ver.contains_key(&ver),
+                        "cancel-first v{ver} must not forward waitForDiagnostics"
+                    );
+                }
+            }
             blobs.finish(job);
         }
 
