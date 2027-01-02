@@ -80,6 +80,8 @@ reverification, `.olean` rejection, pure-byte statement-side source rewriting
 and verification, proof-side axiom/`sorryAx`/`_native`/legacy-native and
 `krino.canon/0` standard-axiom transitive digest analysis
 (`crates/krino-check/src/analyze.rs` and `crates/krino-check/src/canon.rs`),
+statement-side comparison and bounded safe proposition rendering
+(`crates/krino-check/src/compare.rs` and `crates/krino-check/src/render.rs`),
 plus compiled proof-checker pins, exit-code classification, exhaustive 5x4
 six-state synthesis, and no-follow binary verification/staging
 (`crates/krino-check/src/checker.rs`, whose three pinned constants are checked
@@ -87,7 +89,7 @@ against `toolchain/lean.toml` by `xtask/src/pins.rs`), `krino-export`
 orchestrates bounded proof-side and independent statement-side exports through
 `krino-job`, and `krino-check-runner` implements the host dual-checker and
 single-checker runners, worker protocol, and pinned-toolchain frozen-sample CI
-runs; statement comparison and acceptance policy remain planned; see
+runs; acceptance policy evaluation remains planned; see
 [Export and sealing](features/checking/export-sealing.md),
 [Dual proof checkers and synthesis](features/checking/dual-checkers.md), and
 [Proof analysis and statement comparison](features/checking/analysis-comparison.md). When
@@ -160,8 +162,9 @@ A change of the release updates these together:
    the pinned `krino.canon/0` standard-axiom digests in
    `crates/krino-check/src/analyze.rs` and
    [Proof analysis and statement comparison](features/checking/analysis-comparison.md)
-   (verified against the pinned toolchain by `leanexport_analyze.rs` and
-   `leanexport_compare.rs` during the `lean` step).
+   (verified against the pinned toolchain by `leanexport_analyze.rs` during the
+   `lean` step, alongside `leanexport_compare.rs` verifying statement
+   comparison on the pinned toolchain).
 3. The entry of GMP in `third-party.toml`.
 4. The output that `corpus/core/` and `corpus/build/` expect, and
    `corpus/upstream-failures.toml`, when the new release gives another result

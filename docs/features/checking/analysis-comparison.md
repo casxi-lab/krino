@@ -245,36 +245,66 @@ offending target or `def` in `SorryAxReport::direct_users()`.
 for diagnostics and downstream check records:
 
 - **Safe name rendering.** Escaping matches `con-ron`'s `display_unsafe_char`
-  set (`is_display_unsafe_char`), covering C0 controls, `0x7F..=0xA0`, soft
-  hyphen, Arabic/Syriac/Mongolian format controls, Unicode whitespace, Bidi
-  override and isolate controls (`U+202A..=U+202E`, `U+2066..=U+2069`), BOM,
-  interlinear annotations, Kaithi/Egyptian/Shorthand/Musical format chars, and
-  Tag characters. Non-identifier segments (`!is_display_id_shaped`, including
-  numeric-looking strings, dots, `#`, spaces, and unsafe characters) and
-  single-segment names equal to proposition rendering keywords (`Prop`, `Type`,
-  `Sort`, `fun`, `forall`, `let`, `in`, `proj`) are wrapped in guillemets
-  (`\u{00AB}...\u{00BB}`) with `\\`, `\u{00BB}`, and `\u{xxxx}` escapes so
-  constants cannot visually spoof built-in syntax (`\u{00AB}Prop\u{00BB}` vs
-  `Prop`, `\u{00AB}Type\u{00BB}` vs `Type`). Names whose root component is
-  numeric (`NameComponent::Num(n)`) are prefixed with `[anonymous].` (e.g.
-  `[anonymous].5`, `[anonymous].1`) across standalone names, constants, and
-  universe level parameters so root numeric constants never collide with
-  `natVal` literals (`5`), `Name.str("5")` (`\u{00AB}5\u{00BB}`),
-  `Name.str("[anonymous]").num(5)` (`\u{00AB}[anonymous]\u{00BB}.5`), or
-  numeric universe levels (`1`), and `Name.str("a.b")` (`\u{00AB}a.b\u{00BB}`)
-  never collides with `Name.str("a").str("b")` (`a.b`). Names are capped at
-  `MAX_RENDERED_NAME_CHARS = 512` scalar values with an exact
-  `\u{2026}[N more characters]` suffix.
+  set (`is_display_unsafe_char`) and follows Lean 4.37.1's finite
+  `isIdFirst`/`isIdRest` (`Init/Meta/Defs.lean`) identifier ranges
+  (`is_display_id_shaped`), covering C0 controls, `0x7F..=0xA0`, soft hyphen,
+  Arabic/Syriac/Mongolian format controls, Unicode whitespace, Bidi override
+  and isolate controls (`U+202A..=U+202E`, `U+2066..=U+2069`), BOM, interlinear
+  annotations, Kaithi/Egyptian/Shorthand/Musical format chars, and Tag
+  characters, while rejecting invisible fillers (`U+3164`), Cyrillic/RTL
+  scripts, and non-Lean identifier glyphs (`U+03BB` lambda, `U+03A0`, `U+03A3`,
+  `U+00D7`, `U+00F7`, superscript `U+00B2`) from bare printing and allowing
+  Lean identifier suffixes such as `?` and `!` (`List.get?`). Greek and other
+  Lean letter-like characters (such as Greek capital omicron `U+039F` vs. Latin
+  `O`) can still print bare; rendered proposition text is strictly for human
+  display, and structural comparison and canonical digests remain the sole
+  basis for equivalence. Compared with `con-ron`'s standalone
+  name printer, `krino`'s renderer intentionally adds two disambiguation rules
+  for embedded proposition display: (1) single-segment names equal to the 8
+  proposition keywords (`Prop`, `Type`, `Sort`, `fun`, `forall`, `let`, `in`,
+  `proj`) are wrapped in guillemets, and (2) names whose root component is
+  numeric (`NameComponent::Num(n)`) are prefixed with `[anonymous].`. Below,
+  `\u{00AB}`, `\u{00BB}`, and `\u{2026}` denote the actual Unicode guillemet
+  and ellipsis characters themselves (distinct from literal `\u{XXXX}` escape
+  sequences emitted inside quoted segments). Non-identifier segments
+  (`!is_display_id_shaped`, including numeric-looking strings, dots, `#`,
+  spaces, and unsafe characters) and those 8 single-segment keywords are
+  wrapped in guillemets (`\u{00AB}...\u{00BB}`) with `\\` and uppercase
+  `\u{XXXX}` escapes (including `\u{00BB}` for closing guillemets and
+  `\u{0022}` for `"` inside `StrVal`) so constants cannot visually spoof
+  built-in syntax (`\u{00AB}Prop\u{00BB}` vs `Prop`, `\u{00AB}Type\u{00BB}` vs
+  `Type`). Names whose root component is numeric (`NameComponent::Num(n)`) are
+  prefixed with `[anonymous].` (e.g. `[anonymous].5`, `[anonymous].1`) across
+  standalone names, constants, and universe level parameters so root numeric
+  constants never collide with `natVal` literals (`5`), `Name.str("5")`
+  (`\u{00AB}5\u{00BB}`), `Name.str("[anonymous]").num(5)`
+  (`\u{00AB}[anonymous]\u{00BB}.5`), or numeric universe levels (`1`), and
+  `Name.str("a.b")` (`\u{00AB}a.b\u{00BB}`) never collides with
+  `Name.str("a").str("b")` (`a.b`). Dotted target strings rendered for
+  missing/duplicate target errors split decimal segments matching `u64` into
+  `NameComponent::Num` (matching `ParsedExport::resolve_target`), falling back
+  to `NameComponent::Str` if a decimal segment overflows `u64`. Names are
+  capped at `MAX_RENDERED_NAME_CHARS = 512` scalar values with atomic escape
+  writes (never cutting a `\u{XXXX}` escape mid-sequence, and dropping all
+  remaining output once the cap is exceeded) and an exact
+  `\u{2026}[N more characters]` suffix counting omitted input characters.
 - **Disambiguated binder rendering and proposition cap.** `render_expr_bounded`
   formats every bound variable as `<safe_binder>#<depth>` with `#<depth>`
-  outside guillemets, so shadowed binders (e.g. `forall (x#0 : T), (forall
-  (x#1 : T), ...)`) remain unambiguous and syntactically disjoint from every
-  constant name (including `False` and a constant literally named `False#0`,
-  which renders as `\u{00AB}False#0\u{00BB}`). Binder scopes resolve `ty` and
-  `letE.value` outside the new binder and `body` inside it. Proposition text
-  stops expanding immediately at `MAX_RENDERED_PROPOSITION_CHARS = 4096` scalar
-  values with `\u{2026}[truncated]`, preventing exponential output blowup on
-  shared DAGs.
+  outside guillemets (each binder name capped individually at `64` characters,
+  while constant names inside propositions are bounded by the overall
+  `4096`-character proposition cap), so shadowed binders (e.g. `forall (x#0 : T),
+  (forall (x#1 : T), ...)`) remain unambiguous and syntactically disjoint from
+  every constant name (including `False` and a constant literally named
+  `False#0`, which renders as `\u{00AB}False#0\u{00BB}`). Binder scopes resolve
+  `ty` and `letE.value` outside the new binder and `body` inside it.
+  Proposition text stops expanding immediately at
+  `MAX_RENDERED_PROPOSITION_CHARS = 4096` scalar values with
+  `\u{2026}[truncated]`, preventing exponential output blowup on shared DAGs.
+  Because proposition rendering stops early without walking the remaining DAG,
+  `BoundedText::omitted_chars()` reports `0` even when `is_truncated()` is
+  `true`; callers must always check `is_truncated()` to detect truncation.
+  Standalone rendering is exposed via `render_target_proposition(export,
+  target) -> Result<RenderedProposition, RenderError>`.
 - **Human-display-only caveat.** Rendered proposition text is strictly for
   human display and diagnostics and may be truncated at 4,096 characters.
   Statement equivalence is decided solely by structural comparison in
@@ -354,6 +384,15 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
 | `DepOnlyInProof` | Dependency appears only in proof statement closure after all shared constants match | Defensive invariant (unreachable end-to-end; directly unit-tested in `compare.rs`) |
 | `DepOnlyInStatement` | Dependency appears only in statement closure after all shared constants match | Defensive invariant (unreachable end-to-end; directly unit-tested in `compare.rs`) |
 | `UndeclaredConstant` | Referenced constant or implicit literal missing from `ParsedExport` | Defensive invariant on `parse_export_stream` outputs (directly unit-tested in `compare.rs`) |
+| `IndexOverflow` | Combined proof and statement name, expr, or level table counts exceed `u32::MAX` | Defensive invariant (unreachable under the 256 MiB stream cap; directly unit-tested in `compare.rs`) |
+
+### `RenderErrorKind`
+
+| Error kind | Trigger condition | End-to-end reachability |
+| --- | --- | --- |
+| `MissingTarget` | Target `NameId` is not declared in `ParsedExport` when calling `render_target_proposition` | Reachable via `render_target_proposition` |
+| `DuplicateLevelParam` | Target declaration repeats a name in `levelParams` | Reachable via `render_target_proposition` |
+| `UndeclaredLevelParam` | Target declaration's type references a `LevelNode::Param` absent from `levelParams` | Reachable via `render_target_proposition` |
 
 ## Guarantees and non-guarantees
 
@@ -425,10 +464,12 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
 - `crates/krino-check/src/analyze.rs` unit tests: `ALL_ANALYSIS_ERROR_KINDS`
   catalogue, `StandardAxiomKind` helpers, and defensive `CanonError` mapping.
 - `crates/krino-check/src/compare.rs` unit tests: unreachable defensive
-  `DepOnlyInProof` / `DepOnlyInStatement` / `UndeclaredConstant` paths, plus
-  differential parity confirming structural shared-declaration comparison
-  agrees with `canonical_decl_digest` across all declaration kinds, alpha
-  renamings, and single-field mutations.
+  `DepOnlyInProof` / `DepOnlyInStatement` / `UndeclaredConstant` /
+  `IndexOverflow` paths, `EpochUnionFind::reset` `u32::MAX` wraparound, bounded
+  `From<ExportLoadError>` truncation, plus differential parity confirming
+  structural shared-declaration comparison agrees with `canonical_decl_digest`
+  across all 8 declaration kinds, alpha renamings, every single inductive field
+  mutation, and inductive block `types`/`ctors`/`recs` table orderings.
 - `crates/krino-check/tests/axiom_analysis.rs`: `AnalysisState` separation,
   fail-closed error kinds, closure and bundle-digest sensitivity across all
   declaration kinds and all 11 expression sub-edges, per-target unused-axiom
@@ -457,8 +498,9 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
   `crates/krino-check/tests/leanexport_compare.rs` (pinned Lean 4.37.1 CI):
   8/8 `Lean.collectAxioms` cross-check and empirical standard-axiom digest
   invariance, real `_native` / legacy-native / impersonated `propext` cases,
-  full core-corpus statement comparisons (single-target and dual-target),
-  high-risk proof-in-signature / multi-target mutual dependency / shared-`match`
+  full core-corpus statement comparisons (single-target and dual-target, with
+  pinned exact rendered proposition text),
+  high-risk proof-in-signature / multi-target cross-target dependency / shared-`match`
   positives, swapped-statement / `def`-to-`sorry` / same-hints `def`-value /
   `opaque`-value / non-hole negatives, both-sides-`sorry` boundaries, and
   line-shifted `sorry` and `panic!` fail-closed boundaries.
