@@ -1044,7 +1044,7 @@ fn monotonicity_and_lattice_property_suite() {
             SyntheticTargetSpec {
                 name: name.to_string(),
                 standard: stds,
-                has_sorry: rng.next() % 8 == 0,
+                has_sorry: rng.next().is_multiple_of(8),
                 impersonated_std: Vec::new(),
                 legacy_native: Vec::new(),
                 native_assumptions: Vec::new(),
@@ -2231,13 +2231,11 @@ fn pre_truncation_flags_preserve_sorry_past_cap_32() {
     }
     // Fold all 36 constants into one expression chain.
     let mut prev = 1usize;
-    let mut next_ie = 37usize;
-    for i in 2..=36usize {
+    for (next_ie, i) in (37usize..).zip(2..=36usize) {
         lines.push(format!(
             r#"{{"ie":{next_ie},"app":{{"fn":{prev},"arg":{i}}}}}"#
         ));
         prev = next_ie;
-        next_ie += 1;
     }
     for i in 1..=36usize {
         lines.push(format!(
