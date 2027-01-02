@@ -20,7 +20,7 @@ use krino_source::{
     Versioned, admit_version, assemble_problem, evaluate_freshness, evaluate_problem_freshness,
 };
 
-fn uid(s: &str) -> UnitId {
+fn unit_id(s: &str) -> UnitId {
     UnitId::new(s).expect("valid unit id")
 }
 
@@ -44,7 +44,7 @@ fn make_assembled(units: &[(&str, &str)]) -> krino_source::AssembledModule {
 fn unit_sources_map(pairs: &[(&str, u64)]) -> BTreeMap<UnitId, SourceVersion> {
     pairs
         .iter()
-        .map(|(id, v)| (uid(id), SourceVersion::new(*v)))
+        .map(|(id, v)| (unit_id(id), SourceVersion::new(*v)))
         .collect()
 }
 
@@ -89,8 +89,8 @@ fn permute<T: Clone>(items: &mut [T], start: usize, out: &mut Vec<Vec<T>>) {
 fn version_stamps_lsp_map_monotonicity_and_restart_clearing() {
     let deps_a = DepDigest::sha256_of(b"deps-a");
     let deps_b = DepDigest::sha256_of(b"deps-b");
-    let u1 = uid("u1");
-    let u2 = uid("u2");
+    let u1 = unit_id("u1");
+    let u2 = unit_id("u2");
 
     let cur_u1 = VersionStamp::new(
         u1.clone(),
@@ -547,7 +547,7 @@ fn progress_tracker_completion_orders_old_wait_rejection_and_256_coalescing() {
     .unwrap();
     let generation = t.filter().generation();
     assert_eq!(
-        t.unit_progress(&uid("u1")).unwrap().value().state(),
+        t.unit_progress(&unit_id("u1")).unwrap().value().state(),
         &UnitElabState::Pending
     );
 
@@ -562,11 +562,11 @@ fn progress_tracker_completion_orders_old_wait_rejection_and_256_coalescing() {
     })
     .unwrap();
     assert_eq!(
-        t.unit_progress(&uid("u1")).unwrap().value().state(),
+        t.unit_progress(&unit_id("u1")).unwrap().value().state(),
         &UnitElabState::Pending
     );
     assert_eq!(
-        t.unit_progress(&uid("u2")).unwrap().value().state(),
+        t.unit_progress(&unit_id("u2")).unwrap().value().state(),
         &UnitElabState::Processing
     );
 
@@ -574,21 +574,21 @@ fn progress_tracker_completion_orders_old_wait_rejection_and_256_coalescing() {
     // Pending, while u2 (previously Processing) remains Processing rather than regressing.
     t.on_file_progress(&empty_progress(Some(1))).unwrap();
     assert_eq!(
-        t.unit_progress(&uid("u1")).unwrap().value().state(),
+        t.unit_progress(&unit_id("u1")).unwrap().value().state(),
         &UnitElabState::Pending
     );
     assert_eq!(
-        t.unit_progress(&uid("u2")).unwrap().value().state(),
+        t.unit_progress(&unit_id("u2")).unwrap().value().state(),
         &UnitElabState::Processing
     );
     assert!(
-        !t.unit_progress(&uid("u1"))
+        !t.unit_progress(&unit_id("u1"))
             .unwrap()
             .value()
             .diagnostics_complete()
     );
     assert!(
-        !t.unit_progress(&uid("u2"))
+        !t.unit_progress(&unit_id("u2"))
             .unwrap()
             .value()
             .diagnostics_complete()
@@ -600,15 +600,15 @@ fn progress_tracker_completion_orders_old_wait_rejection_and_256_coalescing() {
         FilterDecision::Admit
     );
     assert_eq!(
-        t.unit_progress(&uid("u1")).unwrap().value().state(),
+        t.unit_progress(&unit_id("u1")).unwrap().value().state(),
         &UnitElabState::Pending
     );
     assert_eq!(
-        t.unit_progress(&uid("u2")).unwrap().value().state(),
+        t.unit_progress(&unit_id("u2")).unwrap().value().state(),
         &UnitElabState::Processing
     );
     assert!(
-        !t.unit_progress(&uid("u1"))
+        !t.unit_progress(&unit_id("u1"))
             .unwrap()
             .value()
             .diagnostics_complete()
@@ -661,7 +661,7 @@ fn progress_tracker_completion_orders_old_wait_rejection_and_256_coalescing() {
         FilterDecision::DroppedMissingVersion
     );
     assert_eq!(
-        t.unit_progress(&uid("u2")).unwrap().value().state(),
+        t.unit_progress(&unit_id("u2")).unwrap().value().state(),
         &UnitElabState::Pending
     );
 
@@ -675,11 +675,11 @@ fn progress_tracker_completion_orders_old_wait_rejection_and_256_coalescing() {
         FilterDecision::Admit
     );
     assert_eq!(
-        t.unit_progress(&uid("u2")).unwrap().value().state(),
+        t.unit_progress(&unit_id("u2")).unwrap().value().state(),
         &UnitElabState::Pending
     );
     assert!(
-        !t.unit_progress(&uid("u2"))
+        !t.unit_progress(&unit_id("u2"))
             .unwrap()
             .value()
             .diagnostics_complete()
@@ -691,11 +691,11 @@ fn progress_tracker_completion_orders_old_wait_rejection_and_256_coalescing() {
         FilterDecision::Admit
     );
     assert_eq!(
-        t.unit_progress(&uid("u1")).unwrap().value().state(),
+        t.unit_progress(&unit_id("u1")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     assert_eq!(
-        t.unit_progress(&uid("u2")).unwrap().value().state(),
+        t.unit_progress(&unit_id("u2")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
 
@@ -796,11 +796,11 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     t0.on_document_symbols(1, t0.filter().generation(), &syms_3)
         .unwrap();
     for id in ["u0", "u1", "u2"] {
-        let up = t0.unit_progress(&uid(id)).unwrap();
+        let up = t0.unit_progress(&unit_id(id)).unwrap();
         assert_eq!(up.value().state(), &UnitElabState::Elaborated);
         assert!(up.value().diagnostics_complete());
     }
-    let u1_err_diags = t0.unit_diagnostics(&uid("u1")).unwrap();
+    let u1_err_diags = t0.unit_diagnostics(&unit_id("u1")).unwrap();
     assert_eq!(u1_err_diags.value().len(), 1);
     assert_eq!(u1_err_diags.value()[0].raw.message, "type mismatch");
     let stamped_batch = t0.latest_diagnostics().unwrap();
@@ -844,7 +844,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         .unwrap();
     for id in ["u0", "u1", "u2"] {
         assert!(matches!(
-            t1.unit_progress(&uid(id)).unwrap().value().state(),
+            t1.unit_progress(&unit_id(id)).unwrap().value().state(),
             UnitElabState::Failed(UnitFailureReason::ImportOrHeaderFatal { .. })
         ));
     }
@@ -878,14 +878,14 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     t2.on_document_symbols(1, t2.filter().generation(), &syms_3)
         .unwrap();
     assert_eq!(
-        t2.unit_progress(&uid("u0")).unwrap().value().state(),
+        t2.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     for id in ["u1", "u2"] {
         assert_eq!(
-            t2.unit_progress(&uid(id)).unwrap().value().state(),
+            t2.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Failed(UnitFailureReason::TruncatedByTerminalCommand {
-                source_unit: uid("u1"),
+                source_unit: unit_id("u1"),
                 command: "#exit",
             })
         );
@@ -921,14 +921,14 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     t3.on_document_symbols(1, t3.filter().generation(), &syms_3)
         .unwrap();
     assert_eq!(
-        t3.unit_progress(&uid("u0")).unwrap().value().state(),
+        t3.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     for id in ["u1", "u2"] {
         assert_eq!(
-            t3.unit_progress(&uid(id)).unwrap().value().state(),
+            t3.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Failed(UnitFailureReason::TruncatedByTerminalCommand {
-                source_unit: uid("u1"),
+                source_unit: unit_id("u1"),
                 command: "import",
             })
         );
@@ -963,14 +963,14 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     t4.on_document_symbols(1, t4.filter().generation(), &syms_3)
         .unwrap();
     assert_eq!(
-        t4.unit_progress(&uid("u0")).unwrap().value().state(),
+        t4.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     for id in ["u1", "u2"] {
         assert_eq!(
-            t4.unit_progress(&uid(id)).unwrap().value().state(),
+            t4.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Failed(UnitFailureReason::SwallowedByPriorUnit {
-                source_unit: uid("u1"),
+                source_unit: unit_id("u1"),
                 reason: "unterminated string literal",
             })
         );
@@ -1033,7 +1033,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         .unwrap();
     for id in ["u0", "u1", "u2"] {
         assert_eq!(
-            t5.unit_progress(&uid(id)).unwrap().value().state(),
+            t5.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Failed(UnitFailureReason::UnterminatedBlockComment)
         );
     }
@@ -1050,12 +1050,12 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     t5.on_document_symbols(1, t5.filter().generation(), &only_sep1_syms)
         .unwrap();
     assert_eq!(
-        t5.unit_progress(&uid("u0")).unwrap().value().state(),
+        t5.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     for id in ["u1", "u2"] {
         assert_eq!(
-            t5.unit_progress(&uid(id)).unwrap().value().state(),
+            t5.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Failed(UnitFailureReason::UnterminatedBlockComment)
         );
     }
@@ -1091,12 +1091,12 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         .unwrap();
     for id in ["u0", "u1"] {
         assert_eq!(
-            t5b.unit_progress(&uid(id)).unwrap().value().state(),
+            t5b.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Elaborated
         );
     }
     assert_eq!(
-        t5b.unit_progress(&uid("u2")).unwrap().value().state(),
+        t5b.unit_progress(&unit_id("u2")).unwrap().value().state(),
         &UnitElabState::Failed(UnitFailureReason::UnterminatedBlockComment)
     );
 
@@ -1131,13 +1131,13 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     );
     for id in ["u0", "u1", "u2"] {
         assert_eq!(
-            t6.unit_progress(&uid(id)).unwrap().value().state(),
+            t6.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Failed(UnitFailureReason::WorkerCrashed {
                 detail: "lean --server exited with status 1".to_owned(),
             })
         );
         assert!(
-            !t6.unit_progress(&uid(id))
+            !t6.unit_progress(&unit_id(id))
                 .unwrap()
                 .value()
                 .diagnostics_complete()
@@ -1163,7 +1163,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         .unwrap();
     for id in ["u0", "u1", "u2"] {
         assert_eq!(
-            t7.unit_progress(&uid(id)).unwrap().value().state(),
+            t7.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Failed(UnitFailureReason::OutputLimitExceeded {
                 method: "lsp_frame_limit".to_owned(),
             })
@@ -1202,7 +1202,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     t8.on_document_symbols(2, t8.filter().generation(), &syms_3)
         .unwrap();
     assert_eq!(
-        t8.unit_progress(&uid("u0")).unwrap().value().state(),
+        t8.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     assert_eq!(
@@ -1211,7 +1211,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         FilterDecision::Admit
     );
     assert!(matches!(
-        t8.unit_progress(&uid("u0")).unwrap().value().state(),
+        t8.unit_progress(&unit_id("u0")).unwrap().value().state(),
         UnitElabState::Failed(UnitFailureReason::OutputLimitExceeded { .. })
     ));
 
@@ -1245,7 +1245,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     t9.on_document_symbols(1, t9.filter().generation(), &syms_3)
         .unwrap();
     assert_eq!(
-        t9.unit_progress(&uid("u0")).unwrap().value().state(),
+        t9.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
 
@@ -1281,7 +1281,11 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         .on_document_symbols(1, t9_err.filter().generation(), &syms_3)
         .unwrap();
     assert!(matches!(
-        t9_err.unit_progress(&uid("u0")).unwrap().value().state(),
+        t9_err
+            .unit_progress(&unit_id("u0"))
+            .unwrap()
+            .value()
+            .state(),
         UnitElabState::Failed(UnitFailureReason::ImportOrHeaderFatal { .. })
     ));
 
@@ -1321,7 +1325,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         .unwrap();
     assert_eq!(
         t9_unit_err
-            .unit_progress(&uid("u0"))
+            .unit_progress(&unit_id("u0"))
             .unwrap()
             .value()
             .state(),
@@ -1329,9 +1333,13 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     );
     for id in ["u1", "u2"] {
         assert_eq!(
-            t9_unit_err.unit_progress(&uid(id)).unwrap().value().state(),
+            t9_unit_err
+                .unit_progress(&unit_id(id))
+                .unwrap()
+                .value()
+                .state(),
             &UnitElabState::Failed(UnitFailureReason::TruncatedByTerminalCommand {
-                source_unit: uid("u1"),
+                source_unit: unit_id("u1"),
                 command: "import",
             })
         );
@@ -1387,7 +1395,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     assert_eq!(t10a.filter().generation(), gen10a + 1);
     assert_eq!(t10a.filter().map().restart_floor_lsp_version(), Some(1));
     assert!(matches!(
-        t10a.unit_progress(&uid("u0")).unwrap().value().state(),
+        t10a.unit_progress(&unit_id("u0")).unwrap().value().state(),
         UnitElabState::Failed(UnitFailureReason::WorkerCrashed { .. })
     ));
     let v1_fatal_progress = FileProgressNotification {
@@ -1448,7 +1456,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         FilterDecision::Admit
     );
     assert_eq!(
-        t10b.unit_progress(&uid("u0")).unwrap().value().state(),
+        t10b.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Failed(UnitFailureReason::FatalProgressRange)
     );
     let exited_settled = krino_source::SettledSourceResponse {
@@ -1485,7 +1493,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     assert!(t10b.filter().map().is_empty());
     assert_eq!(t10b.filter().generation(), gen10b + 1);
     assert!(matches!(
-        t10b.unit_progress(&uid("u0")).unwrap().value().state(),
+        t10b.unit_progress(&unit_id("u0")).unwrap().value().state(),
         UnitElabState::Failed(UnitFailureReason::WorkerCrashed { .. })
     ));
 
@@ -1532,7 +1540,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     assert!(!t10c.filter().map().is_empty());
     assert_eq!(t10c.filter().generation(), gen10c);
     assert!(matches!(
-        t10c.unit_progress(&uid("u0")).unwrap().value().state(),
+        t10c.unit_progress(&unit_id("u0")).unwrap().value().state(),
         UnitElabState::Failed(UnitFailureReason::RequestFailed {
             code: Some(-32001),
             ..
@@ -1586,7 +1594,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         .unwrap();
     for id in ["u0", "u1", "u2"] {
         assert_eq!(
-            t11a.unit_progress(&uid(id)).unwrap().value().state(),
+            t11a.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Elaborated
         );
     }
@@ -1632,14 +1640,14 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     t11b.on_document_symbols(1, t11b.filter().generation(), &missing_sep2_symbols)
         .unwrap();
     assert_eq!(
-        t11b.unit_progress(&uid("u0")).unwrap().value().state(),
+        t11b.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     for id in ["u1", "u2"] {
         assert_eq!(
-            t11b.unit_progress(&uid(id)).unwrap().value().state(),
+            t11b.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Failed(UnitFailureReason::SwallowedByPriorUnit {
-                source_unit: uid("u1"),
+                source_unit: unit_id("u1"),
                 reason: "unit separator symbol missing from document symbols",
             })
         );
@@ -1686,7 +1694,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     for id in ["u0", "u1", "u2"] {
         assert!(matches!(
             t11c_missing
-                .unit_progress(&uid(id))
+                .unit_progress(&unit_id(id))
                 .unwrap()
                 .value()
                 .state(),
@@ -1719,7 +1727,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     for id in ["u0", "u1", "u2"] {
         assert!(matches!(
             t11c_bad_json
-                .unit_progress(&uid(id))
+                .unit_progress(&unit_id(id))
                 .unwrap()
                 .value()
                 .state(),
@@ -1771,7 +1779,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     assert!(t11c.filter().map().is_empty());
     for id in ["u0", "u1", "u2"] {
         assert!(matches!(
-            t11c.unit_progress(&uid(id)).unwrap().value().state(),
+            t11c.unit_progress(&unit_id(id)).unwrap().value().state(),
             UnitElabState::Failed(UnitFailureReason::WorkerCrashed { .. })
         ));
     }
@@ -1810,7 +1818,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         .unwrap();
     for id in ["u0", "u1", "u2"] {
         assert!(matches!(
-            t11d.unit_progress(&uid(id)).unwrap().value().state(),
+            t11d.unit_progress(&unit_id(id)).unwrap().value().state(),
             UnitElabState::Failed(UnitFailureReason::ImportOrHeaderFatal { .. })
         ));
     }
@@ -1845,7 +1853,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         .unwrap();
     t12a.on_document_symbols(1, t12a.filter().generation(), &syms_3)
         .unwrap();
-    let u1_diags_a = t12a.unit_diagnostics(&uid("u1")).unwrap();
+    let u1_diags_a = t12a.unit_diagnostics(&unit_id("u1")).unwrap();
     assert_eq!(u1_diags_a.value().len(), 1);
     assert!(matches!(
         u1_diags_a.value()[0].owner,
@@ -1855,14 +1863,14 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         }
     ));
     assert_eq!(
-        t12a.unit_progress(&uid("u0")).unwrap().value().state(),
+        t12a.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     for id in ["u1", "u2"] {
         assert_eq!(
-            t12a.unit_progress(&uid(id)).unwrap().value().state(),
+            t12a.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Failed(UnitFailureReason::SwallowedByPriorUnit {
-                source_unit: uid("u1"),
+                source_unit: unit_id("u1"),
                 reason: "unterminated string literal",
             })
         );
@@ -1905,7 +1913,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         .unwrap();
     t12b.on_document_symbols(1, t12b.filter().generation(), &syms_3)
         .unwrap();
-    let u1_diags_b = t12b.unit_diagnostics(&uid("u1")).unwrap();
+    let u1_diags_b = t12b.unit_diagnostics(&unit_id("u1")).unwrap();
     assert_eq!(u1_diags_b.value().len(), 1);
     assert!(matches!(
         u1_diags_b.value()[0].owner,
@@ -1915,14 +1923,14 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         }
     ));
     assert_eq!(
-        t12b.unit_progress(&uid("u0")).unwrap().value().state(),
+        t12b.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     for id in ["u1", "u2"] {
         assert_eq!(
-            t12b.unit_progress(&uid(id)).unwrap().value().state(),
+            t12b.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Failed(UnitFailureReason::TruncatedByTerminalCommand {
-                source_unit: uid("u1"),
+                source_unit: unit_id("u1"),
                 command: "import",
             })
         );
@@ -1953,11 +1961,11 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     t12c.on_document_symbols(1, t12c.filter().generation(), &syms_3)
         .unwrap();
     assert_eq!(
-        t12c.unit_progress(&uid("u0")).unwrap().value().state(),
+        t12c.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     assert_eq!(
-        t12c.unit_progress(&uid("u1")).unwrap().value().state(),
+        t12c.unit_progress(&unit_id("u1")).unwrap().value().state(),
         &UnitElabState::Failed(UnitFailureReason::FatalProgressRange)
     );
 
@@ -1999,27 +2007,27 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
             .unwrap()
             .batch()
             .truncated_buckets
-            .contains_key(&DiagnosticBucket::Unit(uid("u1")))
+            .contains_key(&DiagnosticBucket::Unit(unit_id("u1")))
     );
     assert!(
-        t13a.unit_progress(&uid("u0"))
+        t13a.unit_progress(&unit_id("u0"))
             .unwrap()
             .value()
             .diagnostics_complete()
     );
     assert_eq!(
-        t13a.unit_progress(&uid("u1")).unwrap().value().state(),
+        t13a.unit_progress(&unit_id("u1")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     assert!(
         !t13a
-            .unit_progress(&uid("u1"))
+            .unit_progress(&unit_id("u1"))
             .unwrap()
             .value()
             .diagnostics_complete()
     );
     assert!(
-        t13a.unit_progress(&uid("u2"))
+        t13a.unit_progress(&unit_id("u2"))
             .unwrap()
             .value()
             .diagnostics_complete()
@@ -2058,12 +2066,12 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
         .unwrap();
     for id in ["u0", "u1", "u2"] {
         assert_eq!(
-            t13b.unit_progress(&uid(id)).unwrap().value().state(),
+            t13b.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Elaborated
         );
         assert!(
             !t13b
-                .unit_progress(&uid(id))
+                .unit_progress(&unit_id(id))
                 .unwrap()
                 .value()
                 .diagnostics_complete()
@@ -2104,7 +2112,7 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     for id in ["u0", "u1", "u2"] {
         assert!(
             !t13c
-                .unit_progress(&uid(id))
+                .unit_progress(&unit_id(id))
                 .unwrap()
                 .value()
                 .diagnostics_complete()
@@ -2146,14 +2154,14 @@ fn frozen_progress_samples_cover_fatal_truncation_swallowing_overflow_and_crash(
     t13d.on_document_symbols(1, t13d.filter().generation(), &syms_3)
         .unwrap();
     assert_eq!(
-        t13d.unit_progress(&uid("u0")).unwrap().value().state(),
+        t13d.unit_progress(&unit_id("u0")).unwrap().value().state(),
         &UnitElabState::Elaborated
     );
     for id in ["u1", "u2"] {
         assert_eq!(
-            t13d.unit_progress(&uid(id)).unwrap().value().state(),
+            t13d.unit_progress(&unit_id(id)).unwrap().value().state(),
             &UnitElabState::Failed(UnitFailureReason::TruncatedByTerminalCommand {
-                source_unit: uid("u1"),
+                source_unit: unit_id("u1"),
                 command: "#exit",
             })
         );
@@ -2230,7 +2238,7 @@ fn frozen_staleness_samples_and_reserved_slots() {
     assert!(!prov_a.library_set_slot().is_evaluated());
     assert!(!prov_a.lake_manifest_slot().is_evaluated());
 
-    let units = vec![uid("u1"), uid("u2")];
+    let units = vec![unit_id("u1"), unit_id("u2")];
 
     // Sample 1: Identical content (regardless of file timestamps or outer package labels) -> Fresh.
     let prov_same = DependencyProvenance::new(tc_a.clone(), hdr_a.clone(), closure_a.clone());

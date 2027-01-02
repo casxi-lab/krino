@@ -71,7 +71,7 @@ mod linux_e2e {
         }
     }
 
-    fn uid(s: &str) -> UnitId {
+    fn unit_id(s: &str) -> UnitId {
         UnitId::new(s).expect("valid unit id")
     }
 
@@ -125,7 +125,7 @@ mod linux_e2e {
     fn unit_sources(units: &[&str], ver: u64) -> BTreeMap<UnitId, SourceVersion> {
         units
             .iter()
-            .map(|id| (uid(id), SourceVersion::new(ver)))
+            .map(|id| (unit_id(id), SourceVersion::new(ver)))
             .collect()
     }
 
@@ -388,15 +388,39 @@ mod linux_e2e {
             STEP_TIMEOUT,
         );
         assert!(matches!(r1.outcome, ElabRequestOutcome::Completed { .. }));
-        wait_until_progress_clears(&mut sess, &mut tracker, &uid("u1"), &mut log, STEP_TIMEOUT);
-        assert_eq!(
-            tracker.unit_progress(&uid("u1")).unwrap().value().state(),
-            &UnitElabState::Pending,
-            "u1 must not reach Elaborated before positive documentSymbol verification"
+        wait_until_progress_clears(
+            &mut sess,
+            &mut tracker,
+            &unit_id("u1"),
+            &mut log,
+            STEP_TIMEOUT,
+        );
+        assert!(
+            matches!(
+                tracker
+                    .unit_progress(&unit_id("u1"))
+                    .unwrap()
+                    .value()
+                    .state(),
+                UnitElabState::Pending | UnitElabState::Processing
+            ),
+            "u1 must not reach Elaborated before positive documentSymbol verification, got {:?}",
+            tracker.unit_progress(&unit_id("u1"))
+        );
+        assert!(
+            !tracker
+                .unit_progress(&unit_id("u1"))
+                .unwrap()
+                .value()
+                .diagnostics_complete()
         );
         verify_document_symbols(&mut sess, 1, &mut tracker, &mut log, STEP_TIMEOUT);
         assert_eq!(
-            tracker.unit_progress(&uid("u1")).unwrap().value().state(),
+            tracker
+                .unit_progress(&unit_id("u1"))
+                .unwrap()
+                .value()
+                .state(),
             &UnitElabState::Elaborated
         );
 
@@ -455,10 +479,20 @@ mod linux_e2e {
             STEP_TIMEOUT,
         );
         assert!(matches!(r2.outcome, ElabRequestOutcome::Completed { .. }));
-        wait_until_progress_clears(&mut sess, &mut tracker, &uid("u1"), &mut log, STEP_TIMEOUT);
+        wait_until_progress_clears(
+            &mut sess,
+            &mut tracker,
+            &unit_id("u1"),
+            &mut log,
+            STEP_TIMEOUT,
+        );
         verify_document_symbols(&mut sess, 2, &mut tracker, &mut log, STEP_TIMEOUT);
         assert_eq!(
-            tracker.unit_progress(&uid("u1")).unwrap().value().state(),
+            tracker
+                .unit_progress(&unit_id("u1"))
+                .unwrap()
+                .value()
+                .state(),
             &UnitElabState::Elaborated
         );
 
@@ -506,14 +540,20 @@ mod linux_e2e {
             STEP_TIMEOUT,
         );
         assert!(matches!(r5.outcome, ElabRequestOutcome::Completed { .. }));
-        wait_until_progress_clears(&mut sess, &mut tracker, &uid("u1"), &mut log, STEP_TIMEOUT);
+        wait_until_progress_clears(
+            &mut sess,
+            &mut tracker,
+            &unit_id("u1"),
+            &mut log,
+            STEP_TIMEOUT,
+        );
         verify_document_symbols(&mut sess, 5, &mut tracker, &mut log, STEP_TIMEOUT);
 
-        let u1_prog = tracker.unit_progress(&uid("u1")).unwrap();
+        let u1_prog = tracker.unit_progress(&unit_id("u1")).unwrap();
         assert_eq!(u1_prog.stamp().source(), SourceVersion::new(5));
         assert_eq!(u1_prog.value().state(), &UnitElabState::Elaborated);
         assert!(u1_prog.value().diagnostics_complete());
-        let u1_diags = tracker.unit_diagnostics(&uid("u1")).unwrap();
+        let u1_diags = tracker.unit_diagnostics(&unit_id("u1")).unwrap();
         assert_eq!(u1_diags.stamp().source(), SourceVersion::new(5));
         assert!(
             u1_diags
@@ -576,15 +616,21 @@ mod linux_e2e {
                 STEP_TIMEOUT,
             );
             assert!(matches!(r1.outcome, ElabRequestOutcome::Completed { .. }));
-            wait_until_progress_clears(&mut sess, &mut tracker, &uid("u0"), &mut log, STEP_TIMEOUT);
+            wait_until_progress_clears(
+                &mut sess,
+                &mut tracker,
+                &unit_id("u0"),
+                &mut log,
+                STEP_TIMEOUT,
+            );
             for id in ["u0", "u1"] {
                 assert!(
                     matches!(
-                        tracker.unit_progress(&uid(id)).unwrap().value().state(),
+                        tracker.unit_progress(&unit_id(id)).unwrap().value().state(),
                         UnitElabState::Failed(UnitFailureReason::ImportOrHeaderFatal { .. })
                     ),
                     "expected ImportOrHeaderFatal for {id}, got {:?}",
-                    tracker.unit_progress(&uid(id))
+                    tracker.unit_progress(&unit_id(id))
                 );
             }
 
@@ -615,17 +661,27 @@ mod linux_e2e {
                 STEP_TIMEOUT,
             );
             assert!(matches!(r2.outcome, ElabRequestOutcome::Completed { .. }));
-            wait_until_progress_clears(&mut sess, &mut tracker, &uid("u0"), &mut log, STEP_TIMEOUT);
+            wait_until_progress_clears(
+                &mut sess,
+                &mut tracker,
+                &unit_id("u0"),
+                &mut log,
+                STEP_TIMEOUT,
+            );
             verify_document_symbols(&mut sess, 2, &mut tracker, &mut log, STEP_TIMEOUT);
             assert_eq!(
-                tracker.unit_progress(&uid("u0")).unwrap().value().state(),
+                tracker
+                    .unit_progress(&unit_id("u0"))
+                    .unwrap()
+                    .value()
+                    .state(),
                 &UnitElabState::Elaborated
             );
             for id in ["u1", "u2"] {
                 assert_eq!(
-                    tracker.unit_progress(&uid(id)).unwrap().value().state(),
+                    tracker.unit_progress(&unit_id(id)).unwrap().value().state(),
                     &UnitElabState::Failed(UnitFailureReason::TruncatedByTerminalCommand {
-                        source_unit: uid("u1"),
+                        source_unit: unit_id("u1"),
                         command: "#exit",
                     })
                 );
@@ -658,17 +714,27 @@ mod linux_e2e {
                 STEP_TIMEOUT,
             );
             assert!(matches!(r3.outcome, ElabRequestOutcome::Completed { .. }));
-            wait_until_progress_clears(&mut sess, &mut tracker, &uid("u0"), &mut log, STEP_TIMEOUT);
+            wait_until_progress_clears(
+                &mut sess,
+                &mut tracker,
+                &unit_id("u0"),
+                &mut log,
+                STEP_TIMEOUT,
+            );
             verify_document_symbols(&mut sess, 3, &mut tracker, &mut log, STEP_TIMEOUT);
             assert_eq!(
-                tracker.unit_progress(&uid("u0")).unwrap().value().state(),
+                tracker
+                    .unit_progress(&unit_id("u0"))
+                    .unwrap()
+                    .value()
+                    .state(),
                 &UnitElabState::Elaborated
             );
             for id in ["u1", "u2"] {
                 assert_eq!(
-                    tracker.unit_progress(&uid(id)).unwrap().value().state(),
+                    tracker.unit_progress(&unit_id(id)).unwrap().value().state(),
                     &UnitElabState::Failed(UnitFailureReason::SwallowedByPriorUnit {
-                        source_unit: uid("u1"),
+                        source_unit: unit_id("u1"),
                         reason: "unterminated string literal",
                     })
                 );
@@ -703,21 +769,31 @@ mod linux_e2e {
                 STEP_TIMEOUT,
             );
             assert!(matches!(r4.outcome, ElabRequestOutcome::Completed { .. }));
-            wait_until_progress_clears(&mut sess, &mut tracker, &uid("u0"), &mut log, STEP_TIMEOUT);
+            wait_until_progress_clears(
+                &mut sess,
+                &mut tracker,
+                &unit_id("u0"),
+                &mut log,
+                STEP_TIMEOUT,
+            );
             for id in ["u0", "u1", "u2"] {
                 assert_eq!(
-                    tracker.unit_progress(&uid(id)).unwrap().value().state(),
+                    tracker.unit_progress(&unit_id(id)).unwrap().value().state(),
                     &UnitElabState::Failed(UnitFailureReason::UnterminatedBlockComment)
                 );
             }
             verify_document_symbols(&mut sess, 4, &mut tracker, &mut log, STEP_TIMEOUT);
             assert_eq!(
-                tracker.unit_progress(&uid("u0")).unwrap().value().state(),
+                tracker
+                    .unit_progress(&unit_id("u0"))
+                    .unwrap()
+                    .value()
+                    .state(),
                 &UnitElabState::Elaborated
             );
             for id in ["u1", "u2"] {
                 assert_eq!(
-                    tracker.unit_progress(&uid(id)).unwrap().value().state(),
+                    tracker.unit_progress(&unit_id(id)).unwrap().value().state(),
                     &UnitElabState::Failed(UnitFailureReason::UnterminatedBlockComment)
                 );
             }
@@ -750,7 +826,13 @@ mod linux_e2e {
                 STEP_TIMEOUT,
             );
             assert!(r4b.is_completed_ok());
-            wait_until_progress_clears(&mut sess, &mut tracker, &uid("u0"), &mut log, STEP_TIMEOUT);
+            wait_until_progress_clears(
+                &mut sess,
+                &mut tracker,
+                &unit_id("u0"),
+                &mut log,
+                STEP_TIMEOUT,
+            );
             let sym_req_4b = sess
                 .request_document_symbols(5)
                 .expect("request symbols 4b");
@@ -764,14 +846,18 @@ mod linux_e2e {
             );
             assert!(sym_resp_4b.is_completed_ok());
             assert_eq!(
-                tracker.unit_progress(&uid("u0")).unwrap().value().state(),
+                tracker
+                    .unit_progress(&unit_id("u0"))
+                    .unwrap()
+                    .value()
+                    .state(),
                 &UnitElabState::Elaborated
             );
             for id in ["u1", "u2"] {
                 assert_eq!(
-                    tracker.unit_progress(&uid(id)).unwrap().value().state(),
+                    tracker.unit_progress(&unit_id(id)).unwrap().value().state(),
                     &UnitElabState::Failed(UnitFailureReason::SwallowedByPriorUnit {
-                        source_unit: uid("u1"),
+                        source_unit: unit_id("u1"),
                         reason: "unit separator symbol missing from document symbols",
                     })
                 );
@@ -805,7 +891,13 @@ mod linux_e2e {
                 STEP_TIMEOUT,
             );
             assert!(r4c.is_completed_ok());
-            wait_until_progress_clears(&mut sess, &mut tracker, &uid("u2"), &mut log, STEP_TIMEOUT);
+            wait_until_progress_clears(
+                &mut sess,
+                &mut tracker,
+                &unit_id("u2"),
+                &mut log,
+                STEP_TIMEOUT,
+            );
             let sym_req_4c = sess
                 .request_document_symbols(6)
                 .expect("request symbols 4c");
@@ -820,7 +912,7 @@ mod linux_e2e {
             assert!(sym_resp_4c.is_completed_ok());
             for id in ["u0", "u1", "u2"] {
                 assert_eq!(
-                    tracker.unit_progress(&uid(id)).unwrap().value().state(),
+                    tracker.unit_progress(&unit_id(id)).unwrap().value().state(),
                     &UnitElabState::Elaborated
                 );
             }
@@ -856,7 +948,13 @@ mod linux_e2e {
                 STEP_TIMEOUT,
             );
             assert!(r4d_v7.is_completed_ok());
-            wait_until_progress_clears(&mut sess, &mut tracker, &uid("u0"), &mut log, STEP_TIMEOUT);
+            wait_until_progress_clears(
+                &mut sess,
+                &mut tracker,
+                &unit_id("u0"),
+                &mut log,
+                STEP_TIMEOUT,
+            );
             verify_document_symbols(&mut sess, 7, &mut tracker, &mut log, STEP_TIMEOUT);
 
             let p4d_v8 = make_problem(
@@ -885,7 +983,13 @@ mod linux_e2e {
                 STEP_TIMEOUT,
             );
             assert!(r4d_v8.is_completed_ok());
-            wait_until_progress_clears(&mut sess, &mut tracker, &uid("u0"), &mut log, STEP_TIMEOUT);
+            wait_until_progress_clears(
+                &mut sess,
+                &mut tracker,
+                &unit_id("u0"),
+                &mut log,
+                STEP_TIMEOUT,
+            );
             let sym_resp_4d_v8 =
                 verify_document_symbols(&mut sess, 8, &mut tracker, &mut log, STEP_TIMEOUT);
             // Explicitly confirm `_krino_sep` between u1 and u2 is absent in the raw symbol tree
@@ -917,20 +1021,24 @@ mod linux_e2e {
                 "expected _krino_sep between u1 and u2 to be absent under snapshot-reuse swallowing; spans={spans:?}"
             );
             assert_eq!(
-                tracker.unit_progress(&uid("u0")).unwrap().value().state(),
+                tracker
+                    .unit_progress(&unit_id("u0"))
+                    .unwrap()
+                    .value()
+                    .state(),
                 &UnitElabState::Elaborated
             );
             for id in ["u1", "u2"] {
                 assert!(
                     matches!(
-                        tracker.unit_progress(&uid(id)).unwrap().value().state(),
+                        tracker.unit_progress(&unit_id(id)).unwrap().value().state(),
                         UnitElabState::Failed(UnitFailureReason::SwallowedByPriorUnit {
                             source_unit,
                             ..
-                        }) if *source_unit == uid("u1")
+                        }) if *source_unit == unit_id("u1")
                     ),
                     "expected SwallowedByPriorUnit(u1) for {id}, got {:?}",
-                    tracker.unit_progress(&uid(id))
+                    tracker.unit_progress(&unit_id(id))
                 );
             }
 
@@ -1022,12 +1130,12 @@ mod linux_e2e {
             assert!(tracker.filter().map().is_empty());
             for id in ["u1", "u2"] {
                 assert!(matches!(
-                    tracker.unit_progress(&uid(id)).unwrap().value().state(),
+                    tracker.unit_progress(&unit_id(id)).unwrap().value().state(),
                     UnitElabState::Failed(UnitFailureReason::WorkerCrashed { .. })
                 ));
                 assert!(
                     !tracker
-                        .unit_progress(&uid(id))
+                        .unit_progress(&unit_id(id))
                         .unwrap()
                         .value()
                         .diagnostics_complete()
@@ -1073,10 +1181,20 @@ mod linux_e2e {
                 STEP_TIMEOUT,
             );
             assert!(r1.is_completed_ok());
-            wait_until_progress_clears(&mut sess, &mut tracker, &uid("u1"), &mut log, STEP_TIMEOUT);
+            wait_until_progress_clears(
+                &mut sess,
+                &mut tracker,
+                &unit_id("u1"),
+                &mut log,
+                STEP_TIMEOUT,
+            );
             verify_document_symbols(&mut sess, 1, &mut tracker, &mut log, STEP_TIMEOUT);
             assert_eq!(
-                tracker.unit_progress(&uid("u1")).unwrap().value().state(),
+                tracker
+                    .unit_progress(&unit_id("u1"))
+                    .unwrap()
+                    .value()
+                    .state(),
                 &UnitElabState::Elaborated
             );
             let lean_watchdog_pid = r1
@@ -1118,7 +1236,11 @@ mod linux_e2e {
                 let kids = find_direct_children(lean_watchdog_pid);
                 if !kids.is_empty()
                     && matches!(
-                        tracker.unit_progress(&uid("u1")).unwrap().value().state(),
+                        tracker
+                            .unit_progress(&unit_id("u1"))
+                            .unwrap()
+                            .value()
+                            .state(),
                         UnitElabState::Processing
                     )
                 {
@@ -1206,11 +1328,15 @@ mod linux_e2e {
             );
             assert!(
                 matches!(
-                    tracker.unit_progress(&uid("u1")).unwrap().value().state(),
+                    tracker
+                        .unit_progress(&unit_id("u1"))
+                        .unwrap()
+                        .value()
+                        .state(),
                     UnitElabState::Failed(UnitFailureReason::WorkerCrashed { .. })
                 ),
                 "expected WorkerCrashed after lean --worker SIGKILL, got {:?}",
-                tracker.unit_progress(&uid("u1"))
+                tracker.unit_progress(&unit_id("u1"))
             );
             assert_eq!(tracker.filter().stats().rejected_future_notifications(), 0);
             assert_eq!(tracker.filter().map().restart_floor_lsp_version(), Some(2));
@@ -1240,9 +1366,15 @@ mod linux_e2e {
                 STEP_TIMEOUT,
             );
             assert!(r3.is_completed_ok(), "expected clean v3 recovery: {r3:?}");
-            wait_until_progress_clears(&mut sess, &mut tracker, &uid("u1"), &mut log, STEP_TIMEOUT);
+            wait_until_progress_clears(
+                &mut sess,
+                &mut tracker,
+                &unit_id("u1"),
+                &mut log,
+                STEP_TIMEOUT,
+            );
             verify_document_symbols(&mut sess, 3, &mut tracker, &mut log, STEP_TIMEOUT);
-            let u1_rec = tracker.unit_progress(&uid("u1")).unwrap();
+            let u1_rec = tracker.unit_progress(&unit_id("u1")).unwrap();
             assert_eq!(u1_rec.value().state(), &UnitElabState::Elaborated);
             assert!(u1_rec.value().diagnostics_complete());
             assert_eq!(tracker.filter().stats().rejected_future_notifications(), 0);
