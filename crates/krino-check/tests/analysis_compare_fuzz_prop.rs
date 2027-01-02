@@ -1739,11 +1739,27 @@ fn synthetic_large_dual_export_memory_matches_analytical_model() {
     let s_heap = stmt.estimated_heap_bytes();
     let combined_raw = p_bytes.len() + s_bytes.len();
     let combined_heap = p_heap + s_heap;
+    // Pin exact 64-bit table entry sizes relied upon by the documented
+    // dual-side analytical memory model.
+    #[cfg(target_pointer_width = "64")]
+    {
+        use krino_check::export::{
+            DeclKind, DeclRecord, ExprNode, InductiveBlock, LevelNode, NameNode, RecursorRule,
+        };
+        use std::mem::size_of;
+        assert_eq!(size_of::<NameNode>(), 32);
+        assert_eq!(size_of::<LevelNode>(), 12);
+        assert_eq!(size_of::<ExprNode>(), 24);
+        assert_eq!(size_of::<RecursorRule>(), 16);
+        assert_eq!(size_of::<InductiveBlock>(), 72);
+        assert_eq!(size_of::<DeclKind>(), 88);
+        assert_eq!(size_of::<DeclRecord>(), 120);
+    }
     // Retained dual-side heap stays compact (< 4x raw NDJSON bytes) and above
-    // the exact lower bound of compact `ExprNode` (16 B) + `DeclRecord` tables.
+    // the exact lower bound of compact `ExprNode` (24 B) + `DeclRecord` tables.
     assert!(
-        combined_heap > (proof.expr_count() + stmt.expr_count()) * 16,
-        "heap estimate {combined_heap} fell below 16 B/expr floor"
+        combined_heap > (proof.expr_count() + stmt.expr_count()) * 24,
+        "heap estimate {combined_heap} fell below 24 B/expr floor"
     );
     assert!(
         combined_heap < combined_raw * 4,
