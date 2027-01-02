@@ -2948,24 +2948,25 @@ mod tests {
 
     fn assert_monotonic_confirmed_timeline(rec: &HostJobRecord) {
         let tl = &rec.stop_timeline;
+        let pub_stop = tl
+            .publishing_stopped_ns
+            .expect("confirmed teardown must stamp publishing_stopped_ns");
         let last = tl
             .last_worker_stopped_ns
             .expect("confirmed teardown must stamp last_worker_stopped_ns");
         let reusable = tl
             .reusable_ns
             .expect("confirmed teardown must stamp reusable_ns");
-        if let Some(pub_stop) = tl.publishing_stopped_ns {
-            if let Some(acked) = tl.acked_ns {
-                assert!(
-                    acked <= pub_stop,
-                    "acked_ns > publishing_stopped_ns: {tl:?}"
-                );
-            }
+        if let Some(acked) = tl.acked_ns {
             assert!(
-                pub_stop <= last,
-                "publishing_stopped_ns > last_worker_stopped_ns: {tl:?}"
+                acked <= pub_stop,
+                "acked_ns > publishing_stopped_ns: {tl:?}"
             );
         }
+        assert!(
+            pub_stop <= last,
+            "publishing_stopped_ns > last_worker_stopped_ns: {tl:?}"
+        );
         assert!(
             last <= reusable,
             "last_worker_stopped_ns > reusable_ns: {tl:?}"
@@ -3230,10 +3231,14 @@ mod tests {
             assert!(layer.shutdown().is_empty());
             let gate_rw = release_thread.join().expect("join release thread");
 
-            assert!(matches!(
+            assert_eq!(
                 layer.take_terminal(job),
-                Some(TerminalState::Cancelled(_))
-            ));
+                Some(TerminalState::Cancelled(CancelDetail {
+                    reason: CancelReason::SessionClosed,
+                    forced: true,
+                    budget_note: None,
+                }))
+            );
             assert_eq!(layer.take_terminal(job), None);
             let rec = layer.backend().record(job).expect("record").clone();
             assert_eq!(rec.teardown_scope, TeardownScope::ProcessGroupOnly);

@@ -554,7 +554,8 @@ supports single- and multi-stage structured workers alongside three-stage
   `TeardownScope::Unconfirmed`, without relaxing the process-group emptiness
   check; a stop request arriving during that grace window still applies to the
   final state (user cancellation records `Cancelled`, budget exhaustion records
-  `ResourceExhausted`, and synchronous `shutdown` records `ForcedKill`). If
+  `ResourceExhausted`, and synchronous `shutdown` records `Cancelled` with
+  `forced = true`). If
   inherited pipes remain open after bounded draining (for example, an
   escaped `setsid` descendant holding `stdout`/`stderr`), pipe draining aborts
   cleanly via `stop_flag`, while `last_worker_stopped_ns` and `reusable_ns`
