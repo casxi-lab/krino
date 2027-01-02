@@ -2228,7 +2228,7 @@ mod unix_worker_tests {
                                 .and_then(JsonValue::as_i64)
                                 .expect("didChange version");
                             assert!(
-                                matches!(ver, 2 | 3 | 4),
+                                matches!(ver, 2..=4),
                                 "unexpected didChange version {ver}"
                             );
                             assert!(
