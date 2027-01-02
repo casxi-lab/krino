@@ -724,10 +724,12 @@ mod linux_e2e {
         // 4b. Unclosed string literal WITH a later `"` in `u2`: the string closes inside `u2`,
         //     swallowing `section _krino_sep` and `u2`'s deliberate error with zero non-silent
         //     diagnostics (showing that absence of errors does not prove a unit elaborated).
+        //     Rename `c4a` -> `c4b` so Lean re-parses `u1` instead of reusing v4's broken
+        //     snapshot under its two-command incremental reuse rule.
         let p4b = make_problem(
             &["Init"],
             &[
-                ("u1", "def c4a : String := \"unclosed"),
+                ("u1", "def c4b : String := \"unclosed"),
                 ("u2", "theorem hidden : False := trivial -- \"\n"),
             ],
         );

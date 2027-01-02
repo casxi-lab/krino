@@ -140,9 +140,13 @@ inserts `section _krino_hdr\nend _krino_hdr\n` after the header and
     column-0 recovery lands on `section _krino_sep` and subsequent units still
     elaborate. If a later unit contains `"`, the string closes there and
     swallows the separator and intervening declarations with zero non-silent
-    diagnostics. Therefore, for both unclosed comments and unclosed strings (as
-    well as `#exit`), absence of errors does **not** prove a unit was
-    elaborated.
+    diagnostics. Known incremental difference: if `u1` previously failed with
+    `unterminated string literal` and only a later unit is edited to add `"`,
+    Lean's two-command lookahead reuse rule keeps `u1`'s prior error snapshot
+    while re-parsing from the opening quote and swallowing the later unit
+    (editing `u1` or starting a fresh session matches from-scratch elaboration).
+    Therefore, for both unclosed comments and unclosed strings (as well as
+    `#exit`), absence of errors does **not** prove a unit was elaborated.
   - **Unclosed `section` / `namespace`**: Lean permits open scopes at
     end-of-input, and `section _krino_sep` / `end _krino_sep` closes only
     itself, so open `section` variables and `namespace` prefixes propagate into
