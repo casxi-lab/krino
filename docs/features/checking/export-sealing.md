@@ -274,9 +274,10 @@ spawning):
   this check guarantees only that edits stay inside `spans`; it does not parse
   Lean or prove that `spans` belong strictly to theorem proof bodies (a span
   covering a `def` body leaves theorem signatures intact while turning a
-  depended-on definition into `sorry`). Depended-on definitions are verified only when the caller runs
-  `krino-check`'s `compare_handoff` (`compare.rs`); sealing and the
-  dual-checker run do not perform statement comparison themselves (see
+  depended-on definition into `sorry`). Depended-on definitions are verified
+  only when the caller runs `krino-check`'s `compare_handoff` (`compare.rs`);
+  sealing and the dual-checker run do not perform statement comparison
+  themselves (see
   [Proof analysis and statement comparison](analysis-comparison.md#statement-comparison)).
 
 ### Bounded export orchestration (`krino-export`)

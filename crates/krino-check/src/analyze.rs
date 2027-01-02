@@ -287,7 +287,11 @@ define_error!(
 
 impl From<ExportLoadError> for AnalysisError {
     fn from(err: ExportLoadError) -> Self {
-        Self::new(AnalysisErrorKind::ExportLoad(err.kind()), err.message())
+        let bounded = crate::render::truncate_diagnostic_text(
+            err.message(),
+            crate::render::MAX_RENDERED_NAME_CHARS,
+        );
+        Self::new(AnalysisErrorKind::ExportLoad(err.kind()), bounded.as_str())
     }
 }
 
@@ -828,6 +832,22 @@ mod tests {
             )
             .kind(),
             AnalysisErrorKind::UndeclaredLevelParam
+        );
+
+        // Bounded truncation & unsafe-char escaping on `From<ExportLoadError>`.
+        let huge = format!("bad\u{202E}key {}", "k".repeat(800));
+        let err: AnalysisError =
+            ExportLoadError::new(ExportLoadErrorKind::DigestMismatch, huge).into();
+        assert_eq!(
+            err.kind(),
+            AnalysisErrorKind::ExportLoad(ExportLoadErrorKind::DigestMismatch)
+        );
+        assert!(err.message().starts_with("bad\\u{202E}key "));
+        assert!(err.message().ends_with(" more characters]"));
+        assert!(
+            err.message()
+                .chars()
+                .all(|c| !crate::render::is_display_unsafe_char(c))
         );
     }
 }

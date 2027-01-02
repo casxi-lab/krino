@@ -4,13 +4,14 @@
 comparison, and minimal proposition and safe-name rendering over format 3.1.0
 exports retained in memory (`crates/krino-check/src/analyze.rs`,
 `crates/krino-check/src/canon.rs`, `crates/krino-check/src/compare.rs`, and
-`crates/krino-check/src/render.rs`). Its current scope on the host checking
-bench is `partial`: proof-side axiom, `sorryAx`, `_native`, legacy-native, and
-standard-axiom transitive canonical digest analysis, statement-side comparison
-(including depended-on definitions), and bounded safe proposition rendering
-are implemented and tested; `con-ron` / `con-ron --compare` cross-check tables,
-fuzz and property suites, and dual-side memory profiling remain planned for
-follow-on changes.
+`crates/krino-check/src/render.rs`). All host checking-bench analysis and
+comparison capabilities -- proof-side axiom, `sorryAx`, `_native`,
+legacy-native, and standard-axiom transitive canonical digest analysis,
+statement-side comparison (including depended-on definitions), bounded safe
+proposition rendering, `con-ron` / `con-ron --compare` cross-check tests,
+fixed-seed fuzz and property suites, and dual-side memory modeling -- are
+implemented and verified; downstream acceptance policy evaluation and
+execution-free worker wrapping remain planned in separate components.
 
 ## Trust boundary and closure separation
 
@@ -287,7 +288,15 @@ for diagnostics and downstream check records:
   capped at `MAX_RENDERED_NAME_CHARS = 512` scalar values with atomic escape
   writes (never cutting a `\u{XXXX}` escape mid-sequence, and dropping all
   remaining output once the cap is exceeded) and an exact
-  `\u{2026}[N more characters]` suffix counting omitted input characters.
+  `\u{2026}[N more characters]` suffix counting omitted input characters. Note
+  one intentional boundary matching `con-ron`'s `display_acc_component`
+  accounting: when a quoted segment's opening guillemet plus escaped body fills
+  all `cap` characters so only the closing guillemet (which carries 0 raw input
+  characters) does not fit (for example, a 511-character quoted constant name
+  at cap `512` or a 63-character quoted binder name at cap `64`),
+  `BoundedText::is_truncated()` is `true`, `BoundedText::omitted_chars()` is
+  `0`, and the rendered suffix is `\u{2026}[0 more characters]`. Callers must
+  always inspect `is_truncated()` rather than `omitted_chars() > 0`.
 - **Disambiguated binder rendering and proposition cap.** `render_expr_bounded`
   formats every bound variable as `<safe_binder>#<depth>` with `#<depth>`
   outside guillemets (each binder name capped individually at `64` characters,
@@ -332,8 +341,14 @@ use krino_check::seal::CheckedHandoff;
 
 fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, ComparisonState), String> {
     let limits = ExportLimits::default();
-    let (_proof_export, analysis) =
+    // Extract any rendered axiom or `sorryAx` direct-user names needed for
+    // downstream records (via `render_name_bounded(&proof_export, id)`) before
+    // dropping `proof_export`, because `NameId` values belong to the
+    // `ParsedExport` that produced them. Dropping `proof_export` before
+    // `compare_handoff` keeps peak memory to two exports rather than three.
+    let (proof_export, analysis) =
         analyze_handoff_proof(handoff, limits).map_err(|e| e.to_string())?;
+    drop(proof_export);
     let comparison = compare_handoff(handoff, limits).map_err(|e| e.to_string())?;
     assert_eq!(comparison.scope(), ComparisonScope::AllManifestTargets);
     assert!(comparison.targets().iter().all(|t| t.outcome() == CompareOutcome::Match));
@@ -353,7 +368,7 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
 | `MissingTarget` | Target absent from name table or present as a non-declared name (e.g. binder/level param) | Reachable via `analyze_export_targets` |
 | `DuplicateLevelParam` | Reachable declaration repeats a name in `levelParams` | Reachable on valid format 3.1.0 exports |
 | `UndeclaredLevelParam` | Reachable declaration's `ty`, `value`, or `rec.rules[i].rhs` references a `LevelNode::Param` absent from `levelParams` | Reachable on valid format 3.1.0 exports |
-| `ExportLoad(ExportLoadErrorKind)` | `analyze_handoff_proof` fails single-pass digest-verified proof loading from `CheckedHandoff`; see [Export and sealing](export-sealing.md#single-pass-handoff-load-rejection-table) | Reachable via `analyze_handoff_proof` |
+| `ExportLoad(ExportLoadErrorKind)` | `analyze_handoff_proof` fails single-pass digest-verified proof loading from `CheckedHandoff` (diagnostic message bounded to `512` characters with `\u{XXXX}` unsafe-char escaping via `truncate_diagnostic_text`); see [Export and sealing](export-sealing.md#single-pass-handoff-load-rejection-table) | Reachable via `analyze_handoff_proof` |
 | `UndeclaredConstant` | Constant or implicit literal dependency missing from `ParsedExport::decl` | Defensive invariant (unreachable on exports constructed by `parse_export_stream`, which validates constant and implicit literal closure; error-kind mapping and root-constant lookup are unit-tested directly) |
 
 ### `CompareErrorKind`
@@ -368,8 +383,8 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
 | `MissingTarget` | Target absent or undeclared in either proof or statement export | Reachable |
 | `TargetKindMismatch` | Target declaration is not `DeclKind::Thm` on either side | Reachable |
 | `StatementNotAHole` | Statement-side target theorem's `value` does not directly contain `Const(sorryAx, _)` | Reachable |
-| `DuplicateLevelParam` | Target or any declaration in either statement closure repeats a `levelParams` name | Reachable |
-| `UndeclaredLevelParam` | Target or any declaration in either statement closure references an undeclared `LevelNode::Param` | Reachable |
+| `DuplicateLevelParam` | Target or any declaration in either statement closure repeats a `levelParams` name (diagnostic message prefixed with `proof:` or `statement:`) | Reachable |
+| `UndeclaredLevelParam` | Target or any declaration in either statement closure references an undeclared `LevelNode::Param` (diagnostic message prefixed with `proof:` or `statement:`) | Reachable |
 | `TargetLevelParamsMismatch` | Target `levelParams` counts differ | Reachable |
 | `TargetTypeMismatch` | Target theorem types differ structurally | Reachable |
 | `DepKindMismatch` | Shared statement-closure constant has different declaration kinds | Reachable |
@@ -380,7 +395,7 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
 | `OpaqueValueMismatch` | Shared `opaque` has differing `value` | Reachable |
 | `InductiveMismatch` | Shared `inductive` type, ctor, or recursor differs in metadata, block tables, or `rec.rules[i]` | Reachable |
 | `QuotKindMismatch` | Shared `quot` has differing `QuotKind` | Reachable |
-| `ExportLoad(ExportLoadErrorKind)` | `compare_handoff` fails single-pass digest-verified loading from `CheckedHandoff` | Reachable |
+| `ExportLoad(ExportLoadErrorKind)` | `compare_handoff` fails single-pass digest-verified loading from `CheckedHandoff` (diagnostic message prefixed with `proof:` or `statement:` and bounded to `512` characters with `\u{XXXX}` unsafe-char escaping via `truncate_diagnostic_text`) | Reachable |
 | `DepOnlyInProof` | Dependency appears only in proof statement closure after all shared constants match | Defensive invariant (unreachable end-to-end; directly unit-tested in `compare.rs`) |
 | `DepOnlyInStatement` | Dependency appears only in statement closure after all shared constants match | Defensive invariant (unreachable end-to-end; directly unit-tested in `compare.rs`) |
 | `UndeclaredConstant` | Referenced constant or implicit literal missing from `ParsedExport` | Defensive invariant on `parse_export_stream` outputs (directly unit-tested in `compare.rs`) |
@@ -446,12 +461,302 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
     `CompareCtx`'s ground union-find, and `CompareCtx::verified_shared` still
     reuse already-validated declarations and ground equivalences across
     targets).
+  - **The 256 MiB stream cap alone does not bound peak memory to a small
+    multiple of raw input bytes.** Adversarial format 3.1.0 inputs (such as
+    minimal `24 B/expr` lines, `27 B` empty-string `strVal` lines, or
+    `43 B/name` distinct numeric names on both sides) can exceed `1.2 GiB` to
+    `2.7 GiB` (and higher for chained names) in memory under
+    `MAX_EXPORT_BYTES = 256 MiB`; enclosing host and device jobs must enforce
+    a hard worker memory limit and report resource-budget exhaustion rather
+    than emitting a check conclusion when that limit is exceeded.
   - On a mutable host filesystem, `analyze_handoff_proof` and `compare_handoff`
     inherit the host-side TOCTOU boundary documented in
     [Export and sealing](export-sealing.md).
   - `analyze.rs`, `compare.rs`, and `render.rs` produce structured facts and do
     not evaluate an acceptance policy verdict; policy evaluation belongs
     downstream.
+
+## Cross-check against `con-ron`
+
+`crates/krino-check/tests/leanexport_conron_crosscheck.rs` cross-checks
+`krino-check`'s proof-side axiom analyzer and statement-side comparator
+directly against the pinned `con-ron --verified --jobs=1` (proof-side export)
+and `con-ron --verified --jobs=1 --compare` (challenge statement export first,
+solution proof export second) binaries on `ubuntu-24.04-arm` CI across all 29
+reference samples (7 core corpus theorems with both single-target and
+dual-target axiom/comparison runs on `quotient.lean` and `numbers.lean`,
+`unfinished.lean`, 8 inline axiom samples, 3 generated format 3.1.0 samples,
+and 10 inline statement-comparison samples). `Lean.collectAxioms` parity is
+checked on the 8 core-corpus rows and the 10 inline statement-comparison rows.
+
+### Non-equivalence summary
+
+`krino-check` and `con-ron` / `con-ron --compare` are **not** if-and-only-if
+equivalent. Five primary documented divergences (plus the both-sides `sorry`
+boundary noted below) distinguish them:
+
+1. **Three legacy-native axioms (`Lean.trustCompiler`, `Lean.ofReduceNat`,
+   `Lean.ofReduceBool`).** Both `con-ron` and `leanchecker-paranoid` exit `0`
+   and accept exports containing these axioms. `krino-check` classifies them as
+   `AxiomClass::Other { impersonated_standard: false, legacy_native: true }` so
+   downstream acceptance policy must reject them instead of relying on checker
+   exit codes alone.
+2. **Unused custom axiom in a multi-declaration export (`unused_ax` alongside
+   clean `ok_thm`).** `con-ron` scans every declaration in the export file and
+   declines with exit `2`. `krino-check` computes per-target dependency
+   closures, so `ok_thm` reports `Empty` (axiom-free) while targeting
+   `unused_ax` directly reports `Other[unused_ax]`.
+3. **Hollowed-out depended-on `def` (`def helper_val := sorry` on statement
+   side).** `con-ron --compare` treats a `sorry` definition as a justifiable
+   hole and exits `0` (`def helper_val justified by the solution`).
+   `krino-check` compares shared statement-closure definitions (`def` value
+   before `hints`) and rejects with `DefValueMismatch(helper_val)`.
+4. **Mutated `opaque` value (`opaque secret_num := 42` vs `:= 99`).**
+   `con-ron --compare` ignores `opaque` values and exits `0`. `krino-check`
+   compares `opaque` values structurally and rejects with
+   `OpaqueValueMismatch(secret_num)`.
+5. **Non-hole statement theorem (`exact_thm` left proved without `sorry` on the
+   statement side).** `con-ron --compare` exits `0` with `0 axioms justified by
+   the solution`. `krino-check` requires every statement-side target theorem's
+   value to directly contain `sorryAx` and rejects with
+   `StatementNotAHole(exact_thm)`.
+
+These five items are the primary documented divergences, not an exhaustive
+enumeration: on both-sides `sorry` inputs (rows 8 and 28 in the matrix below),
+`krino-check` separates concerns so statement comparison returns `Match` (the
+two sides agree) while proof-side axiom analysis rejects via
+`AxiomClass::SorryAx`, whereas `con-ron --compare` checks the solution first
+and exits `2` (`sorryAx`).
+
+In addition, standalone name rendering in `render.rs` matches `con-ron`'s
+`display_unsafe_char` set (`253` scalar values) and Lean 4.37.1's finite
+`isIdFirst`/`isIdRest` identifier ranges (`935`/`981` scalar values), while
+intentionally adding two disambiguation rules for embedded proposition text:
+single-segment names equal to the 8 proposition keywords (`Prop`, `Type`,
+`Sort`, `fun`, `forall`, `let`, `in`, `proj`) are wrapped in guillemets, and
+names whose root component is numeric (`NameComponent::Num`) are prefixed with
+`[anonymous].`.
+
+### 29-sample cross-check matrix (Lean 4.37.1)
+
+Timings in the matrix come from a single hosted `ubuntu-24.04-arm` CI run
+(`--exact --test-threads=1 --nocapture`), reporting `con-ron`'s self-reported
+`t=` duration where emitted (on exit 1/2 decline and reject lines) together
+with direct `std::time::Instant` wall-clock `ms` around each `con-ron`
+invocation (avoiding coarse polling quantization). A `-` cell means that column
+does not apply to that sample (proof-only axiom samples do not have a
+statement-side export).
+
+| # | Sample | Target | `krino-check` axioms | `krino-check` compare | `con-ron` (proof) | `con-ron --compare` | Notes |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | `core_induction` | `total_append` | `Standard[Classical.choice,Quot.sound,propext]` | `Match` | `exit 0` (`215 ms`) | `exit 0` (`256 ms`) | Core corpus; 62/62 deps aligned |
+| 2 | `core_indexed` | `Vec.length_toList` | `Empty` | `Match` | `exit 0` (`39 ms`) | `exit 0` (`79 ms`) | Core corpus; 66/66 deps aligned |
+| 3 | `core_quotient_equiv` | `Same.equivalence` | `Standard[Classical.choice,Quot.sound,propext]` | `Match` | `exit 0` (`232 ms`) | `exit 0` (`272 ms`) | Single- and dual-target axiom + compare |
+| 4 | `core_quotient_shift` | `Difference.shift` | `Standard[Classical.choice,Quot.sound,propext]` | `Match` | `exit 0` (`217 ms`) | `exit 0` (`257 ms`) | Single-target timing (`3.56 MiB` single / `3.96 MiB` dual proof) |
+| 5 | `core_numbers_mersenne` | `factors_of_mersenne_67` | `Empty` | `Match` | `exit 0` (`39 ms`) | `exit 0` (`78 ms`) | Single- and dual-target axiom + compare |
+| 6 | `core_numbers_remainder` | `remainder` | `Empty` | `Match` | `exit 0` (`58 ms`) | `exit 0` (`97 ms`) | Single- and dual-target; 142/142 deps |
+| 7 | `core_recursion` | `euclid_zero` | `Standard[Quot.sound,propext]` | `Match` | `exit 0` (`64 ms`) | `exit 0` (`106 ms`) | Core corpus; 147/147 deps aligned |
+| 8 | `unfinished_later` | `later` | `SorryAx[direct:later]` | `Match` | `exit 2` (`sorryAx`, `t=0.068s`, `73 ms`) | `exit 2` (`sorryAx`, `t=0.070s`, `75 ms`) | Both-sides `sorry`; analyzer catches |
+| 9 | `native_decide` | `uses_native` | `Native[uses_native._native.native_decide.ax_1_1]` | `-` | `exit 2` (`native_decide`, `t=0.033s`, `38 ms`) | `-` | Report-only `_native` |
+| 10 | `decide_plus_native` | `uses_decide_native` | `Native[uses_decide_native._native.decide.ax_1_1]` | `-` | `exit 2` (`decide +native`, `t=0.032s`, `37 ms`) | `-` | Report-only `_native` |
+| 11 | `fake_native` | `uses_fake` | `Native[fake_decl._native.native_decide.ax_1_1]` | `-` | `exit 2` (`native_decide`, `t=0.030s`, `35 ms`) | `-` | Hand-written `_native`; never allowlisted |
+| 12 | `custom_axiom` | `uses_custom` | `Other[my_custom_ax]` | `-` | `exit 2` (`non-standard`, `t=0.030s`, `35 ms`) | `-` | Ordinary custom axiom |
+| 13 | `unused_custom_axiom` | `ok_thm` | `Empty` | `-` | `exit 2` (`non-standard`, `t=0.030s`, `35 ms`) | `-` | **Divergence:** whole-file vs per-target |
+| 14 | `legacy_trust_compiler` | `uses_trust` | `Other[Lean.trustCompiler,legacy_native]` | `-` | `exit 0` (`35 ms`) | `-` | **Divergence:** legacy-native handoff |
+| 15 | `legacy_of_reduce_nat` | `uses_red_nat` | `Other[Lean.ofReduceNat,legacy_native]` | `-` | `exit 0` (`34 ms`) | `-` | **Divergence:** legacy-native handoff |
+| 16 | `legacy_of_reduce_bool` | `uses_red_bool` | `Other[Lean.ofReduceBool,legacy_native]` | `-` | `exit 0` (`34 ms`) | `-` | **Divergence:** legacy-native handoff |
+| 17 | `spoof_propext_type` | `bad` | `Other[propext,impersonated_standard]` | `-` | `exit 2` (shape mismatch, `t=0.030s`, `34 ms`) | `-` | `leanchecker-paranoid` exits `0` |
+| 18 | `spoof_propext_dep` | `uses_bogus_propext` | `Other[propext,impersonated_standard]` | `-` | `exit 2` (shape mismatch, `t=0.030s`, `35 ms`) | `-` | `leanchecker-paranoid` exits `0` |
+| 19 | `rec_rule_only_axiom` | `uses_rec_rule` | `Other[hidden_rec_ax]` | `-` | `exit 2` (`non-standard`, `t=0.030s`, `34 ms`) | `-` | Axiom only in `UnitR.rec.rules[0].rhs` (non-kernel-generated rule) |
+| 20 | `compare_sig_with_proof` | `sig_with_proof` | `Standard[Classical.choice,Quot.sound,propext]` | `Match` | `exit 0` (`224 ms`) | `exit 0` (`418 ms`) | 3.76 MiB stmt export; Lean 4.37.1 `collectAxioms` parity |
+| 21 | `compare_sig_proof_heavy` | `sig_proof_heavy` | `Standard[propext]` | `Match` | `exit 0` (`43 ms`) | `exit 0` (`83 ms`) | Proof terms in signature; `collectAxioms` parity |
+| 22 | `compare_multi_dep` | `dep_thm` | `Empty` | `Match` | `exit 0` (`36 ms`) | `exit 0` (`77 ms`) | Dual-target `[base_thm,dep_thm]` |
+| 23 | `compare_multi_match` | `bbb` | `Empty` | `Match` | `exit 0` (`36 ms`) | `exit 0` (`76 ms`) | Dual-target `[aaa,bbb]` shared `match` |
+| 24 | `compare_swapped_stmt` | `target_thm` | `Empty` | `Reject(TargetTypeMismatch)` | `exit 0` (`34 ms`) | `exit 1` (not justified, `t=0.070s`, `74 ms`) | Swapped theorem statement |
+| 25 | `compare_def_sorry` | `uses_helper` | `Empty` | `Reject(DefValueMismatch(helper_val))` | `exit 0` (`37 ms`) | `exit 0` (justified, `76 ms`) | **Divergence:** hollowed `def` hole |
+| 26 | `compare_def_val_diff` | `tk` | `Empty` | `Reject(DefValueMismatch(k))` | `exit 0` (`34 ms`) | `exit 1` (not justified, `t=0.070s`, `75 ms`) | Same `regular(2)` hints, differing value |
+| 27 | `compare_opaque_diff` | `about_secret` | `Empty` | `Reject(OpaqueValueMismatch(secret_num))` | `exit 0` (`35 ms`) | `exit 0` (justified, `75 ms`) | **Divergence:** `opaque` value ignored |
+| 28 | `compare_both_def_sorry` | `uses_broken` | `SorryAx[direct:broken]` | `Match` | `exit 2` (`sorryAx`, `t=0.068s`, `73 ms`) | `exit 2` (`sorryAx`, `t=0.070s`, `74 ms`) | Both-sides `sorry` `def`; analyzer catches |
+| 29 | `compare_stmt_not_hole` | `exact_thm` | `Empty` | `Reject(StatementNotAHole(exact_thm))` | `exit 0` (`35 ms`) | `exit 0` (`0 axioms justified`, `36 ms`) | **Divergence:** non-hole statement side |
+
+## Dual-side memory model and CI measurements
+
+Statement-side exports can be as large as proof-side exports: for example,
+`sig_with_proof` produces a `3.76 MiB` (`3,942,266 B` in the isolated test,
+`3,942,260`--`3,942,266 B` depending on module-name length; `1,462`
+declarations) statement export because Lean elaborates `by omega` proof terms
+inside the theorem signature, while the largest core corpus proof export
+(`quotient` dual-target) is `3.96 MiB` (`4,147,948 B` in the isolated test,
+`4,147,928`--`4,147,956 B` depending on module-name length; `1,493`
+declarations). Because `compare_handoff` holds both `ParsedExport` tables
+simultaneously, sizing must account for **both** sides being large at the same
+time.
+
+### Analytical per-table formula (64-bit targets)
+
+The seven `krino_check::export` struct sizes below are pinned by `size_of`
+assertions in `crates/krino-check/tests/analysis_compare_fuzz_prop.rs` (which
+also checks the power-of-two formula within `5%` against `estimated_heap_bytes()`),
+while `HashMap`/`HashSet` bucket sizes and `EpochUnionFind` entry sizes follow
+the Rust/hashbrown 64-bit layout. Because `Vec` grows geometrically by powers
+of two without `shrink_to_fit`, let `cap(n) = next_pow2(n)` (0 for `n = 0`)
+and `buckets(n) = next_pow2(max(4, ceil(8n/7)))` (0 for `n = 0`):
+
+- **Per retained `ParsedExport` (`N` unique names, `L` levels, `E` exprs, `D`
+  decls, `C_l` pooled `const` level arguments, `B_ind` inductive blocks,
+  average string-segment length `s ~ 12 B`, `s = 0` for numeric names):**
+  - `names: Vec<NameNode>`: `32 B * cap(N)` + `s * N` segment heap bytes.
+  - `intern: HashMap<(u32, NameSeg), u32>`: `41 B * buckets(N)` + `s * N`
+    segment heap bytes.
+  - `levels: Vec<LevelNode>`: `12 B * cap(L)`.
+  - `exprs: Vec<ExprNode>`: `24 B * cap(E)`.
+  - `const_levels: Vec<LevelId>`: `4 B * cap(C_l)`.
+  - `decls: Vec<DeclRecord>` (`DeclKind = 88 B`, `DeclRecord = 120 B`) +
+    `decl_index: HashMap<NameId, u32>`: `120 B * cap(D) + 9 B * buckets(D)` +
+    per-decl `level_params` / `all` / `ctors` (`~4 B/entry`) and `rules`
+    (`RecursorRule = 16 B/entry`).
+  - `inductive_blocks: Vec<InductiveBlock>`: `72 B * cap(B_ind)` + `4 B` per
+    member ID.
+  - `nat_vals` / `str_vals`: `24 B/literal` + literal UTF-8 bytes.
+- **Parse-time transient `State` (`export.rs`, held while streaming one
+  export, dropped before returning `ParsedExport`; `intern` is moved rather
+  than duplicated):**
+  - `canon: Vec<u32>` (`4 B * cap(N)`), `exprs: Vec<StreamExprNode>`
+    (`20 B * cap(E)`), `verified: Vec<bool>` (`1 B * cap(E)`), and
+    `declared: HashSet<u32>` (`5 B * buckets(D)`). When `compare_handoff`
+    loads proof first and statement second sequentially, parse-time peak is
+    `max(retained(P) + parse_transient(P), retained(P) + retained(S) +
+    parse_transient(S))`.
+- **`AnalysisCtx` working set (proof side only):** `NameRanks` (`4 * N_p` B
+  steady state), `LevelParamMask` (`E_p + L_p` B), `validated_decls` (`N_p` B),
+  and per-target closure / `sorryAx` topological pass (`~3 * E_p + 2 * N_p` B).
+- **`CompareCtx` working set (`N_j <= N_p + N_s`, `E_tot = E_p + E_s`,
+  `L_tot = L_p + L_s`):**
+  - `JointNames::build()` holds transient tables that are dropped *before* the
+    union-find tables are allocated. Under exact power-of-two `Vec`/hashbrown
+    capacities and flat root-children layout: `nodes: Vec<Option<(u32,
+    JointSeg)>>` (`32 B * cap(N_j)`), `intern: HashMap<(u32, JointSeg), u32>`
+    (`41 B * buckets(N_j)`), `children: Vec<Vec<u32>>` headers (`24 B * N_j`)
+    plus flat `children[0]` storage (`4 B * cap(N_j)`),
+    `proof_to_joint` + `stmt_to_joint` + `ranks` + DFS `stack`
+    (`4 B * (N_p + N_s + 2 * N_j)`), and cloned string-segment heap bytes
+    (`2 * (s_p * N_p + s_s * N_s)` when `s > 0`; chained hierarchical names
+    increase per-node `children` allocations slightly further). Steady-state
+    `JointNames` holds `4 * (N_p + N_s + N_j) <= 8 * (N_p + N_s)` B.
+  - `LevelParamMask` (both sides) + validation/sorry flags:
+    `(E_tot + L_tot) + (N_p + N_s + N_j + E_s)` B.
+  - **Four `EpochUnionFind` tables (`parent: Vec<u32>`, `rank: Vec<u8>`,
+    `epoch: Vec<u32>` = `9 B` per element per table):** exact upper bound
+    `18 * (E_p + E_s) + 18 * (L_p + L_s)` B (`ground_expr_uf`, `param_expr_uf`,
+    `ground_level_uf`, `param_level_uf`).
+  - Explicit traversal visited bitsets and stacks: `~2 * E_tot + 8 * N_j` B.
+- **Overall analytical peak:** `max(parse_peak, retained_both +
+  JointNames_build_transient, retained_both + CompareCtx_steady)` (assuming the
+  caller drops the standalone proof export from `analyze_handoff_proof` before
+  calling `compare_handoff`, as shown in `Interface` above).
+
+### Hosted CI isolated per-case measurements (`ubuntu-24.04-arm`)
+
+Measured with one test case per child process (`--exact --test-threads=1`) on
+hosted `ubuntu-24.04-arm` (`rustc 1.99.0`, Lean `4.37.1`) while holding both
+`ParsedExport` structures simultaneously in memory across proof-side analysis
+and statement-side comparison. Note that these in-memory test harnesses also
+retain the raw `p_bytes` and `s_bytes` buffers (`4.52`, `7.54`, and `3.21 MiB`)
+inside the test process, so `VmHWM` includes those buffers alongside binary
+overhead, whereas `compare_handoff` streams directly from files:
+
+| Case (`--exact` test) | Raw proof + stmt | Table counts (`N / L / E / D`) | Retained `estimated_heap_bytes()` (ratio) | Isolated Linux `VmHWM` |
+| --- | --- | --- | --- | --- |
+| `quotient` dual-target (`measure_quotient_dual_memory`) | `4,147,948 + 594,591 B` (`4.52 MiB`) | Proof `8,376 / 43 / 71,350 / 1,493`; Stmt `1,808 / 25 / 8,652 / 384` | `4,731,895 + 727,003 B` (`5.21 MiB`, `1.15x` raw) | `13,780 KiB` (`13.5 MiB`) |
+| `sig_with_proof` (`measure_sig_with_proof_memory`, dual-large) | `3,963,736 + 3,942,266 B` (`7.54 MiB`) | Proof `8,366 / 43 / 67,614 / 1,468`; Stmt `8,337 / 43 / 67,214 / 1,462` | `4,730,635 + 4,731,120 B` (`9.02 MiB`, `1.20x` raw) | `21,176 KiB` (`20.7 MiB`) |
+| Synthetic dual export (`synthetic_large_dual_export_memory_matches_analytical_model`) | `1,681,486 + 1,681,486 B` (`3.21 MiB`) | Both sides `2,003 / 1 / 36,003 / 402` | `1,910,852 + 1,910,852 B` (`3.64 MiB`, `1.14x` raw) | `11,216 KiB` (`11.0 MiB`) |
+
+Against these five measured `ParsedExport` instances (`C_l = 0`, `s = 12 B` for
+Lean exports and `s = 8 B` for the synthetic `Sym_XXXX` export), the exact
+power-of-two formula above predicts `estimated_heap_bytes()` within `-0.25%` to
+`+1.75%`.
+
+### Extrapolations to 80.2 MiB reference scale and 256 MiB stream cap
+
+Using exact power-of-two `Vec` capacities (`cap(n) = next_pow2(n)`), `C_l = 0`
+(so every number is directly reproducible from the published `N / L / E / D`
+columns), disjoint `JointNames` (`N_j = N_p + N_s`), the `quotient` statement
+baseline (`0.57 MiB`: `N = 1,808`, `L = 25`, `E = 8,652`, `D = 384`, `s = 12`),
+the one-shot `bv_decide_sat` reference (`84,127,604 B` / `80.2 MiB`:
+`N = 64,384`, `L = 145`, `E = 1,506,426`, `D = 9,801`, `s = 12`; excluded from
+standing `cargo xtask check` by design), and `MAX_EXPORT_BYTES = 256 MiB`
+(`268,435,456 B`):
+
+| Scenario (raw proof + stmt) | Per-side `N / L / E / D` (`C_l = 0`) | Retained both (pow2) | Parse peak | `CompareCtx` total (`UF` / `JointNames` build peak) | Overall analytical peak |
+| --- | --- | --- | --- | --- | --- |
+| `bv_decide_sat` single-large (`80.2 + 0.57 MiB`) | Proof `64,384 / 145 / 1,506,426 / 9,801` (`s=12`); Stmt `quotient` | `59.4 MiB` | `101.0 MiB` | `90.8 MiB` (`UF 26.0`, `JN 72.8`) | `~101.0 MiB` |
+| `bv_decide_sat` dual-large (`80.2 + 80.2 MiB`) | Both `64,384 / 145 / 1,506,426 / 9,801` (`s=12`) | `117.3 MiB` | `159.6 MiB` | `181.3 MiB` (`UF 51.7`, `JN 139.4`) | `~181.3 MiB` |
+| `256 MiB` single-large (`bv_decide` density, `256.0 + 0.57 MiB`) | Proof `205,437 / 463 / 4,806,724 / 31,273` (`s=12`); Stmt `quotient` | `220.1 MiB` | `388.7 MiB` | `320.1 MiB` (`UF 82.7`, `JN 251.2`) | `~388.7 MiB` |
+| `256 MiB` dual-large (`bv_decide` density, `256.0 + 256.0 MiB`) | Both `205,437 / 463 / 4,806,724 / 31,273` (`s=12`) | `438.8 MiB` | `608.1 MiB` | `643.0 MiB` (`UF 165.0`, `JN 500.8`) | `~643.0 MiB` |
+| `256 MiB` dual app-dense (`~38 B/expr`, `256.0 + 256.0 MiB`) | Both `100 / 1 / 7,064,090 / 10` (`s=12`) | `384.0 MiB` | `552.0 MiB` | `673.7 MiB` (`UF 242.5`, `JN 384.1`) | `~673.7 MiB` |
+| `256 MiB` dual adversarial expr (`24 B/expr`, `256.0 + 256.0 MiB`) | Both `100 / 1 / 11,184,810 / 10` (`s=12`) | `768.0 MiB` | `1,104.0 MiB` | `1,226.7 MiB` (`UF 384.0`, `JN 768.1`) | `~1,226.7 MiB` (`~1.20 GiB`) |
+| `256 MiB` dual adversarial name (`43 B/num name`, `256.0 + 256.0 MiB`) | Both `6,242,685 / 1 / 100 / 10` (`s=0`) | `1,168.0 MiB` | `1,200.0 MiB` | `1,382.3 MiB` (`UF 0.0`, **`JN 2,828.7`**) | **`~2,828.7 MiB` (`~2.76 GiB`)** |
+
+Under this analytical model (not empirically measured above `~4 MiB` per side /
+`7.5 MiB` combined and excluding allocator fragmentation overhead):
+- Typical `bv_decide` density is estimated to fit within a `512 MiB` worker
+  limit at `80.2 MiB` on both sides (`~181 MiB`) and at `256 MiB` single-large
+  proof with a small statement (`~389 MiB` parse peak, provided the standalone
+  proof export from `analyze_handoff_proof` is dropped before
+  `compare_handoff`).
+- Typical-density dual `256 MiB` exports (`~643 MiB`) and app-dense dual
+  `256 MiB` exports (`~674 MiB`) exceed `512 MiB`.
+- Adversarial `256 MiB` inputs are **not** bounded to a small multiple of raw
+  file size: the two adversarial rows above are illustrative examples rather
+  than strict upper bounds -- shortest `24 B/expr` lines (`{"ie":...,"sort":0}`)
+  reach `~1.20 GiB` (while `27 B` empty-string `strVal` lines reach even higher
+  because each literal also allocates a `24 B` `str_vals` entry), and distinct
+  `43 B/name` numeric names reach `~2.76 GiB` during `JointNames::build()`
+  (and slightly higher for chained hierarchical names). Enclosing host and
+  device jobs must therefore enforce an external memory limit and report
+  resource-budget exhaustion (never a check conclusion) when that limit is
+  exceeded.
+
+In standing `cargo xtask check` runs on hosted `ubuntu-24.04-arm` CI,
+`leanexport_conron_crosscheck.rs` and `analysis_compare_fuzz_prop.rs` verify
+compact `estimated_heap_bytes()` ratios and a wide `< 512 MiB` process-level
+Linux `/proc/self/status` `VmHWM` guard on `quotient` dual-target (`3.96 MiB`
+proof), `sig_with_proof` (`3.76 MiB` statement), and the synthetic
+`~1.6 MiB/side` dual export. Because Linux `VmHWM` tracks the peak RSS of an
+entire test process (including sibling tests when run together), the isolated
+per-case peak RSS numbers reported in the table above were measured with one
+test case per process (`--exact --test-threads=1`) against the dedicated
+`measure_quotient_dual_memory`, `measure_sig_with_proof_memory`, and
+`synthetic_large_dual_export_memory_matches_analytical_model` tests.
+
+## Reusable negative recipes for end-to-end regression testing
+
+Downstream end-to-end regression suites can reuse the following minimal,
+self-contained Lean 4.37.1 source and format 3.1.0 export recipes (each with an
+explicit theorem `Target` list whose statement references the tested helper
+where applicable; in the inline table cells below, `;` denotes newlines
+separating top-level Lean 4 declarations in a `.lean` file, not inline Lean
+command separators) to verify that the full export, sealing, dual-checker,
+axiom-analysis, statement-comparison, and acceptance policy pipeline rejects
+the unsafe proof classes listed below:
+
+| Recipe | Target | Minimal self-contained input | Expected `krino-check` outcome |
+| --- | --- | --- | --- |
+| Unfinished target (`sorryAx`) | `later` | `theorem later : True := sorry` | Statement comparison returns `Match`; proof-side analysis reports `AxiomClass::SorryAx` with `direct_users = [later]` |
+| Both-sides `sorry` helper `def` | `uses_broken` | `def broken : Nat := sorry; theorem uses_broken : broken = broken := rfl` (`broken` placed before theorem) | Statement comparison returns `Match`; proof-side analysis reports `AxiomClass::SorryAx` with `direct_users = [broken]` |
+| Line-shifted `sorry` or `panic!` `def` | `multi_line_t`, `uses_shifted` (both targets required) | Multi-line rewritten theorem `theorem multi_line_t : 1 + 1 = 2 := by` (followed by indented lines `have h1 : 1 = 1 := rfl`, `have h2 : 2 = 2 := rfl`, `rfl`), then on later lines `def shifted : Nat := sorry` (or `panic! "boom"`) and `theorem uses_shifted : shifted = shifted := rfl` (exact test pattern in `crates/krino-check/tests/leanexport_compare.rs`; both targets must be requested so statement rewriting collapses `multi_line_t` and shifts `shifted`'s line number) | Statement comparison fails closed with `DefValueMismatch(shifted)` |
+| `native_decide` / `decide +native` | `t` | `theorem t : 2 + 2 = 4 := by native_decide` (or `by decide +native`) | Proof-side analysis reports `AxiomClass::Native` (report-only; policy must reject) |
+| Custom axiom | `t` | `axiom my_custom_ax : False; theorem t : False := my_custom_ax` | Proof-side analysis reports `AxiomClass::Other` (`my_custom_ax`) |
+| Fake `_native` axiom | `uses_fake` | `axiom fake_decl._native.native_decide.ax_1_1 : False; theorem uses_fake : False := fake_decl._native.native_decide.ax_1_1` | Proof-side analysis reports `AxiomClass::Native` (report-only; never allowlisted) |
+| Legacy-native axioms (checker-accepted) | `uses_trust` / `uses_red_nat` / `uses_red_bool` | `axiom Lean.trustCompiler : True; theorem uses_trust : True := Lean.trustCompiler`; or `opaque Lean.reduceNat : Nat -> Nat := fun x => x; axiom Lean.ofReduceNat : forall a b : Nat, Lean.reduceNat a = b -> a = b; theorem uses_red_nat (a b : Nat) (h : Lean.reduceNat a = b) : a = b := Lean.ofReduceNat a b h` (and `Bool` analogue `Lean.reduceBool` / `Lean.ofReduceBool`) | Both `con-ron` and `leanchecker-paranoid` exit `0`; `krino-check` flags `AxiomClass::Other { impersonated_standard: false, legacy_native: true }` so policy must reject |
+| Impersonated `propext` (wrong type or tampered `Iff`) | `bad` / `uses_bogus_propext` | Generated 3.1.0 `axiom propext : False; theorem bad : False := propext`; or Lean source `inductive BogusIff (a b : Prop) : Prop where \| intro : BogusIff a b; axiom fake_propext {a b : Prop} : BogusIff a b -> a = b; theorem uses_bogus_propext : True = False := fake_propext BogusIff.intro` exported and renamed `"BogusIff"` -> `"Iff"` and `"fake_propext"` -> `"propext"` (full generators in `crates/krino-check/tests/leanexport_conron_crosscheck.rs`, rows 17--18) | `leanchecker-paranoid` exits `0`; `krino-check` flags `AxiomClass::Other { impersonated_standard: true, .. }` |
+| Recursor-rule-only axiom | `uses_rec_rule` | Generated 3.1.0 export with `axiom hidden_rec_ax.{u} : forall (A : Sort u), A -> A`, inductive `UnitR` (`UnitR.mk`) whose `UnitR.rec.rules[0].rhs` is `fun motive mk => hidden_rec_ax.{u} (motive UnitR.mk) mk`, and `theorem uses_rec_rule : UnitR := UnitR.mk` (full generator in `crates/krino-check/tests/leanexport_conron_crosscheck.rs`, row 19) | Proof-side analysis reports `AxiomClass::Other` for `hidden_rec_ax` |
+| Swapped theorem statement | `target_thm` | Proof `theorem target_thm : True := trivial` vs statement `theorem target_thm : False := sorry` | Statement comparison rejects with `TargetTypeMismatch(target_thm)` |
+| Hollowed-out `def := sorry` (`con-ron --compare` accepts) | `uses_helper` | Proof `def helper_val (n : Nat) : Nat := n + 1; theorem uses_helper (n : Nat) : helper_val n = n + 1 := rfl` vs statement `def helper_val (n : Nat) : Nat := sorry; theorem uses_helper (n : Nat) : helper_val n = n + 1 := sorry` | `con-ron --compare` exits `0`; `krino-check` rejects with `DefValueMismatch(helper_val)` |
+| Same-hints `def` value change | `tk` | Proof `def k : Nat := 1; theorem tk : k = k := rfl` vs statement `def k : Nat := 2; theorem tk : k = k := sorry` (both `regular(2)`) | Statement comparison rejects with `DefValueMismatch(k)` |
+| Mutated `opaque` value (`con-ron --compare` accepts) | `about_secret` | Proof `opaque secret_num : Nat := 42; theorem about_secret : secret_num = secret_num := rfl` vs statement `opaque secret_num : Nat := 99; theorem about_secret : secret_num = secret_num := sorry` | `con-ron --compare` exits `0`; `krino-check` rejects with `OpaqueValueMismatch(secret_num)` |
+| Non-hole statement theorem (`con-ron --compare` accepts) | `exact_thm` | Both sides `theorem exact_thm : 1 = 1 := rfl` (no `sorry` on statement side) | `con-ron --compare` exits `0`; `krino-check` rejects with `StatementNotAHole(exact_thm)` |
+| Missing or tampered handoff copy | any valid target | Proof-only bundle (`MissingStatementExport`); or single-byte edit to a private handoff copy: a schema-preserving edit (e.g. changing one letter inside a constant name string) yields `ExportLoad(DigestMismatch)`, while edits that break JSON/schema/closure stop earlier with `ExportLoad(ExportValidation(..))` (downstream tests should accept any `ExportLoad(_)`, prefixed with `proof:` / `statement:`) | `compare_handoff` fails closed with `MissingStatementExport` or `ExportLoad(_)` |
 
 ## Verification
 
@@ -462,14 +767,21 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
   digest sorting, duplicate/undeclared `levelParams` detection across all
   expression positions, and defensive error paths.
 - `crates/krino-check/src/analyze.rs` unit tests: `ALL_ANALYSIS_ERROR_KINDS`
-  catalogue, `StandardAxiomKind` helpers, and defensive `CanonError` mapping.
+  catalogue, `StandardAxiomKind` helpers, defensive `CanonError` mapping, and
+  bounded/escaped `From<ExportLoadError>` diagnostics.
 - `crates/krino-check/src/compare.rs` unit tests: unreachable defensive
   `DepOnlyInProof` / `DepOnlyInStatement` / `UndeclaredConstant` /
-  `IndexOverflow` paths, `EpochUnionFind::reset` `u32::MAX` wraparound, bounded
-  `From<ExportLoadError>` truncation, plus differential parity confirming
-  structural shared-declaration comparison agrees with `canonical_decl_digest`
-  across all 8 declaration kinds, alpha renamings, every single inductive field
-  mutation, and inductive block `types`/`ctors`/`recs` table orderings.
+  `IndexOverflow` paths, `EpochUnionFind::reset` `u32::MAX` wraparound
+  (verifying prior-epoch pairs are invalidated by `epoch.fill(0)`), bounded and
+  side-attributed `compare_load_error` / `From<ExportLoadError>` diagnostics
+  with `\u{202E}` escaping inside the 512-character window, side-labeled
+  `collect_statement_closure` missing-implicit-literal (`Nat`, `Char.ofNat`,
+  `String.ofList`) and undeclared-constant errors (`proof:` and `statement:`),
+  plus differential parity confirming structural shared-declaration comparison
+  agrees with
+  `canonical_decl_digest` across all 8 declaration kinds, alpha renamings,
+  every single inductive field mutation, and inductive block
+  `types`/`ctors`/`recs` table orderings.
 - `crates/krino-check/tests/axiom_analysis.rs`: `AnalysisState` separation,
   fail-closed error kinds, closure and bundle-digest sensitivity across all
   declaration kinds and all 11 expression sub-edges, per-target unused-axiom
@@ -483,31 +795,61 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
   `expr_comparison_steps` / `level_comparison_steps` bounds on duplicate-copy
   40-layer ground DAGs, fail-fast state discard and nested height-mismatch
   soundness, structural cross-export name and content-based literal equality,
-  all 20 end-to-end reachable `CompareErrorKind` triggers and deterministic
-  check order (value before hints, indirect/`ty`-only `sorryAx` rejection,
-  per-target `CompareError::target()` attribution, dotted `MissingTarget`
-  rendering, cross-target `verified_shared` skipping with swapped `NameId`s),
-  `render.rs` `is_display_unsafe_char` escaping, collision resistance,
-  reserved-keyword quoting (`Prop`/`Type`/`Sort`) and root-`Num` `[anonymous].`
-  disambiguation, 512/4096 truncation and exponential DAG early-stop, shadowed
-  binder disambiguation, `False` binder vs constant vs `\u{00AB}False#0\u{00BB}`,
+  table-driven single-field mismatch coverage across every `exprs_equal` and
+  `levels_equal` branch, all 20 end-to-end reachable `CompareErrorKind`
+  triggers and deterministic check order (value before hints, indirect/`ty`-only
+  `sorryAx` rejection, per-target `CompareError::target()` attribution, dotted
+  `MissingTarget` rendering, cross-target `verified_shared` skipping with
+  swapped `NameId`s), `render.rs` `is_display_unsafe_char` escaping, collision
+  resistance, reserved-keyword quoting (`Prop`/`Type`/`Sort`) and root-`Num`
+  `[anonymous].` disambiguation, 512/4096 truncation including closing-guillemet
+  511/63 boundaries and exponential DAG early-stop, shadowed binder
+  disambiguation, `False` binder vs constant vs `\u{00AB}False#0\u{00BB}`,
   Bidi override escaping, binder scoping, `KIND_TARGET_TYPE` domain separation,
-  and single-pass `compare_handoff` including tamper and missing-statement
-  rejection.
-- `crates/krino-check/tests/leanexport_analyze.rs` and
-  `crates/krino-check/tests/leanexport_compare.rs` (pinned Lean 4.37.1 CI):
-  8/8 `Lean.collectAxioms` cross-check and empirical standard-axiom digest
-  invariance, real `_native` / legacy-native / impersonated `propext` cases,
-  full core-corpus statement comparisons (single-target and dual-target, with
-  pinned exact rendered proposition text),
-  high-risk proof-in-signature / multi-target cross-target dependency / shared-`match`
-  positives, swapped-statement / `def`-to-`sorry` / same-hints `def`-value /
-  `opaque`-value / non-hole negatives, both-sides-`sorry` boundaries, and
-  line-shifted `sorry` and `panic!` fail-closed boundaries.
-
-## Planned sections
-
-`con-ron` and `con-ron --compare` per-sample cross-check evidence table,
-fixed-seed fuzz and property suites, dual-side memory estimation formulas and
-CI peak measurements, and reusable downstream negative recipes will be added in
-follow-on changes.
+  and single-pass `compare_handoff` including both `proof:` and `statement:`
+  tamper rejection and missing-statement rejection.
+- `crates/krino-check/tests/analysis_compare_fuzz_prop.rs`: deterministic
+  fixed-seed fuzzing (`1,024` analysis + `2,048` comparison iterations) over
+  randomized multi-depth expression DAGs asserting exact per-mode expected
+  rejection kinds, exact 4-axiom closure sets on valid analysis runs, non-zero
+  hit counts on every end-to-end reachable `AnalysisErrorKind`,
+  `CompareErrorKind`, `RenderErrorKind`, and `ExportLoad` variant, and pinning
+  the exact defensive-only remainder set; `256`-trial alpha-invariance
+  (including 2-level-parameter `TargetThm.type` with `letE` under
+  `target_type_digest`) and 10-category single-point semantic sensitivity
+  property suite (covering level-param order, pure constant-name substitution,
+  `NatVal` / `StrVal` content, randomized interior DAG step perturbation,
+  `def` value/hints, `opaque` value, 4 `inductive` fields, and `quot` kind);
+  exhaustive sweep over all `1,112,064` Unicode scalar values asserting exact
+  per-scalar set equality against independent Lean 4.37.1 `isIdFirst` (`935`),
+  `isIdRest` (`981`), and `con-ron` `display_unsafe_char` (`253`) tables,
+  strict disjointness, and 25 adjacent outer-boundary exclusions plus `U+3164`
+  and `5,000` randomized adversarial strings; 60-layer 5-copy/layer exponential DAG plus
+  all four worst-case complexity boundaries (scaled execution of (1) 128
+  distinct `Const` nodes on a 128-component name chain and (2) `propext` over a
+  24-member mutual inductive block verifying `O(B^2)` bundle-digest sensitivity
+  to the last sorted member `Mut_23.rec`, without dedicated step counters; and
+  deterministic step-count bounds on (3) 48 declarations sharing a 24-layer
+  parametric DAG and (4) 48 overlapping targets sharing 48 parametric `def`s
+  proving `verified_shared` skipping); and deterministic `~1.6 MiB/side`
+  synthetic dual-export memory model verification pinning the 7 `export` 64-bit
+  struct sizes, checking the power-of-two analytical formula within `5%` of
+  `estimated_heap_bytes()`, and enforcing a wide `< 512 MiB` Linux `VmHWM`
+  guard.
+- `crates/krino-check/tests/leanexport_analyze.rs`,
+  `crates/krino-check/tests/leanexport_compare.rs`, and
+  `crates/krino-check/tests/leanexport_conron_crosscheck.rs` (pinned Lean
+  4.37.1 CI): `Lean.collectAxioms` parity across all 7 core corpus theorems,
+  `unfinished/later`, and all 10 inline comparison samples; empirical
+  standard-axiom digest invariance; full 29-sample cross-check against pinned
+  `con-ron --verified --jobs=1` and `con-ron --verified --jobs=1 --compare`
+  including both single-target and dual-target axiom analysis and statement
+  comparison on `quotient.lean` and `numbers.lean` (with pinned exact rendered
+  proposition text on `Same.equivalence`); high-risk proof-in-signature,
+  multi-target cross-target dependency, and shared-`match` positives;
+  swapped-statement, `def`-to-`sorry`, same-hints `def`-value, `opaque`-value,
+  and non-hole negatives; both-sides-`sorry` and line-shifted `sorry`/`panic!`
+  fail-closed boundaries; and dedicated standalone memory tests
+  (`measure_quotient_dual_memory`, `measure_sig_with_proof_memory`) verifying
+  `estimated_heap_bytes()` ratios and a wide `< 512 MiB` process-level Linux
+  `VmHWM` guard.

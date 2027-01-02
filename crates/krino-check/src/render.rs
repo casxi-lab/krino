@@ -58,9 +58,18 @@ impl BoundedText {
     }
     /// Number of omitted input characters when [`Self::is_truncated`] is `true`
     /// for exact-count renderings (such as bounded name rendering).
-    /// Proposition rendering stops expansion immediately at its cap and
-    /// therefore reports `0` here even when [`Self::is_truncated`] is `true`;
-    /// callers must always check [`Self::is_truncated`] to detect truncation.
+    ///
+    /// Note two intentional boundaries:
+    /// - Proposition rendering stops expansion immediately at its cap and
+    ///   reports `0` here even when [`Self::is_truncated`] is `true`.
+    /// - For a quoted name segment whose opening guillemet plus body fills
+    ///   `cap` characters so only the closing guillemet (which carries 0 raw
+    ///   input characters) does not fit (e.g. a 511-char quoted constant name
+    ///   or a 63-char quoted binder name), `omitted_chars()` is `0` and the
+    ///   rendered suffix is `\u{2026}[0 more characters]`, matching `con-ron`'s
+    ///   `display_acc_component` accounting.
+    ///
+    /// Callers must always check [`Self::is_truncated`] to detect truncation.
     pub fn omitted_chars(&self) -> usize {
         self.omitted_chars
     }
