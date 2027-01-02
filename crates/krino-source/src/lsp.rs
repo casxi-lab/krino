@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, BufRead, Write};
 
@@ -20,6 +21,9 @@ pub const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
 
 /// Maximum number of header lines preceding one LSP frame (`32`).
 pub const MAX_LSP_HEADER_LINES: usize = 32;
+
+/// Frozen upper bound on captured `lean --server` stderr bytes (`64 KiB`).
+pub const MAX_SERVER_STDERR_BYTES: usize = 64 * 1024;
 
 /// Frozen upper bound on retained diagnostics per unit bucket (`1024`).
 pub const MAX_DIAGNOSTICS_PER_UNIT: usize = 1024;
@@ -236,6 +240,123 @@ pub struct FileProgressNotification {
     pub uri: String,
     pub version: Option<i64>,
     pub processing: Vec<FileProgressRange>,
+}
+
+/// Builds a JSON object from `(key, value)` pairs.
+pub fn json_obj(entries: Vec<(&str, JsonValue)>) -> JsonValue {
+    let mut map = BTreeMap::new();
+    for (k, v) in entries {
+        map.insert(k.to_owned(), v);
+    }
+    JsonValue::Object(map)
+}
+
+fn rpc_req(id: u64, method: &str, params: JsonValue) -> JsonValue {
+    json_obj(vec![
+        ("jsonrpc", JsonValue::String("2.0".to_owned())),
+        ("id", JsonValue::uint(id)),
+        ("method", JsonValue::String(method.to_owned())),
+        ("params", params),
+    ])
+}
+
+fn rpc_notif(method: &str, params: JsonValue) -> JsonValue {
+    json_obj(vec![
+        ("jsonrpc", JsonValue::String("2.0".to_owned())),
+        ("method", JsonValue::String(method.to_owned())),
+        ("params", params),
+    ])
+}
+
+pub fn build_initialize_request(id: u64, root_uri: &str) -> JsonValue {
+    rpc_req(
+        id,
+        "initialize",
+        json_obj(vec![
+            ("processId", JsonValue::Null),
+            ("rootUri", JsonValue::String(root_uri.to_owned())),
+            (
+                "capabilities",
+                json_obj(vec![(
+                    "lean",
+                    json_obj(vec![
+                        ("silentDiagnosticSupport", JsonValue::Bool(true)),
+                        ("rpcWireFormat", JsonValue::String("v1".to_owned())),
+                    ]),
+                )]),
+            ),
+        ]),
+    )
+}
+
+pub fn build_initialized_notification() -> JsonValue {
+    rpc_notif("initialized", json_obj(vec![]))
+}
+
+pub fn build_did_open_notification(uri: &str, version: i64, text: &str) -> JsonValue {
+    rpc_notif(
+        "textDocument/didOpen",
+        json_obj(vec![
+            (
+                "textDocument",
+                json_obj(vec![
+                    ("uri", JsonValue::String(uri.to_owned())),
+                    ("languageId", JsonValue::String("lean".to_owned())),
+                    ("version", JsonValue::int(version)),
+                    ("text", JsonValue::String(text.to_owned())),
+                ]),
+            ),
+            ("dependencyBuildMode", JsonValue::String("never".to_owned())),
+        ]),
+    )
+}
+
+pub fn build_did_change_full_notification(uri: &str, version: i64, text: &str) -> JsonValue {
+    rpc_notif(
+        "textDocument/didChange",
+        json_obj(vec![
+            (
+                "textDocument",
+                json_obj(vec![
+                    ("uri", JsonValue::String(uri.to_owned())),
+                    ("version", JsonValue::int(version)),
+                ]),
+            ),
+            (
+                "contentChanges",
+                JsonValue::Array(vec![json_obj(vec![(
+                    "text",
+                    JsonValue::String(text.to_owned()),
+                )])]),
+            ),
+        ]),
+    )
+}
+
+pub fn build_wait_for_diagnostics_request(id: u64, uri: &str, version: i64) -> JsonValue {
+    rpc_req(
+        id,
+        "textDocument/waitForDiagnostics",
+        json_obj(vec![
+            ("uri", JsonValue::String(uri.to_owned())),
+            ("version", JsonValue::int(version)),
+        ]),
+    )
+}
+
+pub fn build_cancel_request_notification(target_id: u64) -> JsonValue {
+    rpc_notif(
+        "$/cancelRequest",
+        json_obj(vec![("id", JsonValue::uint(target_id))]),
+    )
+}
+
+pub fn build_shutdown_request(id: u64) -> JsonValue {
+    rpc_req(id, "shutdown", JsonValue::Null)
+}
+
+pub fn build_exit_notification() -> JsonValue {
+    rpc_notif("exit", JsonValue::Null)
 }
 
 fn req_u32(obj: &JsonValue, key: &str, ctx: &str) -> Result<u32, LspError> {

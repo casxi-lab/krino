@@ -3,7 +3,8 @@
 `krino-source` defines the on-disk problem directory format (`problem.toml`),
 deterministic pure virtual-module assembly with named lookback isolation
 sentinels, synthetic-byte diagnostic attribution, and zero-dependency bounded
-JSON and LSP framing.
+JSON and LSP framing. For managed interactive Lean language-server sessions,
+see [problem-session.md](problem-session.md).
 
 ## Problem directory format (`problem.toml`)
 
@@ -126,7 +127,10 @@ Assembly layout:
    command, smuggling `import` inside `preamble` emits an error attributed to
    `DiagnosticOwner::Header` and halts elaboration before any unit runs (zero
    unit diagnostics does not mean the units elaborated; per-unit progress
-   tracking marks halted units failed rather than elaborated).
+   tracking in `krino-source` is planned, and until then callers must not treat
+   missing unit diagnostics as successful elaboration). Similarly, `#exit` in
+   `preamble` is a terminal command that emits only a warning (not an error)
+   while still halting elaboration before any unit runs.
 3. Header options and preamble (`SegmentKind::Header`, when non-empty): emitted
    `set_option ...` lines followed by `preamble` (if `preamble` lacks a
    trailing `\n`, one newline is appended inside the `Header` segment).
@@ -166,12 +170,14 @@ Diagnostics reported on the assembled virtual module are mapped back through
   `SyntheticAttribution::ExtendsIntoSeparator` (retaining the unit-local range)
   rather than spilling into `CrossBoundary`.
 - `DiagnosticOwner::CrossBoundary` covers spans crossing multiple units,
-  crossing between header and unit bytes, or whole-file server diagnostics
-  (such as Lean file-worker fatal or stale-dependency diagnostics whose
-  `fullRange` spans the entire document, listing all touched non-empty units).
-  A synthetic-only range starting inside `_krino_hdr` and extending past an
-  empty first unit into `_krino_sep` is attributed to `Header` because its
-  start precedes `header_sentinel_range.end()`.
+  crossing between header and unit bytes, starting inside separator bytes and
+  entering the following unit (which lists only that single touched unit), or
+  whole-file server diagnostics (such as Lean file-worker fatal or
+  stale-dependency diagnostics whose `fullRange` spans the entire document,
+  listing all touched non-empty units). A synthetic-only range starting inside
+  `_krino_hdr` and extending past an empty first unit into `_krino_sep` is
+  attributed to `Header` because its start precedes
+  `header_sentinel_range.end()`.
 - Note on unclosed block comments: Lean reports an unclosed `/-` at EOF, so its
   diagnostic attributes to the final unit rather than the unit containing `/-`.
 - At most `1,024` diagnostics (`MAX_DIAGNOSTICS_PER_UNIT`) are retained per
@@ -196,13 +202,19 @@ so callers cannot relax frozen ceilings):
   `~31.6 MiB` for 63-deep nested arrays, `~83.1 MiB` for flat single-key
   objects `[{"a":0},...]`, and `~155.9 MiB` for 63-deep single-key object
   chains (`1.48 MiB` payload, `262,081` nodes at depth `64`) because each
-  `BTreeMap` allocates a full leaf node.
+  `BTreeMap` allocates a full leaf node. Exceeding `MAX_JSON_NODES` rejects the
+  entire frame before per-unit `1,024` truncation runs (at ~18 nodes per
+  minimal diagnostic, roughly 14,500 diagnostics in one full-document
+  `publishDiagnostics` frame hit this cap).
 - Maximum LSP header line length: `8 KiB` (`MAX_LSP_HEADER_LINE_BYTES`);
   maximum header lines per frame: `32` (`MAX_LSP_HEADER_LINES`).
 - Stream synchronization contract: `read_lsp_frame` consumes the full
   `Content-Length` body before JSON parsing, so only `Err(LspError::Json(_))`
   leaves the reader aligned at the next frame header; all other errors leave
-  the stream desynchronized.
+  the stream desynchronized. Even when the stream stays aligned after a
+  content-limit rejection, that frame's contents are lost, so callers must
+  surface an overflow/failure signal and never treat the dropped frame as empty
+  diagnostics.
 - Duplicate JSON object keys and duplicate `Content-Length` headers are
   rejected; untrusted values echoed in error messages are debug-escaped and
   truncated to `64` bytes to prevent terminal control-sequence injection.

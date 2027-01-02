@@ -43,6 +43,9 @@ dependencies = [
 [[package]]
 name = "krino-source"
 version = "0.1.0-dev.1"
+dependencies = [
+ "krino-job",
+]
 
 [[package]]
 name = "libc"

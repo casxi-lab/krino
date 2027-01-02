@@ -9,6 +9,7 @@ pub mod lsp;
 pub mod position;
 pub mod problem;
 pub mod segment;
+pub mod session;
 mod sha256;
 pub mod text;
 
@@ -19,9 +20,9 @@ pub use json::{
 pub use lsp::{
     FileProgressKind, FileProgressNotification, FileProgressRange, LspError,
     MAX_DIAGNOSTICS_PER_UNIT, MAX_LSP_HEADER_LINE_BYTES, MAX_LSP_HEADER_LINES,
-    PublishDiagnosticsNotification, RawLspDiagnostic, parse_file_progress, parse_lsp_position,
-    parse_lsp_range, parse_publish_diagnostics, read_lsp_frame, read_lsp_frame_with_limits,
-    write_lsp_frame,
+    MAX_SERVER_STDERR_BYTES, PublishDiagnosticsNotification, RawLspDiagnostic, parse_file_progress,
+    parse_lsp_position, parse_lsp_range, parse_publish_diagnostics, read_lsp_frame,
+    read_lsp_frame_with_limits, write_lsp_frame,
 };
 pub use position::{
     ByteRange, LeanJsonPosition, LeanJsonRange, LenientAdjustment, LenientResult, LspPosition,
@@ -39,6 +40,17 @@ pub use problem::{
 pub use segment::{
     ModuleSegment, SegmentKind, SegmentTable, UnitByteOffset, UnitByteRange, UnitId,
     VirtualModuleIndex, VirtualRangeMapping,
+};
+#[cfg(target_os = "linux")]
+pub use session::host_session::{
+    HostCloseReport, HostSourceElabSession, HostSourceSessionConfig, build_source_worker_command,
+};
+pub use session::{
+    BlobDescriptor, BlobIncarnationDir, DEFAULT_MAX_RESTARTS, DEFAULT_REQUEST_CANCEL_GRACE_NS,
+    EditSubmission, LATEST_SOURCE_VERSION_FILE, MAX_ASSEMBLED_TEXT_BYTES, MAX_BLOB_FILES,
+    MAX_BLOB_TOTAL_BYTES, MAX_NOTIFICATION_FILE_BYTES, ServerNotification, SettledSourceResponse,
+    SourceElabSession, SourceElabTransport, SourceSessionError, estimated_sync_lsp_frame_len,
+    read_verified_blob, read_verified_raw_bytes, write_file_atomic, write_response_blob,
 };
 pub use text::{
     MAX_LINE_BYTES, MAX_PROBLEM_BYTES, MAX_PROBLEM_UNITS, MAX_UNIT_BYTES, NormalizedSource,
