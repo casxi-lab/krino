@@ -329,16 +329,16 @@ fn corpus_source(name: &str) -> String {
 fn write_collect_axioms_script(dir: &Path) -> PathBuf {
     let script = concat!(
         "import Lean\n",
-        "open Lean in\n",
+        "open Lean\n",
         "def main (args : List String) : IO Unit := do\n",
-        "  let [modStr, declStr] := args | throw <| IO.userError \"usage: mod decl\"\n",
-        "  initSearchPath (← findSysroot)\n",
-        "  let modName := modStr.toName\n",
-        "  let declName := declStr.toName\n",
-        "  let env ← importModules #[{ module := modName }] {}\n",
-        "  let (_, st) := (CollectAxioms.collect declName).run env |>.run {}\n",
-        "  let names := st.axioms.toList.map (·.toString) |>.mergeSort (· < ·)\n",
-        "  IO.println (String.intercalate \", \" names)\n",
+        "  let [modStr, constStr] := args | throw (IO.userError \"args\")\n",
+        "  let sysroot <- Lean.findSysroot\n",
+        "  Lean.initSearchPath sysroot\n",
+        "  let env <- importModules #[{ module := modStr.toName }] {}\n",
+        "  if !env.contains constStr.toName then throw (IO.userError s!\"missing constant {constStr}\")\n",
+        "  let (axs, _) <- ((Lean.collectAxioms constStr.toName : CoreM (Array Name)).toIO { fileName := \"<check>\", fileMap := default } { env })\n",
+        "  let sorted := axs.qsort Name.lt\n",
+        "  IO.println (String.intercalate \", \" (sorted.toList.map toString))\n",
     );
     let p = dir.join("collect_axioms_oracle.lean");
     fs::write(&p, script).expect("write collectAxioms script");
