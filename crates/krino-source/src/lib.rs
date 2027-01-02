@@ -17,8 +17,8 @@ mod sha256;
 pub mod text;
 
 pub use position::{
-    ByteRange, ConversionMode, LeanJsonPosition, LeanJsonRange, LenientAdjustment, LenientResult,
-    LspPosition, LspRange, PositionError, SourceIndex,
+    ByteRange, LeanJsonPosition, LeanJsonRange, LenientAdjustment, LenientResult, LspPosition,
+    LspRange, PositionError, SourceIndex,
 };
 pub use segment::{
     ModuleSegment, SegmentKind, SegmentTable, UnitByteOffset, UnitByteRange, UnitId,

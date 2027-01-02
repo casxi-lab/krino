@@ -126,31 +126,33 @@ impl LeanJsonRange {
     }
 }
 
-/// Policy governing out-of-range coordinates, mid-surrogate-pair UTF-16 columns,
-/// and other boundary anomalies during conversion.
+/// Internal policy governing out-of-range coordinates, mid-surrogate-pair
+/// UTF-16 columns, and other boundary anomalies during conversion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ConversionMode {
-    /// Reject every out-of-range coordinate, invalid line number,
-    /// non-character-boundary offset, CRLF-interior offset, mid-surrogate-pair
-    /// UTF-16 column, or reversed range with a typed [`PositionError`].
+enum ConversionMode {
     Strict,
-    /// Clamp out-of-range coordinates to valid boundaries and record every
-    /// adjustment explicitly in [`LenientResult::adjustments`].
-    ///
-    /// Out-of-range columns always clamp to the end of the addressed line and
-    /// never walk across `\n` into the following line.
     Lenient,
 }
 
-/// Specific boundary adjustment applied during [`ConversionMode::Lenient`]
-/// conversion.
+/// Specific boundary adjustment applied during lenient conversion.
+///
+/// For range conversions (`*_range_to_*_lenient`), adjustments are appended in
+/// deterministic order: start-endpoint adjustments, then end-endpoint
+/// adjustments, followed by [`LenientAdjustment::ReversedRangeSwapped`] if the
+/// converted endpoints were reversed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LenientAdjustment {
     /// A line index exceeded the last line of the document and was clamped to
     /// the end of the document.
+    ///
+    /// Line numbers are `0`-based for LSP conversions and `1`-based for Lean
+    /// `--json` conversions.
     LineClampedToEof { requested_line: u32, max_line: u32 },
     /// A column exceeded the addressed line's content length and was clamped to
     /// that line's end (never crossing `\n` into the following line).
+    ///
+    /// `line` is `0`-based for LSP conversions and `1`-based for Lean `--json`
+    /// conversions (recording the clamped line `1` if `line == 0` was supplied).
     ColumnClampedToLineEnd {
         line: u32,
         requested_column: u32,
@@ -774,6 +776,7 @@ impl SourceIndex {
             (pos.line - 1) as usize
         };
 
+        let effective_line = (line_idx as u32) + 1;
         let span = self.lines[line_idx];
         if pos.column > span.codepoint_len {
             return match mode {
@@ -784,7 +787,7 @@ impl SourceIndex {
                 }),
                 ConversionMode::Lenient => {
                     adjustments.push(LenientAdjustment::ColumnClampedToLineEnd {
-                        line: pos.line,
+                        line: effective_line,
                         requested_column: pos.column,
                         line_length: span.codepoint_len,
                     });

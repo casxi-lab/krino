@@ -128,6 +128,11 @@ impl ModuleSegment {
 
 /// Classification of a virtual-module byte range after mapping back through a
 /// [`SegmentTable`].
+///
+/// Empty (zero-byte) proof units have zero byte overlap with non-empty ranges
+/// and therefore do not appear in non-empty range mappings; a zero-width point
+/// range at an empty unit's exact virtual offset maps to
+/// [`VirtualRangeMapping::SingleUnit`] with `[unit_start, unit_start)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VirtualRangeMapping {
     /// The entire range lies within a single proof unit.
@@ -147,19 +152,23 @@ pub enum VirtualRangeMapping {
 
 /// Validated bidirectional segment table covering `[0, virtual_len)` of an
 /// assembled virtual module without gaps or overlaps.
+///
+/// Each [`UnitId`] may appear in at most one [`SegmentKind::Unit`] segment, and
+/// two unit segments must always be separated by a non-unit segment, ensuring
+/// exact bidirectional roundtrips for all unit offsets and ranges.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SegmentTable {
     virtual_len: usize,
     segments: Vec<ModuleSegment>,
-    /// Per-unit indices into `segments`, sorted by `unit_start`.
-    unit_segments: BTreeMap<UnitId, Vec<usize>>,
+    /// Per-unit index into `segments` (at most one segment per unit).
+    unit_segments: BTreeMap<UnitId, usize>,
 }
 
 impl SegmentTable {
     /// Validates and constructs a [`SegmentTable`] covering `0..virtual_len`.
     pub fn new(virtual_len: usize, segments: Vec<ModuleSegment>) -> Result<Self, PositionError> {
         let mut cursor = 0usize;
-        let mut unit_segments: BTreeMap<UnitId, Vec<usize>> = BTreeMap::new();
+        let mut unit_segments: BTreeMap<UnitId, usize> = BTreeMap::new();
 
         for (idx, seg) in segments.iter().enumerate() {
             if seg.virtual_range.start() != cursor {
@@ -205,20 +214,15 @@ impl SegmentTable {
                             detail: format!("unit '{}' segment {idx} overflows usize", unit),
                         });
                     }
-                    let entry = unit_segments.entry(unit.clone()).or_default();
-                    if let Some(&prev_idx) = entry.last() {
-                        let prev = &segments[prev_idx];
-                        let prev_end = prev.unit_start + prev.virtual_range.len();
-                        if seg.unit_start < prev_end {
-                            return Err(PositionError::InvalidSegmentTable {
-                                detail: format!(
-                                    "unit '{}' segment {idx} overlaps prior unit range ending at {prev_end}",
-                                    unit
-                                ),
-                            });
-                        }
+                    if unit_segments.contains_key(unit) {
+                        return Err(PositionError::InvalidSegmentTable {
+                            detail: format!(
+                                "duplicate unit '{}' at segment {idx}; each unit may appear in at most one segment",
+                                unit
+                            ),
+                        });
                     }
-                    entry.push(idx);
+                    unit_segments.insert(unit.clone(), idx);
                 }
                 SegmentKind::Header | SegmentKind::Synthetic => {
                     if seg.unit_start != 0 {
@@ -426,17 +430,15 @@ impl SegmentTable {
     /// Maps a unit-local UTF-8 byte offset forward to its virtual-module byte
     /// offset.
     pub fn unit_offset_to_virtual(&self, pos: &UnitByteOffset) -> Result<usize, PositionError> {
-        let Some(indices) = self.unit_segments.get(&pos.unit) else {
+        let Some(&idx) = self.unit_segments.get(&pos.unit) else {
             return Err(PositionError::UnknownUnit {
                 unit: pos.unit.as_str().to_owned(),
             });
         };
-        for &idx in indices {
-            let seg = &self.segments[idx];
-            let seg_unit_end = seg.unit_start + seg.virtual_range.len();
-            if pos.offset >= seg.unit_start && pos.offset <= seg_unit_end {
-                return Ok(seg.virtual_range.start() + (pos.offset - seg.unit_start));
-            }
+        let seg = &self.segments[idx];
+        let seg_unit_end = seg.unit_start + seg.virtual_range.len();
+        if pos.offset >= seg.unit_start && pos.offset <= seg_unit_end {
+            return Ok(seg.virtual_range.start() + (pos.offset - seg.unit_start));
         }
         Err(PositionError::UnitOffsetOutOfBounds {
             unit: pos.unit.as_str().to_owned(),

@@ -25,7 +25,7 @@ fn e2e_multibyte_diagnostics_map_to_exact_unit_identifiers() {
 mod linux_e2e {
     use std::fmt::Write as _;
     use std::fs;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::DirBuilderExt;
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, Stdio};
@@ -280,7 +280,8 @@ mod linux_e2e {
         // Build a 2-unit virtual module containing 𝔽 (4B UTF-8 / 2 UTF-16),
         // ℕ (3B UTF-8 / 1 UTF-16), and combining `a\u{0301}` (3B UTF-8 / 2 UTF-16)
         // on the exact same line preceding the failing identifier.
-        let unit1_raw = "def \u{1d53d} := Nat\r\ndef \u{2115}_ok : \u{1d53d} := 1\r\n";
+        // Unit 1 uses `abbrev` so `OfNat` resolves cleanly with zero diagnostics.
+        let unit1_raw = "abbrev \u{1d53d} := Nat\r\ndef \u{2115}_ok : \u{1d53d} := 1\r\n";
         let unit2_raw = concat!(
             "def check_unicode : \u{1d53d} := let _ := \"\u{1d53d} \u{2115} a\u{0301}\"; ",
             "missing_ident_after_multibyte\n",
@@ -336,8 +337,8 @@ mod linux_e2e {
         let file_path = work.0.join("multibyte_e2e.lean");
         fs::write(&file_path, &vsrc).expect("write virtual module");
 
-        // 1. Check via `lean --json` (1-based line, 0-based codepoint column).
-        let json_out = Command::new(&lean_bin)
+        // 1. Check via `lean --json` (1-based line, 0-based codepoint column) with bounded timeout.
+        let mut json_proc = Command::new(&lean_bin)
             .arg("--json")
             .arg(&file_path)
             .env_clear()
@@ -345,9 +346,56 @@ mod linux_e2e {
             .env("TMPDIR", &work.0)
             .env("LEAN_SYSROOT", &tc_dir)
             .env("LEAN_NUM_THREADS", "2")
-            .output()
-            .expect("run lean --json");
-        let json_stdout = String::from_utf8_lossy(&json_out.stdout);
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn lean --json");
+        let mut json_stdout_pipe = json_proc.stdout.take().expect("lean --json stdout");
+        let mut json_guard = ChildGuard(Some(json_proc));
+        let json_reader = thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = json_stdout_pipe.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let json_exited_in_time = {
+            let dl = Instant::now() + STEP_TIMEOUT;
+            let mut done = false;
+            while Instant::now() < dl {
+                if let Some(child) = json_guard.0.as_mut() {
+                    match child.try_wait() {
+                        Ok(Some(_)) => {
+                            json_guard.0 = None;
+                            done = true;
+                            break;
+                        }
+                        Ok(None) => thread::sleep(Duration::from_millis(10)),
+                        Err(_) => break,
+                    }
+                } else {
+                    done = true;
+                    break;
+                }
+            }
+            if !done {
+                json_guard.kill_and_reap();
+            }
+            done
+        };
+        let json_stdout = json_reader.join().expect("join lean --json reader");
+        assert!(
+            json_exited_in_time,
+            "lean --json timed out after {STEP_TIMEOUT:?}"
+        );
+        let json_error_lines: Vec<&str> = json_stdout
+            .lines()
+            .filter(|l| l.contains("\"severity\":\"error\""))
+            .collect();
+        assert_eq!(
+            json_error_lines.len(),
+            1,
+            "expected unit 1 to have zero errors and unit 2 to produce exactly 1 error; got:\n{json_stdout}"
+        );
         let j_range = find_lean_json_range(&json_stdout, "missing_ident_after_multibyte")
             .unwrap_or_else(|| panic!("expected lean --json diagnostic, got:\n{json_stdout}"));
         let j_mapped = vmod
@@ -469,12 +517,15 @@ mod linux_e2e {
         let lsp_range = lsp_range.unwrap_or_else(|| {
             panic!("expected LSP diagnostic for missing_ident_after_multibyte; msgs={received:?}")
         });
-        // Confirm the LSP UTF-16 column actually differs from the Lean --json codepoint column
-        // because of the 4-byte 𝔽 scalar preceding the identifier on the same line.
-        assert_ne!(
-            lsp_range.start.character, j_range.start.column,
-            "expected UTF-16 column ({}) to differ from codepoint column ({}) due to astral scalar 𝔽",
-            lsp_range.start.character, j_range.start.column
+        // Confirm the LSP UTF-16 column exceeds the Lean --json codepoint column
+        // by exactly 2 because two 4-byte astral `𝔽` scalars precede the
+        // identifier on that line (`: 𝔽 := let _ := "𝔽 ℕ á"; missing_ident...`).
+        assert_eq!(
+            lsp_range.start.character,
+            j_range.start.column + 2,
+            "expected UTF-16 column ({}) == codepoint column ({}) + 2 from two astral 𝔽 scalars",
+            lsp_range.start.character,
+            j_range.start.column
         );
         let lsp_mapped = vmod
             .lsp_range_to_mapping_strict(lsp_range)
