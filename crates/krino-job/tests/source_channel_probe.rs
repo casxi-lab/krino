@@ -53,19 +53,19 @@ mod linux_probe {
     const COLD_MINIMAL_SRC: &str = "def cold_ok : Nat := 1\n";
     const FAIR_EDIT_BASE_UNIT: &str = "def shared_base : Nat := 42\n";
     const FAIR_EDIT_UNIT2_V1: &str = concat!(
-        "theorem edit_target (n : Nat) : n + 0 = n := by\n",
-        "  induction n with\n",
+        "theorem add_assoc_ind (a b c : Nat) : (a + b) + c = a + (b + c) := by\n",
+        "  induction c with\n",
         "  | zero => rfl\n",
         "  | succ k ih =>\n",
-        "    simp [Nat.add_succ, ih]\n",
+        "    rw [Nat.add_succ, Nat.add_succ, Nat.add_succ, ih]\n",
     );
     const FAIR_EDIT_UNIT2_V2: &str = concat!(
-        "theorem edit_target (n : Nat) : n + 0 = n := by\n",
-        "  induction n with\n",
+        "theorem add_assoc_ind (a b c : Nat) : (a + b) + c = a + (b + c) := by\n",
+        "  induction c with\n",
         "  | zero => rfl\n",
         "  | succ k ih =>\n",
         "    have _ := shared_base\n",
-        "    simp [Nat.add_succ, ih]\n",
+        "    rw [Nat.add_succ, Nat.add_succ, Nat.add_succ, ih]\n",
     );
 
     #[derive(Clone)]
@@ -1274,8 +1274,17 @@ exit \"$rc\"\n";
             cwd: Option<&Path>,
             env_pairs: &[(&str, String)],
         ) -> Result<Self, String> {
-            let mut proc =
-                ScopedLaunch::spawn_scoped(meta_prefix, cwd, env_pairs, lean_bin, &["--server"])?;
+            Self::start_scoped_with_args(lean_bin, &["--server"], meta_prefix, cwd, env_pairs)
+        }
+
+        fn start_scoped_with_args(
+            lean_bin: &Path,
+            args: &[&str],
+            meta_prefix: PathBuf,
+            cwd: Option<&Path>,
+            env_pairs: &[(&str, String)],
+        ) -> Result<Self, String> {
+            let mut proc = ScopedLaunch::spawn_scoped(meta_prefix, cwd, env_pairs, lean_bin, args)?;
             let stdin = proc
                 .child
                 .stdin
@@ -1306,7 +1315,16 @@ exit \"$rc\"\n";
             cwd: Option<&Path>,
             env_pairs: &[(&str, String)],
         ) -> Result<Self, String> {
-            let mut proc = ScopedLaunch::spawn_direct(cwd, env_pairs, lean_bin, &["--server"])?;
+            Self::start_direct_with_args(lean_bin, &["--server"], cwd, env_pairs)
+        }
+
+        fn start_direct_with_args(
+            lean_bin: &Path,
+            args: &[&str],
+            cwd: Option<&Path>,
+            env_pairs: &[(&str, String)],
+        ) -> Result<Self, String> {
+            let mut proc = ScopedLaunch::spawn_direct(cwd, env_pairs, lean_bin, args)?;
             let stdin = proc
                 .child
                 .stdin
@@ -1681,7 +1699,7 @@ exit \"$rc\"\n";
         vec![
             CorpusSample {
                 name: "tactic_induction",
-                source: "theorem add_zero_ind (n : Nat) : n + 0 = n := by\n  induction n with\n  | zero => rfl\n  | succ k ih =>\n    simp [Nat.add_succ, ih]\n",
+                source: FAIR_EDIT_UNIT2_V1,
                 primary_pos: (4, 4),
                 secondary_pos: Some((2, 15)),
             },
@@ -1799,8 +1817,9 @@ exit \"$rc\"\n";
         );
 
         // --- Channel A: lean --server + RPC (3 timed runs, single-doc + 10-doc) ---
+        let mut chan_a_primary_goals: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
         if suite_start.elapsed() < SUITE_BUDGET {
-            run_channel_a(
+            chan_a_primary_goals = run_channel_a(
                 tc_dir,
                 lean_bin,
                 work.path(),
@@ -1825,6 +1844,7 @@ exit \"$rc\"\n";
                 work.path(),
                 &samples,
                 &sample_paths,
+                &chan_a_primary_goals,
                 report,
             );
         } else {
@@ -1942,15 +1962,16 @@ exit \"$rc\"\n";
         sample_paths: &[PathBuf],
         ref_diags: &BTreeMap<String, (Vec<Json>, Vec<Json>)>,
         report: &mut Report,
-    ) {
+    ) -> BTreeMap<String, Option<Vec<String>>> {
         let _ = writeln!(report, "\n### channel_a_lean_server_rpc");
         let no_lake = work_dir.join("no-lake");
         let env_pairs = clean_lean_env(tc_dir, work_dir, &no_lake);
+        let mut primary_goals_by_sample: BTreeMap<String, Option<Vec<String>>> = BTreeMap::new();
 
         // --- Part A1: Fair single-document runs (3 runs) ---
         // Measures cold start (init + first minimal doc), single-document memory
         // peak (matching single-problem usage), and apples-to-apples single edit
-        // to goal latency on the same 2-unit source used by Channel B.
+        // to goal latency under both default reportDelayMs (200ms) and -Dserver.reportDelayMs=0.
         let cold_doc_path = work_dir.join("chan_a_cold_minimal.lean");
         let _ = fs::write(&cold_doc_path, COLD_MINIMAL_SRC);
         let cold_uri = file_uri(&cold_doc_path);
@@ -1962,8 +1983,10 @@ exit \"$rc\"\n";
 
         let mut cold_init_ms = Vec::new();
         let mut cold_first_min_ms = Vec::new();
-        let mut single_edit_goal_ms = Vec::new();
+        let mut single_edit_default_ms = Vec::new();
+        let mut single_edit_delay0_ms = Vec::new();
         let mut single_doc_peaks = Vec::new();
+        let mut single_doc_delay0_peaks = Vec::new();
 
         for run_idx in 0..3usize {
             let meta_prefix = work_dir.join(format!("chan_a_single_{run_idx}"));
@@ -1992,72 +2015,92 @@ exit \"$rc\"\n";
             let _ = lsp.conn.did_close(&cold_uri);
             let _ = lsp.shutdown_and_collect();
 
-            // Fresh scoped single-document server for single-problem peak memory + fair edit
-            let edit_meta = work_dir.join(format!("chan_a_fair_{run_idx}"));
-            let mut edit_lsp = match ManagedLsp::start_scoped(lean_bin, edit_meta, None, &env_pairs)
-            {
-                Ok(l) => l,
-                Err(e) => {
-                    let _ = writeln!(report, "channel_a_fair run={run_idx} start_error={e}");
+            // Fresh scoped single-document servers: default reportDelayMs (200ms) and delay=0
+            for (is_delay0, args, edit_vec, peak_vec, tag) in [
+                (
+                    false,
+                    &["--server"][..],
+                    &mut single_edit_default_ms,
+                    &mut single_doc_peaks,
+                    "default",
+                ),
+                (
+                    true,
+                    &["--server", "-Dserver.reportDelayMs=0"][..],
+                    &mut single_edit_delay0_ms,
+                    &mut single_doc_delay0_peaks,
+                    "delay0",
+                ),
+            ] {
+                let edit_meta = work_dir.join(format!("chan_a_fair_{tag}_{run_idx}"));
+                let mut edit_lsp = match ManagedLsp::start_scoped_with_args(
+                    lean_bin, args, edit_meta, None, &env_pairs,
+                ) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ =
+                            writeln!(report, "channel_a_fair_{tag} run={run_idx} start_error={e}");
+                        continue;
+                    }
+                };
+                if let Err(e) = edit_lsp.conn.initialize(STEP_TIMEOUT) {
+                    let _ = writeln!(report, "channel_a_fair_{tag} run={run_idx} init_error={e}");
+                    let _ = edit_lsp.shutdown_and_collect();
                     continue;
                 }
-            };
-            if let Err(e) = edit_lsp.conn.initialize(STEP_TIMEOUT) {
-                let _ = writeln!(report, "channel_a_fair run={run_idx} init_error={e}");
-                let _ = edit_lsp.shutdown_and_collect();
-                continue;
-            }
-            if edit_lsp.conn.did_open(&fair_uri, 1, &fair_doc_v1).is_ok()
-                && edit_lsp
-                    .conn
-                    .wait_for_diagnostics(&fair_uri, 1, STEP_TIMEOUT)
-                    .is_ok()
-                && let Ok(sid) = edit_lsp.conn.rpc_connect(&fair_uri, STEP_TIMEOUT)
-            {
-                let t_edit = Instant::now();
-                // Replace line 5 (`    simp [Nat.add_succ, ih]`) with two lines matching FAIR_EDIT_UNIT2_V2.
-                if edit_lsp
-                    .conn
-                    .did_change_range(
-                        &fair_uri,
-                        2,
-                        (5, 0),
-                        (5, 27),
-                        "    have _ := shared_base\n    simp [Nat.add_succ, ih]",
-                    )
-                    .is_ok()
+                if edit_lsp.conn.did_open(&fair_uri, 1, &fair_doc_v1).is_ok()
                     && edit_lsp
                         .conn
-                        .wait_for_diagnostics(&fair_uri, 2, STEP_TIMEOUT)
+                        .wait_for_diagnostics(&fair_uri, 1, STEP_TIMEOUT)
                         .is_ok()
+                    && let Ok(sid) = edit_lsp.conn.rpc_connect(&fair_uri, STEP_TIMEOUT)
                 {
-                    let goal_resp = edit_lsp.conn.rpc_call(
-                        &fair_uri,
-                        &sid,
-                        "Lean.Widget.getInteractiveGoals",
-                        6,
-                        4,
-                        STEP_TIMEOUT,
-                    );
-                    single_edit_goal_ms.push(t_edit.elapsed().as_millis());
-                    if run_idx == 0 {
-                        let goals_flat: Option<Vec<String>> = goal_resp
-                            .as_ref()
-                            .ok()
-                            .and_then(|r| r.get("result"))
-                            .and_then(|r| r.get("goals"))
-                            .and_then(Json::as_array)
-                            .map(|arr| arr.iter().map(flatten_interactive_goal).collect());
-                        let _ = writeln!(
-                            report,
-                            "channel_a fair_edit_sample run=0 pos=(6,4) goals={goals_flat:?} diags={}",
-                            summarize_lsp_diags(&edit_lsp.conn.diags_for(&fair_uri)),
+                    let t_edit = Instant::now();
+                    // Replace line 5 (`    rw [Nat.add_succ, Nat.add_succ, Nat.add_succ, ih]`, 53 chars)
+                    // with two lines matching FAIR_EDIT_UNIT2_V2.
+                    if edit_lsp
+                        .conn
+                        .did_change_range(
+                            &fair_uri,
+                            2,
+                            (5, 0),
+                            (5, 53),
+                            "    have _ := shared_base\n    rw [Nat.add_succ, Nat.add_succ, Nat.add_succ, ih]",
+                        )
+                        .is_ok()
+                        && edit_lsp
+                            .conn
+                            .wait_for_diagnostics(&fair_uri, 2, STEP_TIMEOUT)
+                            .is_ok()
+                    {
+                        let goal_resp = edit_lsp.conn.rpc_call(
+                            &fair_uri,
+                            &sid,
+                            "Lean.Widget.getInteractiveGoals",
+                            6,
+                            4,
+                            STEP_TIMEOUT,
                         );
+                        edit_vec.push(t_edit.elapsed().as_millis());
+                        if run_idx == 0 && !is_delay0 {
+                            let goals_flat: Option<Vec<String>> = goal_resp
+                                .as_ref()
+                                .ok()
+                                .and_then(|r| r.get("result"))
+                                .and_then(|r| r.get("goals"))
+                                .and_then(Json::as_array)
+                                .map(|arr| arr.iter().map(flatten_interactive_goal).collect());
+                            let _ = writeln!(
+                                report,
+                                "channel_a fair_edit_sample run=0 pos=(6,4) goals={goals_flat:?} diags={}",
+                                summarize_lsp_diags(&edit_lsp.conn.diags_for(&fair_uri)),
+                            );
+                        }
                     }
                 }
+                let (single_peak, _) = edit_lsp.shutdown_and_collect();
+                peak_vec.push(single_peak);
             }
-            let (single_peak, _) = edit_lsp.shutdown_and_collect();
-            single_doc_peaks.push(single_peak);
         }
 
         // --- Part A2: 10-sample corpus runs (3 runs) ---
@@ -2149,6 +2192,20 @@ exit \"$rc\"\n";
                 let ptg = lsp.conn.plain_term_goal(&uri, line, col, STEP_TIMEOUT);
 
                 if run_idx == 0 {
+                    let ig_flat: Option<Vec<String>> = ig
+                        .as_ref()
+                        .and_then(|r| r.as_ref().ok())
+                        .and_then(|resp| resp.get("result"))
+                        .and_then(|res| {
+                            if res.is_null() {
+                                None
+                            } else {
+                                res.get("goals")
+                                    .and_then(Json::as_array)
+                                    .map(|arr| arr.iter().map(flatten_interactive_goal).collect())
+                            }
+                        });
+                    primary_goals_by_sample.insert(s.name.to_owned(), ig_flat);
                     report_channel_a_sample(
                         s,
                         &uri,
@@ -2183,15 +2240,18 @@ exit \"$rc\"\n";
 
         let _ = writeln!(
             report,
-            "channel_a_timings cold_init={} cold_first_minimal={} single_edit_to_goal={} open_10={} goals_10={} single_doc_memory_peak={} ten_docs_memory_peak={}",
+            "channel_a_timings cold_init={} cold_first_minimal={} single_edit_default={} single_edit_delay0={} open_10={} goals_10={} single_doc_memory_peak={} single_doc_delay0_memory_peak={} ten_docs_memory_peak={}",
             format_stats_ms(&cold_init_ms),
             format_stats_ms(&cold_first_min_ms),
-            format_stats_ms(&single_edit_goal_ms),
+            format_stats_ms(&single_edit_default_ms),
+            format_stats_ms(&single_edit_delay0_ms),
             format_stats_ms(&open_ms),
             format_stats_ms(&goals_ms),
             format_stats_bytes(&single_doc_peaks),
+            format_stats_bytes(&single_doc_delay0_peaks),
             format_stats_bytes(&ten_doc_peaks),
         );
+        primary_goals_by_sample
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2670,6 +2730,7 @@ exit \"$rc\"\n";
         work_dir: &Path,
         samples: &[CorpusSample],
         sample_paths: &[PathBuf],
+        chan_a_primary_goals: &BTreeMap<String, Option<Vec<String>>>,
         report: &mut Report,
     ) {
         let _ = writeln!(report, "\n### channel_b_repl");
@@ -2722,35 +2783,20 @@ exit \"$rc\"\n";
             ("LEAN_NUM_THREADS", "2".to_owned()),
         ];
 
-        let mut cold_first_min_ms = Vec::new();
+        // --- Part B1: Fair standalone single-problem runs (3 fresh scoped processes) ---
+        // Mirrors Channel A single-doc exactly: ONLY the same 2-unit problem + 1 edit.
         let mut single_edit_goal_ms = Vec::new();
-        let mut cmd_mode_ms = Vec::new();
-        let mut file_mode_ms = Vec::new();
-        let mut mem_peaks = Vec::new();
-
+        let mut single_prob_peaks = Vec::new();
         for run_idx in 0..3usize {
-            let meta_prefix = work_dir.join(format!("chan_b_run_{run_idx}"));
-            let t_cold = Instant::now();
+            let meta_prefix = work_dir.join(format!("chan_b_single_{run_idx}"));
             let mut repl =
                 match ManagedRepl::start_scoped(&repl_bin, meta_prefix, &repo_dir, &env_pairs) {
                     Ok(r) => r,
                     Err(e) => {
-                        let _ = writeln!(report, "channel_b run={run_idx} start_err={e}");
+                        let _ = writeln!(report, "channel_b_single run={run_idx} start_err={e}");
                         continue;
                     }
                 };
-
-            // Cold start to first minimal command reply
-            let cold_resp =
-                repl.send_and_recv(&j_obj(vec![("cmd", j_str(COLD_MINIMAL_SRC))]), STEP_TIMEOUT);
-            if cold_resp.is_ok() {
-                cold_first_min_ms.push(t_cold.elapsed().as_millis());
-            } else if run_idx == 0 {
-                let _ = writeln!(report, "channel_b cold_minimal err={cold_resp:?}");
-            }
-
-            // Apples-to-apples single edit -> goal latency on the same 2-unit problem
-            // using REPL's fastest legitimate env-reuse workflow (replay edited unit 2 on base_env).
             let base = repl.send_and_recv(
                 &j_obj(vec![("cmd", j_str(FAIR_EDIT_BASE_UNIT))]),
                 STEP_TIMEOUT,
@@ -2779,8 +2825,42 @@ exit \"$rc\"\n";
                     single_edit_goal_ms.push(t_edit.elapsed().as_millis());
                 }
                 if run_idx == 0 {
-                    report_repl_resp("fair_edit_v2", "edit_target", &edit_resp, report);
+                    report_repl_resp("fair_edit_v2", "add_assoc_ind", &edit_resp, report);
                 }
+            }
+            let (peak, _) = repl.shutdown_and_collect();
+            single_prob_peaks.push(peak);
+        }
+
+        // --- Part B2: Cold start + 10-sample sequential corpus runs (3 runs) ---
+        let mut cold_first_min_ms = Vec::new();
+        let mut cmd_mode_ms = Vec::new();
+        let mut file_mode_ms = Vec::new();
+        let mut ten_seq_peaks = Vec::new();
+
+        let mut cmp_equal = 0usize;
+        let mut cmp_mismatch = 0usize;
+        let mut cmp_b_missing = 0usize;
+
+        for run_idx in 0..3usize {
+            let meta_prefix = work_dir.join(format!("chan_b_10seq_{run_idx}"));
+            let t_cold = Instant::now();
+            let mut repl =
+                match ManagedRepl::start_scoped(&repl_bin, meta_prefix, &repo_dir, &env_pairs) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = writeln!(report, "channel_b run={run_idx} start_err={e}");
+                        continue;
+                    }
+                };
+
+            // Cold start to first minimal command reply
+            let cold_resp =
+                repl.send_and_recv(&j_obj(vec![("cmd", j_str(COLD_MINIMAL_SRC))]), STEP_TIMEOUT);
+            if cold_resp.is_ok() {
+                cold_first_min_ms.push(t_cold.elapsed().as_millis());
+            } else if run_idx == 0 {
+                let _ = writeln!(report, "channel_b cold_minimal err={cold_resp:?}");
             }
 
             let t_cmd = Instant::now();
@@ -2792,6 +2872,78 @@ exit \"$rc\"\n";
                 let resp = repl.send_and_recv(&req, STEP_TIMEOUT);
                 if run_idx == 0 {
                     report_repl_resp("cmd_mode", s.name, &resp, report);
+                    if s.name == "import_fatal" {
+                        let _ = writeln!(
+                            report,
+                            "channel_b import_fatal_full_raw mode=cmd_mode resp={}",
+                            resp.as_ref()
+                                .map_or_else(|e| format!("err:{e}"), Json::encode)
+                        );
+                    }
+                    // Compare Channel B goal string against Channel A at s.primary_pos.
+                    let a_goal = chan_a_primary_goals.get(s.name).and_then(Option::as_ref);
+                    if let Some(a_goals) = a_goal {
+                        let a_joined = a_goals.join("\n\n");
+                        let target_line = s.primary_pos.0 + 1;
+                        let target_col = s.primary_pos.1;
+                        let b_goal = resp
+                            .as_ref()
+                            .ok()
+                            .and_then(|v| v.get("tactics"))
+                            .and_then(Json::as_array)
+                            .and_then(|arr| {
+                                arr.iter().find(|t| {
+                                    t.get("pos")
+                                        .and_then(|p| p.get("line"))
+                                        .and_then(Json::as_i64)
+                                        == Some(target_line)
+                                        && t.get("pos")
+                                            .and_then(|p| p.get("column"))
+                                            .and_then(Json::as_i64)
+                                            == Some(target_col)
+                                })
+                            })
+                            .and_then(|t| t.get("goals"))
+                            .and_then(Json::as_str);
+                        match b_goal {
+                            Some(bg) if bg == a_joined => {
+                                cmp_equal += 1;
+                                let _ = writeln!(
+                                    report,
+                                    "goal_cmp_a_vs_b sample={} pos={:?} status=exact_match",
+                                    s.name, s.primary_pos
+                                );
+                            }
+                            Some(bg) => {
+                                cmp_mismatch += 1;
+                                let _ = writeln!(
+                                    report,
+                                    "goal_cmp_a_vs_b sample={} pos={:?} status=mismatch a={a_joined:?} b={bg:?}",
+                                    s.name, s.primary_pos
+                                );
+                            }
+                            None => {
+                                cmp_b_missing += 1;
+                                let _ = writeln!(
+                                    report,
+                                    "goal_cmp_a_vs_b sample={} pos={:?} status=channel_b_missing a={a_joined:?}",
+                                    s.name, s.primary_pos
+                                );
+                            }
+                        }
+                    } else {
+                        let _ = writeln!(
+                            report,
+                            "goal_cmp_a_vs_b sample={} pos={:?} status=no_tactic_goal_on_a (b_tactics={})",
+                            s.name,
+                            s.primary_pos,
+                            resp.as_ref()
+                                .ok()
+                                .and_then(|v| v.get("tactics"))
+                                .and_then(Json::as_array)
+                                .map_or(0, <[Json]>::len)
+                        );
+                    }
                 }
             }
             cmd_mode_ms.push(t_cmd.elapsed().as_millis());
@@ -2805,12 +2957,20 @@ exit \"$rc\"\n";
                 let resp = repl.send_and_recv(&req, STEP_TIMEOUT);
                 if run_idx == 0 {
                     report_repl_resp("file_mode", s.name, &resp, report);
+                    if s.name == "import_fatal" {
+                        let _ = writeln!(
+                            report,
+                            "channel_b import_fatal_full_raw mode=file_mode resp={}",
+                            resp.as_ref()
+                                .map_or_else(|e| format!("err:{e}"), Json::encode)
+                        );
+                    }
                 }
             }
             file_mode_ms.push(t_file.elapsed().as_millis());
 
             let (peak, stderr) = repl.shutdown_and_collect();
-            mem_peaks.push(peak);
+            ten_seq_peaks.push(peak);
             if run_idx == 0 && !stderr.trim().is_empty() {
                 let _ = writeln!(
                     report,
@@ -2820,14 +2980,49 @@ exit \"$rc\"\n";
             }
         }
 
+        // Dedicated fresh REPL run of import_fatal as the very first command (no prior env)
+        if let Some(imp_path) = sample_paths
+            .iter()
+            .zip(samples.iter())
+            .find_map(|(p, s)| (s.name == "import_fatal").then_some(p))
+            && let Ok(mut fresh_repl) = ManagedRepl::start_scoped(
+                &repl_bin,
+                work_dir.join("chan_b_import_fatal_fresh"),
+                &repo_dir,
+                &env_pairs,
+            )
+        {
+            let r_file = fresh_repl.send_and_recv(
+                &j_obj(vec![
+                    ("path", j_str(imp_path.to_string_lossy().into_owned())),
+                    ("allTactics", Json::Bool(true)),
+                ]),
+                STEP_TIMEOUT,
+            );
+            let (_, stderr) = fresh_repl.shutdown_and_collect();
+            let _ = writeln!(
+                report,
+                "channel_b import_fatal_fresh_first_file resp={} stderr={:?}",
+                r_file
+                    .as_ref()
+                    .map_or_else(|e| format!("err:{e}"), Json::encode),
+                truncate_text(stderr.trim(), 500)
+            );
+        }
+
         let _ = writeln!(
             report,
-            "channel_b_timings cold_first_minimal={} single_edit_to_goal={} cmd_mode_10={} file_mode_10={} memory_peak={}",
+            "goal_cmp_a_vs_b_summary exact_match={cmp_equal} mismatch={cmp_mismatch} channel_b_missing={cmp_b_missing}"
+        );
+        let _ = writeln!(
+            report,
+            "channel_b_timings cold_first_minimal={} single_edit_to_goal={} cmd_mode_10={} file_mode_10={} single_problem_memory_peak={} ten_samples_seq_memory_peak={}",
             format_stats_ms(&cold_first_min_ms),
             format_stats_ms(&single_edit_goal_ms),
             format_stats_ms(&cmd_mode_ms),
             format_stats_ms(&file_mode_ms),
-            format_stats_bytes(&mem_peaks),
+            format_stats_bytes(&single_prob_peaks),
+            format_stats_bytes(&ten_seq_peaks),
         );
     }
 
@@ -3096,7 +3291,10 @@ exit \"$rc\"\n";
                     );
                     if info.cmdline.contains("--worker") && worker_info.is_none() {
                         worker_info = Some(info);
-                    } else if info.cmdline.contains("--server") && watchdog_info.is_none() {
+                    } else if info.cmdline.contains("--server")
+                        && !info.cmdline.contains("/bin/sh")
+                        && watchdog_info.is_none()
+                    {
                         watchdog_info = Some(info);
                     }
                 }
@@ -3183,7 +3381,7 @@ exit \"$rc\"\n";
     // Section 3: Blocking `lake setup-file` with ancestor `lakefile.lean`
     // -----------------------------------------------------------------------
 
-    fn run_section_3(tc_dir: &Path, lean_bin: &Path, report: &mut Report) {
+    fn run_section_3(tc_dir: &Path, lean_bin: &Path, lake_bin: &Path, report: &mut Report) {
         let _ = writeln!(report, "\n## section_2_lake_setup_file_blocking");
         let Ok(work) = ProbeDir::new("sec3") else {
             let _ = writeln!(report, "error: failed creating temp dir");
@@ -3201,17 +3399,23 @@ exit \"$rc\"\n";
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
         let lakefile_src = format!(
-            "import Lean\nopen Lean Elab Command in\nrun_cmd do\n  IO.FS.writeFile (System.FilePath.mk \"{sentinel_escaped}\") \"lake-executed\\n\"\ndef broken_lakefile : Nat := \"not_a_nat\"\n"
+            "import Lake\nopen Lake DSL\nopen Lean Elab Command in\nrun_cmd do\n  IO.FS.writeFile (System.FilePath.mk \"{sentinel_escaped}\") \"lake-executed\\n\"\npackage probe_pkg\n"
         );
         let unit_src = "theorem unit_ok : True := by\n  trivial\n";
-        let unit_path = sub_dir.join("unit.lean");
+        let same_unit_path = anc_dir.join("unit_same.lean");
+        let sub_unit_path = sub_dir.join("unit.lean");
         let _ = fs::write(anc_dir.join("lakefile.lean"), &lakefile_src);
-        let _ = fs::write(&unit_path, unit_src);
-        let unit_uri = file_uri(&unit_path);
+        let _ = fs::write(&same_unit_path, unit_src);
+        let _ = fs::write(&sub_unit_path, unit_src);
+        let same_unit_uri = file_uri(&same_unit_path);
+        let sub_unit_uri = file_uri(&sub_unit_path);
 
         let path_with_tc = format!("{}:/usr/bin:/bin", tc_dir.join("bin").display());
+        let home_dir = work.join("lake_home");
+        let _ = fs::create_dir_all(&home_dir);
         let env_no_lake_var = vec![
             ("PATH", path_with_tc.clone()),
+            ("HOME", home_dir.to_string_lossy().into_owned()),
             ("TMPDIR", work.path().to_string_lossy().into_owned()),
             ("LEAN_SYSROOT", tc_dir.to_string_lossy().into_owned()),
             ("LEAN_NUM_THREADS", "2".to_owned()),
@@ -3219,51 +3423,99 @@ exit \"$rc\"\n";
         let no_such_lake = work.join("no-such-lake");
         let env_fake_lake = vec![
             ("PATH", "/usr/bin:/bin".to_owned()),
+            ("HOME", home_dir.to_string_lossy().into_owned()),
             ("TMPDIR", work.path().to_string_lossy().into_owned()),
             ("LEAN_SYSROOT", tc_dir.to_string_lossy().into_owned()),
             ("LEAN_NUM_THREADS", "2".to_owned()),
             ("LAKE", no_such_lake.to_string_lossy().into_owned()),
         ];
 
-        // (a) file:// URI + dependencyBuildMode=never, without LAKE override
+        // Direct diagnostic: run `lake setup-file` in anc_dir so we confirm the sentinel works.
+        let _ = fs::remove_file(&sentinel);
+        let mut direct_lake = Command::new(lake_bin);
+        direct_lake
+            .args([
+                "setup-file",
+                "unit_same.lean",
+                "-",
+                "--no-build",
+                "--no-cache",
+            ])
+            .current_dir(&anc_dir)
+            .env_clear();
+        for (k, v) in &env_no_lake_var {
+            direct_lake.env(k, v);
+        }
+        match run_command_timeout(direct_lake, STEP_TIMEOUT) {
+            Ok(out) => {
+                let _ = writeln!(
+                    report,
+                    "direct_lake_setup_file_diag sentinel_exists={} exit={:?} ms={} stdout={:?} stderr={:?}",
+                    sentinel.exists(),
+                    out.exit_code,
+                    out.elapsed_ms,
+                    truncate_text(out.stdout.trim(), 400),
+                    truncate_text(out.stderr.trim(), 400),
+                );
+            }
+            Err(e) => {
+                let _ = writeln!(report, "direct_lake_setup_file_diag err={e}");
+            }
+        }
+
+        // (a') POSITIVE CONTROL: cwd == anc_dir (contains lakefile.lean), file:// URI, default lake -> sentinel MUST appear.
         let _ = fs::remove_file(&sentinel);
         run_lake_case(
-            "case_a_file_uri_default_lake",
+            "case_a_prime_same_dir_default_lake",
             lean_bin,
-            &sub_dir,
+            &anc_dir,
             &env_no_lake_var,
-            &unit_uri,
+            &same_unit_uri,
             unit_src,
             &sentinel,
             false,
             report,
         );
 
-        // (b) file:// URI + dependencyBuildMode=never + LAKE=<tmp>/no-such-lake
+        // (b') Same dir + file:// URI + LAKE=<nonexistent> -> sentinel MUST NOT appear.
         let _ = fs::remove_file(&sentinel);
         run_lake_case(
-            "case_b_file_uri_blocked_lake",
+            "case_b_prime_same_dir_blocked_lake",
             lean_bin,
-            &sub_dir,
+            &anc_dir,
             &env_fake_lake,
-            &unit_uri,
+            &same_unit_uri,
             unit_src,
             &sentinel,
             false,
             report,
         );
 
-        // (c) untitled:problem-1 URI + dependencyBuildMode=never (without LAKE override)
+        // (c') Same dir + untitled:problem-1 URI + default lake -> sentinel MUST NOT appear.
         let _ = fs::remove_file(&sentinel);
         run_lake_case(
-            "case_c_untitled_uri",
+            "case_c_prime_same_dir_untitled_uri",
             lean_bin,
-            &sub_dir,
+            &anc_dir,
             &env_no_lake_var,
             "untitled:problem-1",
             unit_src,
             &sentinel,
             true,
+            report,
+        );
+
+        // (a_ancestor) Subdir cwd with ancestor lakefile.lean: separate fact (default lake does not walk up).
+        let _ = fs::remove_file(&sentinel);
+        run_lake_case(
+            "case_a_ancestor_subdir_no_trigger",
+            lean_bin,
+            &sub_dir,
+            &env_no_lake_var,
+            &sub_unit_uri,
+            unit_src,
+            &sentinel,
+            false,
             report,
         );
     }
@@ -3368,6 +3620,30 @@ exit \"$rc\"\n";
             (
                 "hdr_init_valid",
                 "import Init\nsection\nend\ntheorem u1 : True := trivial\n",
+            ),
+            (
+                "hdr_named_valid",
+                "import Init\nsection _krino_hdr\nend _krino_hdr\ntheorem u1 : True := trivial\n",
+            ),
+            (
+                "hdr_named_import_std",
+                "import Init\nsection _krino_hdr\nend _krino_hdr\nimport Std\ntheorem u1 : True := trivial\n",
+            ),
+            (
+                "hdr_unnamed_end_indented_def",
+                "import Init\nsection\nend\n  def after_indented : Nat := 1\n",
+            ),
+            (
+                "hdr_unnamed_end_indented_ident",
+                "import Init\nsection\nend\n  unknown_indented_ident\n",
+            ),
+            (
+                "hdr_named_end_indented_def",
+                "import Init\nsection _krino_hdr\nend _krino_hdr\n  def after_indented : Nat := 1\n",
+            ),
+            (
+                "hdr_named_end_indented_ident",
+                "import Init\nsection _krino_hdr\nend _krino_hdr\n  unknown_indented_ident\n",
             ),
             (
                 "hdr_empty_sec_end_import_std",
@@ -3523,8 +3799,12 @@ exit \"$rc\"\n";
         let env_pairs = clean_lean_env(tc_dir, work.path(), &no_lake);
 
         for (mode_name, sep, u2_line) in [
-            ("sep_newline_only", "\n", 6_i64),
-            ("sep_section_end", "\nsection\nend\n", 8_i64),
+            ("sep_newline_only_delay0", "\n", 6_i64),
+            (
+                "sep_named_section_end_delay0",
+                "\nsection _krino_sep\nend _krino_sep\n",
+                8_i64,
+            ),
         ] {
             let counter_file = work.join(format!("counter_{mode_name}.txt"));
             let _ = fs::write(&counter_file, "");
@@ -3539,7 +3819,12 @@ exit \"$rc\"\n";
             let _ = fs::write(&doc_path, &doc_src);
             let uri = file_uri(&doc_path);
 
-            let mut lsp = match ManagedLsp::start_direct(lean_bin, None, &env_pairs) {
+            let mut lsp = match ManagedLsp::start_direct_with_args(
+                lean_bin,
+                &["--server", "-Dserver.reportDelayMs=0"],
+                None,
+                &env_pairs,
+            ) {
                 Ok(l) => l,
                 Err(e) => {
                     let _ = writeln!(report, "{mode_name} start_err={e}");
@@ -3865,7 +4150,7 @@ exit \"$rc\"\n";
             );
         }
         if suite_start.elapsed() < SUITE_BUDGET {
-            run_section_3(&toolchain_dir, &lean_bin, &mut report);
+            run_section_3(&toolchain_dir, &lean_bin, &lake_bin, &mut report);
         } else {
             let _ = writeln!(
                 report,
