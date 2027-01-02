@@ -2092,6 +2092,7 @@ fn compare_handoff_valid_missing_statement_and_tampered_statement() {
     let dir = TempDirGuard(unique_temp_dir("handoff"));
     let proof_bytes = build_export_bytes(&[
         r#"{"in":1,"str":{"pre":0,"str":"T"}}"#,
+        r#"{"in":2,"str":{"pre":0,"str":"Z"}}"#,
         r#"{"ie":0,"sort":0}"#,
         r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":0,"all":[1]}}"#,
     ]);
@@ -2173,10 +2174,10 @@ fn compare_handoff_valid_missing_statement_and_tampered_statement() {
     let proof_copy = handoff_p.proof_path().to_path_buf();
     let mut tampered_p = proof_bytes.clone();
     let p_at = tampered_p
-        .windows(4)
-        .position(|w| w == b"sort")
-        .expect("sort present");
-    tampered_p[p_at] = b'S';
+        .windows(3)
+        .position(|w| w == b"\"Z\"")
+        .expect("\"Z\" present");
+    tampered_p[p_at + 1] = b'Y';
     fs::remove_file(&proof_copy).expect("unlink readonly proof copy");
     fs::write(&proof_copy, &tampered_p).expect("write tampered proof copy");
     let err_p_tamper = compare_handoff(&handoff_p, ExportLimits::default()).unwrap_err();
