@@ -1214,8 +1214,8 @@ mod linux_e2e {
             }
             assert_eq!(
                 s2_outcome,
-                Some(ElabRequestOutcome::LostToRestart),
-                "HungRequest restart must settle the hung request as LostToRestart"
+                Some(ElabRequestOutcome::Cancelled),
+                "HungRequest restart must settle the user-cancelled hung request as Cancelled"
             );
             assert_eq!(sess.terminated_workers().len(), 1);
             let old_job = sess.terminated_workers()[0].0;

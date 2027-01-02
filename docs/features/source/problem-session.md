@@ -259,7 +259,8 @@ version superseding without races:
    slow elaboration—triggers `RestartReason::HungRequest`, tearing down the full
    process tree (`krino-source-worker`, `lean --server` watchdog, and `setsid`
    `lean --worker`) via `cgroup.kill` (`TeardownScope::ProcessTreeConfirmed`),
-   settling in-flight requests as `ElabRequestOutcome::LostToRestart`, emitting
+   settling cancelling requests as `Cancelled`/`Superseded` and any remaining
+   active in-flight requests as `ElabRequestOutcome::LostToRestart`, emitting
    `ElabSessionNotice::IncrementalStateLost`, and starting a fresh incarnation
    up to `max_restarts`. Because the replacement worker starts with no open
    document, callers must re-submit the current problem via `apply_source_edit`
