@@ -1409,6 +1409,40 @@ mod tests {
             ExportLoadError::new(ExportLoadErrorKind::DigestMismatch, huge).into();
         assert!(cmp_err.message().starts_with("bad\\u{202E}key "));
         assert!(cmp_err.message().ends_with(" more characters]"));
+        // Side-labeled missing-implicit-literal errors from
+        // `collect_statement_closure` on both proof and statement sides.
+        let lit_exp = parse_body(
+            concat!(
+                "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+                "{\"ie\":0,\"sort\":0}\n",
+                "{\"ie\":1,\"natVal\":\"7\"}\n",
+                "{\"ie\":2,\"strVal\":\"hi\"}\n",
+                "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}",
+            ),
+            &["T"],
+        );
+        for (side, root, want) in [
+            ("proof", ExprId::from_raw(1), "proof: missing implicit Nat"),
+            (
+                "statement",
+                ExprId::from_raw(1),
+                "statement: missing implicit Nat",
+            ),
+            (
+                "proof",
+                ExprId::from_raw(2),
+                "proof: missing implicit Char.ofNat",
+            ),
+            (
+                "statement",
+                ExprId::from_raw(2),
+                "statement: missing implicit Char.ofNat",
+            ),
+        ] {
+            let err = collect_statement_closure(side, &lit_exp, root).unwrap_err();
+            assert_eq!(err.kind(), E::UndeclaredConstant);
+            assert_eq!(err.message(), want);
+        }
     }
 
     #[test]
