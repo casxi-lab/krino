@@ -890,7 +890,7 @@ fn validate_relative_lean_path(raw: &str) -> Result<(), ProblemError> {
     if raw.contains('\0')
         || raw.contains('\\')
         || raw.contains(':')
-        || raw.bytes().any(|b| b < 0x20)
+        || raw.chars().any(char::is_control)
     {
         return Err(err("forbidden control char, ':', or backslash"));
     }
@@ -1372,7 +1372,7 @@ impl<'a> TomlCursor<'a> {
                         _ => {
                             return Err(self.syn(
                                 start_line,
-                                format!("unsupported escape '\\{}'", esc as char),
+                                format!("unsupported escape '\\{}'", esc.escape_ascii()),
                             ));
                         }
                     });

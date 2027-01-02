@@ -640,7 +640,31 @@ fn size_limits_enforced_at_exact_boundaries() {
         })
     ));
 
-    // from_parts counts raw CRLF bytes identically to load_dir (8 * 1 MiB CRLF = 8 MiB > 4 MiB).
+    // ProblemUnit::new rejects C1 control chars (U+009B) and manifest escapes escape control bytes (0x1B).
+    assert!(matches!(
+        ProblemUnit::new(
+            "u1",
+            Some("\u{009b}2J.lean".into()),
+            NormalizedSource::ingest_unit_bytes(b"a\n").unwrap()
+        ),
+        Err(ProblemError::InvalidField {
+            field: "unit path",
+            ..
+        })
+    ));
+    match parse_problem_manifest(
+        b"schema_version = 1\n[[units]]\nid = \"\\\x1b\"\nfile = \"a.lean\"\n",
+    ) {
+        Err(ProblemError::ManifestSyntax { detail, .. }) => {
+            assert!(
+                !detail.contains('\x1b'),
+                "control byte leaked unescaped: {detail:?}"
+            );
+        }
+        other => panic!("expected escaped ManifestSyntax, got {other:?}"),
+    }
+
+    // from_parts counts raw CRLF bytes identically to load_dir (5 * 1 MiB CRLF = 5 MiB > 4 MiB).
     let crlf_one_mib = "\r\n".repeat(MAX_UNIT_BYTES / 2);
     let crlf_unit = NormalizedSource::ingest_unit_bytes(crlf_one_mib.as_bytes()).unwrap();
     assert_eq!(crlf_unit.text().len(), MAX_UNIT_BYTES / 2);
@@ -859,6 +883,39 @@ fn assembly_layouts_segment_tables_and_extends_into_separator_attribution() {
         }
     );
 
+    // Last unit missing trailing newline: span starting in u2 and extending into inserted trailing
+    // newline exercises the `is_none_or` `None` branch -> ExtendsIntoSeparator.
+    let u2_vr_pre = asm_pre.unit_bounds()[1].unit_virtual_range;
+    assert_eq!(
+        asm_pre
+            .attribute_virtual_range(
+                ByteRange::new(u2_vr_pre.end() - 2, u2_vr_pre.end() + 1).unwrap()
+            )
+            .unwrap(),
+        DiagnosticOwner::Unit {
+            range: krino_source::UnitByteRange::new(
+                UnitId::new("u2").unwrap(),
+                ByteRange::new(u2_len - 2, u2_len).unwrap()
+            ),
+            attribution: SyntheticAttribution::ExtendsIntoSeparator,
+        }
+    );
+
+    // Exact `<=` boundary: range starting in u1 and ending at exact start of u2 stays ExtendsIntoSeparator.
+    let u2_start_nl = asm_nl.unit_bounds()[1].unit_virtual_range.start();
+    assert_eq!(
+        asm_nl
+            .attribute_virtual_range(ByteRange::new(nl_byte, u2_start_nl).unwrap())
+            .unwrap(),
+        DiagnosticOwner::Unit {
+            range: krino_source::UnitByteRange::new(
+                UnitId::new("u1").unwrap(),
+                ByteRange::new("theorem a : True :=".len(), "theorem a : True :=\n".len()).unwrap()
+            ),
+            attribution: SyntheticAttribution::ExtendsIntoSeparator,
+        }
+    );
+
     // Single empty unit & imports-only header assemble cleanly with valid segment table.
     let s_empty = ProblemSnapshot::from_parts(
         ProblemHeader::new(vec!["Init".into()], vec![], None).unwrap(),
@@ -876,6 +933,14 @@ fn assembly_layouts_segment_tables_and_extends_into_separator_attribution() {
     assert_eq!(asm_empty.unit_bounds()[0].unit_byte_len, 0);
     assert!(asm_empty.text().starts_with("import Init\n"));
     assert!(asm_empty.text().contains(HEADER_SENTINEL));
+    let empty_segs = asm_empty.index().segments().segments();
+    assert_eq!(empty_segs.len(), 3);
+    assert_eq!(empty_segs[0].kind, SegmentKind::Header);
+    assert_eq!(empty_segs[1].kind, SegmentKind::Synthetic);
+    assert_eq!(
+        empty_segs[2].kind,
+        SegmentKind::Unit(UnitId::new("empty").unwrap())
+    );
 
     // When the next unit is empty and a span crosses past it into the following separator,
     // touched_units still contains only u1, yet attribution MUST stay CrossBoundary.
@@ -1395,6 +1460,7 @@ fn bounded_json_and_lsp_framing_enforce_all_frozen_caps() {
         b"NaN",
         br#""\uD83D""#,
         br#""\uDE00""#,
+        br#""\uD83D\u0041""#,
         b"\"a\x01b\"",
     ] {
         assert!(
@@ -1435,6 +1501,21 @@ fn bounded_json_and_lsp_framing_enforce_all_frozen_caps() {
         max_nodes: usize::MAX,
     };
     assert_eq!(relaxed.clamped(), JsonLimits::DEFAULT);
+    let depth65 = format!("{}{}", "[".repeat(65), "]".repeat(65));
+    assert!(matches!(
+        parse_json_bytes_with_limits(depth65.as_bytes(), relaxed),
+        Err(JsonError::DepthExceeded { max_depth: 64 })
+    ));
+    let exact2 = JsonLimits {
+        max_bytes: 2,
+        ..JsonLimits::DEFAULT
+    };
+    assert_eq!(
+        read_lsp_frame_with_limits(&mut Cursor::new(b"Content-Length: 2\r\n\r\n{}"), exact2)
+            .unwrap()
+            .unwrap(),
+        jobj(vec![])
+    );
     assert!(matches!(
         read_lsp_frame_with_limits(
             &mut Cursor::new(format!("Content-Length: {}\r\n\r\n", MAX_LSP_FRAME_BYTES + 1).as_bytes()),

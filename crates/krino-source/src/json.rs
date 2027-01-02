@@ -32,20 +32,27 @@ pub const MAX_JSON_NODES: usize = 262_144;
 
 const ERROR_PREVIEW_BYTES: usize = 64;
 
-pub(crate) fn truncate_for_error(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(ERROR_PREVIEW_BYTES + 3));
+/// Debug-escapes and truncates untrusted text to at most `max_bytes` bytes
+/// (plus `"..."` when truncated) for safe inclusion in error messages.
+pub fn truncate_for_error_with_limit(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes + 3));
     for ch in raw.chars() {
         let mut piece = String::with_capacity(10);
         for ec in ch.escape_debug() {
             piece.push(ec);
         }
-        if out.len() + piece.len() > ERROR_PREVIEW_BYTES {
+        if out.len() + piece.len() > max_bytes {
             out.push_str("...");
             return out;
         }
         out.push_str(&piece);
     }
     out
+}
+
+/// Debug-escapes and truncates untrusted text to a safe preview for errors.
+pub fn truncate_for_error(raw: &str) -> String {
+    truncate_for_error_with_limit(raw, ERROR_PREVIEW_BYTES)
 }
 
 /// Size, nesting, and node-count bounds enforced while parsing JSON payloads.

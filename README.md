@@ -65,7 +65,8 @@ logo, a commit hook, the repository checks in `xtask/`, and six packages in
 byte-range position conversion across LSP UTF-16, Lean `--json` codepoint, and
 virtual-module segment coordinates with fixed-seed property tests, `problem.toml`
 problem directories, deterministic virtual-module assembly with diagnostic
-attribution, and bounded zero-dependency JSON/LSP framing;
+attribution, bounded zero-dependency JSON/LSP framing, and managed interactive
+`lean --server` sessions (`krino-source-worker`);
 `krino-check`, which verifies export headers, streaming format 3.1.0 closure,
 single-pass retained export loading, canonical JCS/SHA-256 sealing, safe
 private check handoff, `.olean` rejection, pure-byte statement-side source
