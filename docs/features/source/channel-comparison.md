@@ -15,15 +15,19 @@ memory budgets, and never produce proof-checking verdicts.
 - **Not selected:** Channel B (`leanprover-community/repl`).
 - **Recommendation and rationale:** Channel A is recommended and selected
   because it provides arbitrary-cursor structured tactic and term-mode goals,
-  per-unit elaboration progress, standardized request-cancellation semantics
-  (`$/cancelRequest`, noting the measured non-interrupting limitation below),
-  accurate missing-import fatal diagnostics, and zero third-party dependencies;
-  the trade-offs are roughly double single-problem host memory on the tested
-  core-library sample (`100.6 MiB` vs `45.9 MiB` with
-  `-Dserver.reportDelayMs=0`), ~`154 ms` slower cold start as measured with the
-  default `200 ms` report debounce (`300 ms` vs `146 ms`; cold start was not
-  measured with `-Dserver.reportDelayMs=0`), and a future device runtime
-  requirement for child processes, pipes, and multithreading.
+  per-unit elaboration progress, per-request withdrawal via `$/cancelRequest`
+  (noting that withdrawing a request does not interrupt an already-running
+  elaboration), accurate missing-import fatal diagnostics, and zero
+  third-party dependencies. The measured host trade-offs are:
+  - Roughly double single-problem memory on the tested core-library sample
+    with `-Dserver.reportDelayMs=0` (`100.6 MiB` vs `45.9 MiB`).
+  - Under the separate default `200 ms` report-debounce configuration used in
+    the cold-start benchmark, first minimal elaboration measured `300 ms` vs
+    `146 ms` (a `~154 ms` difference as measured, of which Channel A includes
+    `200 ms` of fixed report debounce; cold start was not measured with
+    `-Dserver.reportDelayMs=0`).
+  - A future device runtime requirement for child processes, pipes, and
+    multithreading.
 - **Implementation status:** Channel selection is settled; the interactive
   elaboration session itself is not implemented yet (`planned`).
 
@@ -114,13 +118,13 @@ workloads differ in structure and must not be compared head-to-head):
   `lean --worker` per document, default `200 ms` debounce):** opening and
   waiting for all 10 corpus documents sequentially took
   `2,410 ms (2,403..2,417 ms)` (roughly `2,000 ms` of which is the default
-  `200 ms` debounce across 10 sequential opens). Across the 3 runs, goal
-  queries took `40 ms (39..48 ms)` and `memory.peak` was
-  `755.2 MiB (752.0..865.3 MiB)`. Run 1 additionally ran secondary-position
-  goal queries and opened an 11th `import Lean` document for the cancellation
-  probe before reading `memory.peak`, producing the `48 ms` and `865.3 MiB`
-  upper bounds; the two clean 10-document runs recorded `39 ms` / `40 ms` and
-  `752.0 MiB` / `755.2 MiB`.
+  `200 ms` debounce across 10 sequential opens). Across all 3 runs, the 3-run
+  median goal-query time was `40 ms (39..48 ms)` and the 3-run median
+  `memory.peak` was `755.2 MiB (752.0..865.3 MiB)`. Run 1 additionally ran
+  secondary-position goal queries and opened an 11th `import Lean` document
+  for the cancellation probe before reading `memory.peak`, producing the
+  `48 ms` and `865.3 MiB` upper bounds; the two clean 10-document runs
+  recorded `39 ms` / `40 ms` and `752.0 MiB` / `755.2 MiB`.
 - **Channel B — 20 sequential fresh-import runs in one process without restart:**
   running all 10 samples sequentially in command mode
   (`3,591 ms (3,552..3,629 ms)`) and again in file mode
