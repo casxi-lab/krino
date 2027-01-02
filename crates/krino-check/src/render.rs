@@ -56,6 +56,11 @@ impl BoundedText {
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
+    /// Number of omitted input characters when [`Self::is_truncated`] is `true`
+    /// for exact-count renderings (such as bounded name rendering).
+    /// Proposition rendering stops expansion immediately at its cap and
+    /// therefore reports `0` here even when [`Self::is_truncated`] is `true`;
+    /// callers must always check [`Self::is_truncated`] to detect truncation.
     pub fn omitted_chars(&self) -> usize {
         self.omitted_chars
     }
@@ -99,18 +104,46 @@ pub fn is_display_unsafe_char(ch: char) -> bool {
     )
 }
 
-/// Returns `true` iff a string segment can be printed unquoted without
-/// colliding with numeric segments, `.` separators, `#` binder tags, or
-/// guillemet quotes.
+fn is_display_letter_like(v: u32) -> bool {
+    matches!(v, 0x03B1..=0x03C9 if v != 0x03BB)
+        || matches!(v, 0x0391..=0x03A9 if v != 0x03A0 && v != 0x03A3)
+        || matches!(
+            v,
+            0x03CA..=0x03FB
+                | 0x1F00..=0x1FFE
+                | 0x2100..=0x214F
+                | 0x1D49C..=0x1D59F
+                | 0x0100..=0x017F
+        )
+        || matches!(v, 0x00C0..=0x00FF if v != 0x00D7 && v != 0x00F7)
+}
+
+fn is_display_subscript_alnum(v: u32) -> bool {
+    matches!(v, 0x2080..=0x2089 | 0x2090..=0x209C | 0x1D62..=0x1D6A | 0x2C7C)
+}
+
+fn is_display_id_first(ch: char) -> bool {
+    ch.is_ascii_alphabetic() || ch == '_' || is_display_letter_like(ch as u32)
+}
+
+fn is_display_id_rest(ch: char) -> bool {
+    let v = ch as u32;
+    ch.is_ascii_alphanumeric()
+        || matches!(ch, '_' | '\'' | '!' | '?')
+        || is_display_letter_like(v)
+        || is_display_subscript_alnum(v)
+}
+
+/// Returns `true` iff a string segment follows Lean 4.37.1's `isIdFirst` /
+/// `isIdRest` (`Init/Meta/Defs.lean`) identifier ranges and can be printed
+/// unquoted without colliding with numeric segments, `.` separators, `#`
+/// binder tags, invisible fillers, non-Lean scripts, or guillemet quotes.
 pub fn is_display_id_shaped(seg: &str) -> bool {
     let mut chars = seg.chars();
     let Some(first) = chars.next() else {
         return false;
     };
-    !is_display_unsafe_char(first)
-        && (first == '_' || first.is_alphabetic())
-        && chars
-            .all(|c| !is_display_unsafe_char(c) && (c == '_' || c == '\'' || c.is_alphanumeric()))
+    is_display_id_first(first) && chars.all(is_display_id_rest)
 }
 
 struct BoundedWriter {
@@ -118,6 +151,7 @@ struct BoundedWriter {
     cap: usize,
     written: usize,
     omitted: usize,
+    full: bool,
     stop_at_cap: bool,
 }
 
@@ -128,19 +162,26 @@ impl BoundedWriter {
             cap,
             written: 0,
             omitted: 0,
+            full: false,
             stop_at_cap,
         }
     }
     fn is_stopped(&self) -> bool {
-        self.stop_at_cap && self.omitted > 0
+        self.stop_at_cap && self.full
+    }
+    fn push_piece(&mut self, piece: &str, raw: usize) {
+        let n = piece.chars().count();
+        if self.full || self.written.saturating_add(n) > self.cap {
+            self.full = true;
+            self.omitted = self.omitted.saturating_add(raw);
+        } else {
+            self.buf.push_str(piece);
+            self.written += n;
+        }
     }
     fn push_char(&mut self, ch: char) {
-        if self.written < self.cap {
-            self.buf.push(ch);
-            self.written += 1;
-        } else {
-            self.omitted = self.omitted.saturating_add(1);
-        }
+        let mut tmp = [0u8; 4];
+        self.push_piece(ch.encode_utf8(&mut tmp), 1);
     }
     fn push_str(&mut self, s: &str) {
         for ch in s.chars() {
@@ -151,7 +192,7 @@ impl BoundedWriter {
         }
     }
     fn finish(mut self, exact_count: bool) -> BoundedText {
-        let truncated = self.omitted > 0;
+        let truncated = self.full;
         let omitted_chars = if !truncated {
             0
         } else if exact_count {
@@ -170,21 +211,37 @@ impl BoundedWriter {
 }
 
 fn write_escaped_quoted(w: &mut BoundedWriter, s: &str, open: char, close: char) {
-    w.push_char(open);
+    let mut obuf = [0u8; 4];
+    let mut cbuf = [0u8; 4];
+    w.push_piece(open.encode_utf8(&mut obuf), 0);
     for ch in s.chars() {
         if w.is_stopped() {
             return;
         }
-        if ch == '\\' || ch == close {
-            w.push_char('\\');
-            w.push_char(ch);
-        } else if is_display_unsafe_char(ch) {
-            w.push_str(&format!("\\u{{{:04x}}}", ch as u32));
+        if ch == '\\' {
+            w.push_piece("\\\\", 1);
+        } else if ch == close || is_display_unsafe_char(ch) {
+            w.push_piece(&format!("\\u{{{:04X}}}", ch as u32), 1);
         } else {
             w.push_char(ch);
         }
     }
-    w.push_char(close);
+    w.push_piece(close.encode_utf8(&mut cbuf), 0);
+}
+
+/// Renders an untrusted diagnostic string safely within `max_chars`, escaping
+/// every `is_display_unsafe_char` atomically as `\u{XXXX}` so diagnostic errors
+/// never leak unbounded or raw control text.
+pub(crate) fn truncate_diagnostic_text(s: &str, max_chars: usize) -> BoundedText {
+    let mut w = BoundedWriter::new(max_chars, false);
+    for ch in s.chars() {
+        if is_display_unsafe_char(ch) {
+            w.push_piece(&format!("\\u{{{:04X}}}", ch as u32), 1);
+        } else {
+            w.push_char(ch);
+        }
+    }
+    w.finish(true)
 }
 
 fn is_reserved_render_keyword(seg: &str) -> bool {

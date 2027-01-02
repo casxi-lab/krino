@@ -19,7 +19,7 @@ use crate::canon::{self, CanonError, DeclWalk, LevelParamMask};
 use crate::export::{
     BlockId, DeclKind, ExportLimits, ExportLoadError, ExportLoadErrorKind, ExprId, ExprNode,
     LevelId, LevelNode, NameComponent, NameId, NameNode, ParsedExport, is_valid_target_name,
-    load_handoff_exports,
+    load_proof_from_handoff, load_statement_from_handoff,
 };
 use crate::render::{self, BoundedText, RenderedProposition};
 use crate::seal::CheckedHandoff;
@@ -154,6 +154,7 @@ define_compare_error_kind! {
     DepOnlyInProof => "dependency present only in proof export",
     DepOnlyInStatement => "dependency present only in statement export",
     UndeclaredConstant => "referenced constant or implicit literal undeclared",
+    IndexOverflow => "combined export table size exceeds u32 index space",
 }
 
 /// Structured fail-closed error returned by statement comparison.
@@ -222,16 +223,66 @@ impl fmt::Display for CompareError {
 }
 
 fn render_dotted_target(label: &str) -> BoundedText {
-    let comps: Vec<NameComponent<'_>> = label.split('.').map(NameComponent::Str).collect();
+    let comps: Vec<NameComponent<'_>> = label
+        .split('.')
+        .map(|seg| {
+            if crate::json::is_nat_decimal(seg)
+                && let Ok(n) = seg.parse::<u64>()
+            {
+                NameComponent::Num(n)
+            } else {
+                NameComponent::Str(seg)
+            }
+        })
+        .collect();
     render::render_name_components_bounded(&comps, render::MAX_RENDERED_NAME_CHARS)
 }
 
 impl Error for CompareError {}
 
+fn compare_load_error(side: &str, err: ExportLoadError) -> CompareError {
+    let bounded = render::truncate_diagnostic_text(err.message(), render::MAX_RENDERED_NAME_CHARS);
+    CompareError::bare(
+        CompareErrorKind::ExportLoad(err.kind()),
+        format!("{side}: {}", bounded.as_str()),
+    )
+}
+
 impl From<ExportLoadError> for CompareError {
     fn from(err: ExportLoadError) -> Self {
-        Self::bare(CompareErrorKind::ExportLoad(err.kind()), err.message())
+        let bounded =
+            render::truncate_diagnostic_text(err.message(), render::MAX_RENDERED_NAME_CHARS);
+        Self::bare(CompareErrorKind::ExportLoad(err.kind()), bounded.as_str())
     }
+}
+
+fn check_combined_u32_tables(
+    p_names: usize,
+    s_names: usize,
+    p_exprs: usize,
+    s_exprs: usize,
+    p_levels: usize,
+    s_levels: usize,
+) -> Result<(usize, usize), CompareError> {
+    let check = |a: usize, b: usize, label: &str| -> Result<usize, CompareError> {
+        let sum = a.checked_add(b).ok_or_else(|| {
+            CompareError::bare(
+                CompareErrorKind::IndexOverflow,
+                format!("combined {label} count overflows usize"),
+            )
+        })?;
+        if u32::try_from(sum).is_err() {
+            return Err(CompareError::bare(
+                CompareErrorKind::IndexOverflow,
+                format!("combined {label} count exceeds u32::MAX"),
+            ));
+        }
+        Ok(sum)
+    };
+    let _ = check(p_names, s_names, "name")?;
+    let te = check(p_exprs, s_exprs, "expr")?;
+    let tl = check(p_levels, s_levels, "level")?;
+    Ok((te, tl))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -501,7 +552,7 @@ fn collect_statement_closure(
     Ok(deps)
 }
 
-fn from_canon_error(exp: &ParsedExport, err: CanonError) -> CompareError {
+fn from_canon_error(side: &str, exp: &ParsedExport, err: CanonError) -> CompareError {
     use {CanonError as C, CompareErrorKind as E};
     match err {
         C::DuplicateLevelParam { decl, param } => {
@@ -510,7 +561,7 @@ fn from_canon_error(exp: &ParsedExport, err: CanonError) -> CompareError {
                 E::DuplicateLevelParam,
                 exp,
                 decl,
-                format!("duplicate level param {}", p.as_str()),
+                format!("{side}: duplicate level param {}", p.as_str()),
             )
         }
         C::UndeclaredLevelParam { decl, param } => {
@@ -519,19 +570,24 @@ fn from_canon_error(exp: &ParsedExport, err: CanonError) -> CompareError {
                 E::UndeclaredLevelParam,
                 exp,
                 decl,
-                format!("undeclared level param {}", p.as_str()),
+                format!("{side}: undeclared level param {}", p.as_str()),
             )
         }
-        C::UndeclaredConstant { name } => {
-            CompareError::named(E::UndeclaredConstant, exp, name, "undeclared constant")
-        }
-        C::MissingImplicitLiteralDep { label } => {
-            CompareError::bare(E::UndeclaredConstant, format!("missing implicit {label}"))
-        }
+        C::UndeclaredConstant { name } => CompareError::named(
+            E::UndeclaredConstant,
+            exp,
+            name,
+            format!("{side}: undeclared constant"),
+        ),
+        C::MissingImplicitLiteralDep { label } => CompareError::bare(
+            E::UndeclaredConstant,
+            format!("{side}: missing implicit {label}"),
+        ),
     }
 }
 
 fn validate_decl_once(
+    side: &str,
     export: &ParsedExport,
     validated: &mut [bool],
     mask: &LevelParamMask,
@@ -542,7 +598,7 @@ fn validate_decl_once(
         && let Some(decl) = export.decl(id)
     {
         canon::validate_decl_level_params(export, decl, mask)
-            .map_err(|e| from_canon_error(export, e))?;
+            .map_err(|e| from_canon_error(side, export, e))?;
         validated[idx] = true;
     }
     Ok(())
@@ -567,14 +623,18 @@ struct CompareCtx<'a> {
 }
 
 impl<'a> CompareCtx<'a> {
-    fn new(proof: &'a ParsedExport, stmt: &'a ParsedExport) -> Self {
-        let (te, tl) = (
-            proof.expr_count() + stmt.expr_count(),
-            proof.level_count() + stmt.level_count(),
-        );
+    fn new(proof: &'a ParsedExport, stmt: &'a ParsedExport) -> Result<Self, CompareError> {
+        let (te, tl) = check_combined_u32_tables(
+            proof.unique_name_count(),
+            stmt.unique_name_count(),
+            proof.expr_count(),
+            stmt.expr_count(),
+            proof.level_count(),
+            stmt.level_count(),
+        )?;
         let joint = JointNames::build(proof, stmt);
         let joint_count = joint.count();
-        Self {
+        Ok(Self {
             proof,
             stmt,
             joint,
@@ -590,7 +650,7 @@ impl<'a> CompareCtx<'a> {
             param_level_uf: EpochUnionFind::new(tl),
             expr_steps: 0,
             level_steps: 0,
-        }
+        })
     }
 
     fn reset_param_memo(&mut self) {
@@ -872,6 +932,7 @@ impl<'a> CompareCtx<'a> {
 
     fn val_p(&mut self, pid: ProofNameId) -> Result<(), CompareError> {
         validate_decl_once(
+            "proof",
             self.proof,
             &mut self.validated_proof,
             &self.proof_lp_mask,
@@ -880,6 +941,7 @@ impl<'a> CompareCtx<'a> {
     }
     fn val_s(&mut self, sid: StmtNameId) -> Result<(), CompareError> {
         validate_decl_once(
+            "statement",
             self.stmt,
             &mut self.validated_stmt,
             &self.stmt_lp_mask,
@@ -918,10 +980,10 @@ impl<'a> CompareCtx<'a> {
         if p_decl.level_params().len() != s_decl.level_params().len() {
             return err(E::DepLevelParamsMismatch, "level parameter count differs");
         }
-        let p_lp =
-            canon::build_level_param_map(p_decl).map_err(|e| from_canon_error(self.proof, e))?;
-        let s_lp =
-            canon::build_level_param_map(s_decl).map_err(|e| from_canon_error(self.stmt, e))?;
+        let p_lp = canon::build_level_param_map(p_decl)
+            .map_err(|e| from_canon_error("proof", self.proof, e))?;
+        let s_lp = canon::build_level_param_map(s_decl)
+            .map_err(|e| from_canon_error("statement", self.stmt, e))?;
         self.reset_param_memo();
         if !self.exprs_equal(
             ProofExprId(p_decl.ty()),
@@ -1027,10 +1089,10 @@ impl<'a> CompareCtx<'a> {
                 "target level parameter count differs",
             );
         }
-        let p_lp =
-            canon::build_level_param_map(p_decl).map_err(|e| from_canon_error(self.proof, e))?;
-        let s_lp =
-            canon::build_level_param_map(s_decl).map_err(|e| from_canon_error(self.stmt, e))?;
+        let p_lp = canon::build_level_param_map(p_decl)
+            .map_err(|e| from_canon_error("proof", self.proof, e))?;
+        let s_lp = canon::build_level_param_map(s_decl)
+            .map_err(|e| from_canon_error("statement", self.stmt, e))?;
         self.reset_param_memo();
         if !self.exprs_equal(
             ProofExprId(p_decl.ty()),
@@ -1089,7 +1151,7 @@ impl<'a> CompareCtx<'a> {
         check_dep_set_diff(self.proof, self.stmt, &only_proof, &only_stmt)?;
 
         let proposition = render::render_decl_proposition(self.stmt, s_decl)
-            .map_err(|e| from_canon_error(self.stmt, e))?;
+            .map_err(|e| from_canon_error("statement", self.stmt, e))?;
         Ok(TargetComparison {
             target: render::render_name_bounded(self.stmt, sid.0),
             proposition,
@@ -1146,7 +1208,7 @@ pub fn compare_exports(
             "both exports must declare targets",
         ));
     }
-    let mut ctx = CompareCtx::new(proof, statement);
+    let mut ctx = CompareCtx::new(proof, statement)?;
     if proof.targets().len() != statement.targets().len()
         || proof
             .targets()
@@ -1207,7 +1269,7 @@ pub fn compare_export_targets(
             ));
         }
     }
-    let mut ctx = CompareCtx::new(proof, statement);
+    let mut ctx = CompareCtx::new(proof, statement)?;
     let mut results = Vec::with_capacity(targets.len());
     for &t in targets {
         let (pid, sid) = (
@@ -1239,7 +1301,11 @@ pub fn compare_handoff(
             "no statement export",
         ));
     }
-    let (proof, Some(statement)) = load_handoff_exports(handoff, limits)? else {
+    let proof =
+        load_proof_from_handoff(handoff, limits).map_err(|e| compare_load_error("proof", e))?;
+    let Some(statement) = load_statement_from_handoff(handoff, limits)
+        .map_err(|e| compare_load_error("statement", e))?
+    else {
         return Err(CompareError::bare(
             E::MissingStatementExport,
             "no statement export",
@@ -1281,7 +1347,7 @@ mod tests {
             E::DepOnlyInStatement
         );
         assert!(check_dep_set_diff(&exp, &exp, &[], &[]).is_ok());
-        let mut ctx = CompareCtx::new(&exp, &exp);
+        let mut ctx = CompareCtx::new(&exp, &exp).unwrap();
         assert_eq!(
             err_k(ctx.compare_shared_decl(ProofNameId(NameId::ANONYMOUS), s2)),
             E::UndeclaredConstant
@@ -1291,60 +1357,137 @@ mod tests {
             E::UndeclaredConstant
         );
         assert_eq!(
-            from_canon_error(&exp, CanonError::MissingImplicitLiteralDep { label: "Nat" }).kind(),
+            from_canon_error(
+                "proof",
+                &exp,
+                CanonError::MissingImplicitLiteralDep { label: "Nat" }
+            )
+            .kind(),
             E::UndeclaredConstant
+        );
+        // Defensive u32 index overflow guard (`IndexOverflow`).
+        for args in [
+            (usize::MAX, 1, 0, 0, 0, 0),
+            (0, 0, u32::MAX as usize, 1, 0, 0),
+            (0, 0, 0, 0, u32::MAX as usize, 1),
+        ] {
+            let r = check_combined_u32_tables(args.0, args.1, args.2, args.3, args.4, args.5);
+            assert_eq!(r.unwrap_err().kind(), E::IndexOverflow);
+        }
+        // `EpochUnionFind::reset` wraparound at `u32::MAX`.
+        let mut uf = EpochUnionFind::new(4);
+        uf.cur_epoch = u32::MAX;
+        assert!(uf.union_if_distinct(0, 1) && uf.find(0) == uf.find(1));
+        uf.reset();
+        assert!(uf.cur_epoch == 1 && uf.find(0) != uf.find(1));
+        // Bounded truncation in `From<ExportLoadError>`.
+        let huge = format!("bad key {}\u{202E}", "k".repeat(800));
+        let cmp_err: CompareError =
+            ExportLoadError::new(ExportLoadErrorKind::DigestMismatch, huge).into();
+        assert!(cmp_err.message().ends_with(" more characters]"));
+        assert!(
+            cmp_err
+                .message()
+                .chars()
+                .all(|c| !render::is_display_unsafe_char(c))
         );
     }
 
     #[test]
     fn structural_shared_decl_comparison_matches_canonical_decl_digest_parity() {
-        const BASE: &str = "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n{\"in\":2,\"str\":{\"pre\":0,\"str\":\"v\"}}\n{\"in\":3,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"in\":4,\"str\":{\"pre\":0,\"str\":\"A\"}}\n{\"in\":5,\"str\":{\"pre\":0,\"str\":\"D\"}}\n{\"in\":6,\"str\":{\"pre\":0,\"str\":\"O\"}}\n{\"in\":7,\"str\":{\"pre\":0,\"str\":\"Q\"}}\n{\"in\":8,\"str\":{\"pre\":0,\"str\":\"Th\"}}\n{\"in\":9,\"str\":{\"pre\":0,\"str\":\"I\"}}\n{\"in\":10,\"str\":{\"pre\":9,\"str\":\"c\"}}\n{\"in\":11,\"str\":{\"pre\":9,\"str\":\"rec\"}}\n{\"il\":1,\"param\":1}\n{\"il\":2,\"param\":2}\n{\"il\":3,\"max\":[1,2]}\n{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"sort\":3}\n{\"ie\":2,\"bvar\":0}\n{\"ie\":3,\"lam\":{\"name\":3,\"type\":1,\"body\":2,\"binderInfo\":\"default\"}}\n{\"ie\":4,\"letE\":{\"name\":3,\"type\":1,\"value\":0,\"body\":2,\"nondep\":false}}\n{\"axiom\":{\"name\":4,\"levelParams\":[1,2],\"type\":1,\"isUnsafe\":false}}\n{\"def\":{\"name\":5,\"levelParams\":[1,2],\"type\":1,\"value\":3,\"hints\":{\"regular\":2},\"safety\":\"safe\",\"all\":[5]}}\n{\"opaque\":{\"name\":6,\"levelParams\":[1,2],\"type\":1,\"value\":4,\"all\":[6],\"isUnsafe\":false}}\n{\"quot\":{\"name\":7,\"levelParams\":[],\"type\":0,\"kind\":\"type\"}}\n{\"thm\":{\"name\":8,\"levelParams\":[1,2],\"type\":1,\"value\":3,\"all\":[8]}}\n{\"inductive\":{\"types\":[{\"name\":9,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[9],\"ctors\":[10],\"numNested\":0,\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false}],\"ctors\":[{\"name\":10,\"levelParams\":[],\"type\":0,\"induct\":9,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[{\"name\":11,\"levelParams\":[],\"type\":0,\"all\":[9],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":10,\"nfields\":0,\"rhs\":0}],\"k\":false,\"isUnsafe\":false}]}}";
+        const BASE: &str = "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n{\"in\":2,\"str\":{\"pre\":0,\"str\":\"v\"}}\n{\"in\":3,\"str\":{\"pre\":0,\"str\":\"x\"}}\n{\"in\":4,\"str\":{\"pre\":0,\"str\":\"A\"}}\n{\"in\":5,\"str\":{\"pre\":0,\"str\":\"D\"}}\n{\"in\":6,\"str\":{\"pre\":0,\"str\":\"O\"}}\n{\"in\":7,\"str\":{\"pre\":0,\"str\":\"Q\"}}\n{\"in\":8,\"str\":{\"pre\":0,\"str\":\"Th\"}}\n{\"in\":9,\"str\":{\"pre\":0,\"str\":\"I\"}}\n{\"in\":10,\"str\":{\"pre\":9,\"str\":\"c\"}}\n{\"in\":11,\"str\":{\"pre\":9,\"str\":\"rec\"}}\n{\"in\":12,\"str\":{\"pre\":0,\"str\":\"J\"}}\n{\"in\":13,\"str\":{\"pre\":12,\"str\":\"c\"}}\n{\"in\":14,\"str\":{\"pre\":12,\"str\":\"rec\"}}\n{\"il\":1,\"param\":1}\n{\"il\":2,\"param\":2}\n{\"il\":3,\"max\":[1,2]}\n{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"sort\":3}\n{\"ie\":2,\"bvar\":0}\n{\"ie\":3,\"lam\":{\"name\":3,\"type\":1,\"body\":2,\"binderInfo\":\"default\"}}\n{\"ie\":4,\"letE\":{\"name\":3,\"type\":1,\"value\":0,\"body\":2,\"nondep\":false}}\n{\"axiom\":{\"name\":4,\"levelParams\":[1,2],\"type\":1,\"isUnsafe\":false}}\n{\"def\":{\"name\":5,\"levelParams\":[1,2],\"type\":1,\"value\":3,\"hints\":{\"regular\":2},\"safety\":\"safe\",\"all\":[5]}}\n{\"opaque\":{\"name\":6,\"levelParams\":[1,2],\"type\":1,\"value\":4,\"all\":[6],\"isUnsafe\":false}}\n{\"quot\":{\"name\":7,\"levelParams\":[],\"type\":0,\"kind\":\"type\"}}\n{\"thm\":{\"name\":8,\"levelParams\":[1,2],\"type\":1,\"value\":3,\"all\":[8]}}\n{\"inductive\":{\"types\":[{\"name\":9,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[9,12],\"ctors\":[10],\"numNested\":0,\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false},{\"name\":12,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[9,12],\"ctors\":[13],\"numNested\":0,\"isRec\":false,\"isReflexive\":false,\"isUnsafe\":false}],\"ctors\":[{\"name\":10,\"levelParams\":[],\"type\":0,\"induct\":9,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false},{\"name\":13,\"levelParams\":[],\"type\":0,\"induct\":12,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false}],\"recs\":[{\"name\":11,\"levelParams\":[],\"type\":0,\"all\":[9,12],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":10,\"nfields\":0,\"rhs\":0}],\"k\":false,\"isUnsafe\":false},{\"name\":14,\"levelParams\":[],\"type\":0,\"all\":[9,12],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[{\"ctor\":13,\"nfields\":0,\"rhs\":0}],\"k\":false,\"isUnsafe\":false}]}}";
         let mut alpha: Vec<String> = BASE.lines().map(str::to_string).collect();
         for &(i, a, b) in &[
             (0, "\"u\"", "\"u2\""),
             (1, "\"v\"", "\"v2\""),
             (2, "\"x\"", "\"y\""),
-            (17, "default", "instImplicit"),
-            (18, "false", "true"),
-            (20, "[5]", "[5,4]"),
-            (21, "[6]", "[6,4]"),
-            (23, r#""value":3,"all":[8]"#, r#""value":0,"all":[8,4]"#),
+            (20, "default", "instImplicit"),
+            (21, "false", "true"),
+            (23, "[5]", "[5,4]"),
+            (24, "[6]", "[6,4]"),
+            (26, r#""value":3,"all":[8]"#, r#""value":0,"all":[8,4]"#),
         ] {
             alpha[i] = alpha[i].replacen(a, b, 1);
         }
         let check = |ep: &ParsedExport, es: &ParsedExport, name: &str, eq: bool| {
-            let pid = ep.resolve_target(name).unwrap();
-            let sid = es.resolve_target(name).unwrap();
-            assert_eq!(
-                CompareCtx::new(ep, es)
-                    .compare_shared_decl(ProofNameId(pid), StmtNameId(sid))
-                    .is_ok(),
-                eq,
-                "{name}"
+            let (pid, sid) = (
+                ep.resolve_target(name).unwrap(),
+                es.resolve_target(name).unwrap(),
             );
+            let s_eq = CompareCtx::new(ep, es)
+                .unwrap()
+                .compare_shared_decl(ProofNameId(pid), StmtNameId(sid))
+                .is_ok();
             let dp = canon::canonical_decl_digest(ep, ep.decl(pid).unwrap()).unwrap();
             let ds = canon::canonical_decl_digest(es, es.decl(sid).unwrap()).unwrap();
-            assert_eq!(dp == ds, eq, "{name} digest");
+            assert_eq!((s_eq, dp == ds), (eq, eq), "{name}");
         };
-        let ep = parse_body(BASE, &["Th"]);
-        let es = parse_body(&alpha.join("\n"), &["Th"]);
+        let (ep, es) = (
+            parse_body(BASE, &["Th"]),
+            parse_body(&alpha.join("\n"), &["Th"]),
+        );
         for name in ["A", "D", "O", "Q", "Th", "I", "I.c", "I.rec"] {
             check(&ep, &es, name, true);
         }
-        for &(name, idx, old, new) in &[
-            ("A", 19, r#""type":1"#, r#""type":0"#),
-            ("D", 20, r#""value":3"#, r#""value":0"#),
-            ("D", 20, r#"{"regular":2}"#, r#"{"regular":3}"#),
-            ("O", 21, r#""value":4"#, r#""value":0"#),
-            ("Q", 22, r#""kind":"type""#, r#""kind":"ctor""#),
-            ("I", 24, r#""isRec":false"#, r#""isRec":true"#),
-            ("I.c", 24, r#""numFields":0"#, r#""numFields":1"#),
-            ("I.rec", 24, r#""k":false"#, r#""k":true"#),
-            ("I.rec", 24, r#""rhs":0"#, r#""rhs":2"#),
-        ] {
+        // Single-field mutations covering all 8 declaration kinds and every inductive field.
+        const MUTS: &str = "\
+A|22|\"type\":1|\"type\":0
+D|23|\"value\":3|\"value\":0
+D|23|{\"regular\":2}|{\"regular\":3}
+O|24|\"value\":4|\"value\":0
+Q|25|\"kind\":\"type\"|\"kind\":\"ctor\"
+I|27|\"name\":9,\"levelParams\":[],\"type\":0,\"numParams\":0|\"name\":9,\"levelParams\":[],\"type\":0,\"numParams\":1
+I|27|\"numIndices\":0,\"all\":[9,12],\"ctors\":[10]|\"numIndices\":1,\"all\":[9,12],\"ctors\":[10]
+I|27|\"all\":[9,12],\"ctors\":[10]|\"all\":[12,9],\"ctors\":[10]
+I|27|\"ctors\":[10]|\"ctors\":[10,13]
+I|27|\"numNested\":0,\"isRec\":false|\"numNested\":1,\"isRec\":false
+I|27|\"isRec\":false,\"isReflexive\":false|\"isRec\":true,\"isReflexive\":false
+I|27|\"isReflexive\":false,\"isUnsafe\":false|\"isReflexive\":true,\"isUnsafe\":false
+I.c|27|\"induct\":9,\"cidx\":0|\"induct\":12,\"cidx\":0
+I.c|27|\"induct\":9,\"cidx\":0|\"induct\":9,\"cidx\":1
+I.c|27|\"cidx\":0,\"numParams\":0,\"numFields\":0|\"cidx\":0,\"numParams\":1,\"numFields\":0
+I.c|27|\"cidx\":0,\"numParams\":0,\"numFields\":0|\"cidx\":0,\"numParams\":0,\"numFields\":1
+I.rec|27|\"name\":11,\"levelParams\":[],\"type\":0,\"all\":[9,12]|\"name\":11,\"levelParams\":[],\"type\":0,\"all\":[12,9]
+I.rec|27|\"all\":[9,12],\"numParams\":0,\"numIndices\":0,\"numMotives\":1|\"all\":[9,12],\"numParams\":1,\"numIndices\":0,\"numMotives\":1
+I.rec|27|\"all\":[9,12],\"numParams\":0,\"numIndices\":0,\"numMotives\":1|\"all\":[9,12],\"numParams\":0,\"numIndices\":1,\"numMotives\":1
+I.rec|27|\"numMotives\":1,\"numMinors\":1|\"numMotives\":2,\"numMinors\":1
+I.rec|27|\"numMotives\":1,\"numMinors\":1|\"numMotives\":1,\"numMinors\":2
+I.rec|27|{\"ctor\":10,\"nfields\":0,\"rhs\":0}|{\"ctor\":13,\"nfields\":0,\"rhs\":0}
+I.rec|27|{\"ctor\":10,\"nfields\":0,\"rhs\":0}|{\"ctor\":10,\"nfields\":1,\"rhs\":0}
+I.rec|27|{\"ctor\":10,\"nfields\":0,\"rhs\":0}|{\"ctor\":10,\"nfields\":0,\"rhs\":2}
+I.rec|27|[{\"ctor\":10,\"nfields\":0,\"rhs\":0}]|[{\"ctor\":10,\"nfields\":0,\"rhs\":0},{\"ctor\":13,\"nfields\":0,\"rhs\":0}]
+I.rec|27|\"k\":false,\"isUnsafe\":false|\"k\":true,\"isUnsafe\":false";
+        for row in MUTS.lines() {
+            let mut it = row.split('|');
+            let (name, idx, old, new) = (
+                it.next().unwrap(),
+                it.next().unwrap().parse::<usize>().unwrap(),
+                it.next().unwrap(),
+                it.next().unwrap(),
+            );
             let mut ls = alpha.clone();
+            assert!(ls[idx].contains(old), "missing {old} for {name}");
             ls[idx] = ls[idx].replacen(old, new, 1);
             check(&ep, &parse_body(&ls.join("\n"), &["Th"]), name, false);
+        }
+        // Block member table ordering sensitivity across I, I.c, and I.rec.
+        let t_i = r#"{"name":9,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[9,12],"ctors":[10],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}"#;
+        let t_j = r#"{"name":12,"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[9,12],"ctors":[13],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}"#;
+        let c_i = r#"{"name":10,"levelParams":[],"type":0,"induct":9,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}"#;
+        let c_j = r#"{"name":13,"levelParams":[],"type":0,"induct":12,"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}"#;
+        let r_i = r#"{"name":11,"levelParams":[],"type":0,"all":[9,12],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{"ctor":10,"nfields":0,"rhs":0}],"k":false,"isUnsafe":false}"#;
+        let r_j = r#"{"name":14,"levelParams":[],"type":0,"all":[9,12],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{"ctor":13,"nfields":0,"rhs":0}],"k":false,"isUnsafe":false}"#;
+        for (old_pair, new_pair) in [
+            (format!("{t_i},{t_j}"), format!("{t_j},{t_i}")),
+            (format!("{c_i},{c_j}"), format!("{c_j},{c_i}")),
+            (format!("{r_i},{r_j}"), format!("{r_j},{r_i}")),
+        ] {
+            let mut ls = alpha.clone();
+            ls[27] = ls[27].replacen(&old_pair, &new_pair, 1);
+            let e_swapped = parse_body(&ls.join("\n"), &["Th"]);
+            for name in ["I", "I.c", "I.rec"] {
+                check(&ep, &e_swapped, name, false);
+            }
         }
     }
 }
