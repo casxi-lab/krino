@@ -73,6 +73,13 @@ impl BoundedText {
     pub fn omitted_chars(&self) -> usize {
         self.omitted_chars
     }
+    pub(crate) fn from_parts(text: String, truncated: bool, omitted_chars: usize) -> Self {
+        Self {
+            text,
+            truncated,
+            omitted_chars,
+        }
+    }
 }
 
 /// Minimal deterministic human-display rendering of a target proposition
@@ -260,7 +267,11 @@ fn is_reserved_render_keyword(seg: &str) -> bool {
     )
 }
 
-fn write_name_components(w: &mut BoundedWriter, comps: &[NameComponent<'_>]) {
+fn write_name_components_mode(
+    w: &mut BoundedWriter,
+    comps: &[NameComponent<'_>],
+    embed_disambig: bool,
+) {
     if comps.is_empty() {
         return w.push_str("[anonymous]");
     }
@@ -274,19 +285,24 @@ fn write_name_components(w: &mut BoundedWriter, comps: &[NameComponent<'_>]) {
         }
         match c {
             NameComponent::Str(s)
-                if is_display_id_shaped(s) && !(single && is_reserved_render_keyword(s)) =>
+                if is_display_id_shaped(s)
+                    && !(embed_disambig && single && is_reserved_render_keyword(s)) =>
             {
                 w.push_str(s);
             }
             NameComponent::Str(s) => write_escaped_quoted(w, s, '\u{00AB}', '\u{00BB}'),
             NameComponent::Num(n) => {
-                if i == 0 {
+                if embed_disambig && i == 0 {
                     w.push_str("[anonymous].");
                 }
                 w.push_str(&n.to_string());
             }
         }
     }
+}
+
+fn write_name_components(w: &mut BoundedWriter, comps: &[NameComponent<'_>]) {
+    write_name_components_mode(w, comps, true);
 }
 
 /// Renders a hierarchical Lean name safely with a character cap of `max_chars`
@@ -296,13 +312,32 @@ pub fn render_name_components_bounded(
     max_chars: usize,
 ) -> BoundedText {
     let mut w = BoundedWriter::new(max_chars, false);
-    write_name_components(&mut w, comps);
+    write_name_components_mode(&mut w, comps, true);
     w.finish(true)
 }
 
 /// Renders a [`NameId`] inside `export` safely using [`MAX_RENDERED_NAME_CHARS`].
 pub fn render_name_bounded(export: &ParsedExport, id: NameId) -> BoundedText {
     render_name_components_bounded(&export.name_components(id), MAX_RENDERED_NAME_CHARS)
+}
+
+/// Renders a hierarchical Lean name using `con-ron`'s standalone name format
+/// (matching `render_name_components_bounded` except without quoting the eight
+/// proposition keywords and without prefixing root numeric components with
+/// `[anonymous].`).
+pub fn render_name_con_ron_components_bounded(
+    comps: &[NameComponent<'_>],
+    max_chars: usize,
+) -> BoundedText {
+    let mut w = BoundedWriter::new(max_chars, false);
+    write_name_components_mode(&mut w, comps, false);
+    w.finish(true)
+}
+
+/// Renders a [`NameId`] inside `export` in `con-ron`'s standalone name format
+/// using [`MAX_RENDERED_NAME_CHARS`].
+pub fn render_name_con_ron_bounded(export: &ParsedExport, id: NameId) -> BoundedText {
+    render_name_con_ron_components_bounded(&export.name_components(id), MAX_RENDERED_NAME_CHARS)
 }
 
 fn write_level(w: &mut BoundedWriter, export: &ParsedExport, root: LevelId) {

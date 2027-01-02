@@ -48,6 +48,15 @@ impl StandardAxiomKind {
             Self::QuotSound => "Quot.sound",
         }
     }
+
+    pub(crate) fn from_str_name(s: &str) -> Option<Self> {
+        match s {
+            "propext" => Some(Self::Propext),
+            "Classical.choice" => Some(Self::ClassicalChoice),
+            "Quot.sound" => Some(Self::QuotSound),
+            _ => None,
+        }
+    }
 }
 
 /// Returns the compiled expected `krino.canon/0` transitive digest for `kind`.
@@ -100,9 +109,28 @@ impl AxiomRecord {
     pub fn class(&self) -> AxiomClass {
         self.class
     }
-    /// Transitive `krino.canon/0` digest computed when the axiom carries a
-    /// standard axiom name (both genuine matches and impersonators).
+    /// Transitive `krino.canon/0` digest computed for every non-`sorryAx` axiom
+    /// (`Standard`, `Native`, and `Other`); `None` only for `SorryAx`.
     pub fn canonical_digest(&self) -> Option<Digest> {
+        self.canonical_digest
+    }
+}
+
+/// Detailed record for a report-only `_native` axiom reached in a target's
+/// proof-side axiom closure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NativeAxiomRecord {
+    name: NameId,
+    canonical_digest: Digest,
+}
+
+impl NativeAxiomRecord {
+    /// Canonical [`NameId`] inside the owning [`ParsedExport`].
+    pub fn name(&self) -> NameId {
+        self.name
+    }
+    /// Transitive `krino.canon/0` bundle digest of this `_native` axiom.
+    pub fn canonical_digest(&self) -> Digest {
         self.canonical_digest
     }
 }
@@ -151,8 +179,8 @@ impl OtherAxiomRecord {
     pub fn legacy_native(&self) -> bool {
         self.legacy_native
     }
-    /// Observed transitive `krino.canon/0` digest when `impersonated_standard`
-    /// is `true`.
+    /// Transitive `krino.canon/0` bundle digest of this axiom (present for all
+    /// [`AxiomClass::Other`] axioms).
     pub fn canonical_digest(&self) -> Option<Digest> {
         self.canonical_digest
     }
@@ -166,6 +194,7 @@ pub struct TargetAxiomAnalysis {
     standard: Vec<StandardAxiomKind>,
     sorry_ax: Option<SorryAxReport>,
     native: Vec<NameId>,
+    native_records: Vec<NativeAxiomRecord>,
     other: Vec<OtherAxiomRecord>,
 }
 
@@ -192,6 +221,11 @@ impl TargetAxiomAnalysis {
     pub fn native(&self) -> &[NameId] {
         &self.native
     }
+    /// Report-only records for axioms with a `_native` name segment, including
+    /// each axiom's transitive `krino.canon/0` bundle digest.
+    pub fn native_records(&self) -> &[NativeAxiomRecord] {
+        &self.native_records
+    }
     /// All other axioms (custom axioms, standard-axiom impersonators, and
     /// legacy native axioms).
     pub fn other(&self) -> &[OtherAxiomRecord] {
@@ -201,7 +235,7 @@ impl TargetAxiomAnalysis {
     pub fn is_axiom_free(&self) -> bool {
         self.axioms.is_empty()
     }
-    /// Returns `true` iff every axiom used by this target is a verified
+    /// Returns `true` iff every axiom used by this target is a digest-matched
     /// standard axiom (i.e. no `sorryAx`, no `_native`, and no `Other`).
     pub fn has_only_standard_axioms(&self) -> bool {
         self.sorry_ax.is_none() && self.native.is_empty() && self.other.is_empty()
@@ -215,6 +249,7 @@ impl TargetAxiomAnalysis {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExportAnalysis {
     targets: Vec<TargetAxiomAnalysis>,
+    export_declared_non_standard_axioms: Vec<NameId>,
 }
 
 impl ExportAnalysis {
@@ -226,6 +261,16 @@ impl ExportAnalysis {
     /// Looks up the completed analysis for `target`.
     pub fn target(&self, target: NameId) -> Option<&TargetAxiomAnalysis> {
         self.targets.iter().find(|t| t.target == target)
+    }
+
+    /// Every `DeclKind::Axiom` declared anywhere in the export except genuine
+    /// digest-matched standard axioms (`propext`, `Classical.choice`,
+    /// `Quot.sound`), sorted in canonical component-wise name order.
+    ///
+    /// Explicitly includes `sorryAx`, `_native` axioms, legacy-native axioms,
+    /// impersonated standard axioms, and ordinary custom axioms.
+    pub fn export_declared_non_standard_axioms(&self) -> &[NameId] {
+        &self.export_declared_non_standard_axioms
     }
 }
 
@@ -425,7 +470,11 @@ fn analyze_target_ids(
     for &tid in target_ids {
         out.push(ctx.analyze_single_target(tid)?);
     }
-    Ok(ExportAnalysis { targets: out })
+    let export_declared_non_standard_axioms = ctx.collect_export_non_standard_axioms()?;
+    Ok(ExportAnalysis {
+        targets: out,
+        export_declared_non_standard_axioms,
+    })
 }
 
 /// Computes in strict `O(E)` bottom-up topological order whether each `ExprId`
@@ -487,6 +536,43 @@ fn decl_directly_uses_sorry(
 }
 
 impl AnalysisCtx<'_> {
+    fn axiom_bundle_digest(&mut self, ax_id: NameId) -> Result<Digest, AnalysisError> {
+        if let Some(&cached) = self.bundle_cache.get(&ax_id) {
+            return Ok(cached);
+        }
+        let computed = canon::canonical_axiom_bundle_digest(self.export, ax_id, &self.ranks)
+            .map_err(|e| from_canon_error(self.export, e))?;
+        self.bundle_cache.insert(ax_id, computed);
+        Ok(computed)
+    }
+
+    fn collect_export_non_standard_axioms(&mut self) -> Result<Vec<NameId>, AnalysisError> {
+        let export = self.export;
+        let mut non_standard = Vec::new();
+        for decl in export.decls() {
+            if !matches!(decl.kind(), DeclKind::Axiom) {
+                continue;
+            }
+            let ax_id = decl.name();
+            let comps = export.name_components(ax_id);
+            if let Some(std_kind) = match_standard_axiom_name(&comps) {
+                let idx = ax_id.raw() as usize;
+                if !self.validated_decls[idx] {
+                    canon::validate_decl_level_params(export, decl, &self.lp_mask)
+                        .map_err(|e| from_canon_error(export, e))?;
+                    self.validated_decls[idx] = true;
+                }
+                let digest = self.axiom_bundle_digest(ax_id)?;
+                if digest == expected_standard_axiom_digest(std_kind) {
+                    continue;
+                }
+            }
+            non_standard.push(ax_id);
+        }
+        non_standard.sort_unstable_by_key(|&id| self.ranks.rank(id));
+        Ok(non_standard)
+    }
+
     /// Dedicated proof-side axiom-closure walk (non-recursive explicit stack +
     /// visited bitsets; never shared with statement comparison).
     fn analyze_single_target(
@@ -636,19 +722,25 @@ impl AnalysisCtx<'_> {
         let mut standard = Vec::new();
         let mut sorry_ax: Option<SorryAxReport> = None;
         let mut native = Vec::new();
+        let mut native_records = Vec::new();
         let mut other = Vec::new();
 
         for ax_id in reached_axioms {
             let comps = export.name_components(ax_id);
+            if comps.as_slice() == [NameComponent::Str("sorryAx")] {
+                axioms.push(AxiomRecord {
+                    name: ax_id,
+                    class: AxiomClass::SorryAx,
+                    canonical_digest: None,
+                });
+                sorry_ax = Some(SorryAxReport {
+                    axiom: ax_id,
+                    direct_users: direct_sorry_users.clone(),
+                });
+                continue;
+            }
+            let digest = self.axiom_bundle_digest(ax_id)?;
             if let Some(std_kind) = match_standard_axiom_name(&comps) {
-                let digest = if let Some(&cached) = self.bundle_cache.get(&ax_id) {
-                    cached
-                } else {
-                    let computed = canon::canonical_axiom_bundle_digest(export, ax_id, &self.ranks)
-                        .map_err(|e| from_canon_error(export, e))?;
-                    self.bundle_cache.insert(ax_id, computed);
-                    computed
-                };
                 if digest == expected_standard_axiom_digest(std_kind) {
                     axioms.push(AxiomRecord {
                         name: ax_id,
@@ -672,16 +764,6 @@ impl AnalysisCtx<'_> {
                         canonical_digest: Some(digest),
                     });
                 }
-            } else if comps.as_slice() == [NameComponent::Str("sorryAx")] {
-                axioms.push(AxiomRecord {
-                    name: ax_id,
-                    class: AxiomClass::SorryAx,
-                    canonical_digest: None,
-                });
-                sorry_ax = Some(SorryAxReport {
-                    axiom: ax_id,
-                    direct_users: direct_sorry_users.clone(),
-                });
             } else if comps
                 .iter()
                 .any(|c| matches!(c, NameComponent::Str("_native")))
@@ -689,9 +771,13 @@ impl AnalysisCtx<'_> {
                 axioms.push(AxiomRecord {
                     name: ax_id,
                     class: AxiomClass::Native,
-                    canonical_digest: None,
+                    canonical_digest: Some(digest),
                 });
                 native.push(ax_id);
+                native_records.push(NativeAxiomRecord {
+                    name: ax_id,
+                    canonical_digest: digest,
+                });
             } else {
                 let legacy_native = is_legacy_native_axiom_name(&comps);
                 axioms.push(AxiomRecord {
@@ -700,13 +786,13 @@ impl AnalysisCtx<'_> {
                         impersonated_standard: false,
                         legacy_native,
                     },
-                    canonical_digest: None,
+                    canonical_digest: Some(digest),
                 });
                 other.push(OtherAxiomRecord {
                     name: ax_id,
                     impersonated_standard: false,
                     legacy_native,
-                    canonical_digest: None,
+                    canonical_digest: Some(digest),
                 });
             }
         }
@@ -717,6 +803,7 @@ impl AnalysisCtx<'_> {
             standard,
             sorry_ax,
             native,
+            native_records,
             other,
         })
     }

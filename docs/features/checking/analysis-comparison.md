@@ -10,8 +10,11 @@ legacy-native, and standard-axiom transitive canonical digest analysis,
 statement-side comparison (including depended-on definitions), bounded safe
 proposition rendering, `con-ron` / `con-ron --compare` cross-check tests,
 fixed-seed fuzz and property suites, and dual-side memory modeling -- are
-implemented and verified; downstream acceptance policy evaluation and
-execution-free worker wrapping remain planned in separate components.
+implemented and checked; acceptance policy v0, cross-process analysis facts,
+and exhaustive verdict evaluation are implemented in `krino-check` (see
+[Acceptance policy, verdicts, and check records](policy-record-staleness.md)),
+while check record serialization, staleness rules, and execution-free worker
+wrapping remain planned.
 
 ## Trust boundary and closure separation
 
@@ -112,8 +115,17 @@ order:
 | --- | --- | --- |
 | `AxiomClass::Standard(kind)` | Exact name (`propext`, `Classical.choice`, `Quot.sound`) **and** transitive `krino.canon/0` digest matches compiled constant | Only class permitted by `TargetAxiomAnalysis::has_only_standard_axioms()` |
 | `AxiomClass::SorryAx` | Exact name `sorryAx` | Populates `SorryAxReport` listing every declaration in the target's closure whose own type, value, or recursor rule `rhs` directly references `sorryAx` (including `proj.typeName`, computed by an `O(E)` topological bottom-up pass so shared DAG nodes attribute every direct user accurately). Targeting `sorryAx` itself yields an empty `direct_users` list, and inductive-block metadata links pull declarations into the closure without counting as expression-level direct users |
-| `AxiomClass::Native` | Any text component equals `"_native"` (e.g. `foo._native.native_decide.ax_1_1`, `foo._native.decide.ax_1_1`, `foo._native.bv_decide.ax_1`) | **Report-only classification, never an allowlist.** Proofs depending on `_native` axioms rest on the Lean compiler / external decision procedures; substring near-misses such as `my_native` or `_native_like` are classified as `Other`, not `Native` |
-| `AxiomClass::Other { impersonated_standard, legacy_native }` | All remaining axioms | Sets `impersonated_standard = true` (and records the observed digest) when a standard name's canonical digest disagrees with the pinned constant; sets `legacy_native = true` for `Lean.trustCompiler`, `Lean.ofReduceNat`, and `Lean.ofReduceBool` |
+| `AxiomClass::Native` | Any text component equals `"_native"` (e.g. `foo._native.native_decide.ax_1_1`, `foo._native.decide.ax_1_1`, `foo._native.bv_decide.ax_1`) | **Report-only classification, never an allowlist.** Carries each axiom's transitive `krino.canon/0` bundle digest via `AxiomRecord::canonical_digest()` and `TargetAxiomAnalysis::native_records()` (`NativeAxiomRecord`, alongside `native()`). Proofs depending on `_native` axioms rest on the Lean compiler / external decision procedures; substring near-misses such as `my_native` or `_native_like` are classified as `Other`, not `Native` |
+| `AxiomClass::Other { impersonated_standard, legacy_native }` | All remaining axioms | Carries each axiom's transitive `krino.canon/0` bundle digest in both `AxiomRecord::canonical_digest()` and `OtherAxiomRecord::canonical_digest()`; sets `impersonated_standard = true` when a standard name's canonical digest disagrees with the pinned constant; sets `legacy_native = true` for `Lean.trustCompiler`, `Lean.ofReduceNat`, and `Lean.ofReduceBool` |
+
+Every non-`sorryAx` axiom (`Standard`, `Native`, and `Other`) carries its
+transitive `krino.canon/0` bundle digest (`AxiomRecord::canonical_digest()` is
+`None` only for `SorryAx`). In addition to per-target results,
+`ExportAnalysis::export_declared_non_standard_axioms()` returns every
+`DeclKind::Axiom` declared anywhere in the proof-side export other than genuine
+digest-matched standard axioms (explicitly including `sorryAx`, `_native`,
+legacy-native, impersonated standard, and ordinary custom axioms), sorted in
+canonical component-wise name order.
 
 ### Legacy native axioms and downstream acceptance policy
 
@@ -447,7 +459,7 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
     name order, modifying a root `def` can alter the `regular(h)` reducibility
     height of a lexicographically earlier wrapper `def`, causing comparison to
     report `DefHintsMismatch` on the wrapper before reaching the root `def`.
-  - **Four adversarial worst-case complexity boundaries** rely on enclosing job
+  - **Five adversarial worst-case complexity boundaries** rely on enclosing job
     time and memory budgets rather than strict linear time in export size:
     (1) deeply nested hierarchical names whose full component chains are
     encoded on each constant/projection occurrence; (2) canonical digest
@@ -455,12 +467,16 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
     member lists once per member declaration (`O(B^2)`); (3) many distinct
     declarations sharing one large expression DAG that contains universe level
     parameters, where each declaration hashes or compares the shared parametric
-    DAG under its own `levelParams` positional mapping; and (4) many distinct
+    DAG under its own `levelParams` positional mapping; (4) many distinct
     targets in one export whose closures overlap heavily, where each target
     performs its own independent closure traversal (while `AnalysisCtx::validated_decls`,
     `CompareCtx`'s ground union-find, and `CompareCtx::verified_shared` still
     reuse already-validated declarations and ground equivalences across
-    targets).
+    targets); and (5) an export reaching `A` distinct non-`sorryAx` axioms,
+    where `canonical_axiom_bundle_digest` allocates fresh per-axiom visited
+    tables and computes each axiom's transitive dependency digests
+    independently (`O(A * export_size)` worst-case time/allocation when many
+    axioms share a large type-dependency subgraph).
   - **The 256 MiB stream cap alone does not bound peak memory to a small
     multiple of raw input bytes.** Adversarial format 3.1.0 inputs (such as
     minimal `24 B/expr` lines, `27 B` empty-string `strVal` lines, or
@@ -473,8 +489,9 @@ fn evaluate_handoff(handoff: &CheckedHandoff) -> Result<(AnalysisState, Comparis
     inherit the host-side TOCTOU boundary documented in
     [Export and sealing](export-sealing.md).
   - `analyze.rs`, `compare.rs`, and `render.rs` produce structured facts and do
-    not evaluate an acceptance policy verdict; policy evaluation belongs
-    downstream.
+    not evaluate an acceptance policy verdict directly; policy resolution and
+    verdict evaluation live in `policy.rs`, `facts.rs`, and `verdict.rs` (see
+    [Acceptance policy, verdicts, and check records](policy-record-staleness.md)).
 
 ## Cross-check against `con-ron`
 

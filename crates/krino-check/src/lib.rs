@@ -9,9 +9,11 @@
 //! statement-side comparison ([`compare`]), safe proposition rendering
 //! ([`render`]), `krino.seal/0` sealing with `.olean` dual defense and no-follow handoff
 //! opening ([`seal`]), pure-byte statement-side source rewriting and
-//! verification ([`rewrite`]), and pinned proof-checker identities, exit-code
+//! verification ([`rewrite`]), pinned proof-checker identities, exit-code
 //! classification, exhaustive 5x4 synthesis, and no-follow binary
-//! verification/staging ([`checker`]).
+//! verification/staging ([`checker`]), acceptance policy v0 resolution
+//! ([`policy`]), cross-process checking and analysis facts ([`facts`]), and
+//! exhaustive acceptance verdict evaluation ([`verdict`]).
 //!
 //! Forbids unsafe code, spawns no processes, depends on no other workspace
 //! crate, and reuses only pinned `libc` open flags on Unix.
@@ -26,6 +28,23 @@ macro_rules! define_unit_enum {
                 f.write_str(match self { $( Self::$v => $l, )+ })
             }
         }
+    };
+}
+
+macro_rules! define_str_enum {
+    ($doc:literal, $name:ident, $all:ident, $n:expr, { $( $v:ident => $l:literal, )+ }) => {
+        define_unit_enum!($doc, $name { $( $v => $l, )+ });
+        pub const $all: [$name; $n] = [ $( $name::$v, )+ ];
+        impl $name {
+            pub const fn as_str(self) -> &'static str { match self { $( Self::$v => $l, )+ } }
+            pub fn from_str_name(s: &str) -> Option<Self> { match s { $( $l => Some(Self::$v), )+ _ => None } }
+        }
+    };
+}
+
+macro_rules! jmap {
+    ($($k:expr => $v:expr),* $(,)?) => {
+        crate::json::JsonValue::Object(std::collections::BTreeMap::from([$(($k.to_string(), $v)),*]))
     };
 }
 
@@ -67,12 +86,15 @@ pub(crate) mod canon;
 pub mod checker;
 pub mod compare;
 pub mod export;
+pub mod facts;
 pub(crate) mod fs_util;
 pub mod header;
 pub mod jcs;
 pub mod json;
+pub mod policy;
 pub mod render;
 pub mod rewrite;
 pub mod seal;
 pub mod sha256;
+pub mod verdict;
 pub mod whitelist;

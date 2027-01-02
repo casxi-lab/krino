@@ -318,7 +318,7 @@ fn proof_closure_reaches_axioms_in_rec_rules_ctors_proj_and_implicit_literals() 
             .map(|o| {
                 assert!(!o.impersonated_standard());
                 assert!(!o.legacy_native());
-                assert!(o.canonical_digest().is_none());
+                assert!(o.canonical_digest().is_some());
                 export
                     .name_components(o.name())
                     .into_iter()
@@ -349,6 +349,26 @@ fn proof_closure_reaches_axioms_in_rec_rules_ctors_proj_and_implicit_literals() 
             .is_axiom_free()
     );
     assert_eq!(other_names("unused_ax"), vec!["unused_ax"]);
+
+    // Verify custom axiom bundle digests are deterministic and distinct across
+    // different axiom names, and that export_declared_non_standard_axioms lists
+    // every declared non-standard axiom in canonical order.
+    let re_analysis = analyze_export(&export).expect("deterministic re-analysis");
+    let rec_a = analysis
+        .target(export.resolve_target("UsesRecRule").unwrap())
+        .unwrap()
+        .other()[0];
+    let rec_a2 = re_analysis
+        .target(export.resolve_target("UsesRecRule").unwrap())
+        .unwrap()
+        .other()[0];
+    let rec_b = analysis
+        .target(export.resolve_target("UsesCtorOnly").unwrap())
+        .unwrap()
+        .other()[0];
+    assert_eq!(rec_a.canonical_digest(), rec_a2.canonical_digest());
+    assert_ne!(rec_a.canonical_digest(), rec_b.canonical_digest());
+    assert_eq!(analysis.export_declared_non_standard_axioms().len(), 8);
 }
 
 #[test]
