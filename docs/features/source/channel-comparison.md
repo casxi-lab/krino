@@ -13,13 +13,18 @@ memory budgets, and never produce proof-checking verdicts.
 - **Selected channel:** Channel A — Lean built-in language server
   (`lean --server` with LSP and Lean Widget RPC).
 - **Not selected:** Channel B (`leanprover-community/repl`).
+- **Implementation status:** Channel selection is settled; the interactive
+  elaboration session itself is not implemented yet (`planned`).
 
 ## Experimental setup
 
-Both candidates were measured on the same `ubuntu-24.04-arm` Linux host with
-delegated systemd user scopes (`cgroup v2` `MemoryAccounting=yes`) against the
-pinned Lean v4.37.1 release package and the same frozen 10-sample core-library
-corpus (zero external Lean packages):
+Both candidates were measured on 2027-01-02 by a one-off hosted CI probe (not
+merged into this repository; routine `cargo xtask check` does not re-run these
+benchmarks, and measurements must be repeated if the pinned Lean release
+changes) on the same `ubuntu-24.04-arm` Linux host with delegated systemd user
+scopes (`cgroup v2` `MemoryAccounting=yes`) against the pinned Lean v4.37.1
+release package and the same frozen 10-sample core-library corpus (zero
+external Lean packages):
 
 | Sample | What it tests |
 | --- | --- |
@@ -47,10 +52,11 @@ comparison.
   and opens documents with `dependencyBuildMode = "never"` while setting `LAKE`
   to a nonexistent path inside private scratch storage.
 - **Channel B (`leanprover-community/repl`):** External community package. No
-  `v4.37.1` tag exists upstream (tags jump past `v4.37.0` to `v4.38.0-rc1` /
-  `rc2`); tag `v4.37.0` (commit `a82fa1a9e4bbfb669e9d2c36dab876dd0aa68b68`)
-  built cleanly against Lean v4.37.1 in `6,973 ms` and was benchmarked in both
-  command mode (`cmd`) and file mode (`path` with `allTactics = true`).
+  `v4.37.1` tag exists upstream as of 2027-01-02 (tags jump past `v4.37.0` to
+  `v4.38.0-rc1` / `rc2`); tag `v4.37.0` (commit
+  `a82fa1a9e4bbfb669e9d2c36dab876dd0aa68b68`) built cleanly against Lean v4.37.1
+  in `6,973 ms` and was benchmarked in both command mode (`cmd`) and file mode
+  (`path` with `allTactics = true`).
 
 ## Capability comparison
 
@@ -59,17 +65,17 @@ comparison.
 | Arbitrary-cursor goal query | Supported (`getInteractiveGoals`, `getInteractiveTermGoal`, `$/lean/plainGoal`, `$/lean/plainTermGoal`) at any `(line, character)` | Not supported; `allTactics = true` only dumps pre-recorded tactic nodes and cannot query blank lines or positions after `rfl` |
 | Structured goal skeleton | Full structure: case name, grouped hypotheses (`names`, `type`, `val`, `isInstance`, `isType`), `goalPrefix` (`\| `), goal type, and empty-goal vs no-goal distinction | Flat rendered text strings only (`goals` field on tactic entries); no hypothesis grouping, `let` value, `isInstance`, `isType`, or `goalPrefix` fields |
 | Term-mode goals | Supported (`getInteractiveTermGoal` returns expected type `Nat` and exact range `(0,33)..(0,34)`) | Not supported (`tactics = []` on `term_mode`) |
-| Goal text fidelity | Flattened `getInteractiveGoals` matches `$/lean/plainGoal` 10/10 byte-for-byte | Matches Channel A 6/6 on the six samples that contain tactic nodes; unavailable on the other four |
+| Goal text fidelity | Flattened `getInteractiveGoals` matches `$/lean/plainGoal` byte-for-byte on all six samples that have a tactic goal, and both return no tactic goal on the remaining four (`term_mode`, `no_goal_blank`, `unicode_astral`, `import_fatal`) | Matches Channel A byte-for-byte on the six samples that contain tactic nodes; unavailable on the other four |
 | Normal diagnostics vs `lean --json` | 10/10 match in count, severity, and message; LSP positions are 0-based UTF-16 while `lean --json` is 1-based line / 0-based codepoint | 9/10 match; **fails on `import_fatal`** (see below). Positions use 1-based line / 0-based codepoint |
 | Silent `goalsAccomplished` diagnostic | Supported (`isSilent = true`, `leanTags = [2]`) when `silentDiagnosticSupport = true` | Not supported |
 | Missing-import fatal handling | Reports `unknown module prefix 'NonExistentKrinoModule99999'` error plus fatal `$/lean/fileProgress` (`kind = 2`) | **Drops the missing-import error** in command mode, file mode, and fresh single-file invocation; only emits `Unknown identifier 'trivial'` with empty `stderr` |
-| Per-unit elaboration progress | Supported via `$/lean/fileProgress` (non-empty processing ranges observed on every edit with `-Dserver.reportDelayMs=0`) | Not supported |
+| Per-unit elaboration progress | Supported via `$/lean/fileProgress` (non-empty processing ranges observed on every edit with `-Dserver.reportDelayMs=0`) | No such command in the measured commit (`a82fa1a9`) |
 | Incremental elaboration | Command-level snapshot reuse via `textDocument/didChange`; inserting `section _krino_sep` / `end _krino_sep` isolates edits to body, first token, and leading whitespace without re-elaborating the prior unit (`delta = 0`) | Explicit `env` integer handle reuse; retains historical environments in memory unless the caller restarts the process |
-| Request cancellation | Supported via `$/cancelRequest` (returns JSON-RPC error `-32800` `requestCancelled`) | Not supported |
+| Request cancellation | Supported via `$/cancelRequest` (returns JSON-RPC error `-32800` `requestCancelled`) | No such command in the measured commit (`a82fa1a9`; `runCommand` passes `cancelTk? := none`) |
 | Process teardown (`cgroup.kill`) | `lean --server` watchdog spawns `lean --worker` in a new session (`setsid`); `HostBackend` with `CgroupPolicy::RequireSystemdUserScope` keeps both in one scope and kills the entire tree (`TeardownScope::ProcessTreeConfirmed`, both PIDs `ESRCH`, `cgroup.procs` removed) | Single process inside the same scope; killed cleanly by `cgroup.kill` |
 | Blocking `lake setup-file` | Verified against a same-directory `lakefile.lean` positive control (default invocation runs `lake` and creates sentinel); setting `dependencyBuildMode = "never"` plus a nonexistent `LAKE` path (or using an `untitled:` URI) completely blocks `lake` execution (`sentinel_exists = false`) | Requires `lake build repl` beforehand; runtime commands do not invoke `lake` |
 | RPC handle lifecycle | `rpcWireFormat = "v1"` (`{"__rpcref":"..."}`), verified `$/lean/rpc/connect`, `keepAlive`, and immediate `$/lean/rpc/release` after flattening | No RPC handles |
-| Third-party dependency & version lag | Zero third-party dependencies; always matches the pinned Lean release | External repository and build step; no `v4.37.1` tag exists upstream (`v4.37.0` source builds against Lean v4.37.1, while newer tags target `v4.38.0-rc*`) |
+| Third-party dependency & version lag | Zero third-party dependencies; always matches the pinned Lean release | External repository and build step; no `v4.37.1` tag exists upstream as of 2027-01-02 (`v4.37.0` source builds against Lean v4.37.1, while newer tags target `v4.38.0-rc*`) |
 
 ## Reference latency and memory measurements
 
@@ -124,15 +130,17 @@ workloads differ in structure and must not be compared head-to-head):
   device, selecting Channel A carries a concrete device-side runtime cost: the
   device environment must support child processes, pipes, and multithreading
   for the language server.
-- Interactive elaboration remains outside proof checking: `krino-source`
-  consumes untrusted elaboration output behind bounded parsers, never emits
-  proof-checked verdicts, and hands off restricted-mode interactive admission
-  policy to the line-mode front end.
+- Interactive elaboration remains outside proof checking: the planned
+  `krino-source` interactive session will consume untrusted elaboration output
+  behind bounded parsers, will never emit proof-checked verdicts, and will
+  leave restricted-mode interactive admission policy to the line-mode front
+  end.
 
-## Recommendation
+## Planned configuration
 
-Adopt **Channel A (`lean --server` + RPC)** with `-Dserver.reportDelayMs=0`,
-`dependencyBuildMode = "never"`, nonexistent `LAKE` path,
-`silentDiagnosticSupport = true`, `rpcWireFormat = "v1"`, immediate
-`WithRpcRef` flattening plus `$/lean/rpc/release`, and mandatory
-`CgroupPolicy::RequireSystemdUserScope` teardown.
+When implementing the interactive session, adopt **Channel A (`lean --server`
++ RPC)** with `-Dserver.reportDelayMs=0`, `dependencyBuildMode = "never"`,
+nonexistent `LAKE` path, `silentDiagnosticSupport = true`,
+`rpcWireFormat = "v1"`, immediate `WithRpcRef` flattening plus
+`$/lean/rpc/release`, and mandatory `CgroupPolicy::RequireSystemdUserScope`
+teardown.
