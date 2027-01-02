@@ -26,8 +26,9 @@ use krino_job::{
 
 use crate::json::{JsonError, JsonValue, MAX_LSP_FRAME_BYTES, parse_json_bytes};
 use crate::lsp::{
-    FileProgressNotification, LspError, PublishDiagnosticsNotification, json_obj,
-    parse_file_progress, parse_publish_diagnostics,
+    FileProgressNotification, LspError, PublishDiagnosticsNotification,
+    build_did_change_full_notification, build_did_open_notification, json_obj, parse_file_progress,
+    parse_publish_diagnostics,
 };
 use crate::problem::{AssembledModule, ProblemError, ProblemSnapshot, assemble_problem};
 use crate::sha256::{format_hex, sha256_bytes};
@@ -565,10 +566,37 @@ pub struct EditSubmission {
     pub assembled: AssembledModule,
 }
 
+fn json_escaped_str_len(s: &str) -> usize {
+    let mut len = 2usize;
+    for ch in s.chars() {
+        len = len.saturating_add(match ch {
+            '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        });
+    }
+    len
+}
+
+fn estimated_sync_lsp_frame_len(uri: &str, lsp_version: u64, text: &str) -> usize {
+    let ver = i64::try_from(lsp_version).unwrap_or(i64::MAX);
+    let open_empty = build_did_open_notification(uri, ver, "")
+        .to_json_string()
+        .len();
+    let change_empty = build_did_change_full_notification(uri, ver, "")
+        .to_json_string()
+        .len();
+    let envelope = open_empty.max(change_empty);
+    envelope.saturating_add(json_escaped_str_len(text).saturating_sub(2))
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettledSourceResponse {
     pub request_id: ElabRequestId,
     pub outcome: ElabRequestOutcome,
+    /// Verified worker response JSON body. Always `Some(_)` when `outcome` is
+    /// [`ElabRequestOutcome::Completed`], even if the worker exited immediately
+    /// after delivering the response.
     pub body: Option<JsonValue>,
 }
 
@@ -673,7 +701,6 @@ impl ElabTransport for SourceElabTransport {
         }
         self.in_flight_ids.clear();
         self.pending_req_blobs.clear();
-        self.verified_resp_bodies.clear();
         self.blobs.finish(job);
         self.inner.finish_incarnation(job);
     }
@@ -754,9 +781,9 @@ impl ElabTransport for SourceElabTransport {
 /// Interactive source elaboration controller over a caller-owned [`JobLayer`].
 ///
 /// Does not expose a bare version-advance entry point: [`Self::apply_source_edit`]
-/// writes the source and request blobs before atomically updating
-/// `latest-source-version.txt`, advancing versions, and submitting the request,
-/// rolling back partial state on failure.
+/// validates the JSON-escaped LSP frame size, writes the source and request
+/// blobs, atomically updates `latest-source-version.txt`, advances versions,
+/// and submits the request.
 pub struct SourceElabSession {
     elab: InteractiveElabSession<SourceElabTransport>,
     document_uri: String,
@@ -795,15 +822,23 @@ impl SourceElabSession {
         })
     }
 
-    /// Writes the raw UTF-8 source blob and request JSON descriptor, then
-    /// atomically writes `latest-source-version.txt`, advances `source`
-    /// version, and submits a `sync` request, rolling back partial files and
-    /// version marker if any step fails.
+    /// Pre-checks the JSON-escaped LSP frame size, writes the raw UTF-8 source
+    /// blob and request JSON descriptor, atomically writes
+    /// `latest-source-version.txt`, advances `source` version, and submits a
+    /// `sync` request. Failures before `advance_versions` succeeds roll back
+    /// written files and the version marker; if `submit_request` fails after
+    /// `advance_versions` succeeded, only the written blobs are removed while
+    /// the advanced version remains aligned with `InteractiveElabSession`.
     pub fn apply_source_edit<B: JobBackend, C: JobClock>(
         &mut self,
         layer: &mut JobLayer<B, C>,
         problem: &ProblemSnapshot,
     ) -> Result<EditSubmission, SourceSessionError> {
+        if !self.user_closed
+            && let Some(err) = self.elab.transport().sticky_notification_error()
+        {
+            return Err(err.clone());
+        }
         if self.elab.in_flight_count() >= MAX_ELAB_IN_FLIGHT_REQUESTS {
             return Err(SourceSessionError::Session(
                 ElabSessionError::InFlightLimitReached {
@@ -814,6 +849,13 @@ impl SourceElabSession {
         let assembled = assemble_problem(problem)?;
         let prev_version = self.source_version;
         let new_version = prev_version + 1;
+        let frame_len =
+            estimated_sync_lsp_frame_len(&self.document_uri, new_version, assembled.text());
+        if frame_len > MAX_LSP_FRAME_BYTES {
+            return Err(SourceSessionError::BlobLimitExceeded(format!(
+                "JSON-escaped LSP frame size {frame_len} exceeds MAX_LSP_FRAME_BYTES ({MAX_LSP_FRAME_BYTES})"
+            )));
+        }
         let blob_seq = self.next_blob_seq;
 
         let src_desc = self
@@ -914,6 +956,11 @@ impl SourceElabSession {
         layer: &mut JobLayer<B, C>,
         id: ElabRequestId,
     ) -> Result<(), SourceSessionError> {
+        if !self.user_closed
+            && let Some(err) = self.elab.transport().sticky_notification_error()
+        {
+            return Err(err.clone());
+        }
         self.elab.cancel_request(layer, id)?;
         Ok(())
     }

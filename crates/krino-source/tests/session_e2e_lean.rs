@@ -59,6 +59,15 @@ fn e2e_quota_backend_enforces_live_slot() {
     linux_e2e::test_quota_backend_enforces_live_slot();
 }
 
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn e2e_dense_notifications_coalesce_without_overflow() {
+    #[cfg(not(target_os = "linux"))]
+    panic!("linux only");
+    #[cfg(target_os = "linux")]
+    linux_e2e::test_dense_notifications_coalesce_without_overflow();
+}
+
 #[cfg(target_os = "linux")]
 mod linux_e2e {
     use std::fmt::Write as _;
@@ -1116,5 +1125,85 @@ mod linux_e2e {
         assert_eq!(layer.backend().max_observed_live(), 1);
         assert!(layer.shutdown().is_empty());
         sess.cleanup_transport();
+    }
+
+    pub fn test_dense_notifications_coalesce_without_overflow() {
+        let _guard = SUBPROCESS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let work = TempDir::new("dense-notifs");
+        let doc_path = work.0.join("Problem.lean");
+        let mut sess = HostSourceElabSession::start(
+            default_cfg(&work.0, &doc_path, true),
+            HostMonotonicClock::new(),
+        )
+        .expect("start");
+
+        // Build ~300 small declarations in a single unit with a deliberate type
+        // error on the final theorem, and poll slowly (every 200 ms) so the
+        // worker exercises notification coalescing at the 64-file queue cap.
+        let mut src = String::with_capacity(16 * 1024);
+        for i in 0..299u32 {
+            let _ = writeln!(src, "theorem dense_{i} : {i} = {i} := rfl");
+        }
+        src.push_str("theorem dense_final_err : False := trivial\n");
+        let prob = make_problem(&["Init"], &[("u1", &src)]);
+        let sub = sess.apply_source_edit(&prob).expect("submit dense problem");
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut notifs = Vec::new();
+        let mut settled_resp = None;
+        while Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(200));
+            sess.poll().expect("poll");
+            notifs.extend(sess.drain_notifications());
+            if let Some(r) = sess
+                .drain_settled()
+                .into_iter()
+                .find(|r| r.request_id == sub.request_id)
+            {
+                settled_resp = Some(r);
+                break;
+            }
+        }
+        let resp = settled_resp.expect("dense notifications request timed out");
+        let _ = assert_completed_no_error(&resp, "dense notifications");
+
+        let mut progress_count = 0usize;
+        let mut diag_count = 0usize;
+        for n in &notifs {
+            match n {
+                ServerNotification::Progress(_) => progress_count += 1,
+                ServerNotification::Diagnostics(_) => diag_count += 1,
+                ServerNotification::Overflowed { method, bytes } => {
+                    panic!(
+                        "unexpected ServerNotification::Overflowed({method}, {bytes}) under dense notifications"
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "dense_notifications: total={} progress={} diagnostics={}",
+            notifs.len(),
+            progress_count,
+            diag_count
+        );
+
+        let d1 = latest_diags_for_version(&notifs, 1).expect("expected v1 diagnostics");
+        let batch = attribute_diagnostics(&sub.assembled, &d1).expect("attribute dense diags");
+        assert!(
+            batch.diagnostics.iter().any(|ad| {
+                ad.raw.severity == Some(1)
+                    && ad.raw.message.contains("type mismatch")
+                    && matches!(
+                        &ad.owner,
+                        DiagnosticOwner::Unit { range, .. } if range.unit.as_str() == "u1"
+                    )
+            }),
+            "expected final theorem error in u1 diagnostics, got: {:?}",
+            batch.diagnostics
+        );
+
+        let _ = sess.close();
     }
 }

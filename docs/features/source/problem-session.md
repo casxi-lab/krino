@@ -17,8 +17,10 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
 - **Worker threads and I/O bounds**: `krino-source-worker` reads `lean --server`
   stdout on a dedicated LSP reader thread and drains stderr continuously on a
   second dedicated thread capped at `64 KiB` (`MAX_SERVER_STDERR_BYTES`) so
-  inbound LSP reads do not stall the main loop (on error exit, an escaped,
-  truncated stderr snippet is attached to the worker error output). Writes to
+  inbound LSP reads do not stall the main loop (on error exit, the worker waits
+  at most `500 ms` for the stderr thread to finish so a lingering descendant
+  holding stderr open cannot stall worker exit, then attaches an escaped,
+  truncated snippet; clean shutdown returns without waiting). Writes to
   `lean --server` stdin can still block if the child stops reading its pipe,
   bounded by `request_cancel_grace_ns` (`HungRequest` teardown). The
   `mpsc::channel` from the reader thread to the main loop has no message-count
@@ -48,22 +50,40 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
   `req-blob-<seq>.json` so multi-megabyte problems never hit the `1 MiB` JSON
   string parser limit. Settled per-request blobs are removed immediately, and
   response blobs are accepted only for in-flight request IDs with exact filename
-  `resp-blob-<id>.json`.
+  `resp-blob-<id>.json`. Verified response bodies are retained across
+  `finish_incarnation` until `SourceElabSession::poll` drains `tracked_requests`
+  so a `Completed` outcome always carries its verified JSON body even when the
+  worker exits immediately after answering.
   - Frozen limits: `MAX_BLOB_FILES = 128`, `MAX_BLOB_TOTAL_BYTES = 16 MiB`,
-    `MAX_NOTIFICATION_FILE_BYTES = 256 KiB`. When sizing host/worker memory
-    budgets, account for worst-case untrusted JSON parse amplification
-    (`~155.9 MiB` at `MAX_JSON_NODES = 262_144`, see
+    `MAX_NOTIFICATION_FILE_BYTES = 256 KiB`. Before writing any file,
+    `apply_source_edit` checks the JSON-escaped `didOpen`/`didChange` frame size
+    against `MAX_LSP_FRAME_BYTES` (`16 MiB`) so inputs dense with control
+    characters (`\u00XX`, 6x expansion) return
+    `SourceSessionError::BlobLimitExceeded` without affecting the session.
+    Because `MAX_BLOB_TOTAL_BYTES` is `16 MiB`, submitting several near-`4 MiB`
+    edits back-to-back while earlier requests have not yet settled also returns
+    `SourceSessionError::BlobLimitExceeded` without closing the session; callers
+    can retry once earlier requests settle and their blobs are cleaned up. When
+    sizing host/worker memory budgets, account for worst-case untrusted JSON
+    parse amplification (`~155.9 MiB` at `MAX_JSON_NODES = 262_144`, see
     [problem-format.md](problem-format.md)) plus worst-case whole-file
     diagnostic attribution (`~42 MiB` for 256 max-length unit IDs across
     `1,024` whole-file diagnostics).
-  - **Overflow and error-latching guarantees**: Notification writes, overflow
-    sentinels, and response writes in `krino-source-worker` never ignore I/O
-    errors; any write failure exits the worker non-zero. Notifications exceeding
-    `256 KiB`, notification bursts hitting the 64-file queue cap (fixed sentinel
-    `notif-overflow-queue.json`, `method: "notification_queue_overflow"`), and
-    cleanly framed inbound messages (`<= 16 MiB`) exceeding content limits
-    (`MAX_JSON_DEPTH`, `MAX_JSON_STRING_BYTES`, or `MAX_JSON_NODES`; fixed
-    sentinel `notif-overflow-frame.json`, `method: "lsp_frame_limit"`) emit
+  - **Coalescing, overflow, and error-latching guarantees**: Notification
+    writes, overflow sentinels, and response writes in `krino-source-worker`
+    never ignore I/O errors; any write failure exits the worker non-zero. Both
+    `textDocument/publishDiagnostics` and `$/lean/fileProgress` are full-state
+    snapshots (incremental diagnostics are not enabled); when pending
+    notification files reach the 64-file cap, the worker coalesces newer
+    notifications in memory (retaining the latest diagnostics and latest
+    progress in arrival order), flushes deferred notifications as slots open,
+    and flushes any remaining deferred notifications (at most 2 extra files,
+    ignoring the 64-file cap) before writing any response so dense legitimate
+    elaboration never drops final state or emits a queue overflow. Individual
+    notifications exceeding `256 KiB` and cleanly framed inbound messages
+    (`<= 16 MiB`) exceeding content limits (`MAX_JSON_DEPTH`,
+    `MAX_JSON_STRING_BYTES`, or `MAX_JSON_NODES`; fixed sentinel
+    `notif-overflow-frame.json`, `method: "lsp_frame_limit"`) emit
     `ServerNotification::Overflowed` while keeping the worker alive so a
     subsequent shorter edit recovers without reopening the session. Receiving
     **any** `ServerNotification::Overflowed` means diagnostics or progress for
@@ -71,7 +91,8 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
     version `Elaborated`. On the host side, decoded notifications are queued as
     each file is read; if any notification file fails protocol or limit checks
     (including during `finish_incarnation`), the error is latched and every
-    subsequent `poll` returns the same error until `close`.
+    subsequent `poll`, `apply_source_edit`, and `cancel_request` returns the
+    same error until `close`.
   - **Fatal worker exit (no auto-restart)**: Framing corruption (malformed
     header, frame length `> 16 MiB`, truncated EOF, invalid JSON syntax),
     `initialize` error, or worker file-write failure exits `krino-source-worker`
@@ -121,15 +142,19 @@ inserts `section _krino_hdr\nend _krino_hdr\n` after the header and
 ## Three-tier cancellation semantics and defaults
 
 `SourceElabSession` does not expose a bare version-advance method.
-`apply_source_edit` writes `src-blob-<seq>.txt` and `req-blob-<seq>.json` first,
-then atomically writes `blobs-inc-<job_id>/latest-source-version.txt`, then
-calls `InteractiveElabSession::advance_versions` and `submit_request` (rolling
-back written files and the version marker on failure). On the worker side,
-`krino-source-worker` lists `cancel-*.txt` **before** reading
-`latest-source-version.txt`: because the host always updates the version marker
-before `advance_versions` emits any superseding `cancel-*.txt`, any superseding
-cancel observed by the worker is guaranteed to read the newer version, cleanly
-separating explicit user cancellation from version superseding without races:
+`apply_source_edit` pre-checks the JSON-escaped LSP frame size, writes
+`src-blob-<seq>.txt` and `req-blob-<seq>.json` first, atomically writes
+`blobs-inc-<job_id>/latest-source-version.txt`, and calls
+`InteractiveElabSession::advance_versions` and `submit_request`. Failures before
+`advance_versions` succeeds roll back written files and the version marker; if
+`submit_request` fails after `advance_versions` succeeded, only the written
+blobs are removed while the advanced version remains aligned with the session.
+On the worker side, `krino-source-worker` lists `cancel-*.txt` **before**
+reading `latest-source-version.txt`: because the host always updates the version
+marker before `advance_versions` emits any superseding `cancel-*.txt`, any
+superseding cancel observed by the worker is guaranteed to read the newer
+version, cleanly separating explicit user cancellation from version superseding
+without races:
 
 1. **User cancel (queued or responsive)**: if the request has not been forwarded
    to `lean --server`, the worker immediately replies `status=cancelled`. Once

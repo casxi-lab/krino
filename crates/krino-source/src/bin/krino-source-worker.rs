@@ -34,9 +34,9 @@ use krino_source::session::{
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_QUEUED_NOTIF_FILES: usize = 64;
-const NOTIF_OVERFLOW_QUEUE_FILE: &str = "notif-overflow-queue.json";
 const NOTIF_OVERFLOW_FRAME_FILE: &str = "notif-overflow-frame.json";
 const MAX_STDERR_SNIPPET_CHARS: usize = 512;
+const STDERR_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct Cli {
     session_dir: PathBuf,
@@ -213,37 +213,24 @@ fn write_resp_ok(
         .map_err(|e| format!("write ok response {req_id}: {e}"))
 }
 
-fn emit_notification(
-    blobs_dir: &Path,
-    notif_seq: &mut u64,
-    method: &str,
-    params: &JsonValue,
-) -> Result<(), String> {
+fn count_pending_notif_files(blobs_dir: &Path) -> Result<usize, String> {
     let rd = fs::read_dir(blobs_dir).map_err(|e| format!("read blobs dir: {e}"))?;
-    let pending = rd
+    Ok(rd
         .flatten()
         .filter(|e| {
             let s = e.file_name();
             let s = s.to_string_lossy();
             s.starts_with("notif-") && s.ends_with(".json")
         })
-        .count();
-    if pending >= MAX_QUEUED_NOTIF_FILES {
-        let val = json_obj(vec![
-            ("overflow", JsonValue::Bool(true)),
-            (
-                "method",
-                JsonValue::String("notification_queue_overflow".to_owned()),
-            ),
-            ("bytes", JsonValue::uint(0)),
-        ]);
-        return write_file_atomic(
-            blobs_dir,
-            NOTIF_OVERFLOW_QUEUE_FILE,
-            val.to_json_string().as_bytes(),
-        )
-        .map_err(|e| format!("write notification queue overflow sentinel: {e}"));
-    }
+        .count())
+}
+
+fn write_one_notification(
+    blobs_dir: &Path,
+    notif_seq: &mut u64,
+    method: &str,
+    params: &JsonValue,
+) -> Result<(), String> {
     *notif_seq += 1;
     let payload = json_obj(vec![
         ("method", JsonValue::String(method.to_owned())),
@@ -263,6 +250,100 @@ fn emit_notification(
         write_file_atomic(blobs_dir, &name, raw.as_bytes())
             .map_err(|e| format!("write notification '{name}': {e}"))
     }
+}
+
+struct DeferredNotif {
+    order: u64,
+    method: &'static str,
+    params: JsonValue,
+}
+
+#[derive(Default)]
+struct DeferredNotifs {
+    diagnostics: Option<DeferredNotif>,
+    progress: Option<DeferredNotif>,
+    next_order: u64,
+}
+
+impl DeferredNotifs {
+    fn is_empty(&self) -> bool {
+        self.diagnostics.is_none() && self.progress.is_none()
+    }
+
+    fn record(&mut self, method: &'static str, params: JsonValue) {
+        self.next_order += 1;
+        let entry = DeferredNotif {
+            order: self.next_order,
+            method,
+            params,
+        };
+        match method {
+            "textDocument/publishDiagnostics" => self.diagnostics = Some(entry),
+            "$/lean/fileProgress" => self.progress = Some(entry),
+            _ => {}
+        }
+    }
+
+    fn pop_oldest(&mut self) -> Option<DeferredNotif> {
+        match (&self.diagnostics, &self.progress) {
+            (Some(d), Some(p)) if d.order <= p.order => self.diagnostics.take(),
+            (Some(_), Some(_)) => self.progress.take(),
+            (Some(_), None) => self.diagnostics.take(),
+            (None, Some(_)) => self.progress.take(),
+            (None, None) => None,
+        }
+    }
+
+    fn flush_available(&mut self, blobs_dir: &Path, notif_seq: &mut u64) -> Result<(), String> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let mut pending = count_pending_notif_files(blobs_dir)?;
+        while pending < MAX_QUEUED_NOTIF_FILES
+            && let Some(item) = self.pop_oldest()
+        {
+            write_one_notification(blobs_dir, notif_seq, item.method, &item.params)?;
+            pending += 1;
+        }
+        Ok(())
+    }
+
+    fn flush_all(&mut self, blobs_dir: &Path, notif_seq: &mut u64) -> Result<(), String> {
+        while let Some(item) = self.pop_oldest() {
+            write_one_notification(blobs_dir, notif_seq, item.method, &item.params)?;
+        }
+        Ok(())
+    }
+}
+
+fn known_notif_method(method: &str) -> Option<&'static str> {
+    match method {
+        "textDocument/publishDiagnostics" => Some("textDocument/publishDiagnostics"),
+        "$/lean/fileProgress" => Some("$/lean/fileProgress"),
+        _ => None,
+    }
+}
+
+fn emit_notification(
+    deferred: &mut DeferredNotifs,
+    blobs_dir: &Path,
+    notif_seq: &mut u64,
+    method: &'static str,
+    params: &JsonValue,
+) -> Result<(), String> {
+    let mut pending = count_pending_notif_files(blobs_dir)?;
+    while pending < MAX_QUEUED_NOTIF_FILES
+        && let Some(item) = deferred.pop_oldest()
+    {
+        write_one_notification(blobs_dir, notif_seq, item.method, &item.params)?;
+        pending += 1;
+    }
+    if pending < MAX_QUEUED_NOTIF_FILES && deferred.is_empty() {
+        write_one_notification(blobs_dir, notif_seq, method, params)?;
+    } else {
+        deferred.record(method, params.clone());
+    }
+    Ok(())
 }
 
 fn list_numbered_files(dir: &Path, prefix: &str) -> Vec<(u64, PathBuf)> {
@@ -344,6 +425,7 @@ fn run_session<W: Write>(
     .map_err(|e| format!("send initialize: {e}"))?;
 
     let mut notif_seq: u64 = 0;
+    let mut deferred = DeferredNotifs::default();
     let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut initialized = false;
     while !initialized {
@@ -355,6 +437,10 @@ fn run_session<W: Write>(
         if Instant::now() >= handshake_deadline {
             return Err("lean --server initialize handshake timed out".to_owned());
         }
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("lean --server exited before initialize: {status}"));
+        }
+        deferred.flush_available(&cli.blobs_dir, &mut notif_seq)?;
         match rx.recv_timeout(POLL_INTERVAL) {
             Ok(Inbound::Frame(val)) => {
                 if is_jsonrpc_response(&val)
@@ -373,14 +459,19 @@ fn run_session<W: Write>(
                     && let Some(req_id) = val.get("id")
                 {
                     reply_method_not_found(child_stdin, req_id)?;
-                } else if let Some(method) = val.get("method").and_then(JsonValue::as_str)
-                    && matches!(
-                        method,
-                        "textDocument/publishDiagnostics" | "$/lean/fileProgress"
-                    )
+                } else if let Some(method) = val
+                    .get("method")
+                    .and_then(JsonValue::as_str)
+                    .and_then(known_notif_method)
                     && let Some(params) = val.get("params")
                 {
-                    emit_notification(&cli.blobs_dir, &mut notif_seq, method, params)?;
+                    emit_notification(
+                        &mut deferred,
+                        &cli.blobs_dir,
+                        &mut notif_seq,
+                        method,
+                        params,
+                    )?;
                 }
             }
             Ok(Inbound::ContentLimitExceeded) => {
@@ -413,6 +504,7 @@ fn run_session<W: Write>(
             shutdown_child(child_stdin, child, &mut next_lsp_id);
             return Ok(());
         }
+        deferred.flush_available(&cli.blobs_dir, &mut notif_seq)?;
 
         let mut first = match rx.recv_timeout(POLL_INTERVAL) {
             Ok(msg) => Some(msg),
@@ -433,6 +525,7 @@ fn run_session<W: Write>(
                         if let Some(lsp_id) = val.get("id").and_then(JsonValue::as_u64)
                             && let Some(entry) = in_flight.remove(&lsp_id)
                         {
+                            deferred.flush_all(&cli.blobs_dir, &mut notif_seq)?;
                             if entry.user_cancelled {
                                 write_resp_cancelled(
                                     &cli.session_dir,
@@ -472,14 +565,19 @@ fn run_session<W: Write>(
                         && let Some(req_id) = val.get("id")
                     {
                         reply_method_not_found(child_stdin, req_id)?;
-                    } else if let Some(method) = val.get("method").and_then(JsonValue::as_str)
-                        && matches!(
-                            method,
-                            "textDocument/publishDiagnostics" | "$/lean/fileProgress"
-                        )
+                    } else if let Some(method) = val
+                        .get("method")
+                        .and_then(JsonValue::as_str)
+                        .and_then(known_notif_method)
                         && let Some(params) = val.get("params")
                     {
-                        emit_notification(&cli.blobs_dir, &mut notif_seq, method, params)?;
+                        emit_notification(
+                            &mut deferred,
+                            &cli.blobs_dir,
+                            &mut notif_seq,
+                            method,
+                            params,
+                        )?;
                     }
                 }
             }
@@ -560,6 +658,7 @@ fn run_session<W: Write>(
             };
             if let Some(pos) = pending_reqs.iter().position(|r| r.req_id == target_id) {
                 let removed = pending_reqs.remove(pos).expect("valid index");
+                deferred.flush_all(&cli.blobs_dir, &mut notif_seq)?;
                 write_resp_cancelled(
                     &cli.session_dir,
                     removed.req_id,
@@ -609,6 +708,7 @@ fn run_session<W: Write>(
                 if let Some(old) = in_flight.remove(&old_lid) {
                     write_lsp_frame(child_stdin, &build_cancel_request_notification(old.lsp_id))
                         .map_err(|e| format!("send superseded $/cancelRequest: {e}"))?;
+                    deferred.flush_all(&cli.blobs_dir, &mut notif_seq)?;
                     write_resp_cancelled(
                         &cli.session_dir,
                         old.req_id,
@@ -719,14 +819,17 @@ fn run(cli: Cli) -> Result<(), String> {
 
     let res = run_session(&cli, &mut child, &mut child_stdin, &rx, lean_pid);
     match res {
-        Ok(()) => {
-            let _ = stderr_handle.join();
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(msg) => {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = stderr_handle.join();
+            let deadline = Instant::now() + STDERR_JOIN_TIMEOUT;
+            while !stderr_handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if stderr_handle.is_finished() {
+                let _ = stderr_handle.join();
+            }
             let snippet = format_stderr_snippet(&stderr_buf);
             if snippet.is_empty() {
                 Err(msg)
