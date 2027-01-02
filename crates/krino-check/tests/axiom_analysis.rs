@@ -672,6 +672,21 @@ fn deep_shared_dag_analyzes_linearly_without_stack_overflow() {
 
 #[test]
 fn sorry_direct_users_covers_every_expr_position_and_excludes_indirect() {
+    let d_names = [
+        "d_app_arg",
+        "d_app_fn",
+        "d_forall_body",
+        "d_forall_ty",
+        "d_lam_body",
+        "d_lam_ty",
+        "d_let_body",
+        "d_let_ty",
+        "d_let_val",
+        "d_proj_struct",
+        "d_proj_type",
+    ];
+    let mut targets = vec!["Top", "sorryAx"];
+    targets.extend_from_slice(&d_names);
     let export = parse(
         &[
             r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#,
@@ -688,6 +703,7 @@ fn sorry_direct_users_covers_every_expr_position_and_excludes_indirect() {
             r#"{"in":12,"str":{"pre":0,"str":"indirect_mid"}}"#,
             r#"{"in":13,"str":{"pre":0,"str":"Top"}}"#,
             r#"{"in":14,"str":{"pre":0,"str":"Struct"}}"#,
+            r#"{"in":15,"str":{"pre":0,"str":"d_app_fn"}}"#,
             r#"{"ie":0,"sort":0}"#,
             r#"{"ie":1,"const":{"name":1,"us":[]}}"#,
             r#"{"ie":2,"app":{"fn":0,"arg":1}}"#,
@@ -720,6 +736,9 @@ fn sorry_direct_users_covers_every_expr_position_and_excludes_indirect() {
             r#"{"ie":29,"app":{"fn":28,"arg":20}}"#,
             r#"{"ie":30,"app":{"fn":29,"arg":21}}"#,
             r#"{"ie":31,"const":{"name":12,"us":[]}}"#,
+            r#"{"ie":32,"app":{"fn":1,"arg":0}}"#,
+            r#"{"ie":33,"const":{"name":15,"us":[]}}"#,
+            r#"{"ie":34,"app":{"fn":30,"arg":33}}"#,
             r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#,
             r#"{"def":{"name":14,"levelParams":[],"type":0,"value":0,"hints":"abbrev","safety":"safe","all":[14]}}"#,
             r#"{"def":{"name":2,"levelParams":[],"type":0,"value":2,"hints":"abbrev","safety":"safe","all":[2]}}"#,
@@ -732,31 +751,32 @@ fn sorry_direct_users_covers_every_expr_position_and_excludes_indirect() {
             r#"{"def":{"name":9,"levelParams":[],"type":0,"value":9,"hints":"abbrev","safety":"safe","all":[9]}}"#,
             r#"{"def":{"name":10,"levelParams":[],"type":0,"value":10,"hints":"abbrev","safety":"safe","all":[10]}}"#,
             r#"{"def":{"name":11,"levelParams":[],"type":0,"value":11,"hints":"abbrev","safety":"safe","all":[11]}}"#,
-            r#"{"def":{"name":12,"levelParams":[],"type":0,"value":30,"hints":"abbrev","safety":"safe","all":[12]}}"#,
+            r#"{"def":{"name":15,"levelParams":[],"type":0,"value":32,"hints":"abbrev","safety":"safe","all":[15]}}"#,
+            r#"{"def":{"name":12,"levelParams":[],"type":0,"value":34,"hints":"abbrev","safety":"safe","all":[12]}}"#,
             r#"{"thm":{"name":13,"levelParams":[],"type":0,"value":31,"all":[13]}}"#,
         ],
-        &["Top", "sorryAx"],
+        &targets,
     );
     let analysis = analyze_export(&export).expect("analyze sorry positions");
     let top = analysis
         .target(export.resolve_target("Top").unwrap())
         .unwrap();
-    let expected: Vec<NameId> = [
-        "d_app_arg",
-        "d_forall_body",
-        "d_forall_ty",
-        "d_lam_body",
-        "d_lam_ty",
-        "d_let_body",
-        "d_let_ty",
-        "d_let_val",
-        "d_proj_struct",
-        "d_proj_type",
-    ]
-    .into_iter()
-    .map(|n| export.resolve_target(n).unwrap())
-    .collect();
+    let expected: Vec<NameId> = d_names
+        .into_iter()
+        .map(|n| export.resolve_target(n).unwrap())
+        .collect();
     assert_eq!(top.sorry_ax().unwrap().direct_users(), expected.as_slice());
+
+    // Every single-path `d_*` target must independently reach `sorryAx` through
+    // its specific expression sub-edge (guarding against dropped closure edges).
+    for name in d_names {
+        let did = export.resolve_target(name).unwrap();
+        let rec = analysis.target(did).unwrap();
+        let report = rec
+            .sorry_ax()
+            .unwrap_or_else(|| panic!("target {name} must reach sorryAx via its expr edge"));
+        assert_eq!(report.direct_users(), &[did], "direct user for {name}");
+    }
 
     // Target equal to sorryAx itself reports SorryAx with empty direct_users.
     let self_sorry = analysis
@@ -799,10 +819,12 @@ fn multi_inductive_block_closure_reaches_second_block_axiom() {
 
 #[test]
 fn canonical_axiom_bundle_digest_sensitive_to_every_traversal_edge() {
-    // Mutating ONLY Leaf's type (sort 0 -> sort 1) across all 7 bundle-walk
-    // edges (def/opaque values, proj.typeName, natVal, strVal Char/String,
-    // rec.rules[0].rhs) plus a second inductive block must change the
-    // canonical bundle digest reported for `propext`.
+    // Mutating ONLY Leaf's type (sort 0 -> sort 1) across all 7 declaration /
+    // implicit edges, a second inductive block, and all 10 expression child
+    // edges (App fn/arg, Lam ty/body, ForallE ty/body, LetE ty/value/body,
+    // Proj struct) must change the canonical bundle digest reported for
+    // `propext` (since `canonical_decl_digest(propext)` hashes `Leaf` by name
+    // alone, any change proves the bundle walk traversed that exact edge).
     let ind = |t: u32, c: u32, r: u32, cty: u32, rhs: u32| -> String {
         format!(
             r#"{{"inductive":{{"types":[{{"name":{t},"levelParams":[],"type":0,"numParams":0,"numIndices":0,"all":[{t}],"ctors":[{c}],"numNested":0,"isRec":false,"isReflexive":false,"isUnsafe":false}}],"ctors":[{{"name":{c},"levelParams":[],"type":{cty},"induct":{t},"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}}],"recs":[{{"name":{r},"levelParams":[],"type":0,"all":[{t}],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{c},"nfields":0,"rhs":{rhs}}}],"k":false,"isUnsafe":false}}]}}}}"#
@@ -833,6 +855,16 @@ fn canonical_axiom_bundle_digest_sensitive_to_every_traversal_edge() {
             r#"{"ie":6,"strVal":"x"}"#,
             r#"{"ie":7,"const":{"name":9,"us":[]}}"#,
             r#"{"ie":8,"const":{"name":12,"us":[]}}"#,
+            r#"{"ie":9,"app":{"fn":2,"arg":0}}"#,
+            r#"{"ie":10,"app":{"fn":0,"arg":2}}"#,
+            r#"{"ie":11,"lam":{"name":8,"type":2,"body":0,"binderInfo":"default"}}"#,
+            r#"{"ie":12,"lam":{"name":8,"type":0,"body":2,"binderInfo":"default"}}"#,
+            r#"{"ie":13,"forallE":{"name":8,"type":2,"body":0,"binderInfo":"default"}}"#,
+            r#"{"ie":14,"forallE":{"name":8,"type":0,"body":2,"binderInfo":"default"}}"#,
+            r#"{"ie":15,"letE":{"name":8,"type":2,"value":0,"body":0,"nondep":false}}"#,
+            r#"{"ie":16,"letE":{"name":8,"type":0,"value":2,"body":0,"nondep":false}}"#,
+            r#"{"ie":17,"letE":{"name":8,"type":0,"value":0,"body":2,"nondep":false}}"#,
+            r#"{"ie":18,"proj":{"typeName":8,"idx":0,"struct":2}}"#,
         ]
         .into_iter()
         .map(String::from)
@@ -856,7 +888,8 @@ fn canonical_axiom_bundle_digest_sensitive_to_every_traversal_edge() {
         assert!(rec.impersonated_standard());
         rec.canonical_digest().expect("observed bundle digest")
     };
-    let cases: [(&str, u32, Vec<String>); 8] = [
+    let neutral_mid = r#"{"axiom":{"name":8,"levelParams":[],"type":0,"isUnsafe":false}}"#;
+    let cases: [(&str, u32, Vec<String>); 18] = [
         (
             "def_val",
             3,
@@ -907,6 +940,16 @@ fn canonical_axiom_bundle_digest_sensitive_to_every_traversal_edge() {
             7,
             vec![ind(11, 12, 13, 0, 2), ind(8, 9, 10, 8, 0)],
         ),
+        ("expr_app_fn", 9, vec![]),
+        ("expr_app_arg", 10, vec![]),
+        ("expr_lam_ty", 11, vec![]),
+        ("expr_lam_body", 12, vec![]),
+        ("expr_forall_ty", 13, vec![]),
+        ("expr_forall_body", 14, vec![]),
+        ("expr_let_ty", 15, vec![]),
+        ("expr_let_val", 16, vec![]),
+        ("expr_let_body", 17, vec![]),
+        ("expr_proj_struct", 18, vec![neutral_mid.into()]),
     ];
     for (label, ax_ty, extra) in &cases {
         assert_ne!(

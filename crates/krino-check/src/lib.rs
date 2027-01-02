@@ -6,7 +6,8 @@
 //! ([`sha256`]), RFC 8785 canonical JCS ([`jcs`]), streaming format 3.1.0
 //! closure checking and single-pass retention ([`export`]), axiom, `sorryAx`,
 //! `_native`, and standard-axiom canonical digest analysis ([`analyze`]),
-//! `krino.seal/0` sealing with `.olean` dual defense and no-follow handoff
+//! statement-side comparison ([`compare`]), safe proposition rendering
+//! ([`render`]), `krino.seal/0` sealing with `.olean` dual defense and no-follow handoff
 //! opening ([`seal`]), pure-byte statement-side source rewriting and
 //! verification ([`rewrite`]), and pinned proof-checker identities, exit-code
 //! classification, exhaustive 5x4 synthesis, and no-follow binary
@@ -64,11 +65,13 @@ macro_rules! define_error {
 pub mod analyze;
 pub(crate) mod canon;
 pub mod checker;
+pub mod compare;
 pub mod export;
 pub(crate) mod fs_util;
 pub mod header;
 pub mod jcs;
 pub mod json;
+pub mod render;
 pub mod rewrite;
 pub mod seal;
 pub mod sha256;
