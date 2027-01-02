@@ -1,0 +1,1040 @@
+//! Interactive Lean language-server session orchestration, bounded blob and
+//! notification transport, and `krino-job` integration.
+//!
+//! All data produced by `krino-source-worker` and `lean --server` is untrusted
+//! elaboration output: files are read via `read_regular_file_bounded` without
+//! following symlinks, verified by byte length and SHA-256 digest, and bounded
+//! by frozen limits. Host execution runs in `ExecutionMode::HostSimulated` and
+//! never emits proof-checking verdicts.
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, VecDeque};
+use std::fmt;
+use std::fs;
+use std::io::Write;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt;
+use std::path::{Path, PathBuf};
+
+use krino_job::{
+    BoundedReadError, ElabRequest, ElabRequestId, ElabRequestOutcome, ElabResponse,
+    ElabResponseKind, ElabSessionConfig, ElabSessionError, ElabSessionNotice, ElabTransport,
+    HostElabTransport, InteractiveElabSession, JobBackend, JobClock, JobId, JobLayer,
+    MAX_ELAB_IN_FLIGHT_REQUESTS, SessionId, TerminalState, Versions, read_regular_file_bounded,
+};
+
+use crate::json::{JsonError, JsonValue, MAX_LSP_FRAME_BYTES, parse_json_bytes};
+use crate::lsp::{
+    FileProgressNotification, LspError, PublishDiagnosticsNotification, json_obj,
+    parse_file_progress, parse_publish_diagnostics,
+};
+use crate::problem::{AssembledModule, ProblemError, ProblemSnapshot, assemble_problem};
+use crate::sha256::{format_hex, sha256_bytes};
+
+/// Default per-request cancellation grace window (`2 s`).
+pub const DEFAULT_REQUEST_CANCEL_GRACE_NS: u64 = 2_000_000_000;
+
+/// Default cumulative session-wide hung-request restart cap (`3`).
+pub const DEFAULT_MAX_RESTARTS: u32 = 3;
+
+/// Maximum live files permitted inside one `blobs-inc-<job_id>/` directory.
+pub const MAX_BLOB_FILES: usize = 128;
+
+/// Maximum combined bytes permitted inside one `blobs-inc-<job_id>/` directory (`16 MiB`).
+pub const MAX_BLOB_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Frozen upper bound on a single async notification file (`256 KiB`).
+pub const MAX_NOTIFICATION_FILE_BYTES: usize = 256 * 1024;
+
+/// Monotonic source-version marker written atomically before `advance_versions`.
+pub const LATEST_SOURCE_VERSION_FILE: &str = "latest-source-version.txt";
+
+/// Typed errors returned by session orchestration and blob/protocol helpers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceSessionError {
+    Problem(ProblemError),
+    Session(ElabSessionError),
+    CgroupRequired(String),
+    BlobLimitExceeded(String),
+    Protocol(String),
+    Io(String),
+}
+
+impl fmt::Display for SourceSessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Problem(err) => write!(f, "problem error: {err}"),
+            Self::Session(err) => write!(f, "elab session error: {err}"),
+            Self::CgroupRequired(msg) => write!(f, "cgroup v2 user scope required: {msg}"),
+            Self::BlobLimitExceeded(msg) => write!(f, "blob directory limit exceeded: {msg}"),
+            Self::Protocol(msg) => write!(f, "worker protocol error: {msg}"),
+            Self::Io(msg) => write!(f, "session I/O error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SourceSessionError {}
+impl From<ProblemError> for SourceSessionError {
+    fn from(err: ProblemError) -> Self {
+        Self::Problem(err)
+    }
+}
+impl From<ElabSessionError> for SourceSessionError {
+    fn from(err: ElabSessionError) -> Self {
+        Self::Session(err)
+    }
+}
+
+/// Single-line descriptor carried over `ElabTransport` referencing a bounded,
+/// digest-verified JSON file inside `blobs-inc-<job_id>/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlobDescriptor {
+    pub kind: String,
+    pub filename: String,
+    pub byte_len: usize,
+    pub sha256_hex: String,
+}
+
+impl BlobDescriptor {
+    pub fn encode(&self) -> String {
+        format!(
+            "v1:{}:{}:{}:{}",
+            self.kind, self.filename, self.byte_len, self.sha256_hex
+        )
+    }
+
+    pub fn decode(raw: &str) -> Result<Self, SourceSessionError> {
+        let mut parts = raw.split(':');
+        let (ver, kind, filename, len_s, sha) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+        );
+        if ver != "v1" || parts.next().is_some() || kind.is_empty() || !is_safe_flat_name(filename)
+        {
+            return Err(SourceSessionError::Protocol(format!(
+                "malformed blob descriptor '{raw}'"
+            )));
+        }
+        let byte_len: usize = len_s
+            .parse()
+            .map_err(|_| SourceSessionError::Protocol(format!("invalid byte_len in '{raw}'")))?;
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SourceSessionError::Protocol(format!(
+                "invalid sha256 in '{raw}'"
+            )));
+        }
+        Ok(Self {
+            kind: kind.to_owned(),
+            filename: filename.to_owned(),
+            byte_len,
+            sha256_hex: sha.to_ascii_lowercase(),
+        })
+    }
+}
+
+fn is_safe_flat_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+pub fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), SourceSessionError> {
+    if !is_safe_flat_name(name) {
+        return Err(SourceSessionError::Protocol(format!(
+            "unsafe filename '{name}'"
+        )));
+    }
+    let tmp = dir.join(format!("{name}.tmp"));
+    let final_path = dir.join(name);
+    let _ = fs::remove_file(&tmp);
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| SourceSessionError::Io(format!("create '{}': {e}", tmp.display())))?;
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.flush()) {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+        return Err(SourceSessionError::Io(format!(
+            "write '{}': {e}",
+            tmp.display()
+        )));
+    }
+    drop(f);
+    fs::rename(&tmp, &final_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        SourceSessionError::Io(format!("rename '{}': {e}", final_path.display()))
+    })
+}
+
+/// Writes a bounded response JSON blob and returns its verified [`BlobDescriptor`].
+pub fn write_response_blob(
+    dir: &Path,
+    req_id: u64,
+    body: &JsonValue,
+) -> Result<BlobDescriptor, SourceSessionError> {
+    let raw = body.to_json_string();
+    let bytes = raw.as_bytes();
+    if bytes.len() > MAX_LSP_FRAME_BYTES {
+        return Err(SourceSessionError::BlobLimitExceeded(format!(
+            "response blob size {} exceeds MAX_LSP_FRAME_BYTES",
+            bytes.len()
+        )));
+    }
+    let filename = format!("resp-blob-{req_id}.json");
+    write_file_atomic(dir, &filename, bytes)?;
+    Ok(BlobDescriptor {
+        kind: "resp".to_owned(),
+        filename,
+        byte_len: bytes.len(),
+        sha256_hex: format_hex(&sha256_bytes(bytes)),
+    })
+}
+
+/// Reads and SHA-256-verifies a bounded JSON blob from `dir` without following symlinks.
+pub fn read_verified_blob(
+    dir: &Path,
+    desc: &BlobDescriptor,
+    max_bytes: usize,
+) -> Result<JsonValue, SourceSessionError> {
+    if desc.byte_len > max_bytes {
+        return Err(SourceSessionError::BlobLimitExceeded(format!(
+            "blob '{}' length {} exceeds {max_bytes}",
+            desc.filename, desc.byte_len
+        )));
+    }
+    let bytes = match read_regular_file_bounded(&dir.join(&desc.filename), max_bytes) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return Err(SourceSessionError::Protocol(format!(
+                "missing blob '{}'",
+                desc.filename
+            )));
+        }
+        Err(BoundedReadError::TooLarge { max_bytes }) => {
+            return Err(SourceSessionError::BlobLimitExceeded(format!(
+                "blob '{}' exceeds limit {max_bytes}",
+                desc.filename
+            )));
+        }
+        Err(err) => {
+            return Err(SourceSessionError::Protocol(format!(
+                "rejected blob '{}': {err}",
+                desc.filename
+            )));
+        }
+    };
+    if bytes.len() != desc.byte_len {
+        return Err(SourceSessionError::Protocol(format!(
+            "blob '{}' length mismatch: expected {}, got {}",
+            desc.filename,
+            desc.byte_len,
+            bytes.len()
+        )));
+    }
+    let actual_hex = format_hex(&sha256_bytes(&bytes));
+    if actual_hex != desc.sha256_hex {
+        return Err(SourceSessionError::Protocol(format!(
+            "blob '{}' sha256 mismatch: expected {}, got {actual_hex}",
+            desc.filename, desc.sha256_hex
+        )));
+    }
+    parse_json_bytes(&bytes).map_err(|e: JsonError| SourceSessionError::Protocol(e.to_string()))
+}
+
+/// Manages one private `0o700` sibling `blobs-inc-<job_id>/` directory per worker
+/// incarnation, enforcing [`MAX_BLOB_FILES`] and [`MAX_BLOB_TOTAL_BYTES`].
+#[derive(Debug)]
+pub struct BlobIncarnationDir {
+    root: PathBuf,
+    active: Option<(JobId, PathBuf)>,
+    cleanup_errors: Vec<(JobId, String)>,
+}
+
+impl BlobIncarnationDir {
+    pub fn new(session_root: PathBuf) -> Self {
+        Self {
+            root: session_root,
+            active: None,
+            cleanup_errors: Vec::new(),
+        }
+    }
+
+    pub fn dir_for(session_root: &Path, job: JobId) -> PathBuf {
+        session_root.join(format!("blobs-inc-{}", job.get()))
+    }
+
+    pub fn active_dir(&self) -> Option<&Path> {
+        self.active.as_ref().map(|(_, p)| p.as_path())
+    }
+
+    pub fn cleanup_errors(&self) -> &[(JobId, String)] {
+        &self.cleanup_errors
+    }
+
+    pub fn prepare(&mut self, job: JobId) -> Result<PathBuf, SourceSessionError> {
+        let dir = Self::dir_for(&self.root, job);
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        builder.mode(0o700);
+        match builder.create(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let meta = fs::symlink_metadata(&dir)
+                    .map_err(|err| SourceSessionError::Io(err.to_string()))?;
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(SourceSessionError::Protocol(
+                        "blobs dir is not a regular directory".into(),
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(SourceSessionError::Io(format!(
+                    "create '{}': {e}",
+                    dir.display()
+                )));
+            }
+        }
+        self.active = Some((job, dir.clone()));
+        Ok(dir)
+    }
+
+    pub fn finish(&mut self, job: JobId) {
+        let dir = Self::dir_for(&self.root, job);
+        if let Err(err) = fs::remove_dir_all(&dir)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            self.cleanup_errors
+                .push((job, format!("remove '{}': {err}", dir.display())));
+        }
+        if self.active.as_ref().is_some_and(|(j, _)| *j == job) {
+            self.active = None;
+        }
+    }
+
+    pub fn measure_usage(&self) -> Result<(usize, u64), SourceSessionError> {
+        let dir = self
+            .active_dir()
+            .ok_or_else(|| SourceSessionError::Protocol("no active blobs dir".into()))?;
+        let (mut count, mut total) = (0usize, 0u64);
+        for entry in fs::read_dir(dir).map_err(|e| SourceSessionError::Io(e.to_string()))? {
+            let entry = entry.map_err(|e| SourceSessionError::Io(e.to_string()))?;
+            let meta = fs::symlink_metadata(entry.path())
+                .map_err(|e| SourceSessionError::Io(e.to_string()))?;
+            count += 1;
+            total = total.saturating_add(meta.len());
+        }
+        Ok((count, total))
+    }
+
+    pub fn write_latest_source_version(&self, version: u64) -> Result<(), SourceSessionError> {
+        let dir = self
+            .active_dir()
+            .ok_or_else(|| SourceSessionError::Protocol("no active blobs dir".into()))?;
+        write_file_atomic(
+            dir,
+            LATEST_SOURCE_VERSION_FILE,
+            format!("{version}\n").as_bytes(),
+        )
+    }
+
+    pub fn write_request_blob_named(
+        &self,
+        seq: u64,
+        payload_json: &JsonValue,
+    ) -> Result<BlobDescriptor, SourceSessionError> {
+        let dir = self
+            .active_dir()
+            .ok_or_else(|| SourceSessionError::Protocol("no active blobs dir".into()))?;
+        let raw = payload_json.to_json_string();
+        let bytes = raw.as_bytes();
+        if bytes.len() > MAX_LSP_FRAME_BYTES {
+            return Err(SourceSessionError::BlobLimitExceeded(format!(
+                "request blob size {} exceeds MAX_LSP_FRAME_BYTES",
+                bytes.len()
+            )));
+        }
+        let (files, total_bytes) = self.measure_usage()?;
+        if files + 1 > MAX_BLOB_FILES {
+            return Err(SourceSessionError::BlobLimitExceeded(format!(
+                "blob file count {} exceeds MAX_BLOB_FILES ({MAX_BLOB_FILES})",
+                files + 1
+            )));
+        }
+        let new_total = total_bytes.saturating_add(bytes.len() as u64);
+        if new_total > MAX_BLOB_TOTAL_BYTES {
+            return Err(SourceSessionError::BlobLimitExceeded(format!(
+                "blob total bytes {new_total} exceeds MAX_BLOB_TOTAL_BYTES ({MAX_BLOB_TOTAL_BYTES})"
+            )));
+        }
+        let filename = format!("req-blob-{seq}.json");
+        write_file_atomic(dir, &filename, bytes)?;
+        Ok(BlobDescriptor {
+            kind: "req".to_owned(),
+            filename,
+            byte_len: bytes.len(),
+            sha256_hex: format_hex(&sha256_bytes(bytes)),
+        })
+    }
+
+    pub fn remove_blob_file(&self, filename: &str) {
+        if let Some(dir) = self.active_dir()
+            && is_safe_flat_name(filename)
+        {
+            let _ = fs::remove_file(dir.join(filename));
+        }
+    }
+
+    pub fn poll_notifications(&self) -> Result<Vec<ServerNotification>, SourceSessionError> {
+        let Some(dir) = self.active_dir() else {
+            return Ok(Vec::new());
+        };
+        let mut files = Vec::new();
+        let mut scanned = 0usize;
+        for entry in fs::read_dir(dir).map_err(|e| SourceSessionError::Io(e.to_string()))? {
+            scanned += 1;
+            if scanned > MAX_BLOB_FILES * 2 {
+                return Err(SourceSessionError::BlobLimitExceeded(
+                    "notification scan ceiling exceeded".into(),
+                ));
+            }
+            let entry = entry.map_err(|e| SourceSessionError::Io(e.to_string()))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("notif-") && name.ends_with(".json") {
+                files.push((name, entry.path()));
+            }
+        }
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut out = Vec::with_capacity(files.len());
+        for (name, path) in files {
+            let read_res = read_regular_file_bounded(&path, MAX_NOTIFICATION_FILE_BYTES);
+            let _ = fs::remove_file(&path);
+            match read_res {
+                Ok(None) => {}
+                Err(BoundedReadError::TooLarge { max_bytes }) => {
+                    out.push(ServerNotification::Overflowed {
+                        method: name,
+                        bytes: max_bytes.saturating_add(1),
+                    });
+                }
+                Err(err) => {
+                    return Err(SourceSessionError::Protocol(format!(
+                        "notification '{name}' rejected: {err}"
+                    )));
+                }
+                Ok(Some(bytes)) => {
+                    let val = parse_json_bytes(&bytes)
+                        .map_err(|e| SourceSessionError::Protocol(e.to_string()))?;
+                    if val.get("overflow").and_then(JsonValue::as_bool) == Some(true) {
+                        let method = val
+                            .get("method")
+                            .and_then(JsonValue::as_str)
+                            .unwrap_or("unknown")
+                            .to_owned();
+                        let sz = val
+                            .get("bytes")
+                            .and_then(JsonValue::as_u64)
+                            .and_then(|v| usize::try_from(v).ok())
+                            .unwrap_or(0);
+                        out.push(ServerNotification::Overflowed { method, bytes: sz });
+                        continue;
+                    }
+                    let method =
+                        val.get("method")
+                            .and_then(JsonValue::as_str)
+                            .ok_or_else(|| {
+                                SourceSessionError::Protocol("notification missing method".into())
+                            })?;
+                    let params = val.get("params").ok_or_else(|| {
+                        SourceSessionError::Protocol("notification missing params".into())
+                    })?;
+                    match method {
+                        "textDocument/publishDiagnostics" => {
+                            out.push(ServerNotification::Diagnostics(
+                                parse_publish_diagnostics(params).map_err(|e: LspError| {
+                                    SourceSessionError::Protocol(e.to_string())
+                                })?,
+                            ))
+                        }
+                        "$/lean/fileProgress" => out.push(ServerNotification::Progress(
+                            parse_file_progress(params).map_err(|e: LspError| {
+                                SourceSessionError::Protocol(e.to_string())
+                            })?,
+                        )),
+                        other => {
+                            return Err(SourceSessionError::Protocol(format!(
+                                "unknown notification '{other}'"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl Drop for BlobIncarnationDir {
+    fn drop(&mut self) {
+        if let Some((job, _)) = self.active.take() {
+            self.finish(job);
+        }
+    }
+}
+
+/// Async notification delivered out-of-band by `krino-source-worker`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServerNotification {
+    Diagnostics(PublishDiagnosticsNotification),
+    Progress(FileProgressNotification),
+    Overflowed { method: String, bytes: usize },
+}
+
+#[derive(Clone, Debug)]
+pub struct EditSubmission {
+    pub request_id: ElabRequestId,
+    pub source_version: u64,
+    pub assembled: AssembledModule,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettledSourceResponse {
+    pub request_id: ElabRequestId,
+    pub outcome: ElabRequestOutcome,
+    pub body: Option<JsonValue>,
+}
+
+/// Transport pairing [`HostElabTransport`] (`inc-<job>/`) with
+/// [`BlobIncarnationDir`] (`blobs-inc-<job>/`) so incarnation lifecycle,
+/// response blob verification, and per-request cleanup stay in lockstep.
+#[derive(Debug)]
+pub struct SourceElabTransport {
+    inner: HostElabTransport,
+    blobs: BlobIncarnationDir,
+    latest_source_version: u64,
+    pending_req_blobs: BTreeMap<ElabRequestId, String>,
+    verified_resp_bodies: BTreeMap<ElabRequestId, JsonValue>,
+    buffered_notifications: VecDeque<ServerNotification>,
+}
+
+impl SourceElabTransport {
+    pub fn new(label: &str) -> Result<Self, SourceSessionError> {
+        let inner =
+            HostElabTransport::new(label).map_err(|e| SourceSessionError::Io(e.to_string()))?;
+        let blobs = BlobIncarnationDir::new(inner.root().to_path_buf());
+        Ok(Self {
+            inner,
+            blobs,
+            latest_source_version: 0,
+            pending_req_blobs: BTreeMap::new(),
+            verified_resp_bodies: BTreeMap::new(),
+            buffered_notifications: VecDeque::new(),
+        })
+    }
+
+    pub fn drain_buffered_notifications(&mut self) -> Vec<ServerNotification> {
+        self.buffered_notifications.drain(..).collect()
+    }
+
+    pub fn root(&self) -> &Path {
+        self.inner.root()
+    }
+
+    pub fn blobs(&self) -> &BlobIncarnationDir {
+        &self.blobs
+    }
+
+    pub fn cleanup_all(&mut self) {
+        let _ = self.inner.cleanup();
+    }
+}
+
+impl ElabTransport for SourceElabTransport {
+    fn begin_incarnation(&mut self, job: JobId) -> Result<(), String> {
+        self.inner.begin_incarnation(job)?;
+        if let Err(err) = self.blobs.prepare(job) {
+            self.inner.finish_incarnation(job);
+            return Err(err.to_string());
+        }
+        if let Err(err) = self
+            .blobs
+            .write_latest_source_version(self.latest_source_version)
+        {
+            self.blobs.finish(job);
+            self.inner.finish_incarnation(job);
+            return Err(err.to_string());
+        }
+        Ok(())
+    }
+
+    fn finish_incarnation(&mut self, job: JobId) {
+        if let Ok(notifs) = self.blobs.poll_notifications() {
+            self.buffered_notifications.extend(notifs);
+        }
+        self.pending_req_blobs.clear();
+        self.blobs.finish(job);
+        self.inner.finish_incarnation(job);
+    }
+
+    fn send_request(&mut self, req: &ElabRequest) -> Result<(), String> {
+        self.inner.send_request(req)
+    }
+
+    fn send_cancel(&mut self, id: ElabRequestId) -> Result<(), String> {
+        self.inner.send_cancel(id)
+    }
+
+    fn send_graceful_shutdown(&mut self) -> Result<(), String> {
+        self.inner.send_graceful_shutdown()
+    }
+
+    fn cleanup_request_files(&mut self, id: ElabRequestId) {
+        self.inner.cleanup_request_files(id);
+        if let Some(fname) = self.pending_req_blobs.remove(&id) {
+            self.blobs.remove_blob_file(&fname);
+        }
+        self.blobs
+            .remove_blob_file(&format!("resp-blob-{}.json", id.get()));
+    }
+
+    fn poll_responses(&mut self) -> Result<Vec<ElabResponse>, String> {
+        let mut responses = self.inner.poll_responses()?;
+        for resp in &mut responses {
+            if let ElabResponseKind::Ok { payload, .. } = &resp.kind {
+                match BlobDescriptor::decode(payload) {
+                    Ok(desc) => {
+                        let Some(dir) = self.blobs.active_dir() else {
+                            resp.kind =
+                                ElabResponseKind::ProtocolError("no active blobs dir".into());
+                            continue;
+                        };
+                        let verified = read_verified_blob(dir, &desc, MAX_LSP_FRAME_BYTES);
+                        self.blobs.remove_blob_file(&desc.filename);
+                        match verified {
+                            Ok(val) => {
+                                self.verified_resp_bodies.insert(resp.id, val);
+                            }
+                            Err(err) => {
+                                resp.kind = ElabResponseKind::ProtocolError(err.to_string());
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        resp.kind = ElabResponseKind::ProtocolError(err.to_string());
+                    }
+                }
+            }
+        }
+        Ok(responses)
+    }
+}
+
+/// Interactive source elaboration controller over a caller-owned [`JobLayer`].
+///
+/// Does not expose a bare version-advance entry point: [`Self::apply_source_edit`]
+/// atomically writes `latest-source-version.txt` and the request blob before
+/// advancing versions and submitting the request, eliminating races between
+/// superseded edits and explicit user cancellation.
+pub struct SourceElabSession {
+    elab: InteractiveElabSession<SourceElabTransport>,
+    document_uri: String,
+    source_version: u64,
+    next_blob_seq: u64,
+    tracked_requests: Vec<ElabRequestId>,
+    notifications: VecDeque<ServerNotification>,
+    settled: VecDeque<SettledSourceResponse>,
+}
+
+impl SourceElabSession {
+    pub fn open<B: JobBackend, C: JobClock>(
+        layer: &mut JobLayer<B, C>,
+        user_session: SessionId,
+        document_uri: String,
+        config: ElabSessionConfig,
+        transport: SourceElabTransport,
+    ) -> Result<Self, SourceSessionError> {
+        let elab = InteractiveElabSession::open(
+            layer,
+            user_session,
+            Versions::new(0, 1, 1),
+            config,
+            transport,
+        )?;
+        Ok(Self {
+            elab,
+            document_uri,
+            source_version: 0,
+            next_blob_seq: 1,
+            tracked_requests: Vec::new(),
+            notifications: VecDeque::new(),
+            settled: VecDeque::new(),
+        })
+    }
+
+    /// Atomically writes `latest-source-version.txt`, writes the assembled
+    /// snapshot blob, advances `source` version, and submits a `sync` request.
+    pub fn apply_source_edit<B: JobBackend, C: JobClock>(
+        &mut self,
+        layer: &mut JobLayer<B, C>,
+        problem: &ProblemSnapshot,
+    ) -> Result<EditSubmission, SourceSessionError> {
+        if self.elab.in_flight_count() >= MAX_ELAB_IN_FLIGHT_REQUESTS {
+            return Err(SourceSessionError::Session(
+                ElabSessionError::InFlightLimitReached {
+                    limit: MAX_ELAB_IN_FLIGHT_REQUESTS,
+                },
+            ));
+        }
+        let assembled = assemble_problem(problem)?;
+        let new_version = self.source_version + 1;
+        let blob_seq = self.next_blob_seq;
+        let body = json_obj(vec![
+            ("op", JsonValue::String("sync".to_owned())),
+            ("lsp_version", JsonValue::uint(new_version)),
+            ("uri", JsonValue::String(self.document_uri.clone())),
+            ("text", JsonValue::String(assembled.text().to_owned())),
+        ]);
+        let transport = self.elab.transport_mut();
+        transport.latest_source_version = new_version;
+        transport.blobs.write_latest_source_version(new_version)?;
+        let desc = transport.blobs.write_request_blob_named(blob_seq, &body)?;
+
+        let mut vers = self.elab.versions();
+        vers.source = new_version;
+        if let Err(err) = self.elab.advance_versions(layer, vers) {
+            self.elab.transport().blobs.remove_blob_file(&desc.filename);
+            return Err(err.into());
+        }
+        let req_id = match self.elab.submit_request(layer, desc.encode()) {
+            Ok(id) => id,
+            Err(err) => {
+                self.elab.transport().blobs.remove_blob_file(&desc.filename);
+                return Err(err.into());
+            }
+        };
+        self.elab
+            .transport_mut()
+            .pending_req_blobs
+            .insert(req_id, desc.filename);
+        self.tracked_requests.push(req_id);
+        self.source_version = new_version;
+        self.next_blob_seq += 1;
+        Ok(EditSubmission {
+            request_id: req_id,
+            source_version: new_version,
+            assembled,
+        })
+    }
+
+    /// Explicitly cancels an active request on behalf of the user WITHOUT
+    /// advancing `latest-source-version.txt`.
+    pub fn cancel_request<B: JobBackend, C: JobClock>(
+        &mut self,
+        layer: &mut JobLayer<B, C>,
+        id: ElabRequestId,
+    ) -> Result<(), SourceSessionError> {
+        self.elab.cancel_request(layer, id)?;
+        Ok(())
+    }
+
+    /// Polls responses, deadlines, and bounded async notifications from the active worker.
+    pub fn poll<B: JobBackend, C: JobClock>(
+        &mut self,
+        layer: &mut JobLayer<B, C>,
+    ) -> Result<(), SourceSessionError> {
+        let pre = self.elab.transport().blobs.poll_notifications()?;
+        self.notifications.extend(pre);
+
+        let _ = layer.poll_backend();
+        layer.tick_clock();
+        self.elab.poll(layer)?;
+
+        let buffered = self.elab.transport_mut().drain_buffered_notifications();
+        self.notifications.extend(buffered);
+        let post = self.elab.transport().blobs.poll_notifications()?;
+        self.notifications.extend(post);
+
+        let mut remaining = Vec::with_capacity(self.tracked_requests.len());
+        for req_id in self.tracked_requests.drain(..) {
+            if let Some(outcome) = self.elab.take_request_outcome(req_id) {
+                let body = self
+                    .elab
+                    .transport_mut()
+                    .verified_resp_bodies
+                    .remove(&req_id);
+                self.settled.push_back(SettledSourceResponse {
+                    request_id: req_id,
+                    outcome,
+                    body,
+                });
+            } else {
+                remaining.push(req_id);
+            }
+        }
+        self.tracked_requests = remaining;
+        Ok(())
+    }
+
+    pub fn close<B: JobBackend, C: JobClock>(&mut self, layer: &mut JobLayer<B, C>) {
+        self.elab.close(layer);
+    }
+
+    pub fn drain_notifications(&mut self) -> Vec<ServerNotification> {
+        self.notifications.drain(..).collect()
+    }
+
+    pub fn drain_settled(&mut self) -> Vec<SettledSourceResponse> {
+        self.settled.drain(..).collect()
+    }
+
+    pub fn drain_notices(&mut self) -> Vec<ElabSessionNotice> {
+        self.elab.drain_notices()
+    }
+
+    pub fn active_worker_job(&self) -> Option<JobId> {
+        self.elab.current_worker_job()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.elab.is_closed()
+    }
+
+    pub fn terminated_workers(&self) -> &[(JobId, TerminalState)] {
+        self.elab.terminated_workers()
+    }
+
+    pub fn blob_usage(&self) -> Result<(usize, u64), SourceSessionError> {
+        self.elab.transport().blobs.measure_usage()
+    }
+
+    pub fn cleanup_transport(&mut self) {
+        self.elab.transport_mut().cleanup_all();
+    }
+}
+
+/// Linux host wiring for launching `krino-source-worker` under mandatory
+/// `CgroupPolicy::RequireSystemdUserScope` and `QuotaBackend`.
+#[cfg(target_os = "linux")]
+pub mod host_session {
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    use krino_job::{
+        BackendJobRequest, CgroupPolicy, HostBackend, HostBackendConfig, HostCommandSpec,
+        HostElabTransport, HostJobRecord, JobBudget, JobClock, JobId, JobLayer, OutputLimits,
+        QuotaBackend, QuotaConfig, SnapshotDigest, StreamLimit, WorkerBudgetEnv,
+    };
+
+    use super::*;
+
+    /// Launch configuration for `krino-source-worker` and its `lean --server`.
+    #[derive(Clone, Debug)]
+    pub struct HostSourceSessionConfig {
+        pub lean_bin: PathBuf,
+        pub worker_bin: PathBuf,
+        pub working_dir: PathBuf,
+        pub document_uri: String,
+        pub root_uri: String,
+        pub worker_budget: JobBudget,
+        pub request_cancel_grace_ns: u64,
+        pub max_restarts: u32,
+        pub max_live_jobs: usize,
+        pub extra_lean_args: Vec<String>,
+        pub block_lake: bool,
+    }
+
+    impl HostSourceSessionConfig {
+        pub fn new(
+            lean_bin: PathBuf,
+            worker_bin: PathBuf,
+            working_dir: PathBuf,
+            document_uri: String,
+            worker_budget: JobBudget,
+        ) -> Self {
+            Self {
+                lean_bin,
+                worker_bin,
+                working_dir,
+                document_uri,
+                root_uri: "file:///".to_owned(),
+                worker_budget,
+                request_cancel_grace_ns: DEFAULT_REQUEST_CANCEL_GRACE_NS,
+                max_restarts: DEFAULT_MAX_RESTARTS,
+                max_live_jobs: 2,
+                extra_lean_args: vec!["-Dserver.reportDelayMs=0".to_owned()],
+                block_lake: true,
+            }
+        }
+    }
+
+    /// Builds a [`HostCommandSpec`] for one `krino-source-worker` incarnation.
+    pub fn build_source_worker_command(
+        session_root: &Path,
+        cfg: &HostSourceSessionConfig,
+        req: &BackendJobRequest,
+    ) -> HostCommandSpec {
+        let inc_dir = HostElabTransport::incarnation_dir(session_root, req.id);
+        let blobs_dir = BlobIncarnationDir::dir_for(session_root, req.id);
+        let lake_blocked = session_root.join("no-lake-sentinel-missing");
+        let mut args = vec![
+            "--session-dir".to_owned(),
+            inc_dir.to_string_lossy().into_owned(),
+            "--blobs-dir".to_owned(),
+            blobs_dir.to_string_lossy().into_owned(),
+            "--lean-bin".to_owned(),
+            cfg.lean_bin.to_string_lossy().into_owned(),
+            "--root-uri".to_owned(),
+            cfg.root_uri.clone(),
+        ];
+        if cfg.block_lake {
+            args.push("--lake-blocked-path".to_owned());
+            args.push(lake_blocked.to_string_lossy().into_owned());
+        }
+        if let Ok(env) = WorkerBudgetEnv::from_budget(&req.budget)
+            && let Some(hb) = env.max_heartbeats
+        {
+            args.push("--lean-arg".to_owned());
+            args.push(format!("-DmaxHeartbeats={hb}"));
+        }
+        for ea in &cfg.extra_lean_args {
+            args.push("--lean-arg".to_owned());
+            args.push(ea.clone());
+        }
+        let mut extra_env = Vec::new();
+        if let Some(sysroot) = cfg.lean_bin.parent().and_then(Path::parent) {
+            extra_env.push((
+                "LEAN_SYSROOT".to_owned(),
+                sysroot.to_string_lossy().into_owned(),
+            ));
+        }
+        HostCommandSpec::new(cfg.worker_bin.clone())
+            .with_args(args)
+            .with_extra_env(extra_env)
+            .with_working_dir(cfg.working_dir.clone())
+            .with_forward_budget_args(false)
+            .with_parse_sideband_report(false)
+    }
+
+    /// Standalone Linux interactive session owning its [`JobLayer`] and
+    /// mandatory `CgroupPolicy::RequireSystemdUserScope` [`HostBackend`].
+    pub struct HostSourceElabSession<C: JobClock> {
+        layer: JobLayer<QuotaBackend<HostBackend>, C>,
+        session: SourceElabSession,
+    }
+
+    impl<C: JobClock> HostSourceElabSession<C> {
+        pub fn start(cfg: HostSourceSessionConfig, clock: C) -> Result<Self, SourceSessionError> {
+            let transport = SourceElabTransport::new("krino-source")?;
+            let root = transport.root().to_path_buf();
+            let cfg_clone = cfg.clone();
+            let limits =
+                OutputLimits::new(StreamLimit::new(64 * 1024), 256, 4096, 64, 4096, 50_000_000);
+            let host_cfg = HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, limits);
+            let backend = HostBackend::new(clock.fork(), host_cfg, move |req| {
+                build_source_worker_command(&root, &cfg_clone, req)
+            })
+            .map_err(|e| SourceSessionError::CgroupRequired(e.to_string()))?;
+            let quota = QuotaBackend::new(
+                backend,
+                QuotaConfig::new(cfg.max_live_jobs)
+                    .map_err(|e| SourceSessionError::Protocol(e.to_string()))?,
+            );
+            let mut layer = JobLayer::new(quota, clock);
+            let user_session = layer
+                .open_session()
+                .map_err(|e| SourceSessionError::Session(e.into()))?;
+            let elab_cfg = ElabSessionConfig::new(
+                cfg.worker_budget,
+                cfg.request_cancel_grace_ns,
+                cfg.max_restarts,
+                SnapshotDigest::zero(),
+            );
+            let session = SourceElabSession::open(
+                &mut layer,
+                user_session,
+                cfg.document_uri,
+                elab_cfg,
+                transport,
+            )?;
+            Ok(Self { layer, session })
+        }
+
+        pub fn apply_source_edit(
+            &mut self,
+            problem: &ProblemSnapshot,
+        ) -> Result<EditSubmission, SourceSessionError> {
+            self.session.apply_source_edit(&mut self.layer, problem)
+        }
+
+        pub fn cancel_request(&mut self, id: ElabRequestId) -> Result<(), SourceSessionError> {
+            self.session.cancel_request(&mut self.layer, id)
+        }
+
+        pub fn poll(&mut self) -> Result<(), SourceSessionError> {
+            self.session.poll(&mut self.layer)
+        }
+
+        pub fn drain_notifications(&mut self) -> Vec<ServerNotification> {
+            self.session.drain_notifications()
+        }
+
+        pub fn drain_settled(&mut self) -> Vec<SettledSourceResponse> {
+            self.session.drain_settled()
+        }
+
+        pub fn drain_notices(&mut self) -> Vec<ElabSessionNotice> {
+            self.session.drain_notices()
+        }
+
+        pub fn active_worker_job(&self) -> Option<JobId> {
+            self.session.active_worker_job()
+        }
+
+        pub fn terminated_workers(&self) -> &[(JobId, TerminalState)] {
+            self.session.terminated_workers()
+        }
+
+        pub fn host_record(&self, job: JobId) -> Option<&HostJobRecord> {
+            self.layer.backend().inner().record(job)
+        }
+
+        pub fn blob_usage(&self) -> Result<(usize, u64), SourceSessionError> {
+            self.session.blob_usage()
+        }
+
+        pub fn close(mut self) -> Vec<HostJobRecord> {
+            self.session.close(&mut self.layer);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !self.session.is_closed() && Instant::now() < deadline {
+                let _ = self.session.poll(&mut self.layer);
+                if !self.session.is_closed() {
+                    let _ = self.layer.wait_one_event();
+                }
+            }
+            let _ = self.layer.shutdown();
+            let _ = self.session.poll(&mut self.layer);
+            let jobs: Vec<JobId> = self
+                .session
+                .terminated_workers()
+                .iter()
+                .map(|(j, _)| *j)
+                .collect();
+            let mut records = Vec::new();
+            for j in jobs {
+                if let Some(rec) = self.layer.backend().inner().record(j) {
+                    records.push(rec.clone());
+                }
+            }
+            self.session.cleanup_transport();
+            records
+        }
+    }
+}

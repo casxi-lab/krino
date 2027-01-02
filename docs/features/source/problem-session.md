@@ -1,0 +1,41 @@
+# Interactive Lean Elaboration Sessions
+
+`krino-source` runs long-lived interactive `lean --server` sessions through `krino-source-worker` under `krino-job`'s `InteractiveElabSession`, `QuotaBackend`, and Linux `HostBackend`. For the on-disk `problem.toml` format, virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see [problem-format.md](problem-format.md).
+
+## Worker architecture and security boundaries
+
+- **Managed process lifecycle**: `HostSourceElabSession` (and `SourceElabSession` over a shared caller-owned `JobLayer`) launches `krino-source-worker` as a `Compile` (`ExecRight::None`) worker with mandatory `CgroupPolicy::RequireSystemdUserScope` (`cgroup v2` delegated user scope). Host runs execute in `ExecutionMode::HostSimulated` and never emit proof-checking verdicts.
+- **Non-blocking worker threads**: `krino-source-worker` reads `lean --server` stdout on a dedicated LSP reader thread and drains stderr continuously on a second dedicated thread capped at `64 KiB` (`MAX_SERVER_STDERR_BYTES`) so the main loop never blocks on LSP I/O and always processes cancellation, `didChange`, and shutdown promptly.
+- **Blocking `lake setup-file`**: `textDocument/didOpen` sets `dependencyBuildMode = "never"`, and `krino-source-worker` sets `LAKE` to a nonexistent path inside the private session root so `lean --server` never spawns `lake` or evaluates a workspace `lakefile.lean`.
+- **Thread and progress settings**: `HostBackend` exports `LEAN_NUM_THREADS` from `JobBudget::parallelism`; `-Dserver.reportDelayMs=0` disables the server's 200 ms progress debounce so `$/lean/fileProgress` arrives immediately.
+- **Per-incarnation blob directory (`blobs-inc-<job_id>/`)**: `SourceElabTransport` creates a private `0o700` sibling directory alongside `HostElabTransport`'s `inc-<job_id>/` in `begin_incarnation` and cleans it on `finish_incarnation`, restart, close, and `Drop` (recording cleanup errors rather than silencing them). Every blob is read via `krino_job::read_regular_file_bounded` without following symlinks and verified against its byte length and SHA-256 digest before parsing. Settled per-request blobs are removed immediately so repeated edits do not accumulate.
+  - Frozen limits: `MAX_BLOB_FILES = 128`, `MAX_BLOB_TOTAL_BYTES = 16 MiB`, `MAX_NOTIFICATION_FILE_BYTES = 256 KiB`. When sizing host/worker memory budgets, account for worst-case untrusted JSON parse amplification (`~155.9 MiB` at `MAX_JSON_NODES = 262_144`, see [problem-format.md](problem-format.md)) plus worst-case whole-file diagnostic attribution (`~42 MiB` for 256 max-length unit IDs across `1,024` whole-file diagnostics).
+  - Oversized notifications (or notification bursts reaching the 64-file queue cap) emit `ServerNotification::Overflowed` instead of being silently dropped. When an inbound LSP frame body has already been read cleanly up to `Content-Length` (`<= 16 MiB`) and exceeds content limits (`MAX_JSON_DEPTH`, `MAX_JSON_STRING_BYTES`, or `MAX_JSON_NODES`), the LSP stream remains aligned: `krino-source-worker` emits `ServerNotification::Overflowed { method: "lsp_frame_limit", .. }`, skips that frame, and keeps the same worker process alive so the current version is never misreported as `Elaborated` while a subsequent shorter edit recovers without a restart loop. By contrast, framing corruption (malformed header, frame length `> 16 MiB`, truncated EOF, or invalid syntax) makes the stream untrusted and exits the worker non-zero to trigger a session restart.
+- **Restricted-mode note**: interactive `lean --server` elaboration runs arbitrary metaprograms during editing and is not a checking verdict. Admission and isolation policy for restricted-mode interactive editing is handled separately in the subsequent restricted-mode task.
+
+## Incremental lookback isolation and cross-unit boundaries
+
+As described in [problem-format.md](problem-format.md), `assemble_problem` inserts `section _krino_hdr\nend _krino_hdr\n` after the header and `section _krino_sep\nend _krino_sep\n` between units:
+
+- Body edits, first-token edits, and leading-whitespace edits to unit `k` do not re-elaborate unit `k - 1` (`delta = 0`) while preserving `open`, `variable`, and `namespace` declarations across units.
+- For body and first-token edits, `$/lean/fileProgress` starts at or after unit `k`'s virtual start byte. For leading-whitespace edits, Lean attaches leading whitespace to the immediately preceding `end _krino_sep` line (or `end _krino_hdr` for unit 1), strictly after unit `k - 1`'s end.
+- Editing a middle unit in a 3-unit problem preserves unit 1 while downstream units re-elaborate as expected.
+- Cross-unit edge cases settle cleanly and keep the session reusable on subsequent edits:
+  - **Missing trailing newline** and **trailing `--` line comment without newline**: the assembler inserts a synthetic `\n` before `section _krino_sep`, so both units elaborate cleanly with zero diagnostics.
+  - **Unclosed block comment (`/-`)**: swallows the separator and all following units to EOF; Lean emits `unterminated comment` at EOF (attributed to the final unit) and following units are never elaborated.
+  - **Unclosed string literal (`"`)**: swallows the separator and following units to EOF; Lean emits `unterminated string literal` at the opening quote (attributed to the offending unit) and following units are never elaborated.
+  - **Unclosed `section` / `namespace`**: Lean permits open scopes at end-of-input, and `section _krino_sep` / `end _krino_sep` closes only itself, so open `section` variables and `namespace` prefixes propagate into following units with zero diagnostics (matching single-file Lean semantics without guessing Lean syntax in Rust).
+  - **`#exit`**: emits a severity-2 warning attributed to the unit containing `#exit` and halts elaboration as a terminal command, leaving subsequent units unelaborated.
+
+## Three-tier cancellation semantics and defaults
+
+`SourceElabSession` does not expose a bare version-advance method. `apply_source_edit` atomically writes `blobs-inc-<job_id>/latest-source-version.txt` and the request blob **before** calling `InteractiveElabSession::advance_versions` and `submit_request`. `krino-source-worker` reads `latest-source-version.txt` and `req-*.txt` before `cancel-*.txt`, distinguishing explicit user cancellation from version superseding without filesystem races:
+
+1. **User cancel (queued or responsive)**: if the request has not been forwarded to `lean --server`, the worker immediately replies `status=cancelled`. Once forwarded, the worker sends `$/cancelRequest` and waits for a real reply from Lean (never fabricating `cancelled` while elaboration is blocked). The worker process stays alive and preserves incremental snapshots.
+2. **Superseded by newer source edit (`apply_source_edit`)**: once the newer version's `textDocument/didChange` is sent to `lean --server`, the worker forwards `$/cancelRequest` for the older wait and immediately writes `status=cancelled` for the superseded request (meaning the worker is no longer waiting on the old request, not claiming that uncooperative old elaboration stopped). Unchanged prefix commands reuse snapshots without triggering `HungRequest`; any uncooperative background elaboration thread (e.g., `IO.sleep`) remains bounded by the worker's cgroup memory and lifetime budgets.
+3. **Hung user cancel (uncooperative elaboration)**: because tier 1 never fabricates `cancelled`, exceeding `request_cancel_grace_ns` triggers `RestartReason::HungRequest`, tearing down the full process tree (`krino-source-worker`, `lean --server` watchdog, and `setsid` `lean --worker`) via `cgroup.kill` (`TeardownScope::ProcessTreeConfirmed`), emitting `ElabSessionNotice::IncrementalStateLost`, and starting a fresh incarnation up to `max_restarts`.
+
+Production defaults:
+
+- `DEFAULT_REQUEST_CANCEL_GRACE_NS = 2_000_000_000` (`2 s`).
+- `DEFAULT_MAX_RESTARTS = 3` (cumulative per session, never resets). Force-stopping an uncooperative elaboration via tier 3 consumes one restart; once exhausted, `InteractiveElabSession` permanently closes with `SessionCloseReason::RestartLimitExceeded`, and callers should report the loss of incremental state to the user and explicitly open a new session if desired.
