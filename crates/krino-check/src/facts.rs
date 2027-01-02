@@ -740,7 +740,13 @@ fn trunc_note(s: &str) -> BoundedText {
 
 impl AnalysisFacts {
     /// Builds [`AnalysisFacts`] from in-process `analyze` and `compare` results
-    /// after checking that `manifest`, `seal_digest`, and `proof_export` match.
+    /// after checking that `manifest`, `seal_digest`, and `proof_export` match
+    /// (`FactsErrorKind::SealMismatch` otherwise).
+    ///
+    /// Note that [`ExportAnalysis`] and [`ExportComparison`] do not embed
+    /// export SHA-256 digests, so the caller remains responsible for ensuring
+    /// both values were computed from `proof_export` and the statement-side
+    /// export of the same sealed handoff.
     pub fn from_in_process(
         manifest: &SealManifest,
         seal_digest: Digest,
@@ -761,7 +767,13 @@ impl AnalysisFacts {
 
     /// Builds [`AnalysisFacts`] from in-process proof-analysis and comparison
     /// inputs after verifying `manifest`, `seal_digest`, and `proof_export`
-    /// refer to the same sealed proof export.
+    /// (`sha256`, `bytes`, `lines`) refer to the same sealed proof export
+    /// (`FactsErrorKind::SealMismatch` otherwise).
+    ///
+    /// Note that [`ExportAnalysis`] and [`ExportComparison`] do not carry
+    /// export SHA-256 digests, so the caller must ensure both were produced
+    /// from `proof_export` and the statement-side export of the same sealed
+    /// handoff.
     pub fn from_in_process_inputs(
         manifest: &SealManifest,
         seal_digest: Digest,
@@ -1551,7 +1563,7 @@ fn parse_run_state(val: JsonValue, target_names: &[String]) -> Res<AnalysisRunSt
                 comparison_targets.len() == expected_targets.len(),
                 F::TargetCountMismatch,
             )?;
-            validate_sibling_abort_consistency(&comparison_targets, &expected_targets)?;
+            validate_comparison_targets_shape(&comparison_targets, &expected_targets)?;
             Ok(AnalysisRunState::Completed {
                 proof_analysis,
                 comparison_targets,
@@ -1561,24 +1573,38 @@ fn parse_run_state(val: JsonValue, target_names: &[String]) -> Res<AnalysisRunSt
     }
 }
 
-fn validate_sibling_abort_consistency(
+fn validate_comparison_targets_shape(
     comparison_targets: &[TargetComparisonFact],
     expected_targets: &[BoundedText],
 ) -> Res<()> {
-    let mut any_aborted = false;
-    let mut mismatches: Vec<(usize, CompareMismatchKind)> = Vec::new();
-    for (index, fact) in comparison_targets.iter().enumerate() {
-        match fact {
-            TargetComparisonFact::Mismatch { kind, .. } => mismatches.push((index, *kind)),
-            TargetComparisonFact::AbortedBySiblingFailure { .. } => any_aborted = true,
-            TargetComparisonFact::Match { .. } | TargetComparisonFact::Unavailable { .. } => {}
-        }
-    }
-    if !any_aborted {
+    if comparison_targets
+        .iter()
+        .all(|f| matches!(f, TargetComparisonFact::Match { .. }))
+        || comparison_targets
+            .iter()
+            .all(|f| matches!(f, TargetComparisonFact::Unavailable { .. }))
+    {
         return Ok(());
     }
-    req(mismatches.len() == 1, F::InconsistentFlags)?;
-    let (failing_index, expected_kind) = mismatches[0];
+    let mut mismatch: Option<(usize, CompareMismatchKind)> = None;
+    for (index, fact) in comparison_targets.iter().enumerate() {
+        match fact {
+            TargetComparisonFact::Mismatch { kind, .. } => {
+                req(mismatch.is_none(), F::InconsistentFlags)?;
+                mismatch = Some((index, *kind));
+            }
+            TargetComparisonFact::AbortedBySiblingFailure { .. } => {}
+            TargetComparisonFact::Match { .. } | TargetComparisonFact::Unavailable { .. } => {
+                return Err(ferr(F::InconsistentFlags, "mixed comparison_targets shape"));
+            }
+        }
+    }
+    let Some((failing_index, expected_kind)) = mismatch else {
+        return Err(ferr(
+            F::InconsistentFlags,
+            "aborted_by_sibling_failure without mismatch",
+        ));
+    };
     let expected_target = &expected_targets[failing_index];
     for fact in comparison_targets {
         if let TargetComparisonFact::AbortedBySiblingFailure {

@@ -146,10 +146,30 @@ isolated analysis/comparison execution and verdict evaluation:
   `CompareMismatchKind` variants and 11 non-semantic `CompareUnavailableKind`
   variants; `AnalysisUnavailableKind::from_analysis_error_kind` maps all 8
   `AnalysisErrorKind` variants wildcard-free.
+- **Validated constructors**:
+  - `AnalysisFacts::from_in_process` and `AnalysisFacts::from_in_process_inputs`
+    verify that `seal_digest` equals the recomputed canonical JCS digest of
+    `manifest` and that `proof_export.summary()` (`sha256`, `bytes`, `lines`)
+    matches `manifest.proof`, rejecting mismatches with
+    `FactsErrorKind::SealMismatch`. Because `ExportAnalysis` and
+    `ExportComparison` do not embed export digests, the caller must still
+    ensure both were computed from `proof_export` and the statement-side export
+    of the same sealed handoff.
+  - `DualCheckFacts::from_synthesized` verifies checker kinds
+    (`CheckerMismatch`) and exit-status consistency (`InconsistentFlags`):
+    either checker reporting `Accepted` must have `exit_code == Some(0)`,
+    `signal == None`, and `zero_declarations == false`; `con-ron` reporting
+    `Declined` must have `exit_code == Some(2)` and `signal == None`.
 - **Strict codec**: `AnalysisFacts::from_worker_json_bytes` enforces the 3 MiB
   ceiling, rejects CR bytes, non-canonical JSON, duplicate/unknown/missing
-  keys, unknown schemas, out-of-cap lists, invalid digests, and inconsistent
-  pre-truncation flags.
+  keys, unknown schemas, out-of-cap lists and text bounds, invalid digests,
+  mismatched per-target names (`targets[i].target` must match the rendered
+  `seal_binding.targets()[i]`), inconsistent pre-truncation flags, non-truncated
+  `export_non_standard_axioms` missing any target's `sorryAx` or non-truncated
+  non-standard axiom names, and any `comparison_targets` shape other than the
+  three legal whole-run outcomes: all `Match`, all `Unavailable`, or exactly
+  one `Mismatch` with every remaining target `AbortedBySiblingFailure` naming
+  that failing target and mismatch kind.
 
 ## Exhaustive verdict combination table
 

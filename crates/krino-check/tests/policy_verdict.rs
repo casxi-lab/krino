@@ -240,6 +240,7 @@ struct SyntheticTargetSpec {
 enum SyntheticCmpSpec {
     Match,
     Mismatch(CompareMismatchKind),
+    AbortedBySiblingFailure(String, CompareMismatchKind),
     Unavailable(CompareUnavailableKind),
 }
 
@@ -505,6 +506,14 @@ fn build_worker_facts(
                 ("mismatch_kind", JsonValue::String(mk.as_str().into())),
                 ("note", j_bt("mismatch", false, 0)),
                 ("subject", j_bt(&t.name, false, 0)),
+            ]),
+            SyntheticCmpSpec::AbortedBySiblingFailure(failing, mk) => j_obj(vec![
+                ("failing_kind", JsonValue::String(mk.as_str().into())),
+                ("failing_target", j_bt(failing, false, 0)),
+                (
+                    "kind",
+                    JsonValue::String("aborted_by_sibling_failure".into()),
+                ),
             ]),
             SyntheticCmpSpec::Unavailable(uk) => j_obj(vec![
                 ("kind", JsonValue::String("unavailable".into())),
@@ -1001,7 +1010,21 @@ fn monotonicity_and_lattice_property_suite() {
             stderr,
             false,
         );
-        let make_target = |rng: &mut XorShift64, name: &str| {
+        let (cmp0, cmp1) = match rng.next() % 5 {
+            0..=2 => (SyntheticCmpSpec::Match, SyntheticCmpSpec::Match),
+            3 => (
+                SyntheticCmpSpec::Unavailable(CompareUnavailableKind::NotRun),
+                SyntheticCmpSpec::Unavailable(CompareUnavailableKind::NotRun),
+            ),
+            _ => (
+                SyntheticCmpSpec::Mismatch(CompareMismatchKind::TargetTypeMismatch),
+                SyntheticCmpSpec::AbortedBySiblingFailure(
+                    "T0".to_string(),
+                    CompareMismatchKind::TargetTypeMismatch,
+                ),
+            ),
+        };
+        let make_target = |rng: &mut XorShift64, name: &str, cmp: SyntheticCmpSpec| {
             let mut stds = Vec::new();
             if rng.bool() {
                 stds.push(StandardAxiomKind::Propext);
@@ -1017,10 +1040,6 @@ fn monotonicity_and_lattice_property_suite() {
             } else {
                 Vec::new()
             };
-            let cmp = match rng.next() % 4 {
-                0 | 1 | 2 => SyntheticCmpSpec::Match,
-                _ => SyntheticCmpSpec::Unavailable(CompareUnavailableKind::NotRun),
-            };
             SyntheticTargetSpec {
                 name: name.to_string(),
                 standard: stds,
@@ -1032,8 +1051,8 @@ fn monotonicity_and_lattice_property_suite() {
                 cmp,
             }
         };
-        let t0 = make_target(&mut rng, "T0");
-        let t1 = make_target(&mut rng, "T1");
+        let t0 = make_target(&mut rng, "T0", cmp0);
+        let t1 = make_target(&mut rng, "T1", cmp1);
         let facts = build_worker_facts(&binding, None, &[t0, t1], &[]);
 
         let EvaluationOutcome::Evaluated(ev_strict) =
@@ -3041,6 +3060,11 @@ fn worker_json_validates_target_names_and_sibling_abort_consistency() {
             JsonValue::String(sha256(b"t").to_hex()),
         ),
     ]);
+    let unavail_item = j_obj(vec![
+        ("kind", JsonValue::String("unavailable".into())),
+        ("note", j_bt("not run", false, 0)),
+        ("unavailable_kind", JsonValue::String("not_run".into())),
+    ]);
 
     // Valid [Mismatch(Alpha, target_type_mismatch), AbortedBySiblingFailure(Alpha, target_type_mismatch)].
     assert!(
@@ -3050,6 +3074,20 @@ fn worker_json_validates_target_names_and_sibling_abort_consistency() {
         ]))
         .is_ok()
     );
+
+    // Three forbidden mixed shapes: [Mismatch, Match], [Mismatch, Mismatch], [Match, Unavailable].
+    for bad_pair in [
+        vec![mismatch_alpha.clone(), match_item.clone()],
+        vec![mismatch_alpha.clone(), mismatch_beta.clone()],
+        vec![match_item.clone(), unavail_item],
+    ] {
+        assert_eq!(
+            AnalysisFacts::from_worker_json_bytes(&make_cmp_json(bad_pair))
+                .unwrap_err()
+                .kind(),
+            FactsErrorKind::InconsistentFlags
+        );
+    }
 
     // 0 mismatches alongside AbortedBySiblingFailure => InconsistentFlags.
     assert_eq!(
