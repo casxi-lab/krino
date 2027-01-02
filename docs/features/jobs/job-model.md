@@ -549,11 +549,13 @@ supports single- and multi-stage structured workers alongside three-stage
   When the fallback process group is already empty (`killpg(pgid, 0) == ESRCH`)
   while inherited pipes have not yet reached `EOF`, `HostBackend` latches the
   empty process-group confirmation (so it never re-probes or re-reaps a reaped
-  PGID) and continues polling the pipes up to a short bounded grace window
-  (`150 ms`) before classifying still-open pipes as `TeardownScope::Unconfirmed`,
-  without relaxing the process-group emptiness check; a stop request arriving
-  during that grace window still records the job as cancelled. If inherited
-  pipes remain open after bounded draining (for example, an
+  PGID) and continues polling the pipes up to a single shared bounded grace
+  window (`150 ms`) before classifying still-open pipes as
+  `TeardownScope::Unconfirmed`, without relaxing the process-group emptiness
+  check; a stop request arriving during that grace window still applies to the
+  final state (user cancellation records `Cancelled`, budget exhaustion records
+  `ResourceExhausted`, and synchronous `shutdown` records `ForcedKill`). If
+  inherited pipes remain open after bounded draining (for example, an
   escaped `setsid` descendant holding `stdout`/`stderr`), pipe draining aborts
   cleanly via `stop_flag`, while `last_worker_stopped_ns` and `reusable_ns`
   remain `None` with `TeardownScope::Unconfirmed` and an explicit
