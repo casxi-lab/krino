@@ -123,7 +123,12 @@ inserts `section _krino_hdr\nend _krino_hdr\n` after the header and
   subsequent edits:
   - **Missing trailing newline** and **trailing `--` line comment without
     newline**: the assembler inserts a synthetic `\n` before
-    `section _krino_sep`, so both units elaborate cleanly with zero diagnostics.
+    `section _krino_sep`, so both units elaborate cleanly with zero non-silent
+    diagnostics (because `initialize` declares `silentDiagnosticSupport`, Lean
+    emits a silent severity-3 `"Goals accomplished!"` diagnostic for each proved
+    theorem; silent diagnostics count toward the `256 KiB` per-notification
+    limit at `~258 B` each, so a module exceeding `~1,015` proved theorems
+    triggers `ServerNotification::Overflowed`).
   - **Unclosed block comment (`/-`)**: swallows the separator and all following
     units to EOF; Lean emits `unterminated comment` at EOF (attributed to the
     final unit) and following units are never elaborated.
@@ -133,8 +138,8 @@ inserts `section _krino_hdr\nend _krino_hdr\n` after the header and
   - **Unclosed `section` / `namespace`**: Lean permits open scopes at
     end-of-input, and `section _krino_sep` / `end _krino_sep` closes only
     itself, so open `section` variables and `namespace` prefixes propagate into
-    following units with zero diagnostics (matching single-file Lean semantics
-    without guessing Lean syntax in Rust).
+    following units with zero non-silent diagnostics (matching single-file Lean
+    semantics without guessing Lean syntax in Rust).
   - **`#exit`**: emits a severity-2 warning attributed to the unit containing
     `#exit` and halts elaboration as a terminal command, leaving subsequent
     units unelaborated.

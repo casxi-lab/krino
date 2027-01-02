@@ -265,8 +265,10 @@ mod linux_e2e {
             panic!("{label}: expected publishDiagnostics notification for v{version}, got none")
         });
         assert!(
-            d.diagnostics.is_empty(),
-            "{label}: expected empty diagnostics for v{version}, got: {:?}",
+            d.diagnostics
+                .iter()
+                .all(|diag| diag.is_silent == Some(true) && diag.severity == Some(3)),
+            "{label}: expected only silent info diagnostics for v{version}, got: {:?}",
             d.diagnostics
         );
     }
@@ -1170,24 +1172,11 @@ mod linux_e2e {
         let resp = settled_resp.expect("dense notifications request timed out");
         let _ = assert_completed_no_error(&resp, "dense notifications");
 
-        let mut progress_count = 0usize;
-        let mut diag_count = 0usize;
-        for n in &notifs {
-            match n {
-                ServerNotification::Progress(_) => progress_count += 1,
-                ServerNotification::Diagnostics(_) => diag_count += 1,
-                ServerNotification::Overflowed { method, bytes } => {
-                    panic!(
-                        "unexpected ServerNotification::Overflowed({method}, {bytes}) under dense notifications"
-                    );
-                }
-            }
-        }
-        eprintln!(
-            "dense_notifications: total={} progress={} diagnostics={}",
-            notifs.len(),
-            progress_count,
-            diag_count
+        assert!(
+            !notifs
+                .iter()
+                .any(|n| matches!(n, ServerNotification::Overflowed { .. })),
+            "unexpected ServerNotification::Overflowed under dense notifications: {notifs:?}"
         );
 
         let d1 = latest_diags_for_version(&notifs, 1).expect("expected v1 diagnostics");
