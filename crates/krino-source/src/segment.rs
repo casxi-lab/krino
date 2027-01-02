@@ -70,7 +70,7 @@ impl UnitByteRange {
 pub enum SegmentKind {
     /// Bytes verbatim from the named proof unit's normalized source.
     Unit(UnitId),
-    /// Bytes verbatim from the problem header (imports, options, prelude).
+    /// Bytes verbatim from the problem header (imports, options, preamble).
     Header,
     /// Assembler-inserted bytes (header-closing sentinel, inserted trailing
     /// newline, unit separators) belonging to no proof unit.
