@@ -28,6 +28,12 @@ pub const MAX_SERVER_STDERR_BYTES: usize = 64 * 1024;
 /// Frozen upper bound on retained diagnostics per unit bucket (`1024`).
 pub const MAX_DIAGNOSTICS_PER_UNIT: usize = 1024;
 
+/// Lean JSON-RPC error code emitted by `Watchdog` when a `lean --worker` exits (`-32901`).
+pub const LSP_ERROR_WORKER_EXITED: i64 = -32901;
+
+/// Lean JSON-RPC error code emitted by `Watchdog` when a `lean --worker` crashes (`-32902`).
+pub const LSP_ERROR_WORKER_CRASHED: i64 = -32902;
+
 /// Typed errors returned by bounded LSP framing and message decoding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LspError {
@@ -333,6 +339,9 @@ pub fn build_did_change_full_notification(uri: &str, version: i64, text: &str) -
     )
 }
 
+/// Maximum number of `DocumentSymbol` nodes collected recursively per response (`16_384`).
+pub const MAX_DOCUMENT_SYMBOLS: usize = 16_384;
+
 pub fn build_wait_for_diagnostics_request(id: u64, uri: &str, version: i64) -> JsonValue {
     rpc_req(
         id,
@@ -341,6 +350,17 @@ pub fn build_wait_for_diagnostics_request(id: u64, uri: &str, version: i64) -> J
             ("uri", JsonValue::String(uri.to_owned())),
             ("version", JsonValue::int(version)),
         ]),
+    )
+}
+
+pub fn build_document_symbol_request(id: u64, uri: &str) -> JsonValue {
+    rpc_req(
+        id,
+        "textDocument/documentSymbol",
+        json_obj(vec![(
+            "textDocument",
+            json_obj(vec![("uri", JsonValue::String(uri.to_owned()))]),
+        )]),
     )
 }
 
@@ -530,4 +550,62 @@ pub fn parse_file_progress(params: &JsonValue) -> Result<FileProgressNotificatio
         version,
         processing,
     })
+}
+
+/// Recursively collects `(name, range)` pairs from a `textDocument/documentSymbol`
+/// JSON result array (including nested `children`), bounded by `max_depth`
+/// (clamped to [`crate::json::MAX_JSON_DEPTH`]) and [`MAX_DOCUMENT_SYMBOLS`].
+pub fn parse_document_symbol_spans(
+    result: &JsonValue,
+    max_depth: usize,
+) -> Result<Vec<(String, LspRange)>, LspError> {
+    let clamped_depth = max_depth.min(crate::json::MAX_JSON_DEPTH);
+    if matches!(result, JsonValue::Null) {
+        return Ok(Vec::new());
+    }
+    let arr = result.as_array().ok_or_else(|| {
+        LspError::Protocol("documentSymbol result must be an array or null".into())
+    })?;
+    let mut out = Vec::new();
+    collect_document_symbols(arr, 1, clamped_depth, &mut out)?;
+    Ok(out)
+}
+
+fn collect_document_symbols(
+    items: &[JsonValue],
+    depth: usize,
+    max_depth: usize,
+    out: &mut Vec<(String, LspRange)>,
+) -> Result<(), LspError> {
+    if depth > max_depth {
+        return Err(LspError::Protocol(format!(
+            "documentSymbol nesting depth exceeds limit {max_depth}"
+        )));
+    }
+    for item in items {
+        if out.len() >= MAX_DOCUMENT_SYMBOLS {
+            return Err(LspError::Protocol(format!(
+                "documentSymbol count exceeds limit {MAX_DOCUMENT_SYMBOLS}"
+            )));
+        }
+        let name = item
+            .get("name")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| LspError::Protocol("documentSymbol missing name".into()))?
+            .to_owned();
+        let range = parse_lsp_range(
+            item.get("range")
+                .ok_or_else(|| LspError::Protocol("documentSymbol missing range".into()))?,
+        )?;
+        out.push((name, range));
+        if let Some(children) = item.get("children")
+            && !matches!(children, JsonValue::Null)
+        {
+            let child_arr = children.as_array().ok_or_else(|| {
+                LspError::Protocol("documentSymbol children must be an array".into())
+            })?;
+            collect_document_symbols(child_arr, depth + 1, max_depth, out)?;
+        }
+    }
+    Ok(())
 }

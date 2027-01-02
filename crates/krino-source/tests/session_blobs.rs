@@ -99,6 +99,82 @@ fn open_controllable_session(
 }
 
 #[test]
+fn readonly_requests_validate_lsp_version_bounds() {
+    let (mut layer, mut sess, _job) = open_controllable_session("krino-source-ro-ver");
+
+    // Before any edit (current == 0), both read-only requests reject all versions.
+    assert_eq!(
+        sess.request_document_symbols(&mut layer, 0),
+        Err(SourceSessionError::InvalidRequestVersion {
+            op: "document_symbols",
+            requested: 0,
+            current: 0,
+        })
+    );
+    assert_eq!(
+        sess.request_document_symbols(&mut layer, 1),
+        Err(SourceSessionError::InvalidRequestVersion {
+            op: "document_symbols",
+            requested: 1,
+            current: 0,
+        })
+    );
+    assert_eq!(
+        sess.request_wait_diagnostics(&mut layer, 0),
+        Err(SourceSessionError::InvalidRequestVersion {
+            op: "wait_diagnostics",
+            requested: 0,
+            current: 0,
+        })
+    );
+    assert_eq!(
+        sess.request_wait_diagnostics(&mut layer, 1),
+        Err(SourceSessionError::InvalidRequestVersion {
+            op: "wait_diagnostics",
+            requested: 1,
+            current: 0,
+        })
+    );
+
+    let p1 = make_test_problem(&[("u1", "theorem v1 : True := trivial\n")]);
+    let p2 = make_test_problem(&[("u1", "theorem v2 : True := trivial\n")]);
+    let s1 = sess.apply_source_edit(&mut layer, &p1).unwrap();
+    assert_eq!(s1.source_version, 1);
+    let s2 = sess.apply_source_edit(&mut layer, &p2).unwrap();
+    assert_eq!(s2.source_version, 2);
+
+    // `document_symbols` MUST match current == 2 strictly.
+    for bad in [-1, 0, 1, 3] {
+        assert_eq!(
+            sess.request_document_symbols(&mut layer, bad),
+            Err(SourceSessionError::InvalidRequestVersion {
+                op: "document_symbols",
+                requested: bad,
+                current: 2,
+            })
+        );
+    }
+    assert!(sess.request_document_symbols(&mut layer, 2).is_ok());
+
+    // `wait_diagnostics` MUST lie within 1..=2.
+    for bad in [-1, 0, 3] {
+        assert_eq!(
+            sess.request_wait_diagnostics(&mut layer, bad),
+            Err(SourceSessionError::InvalidRequestVersion {
+                op: "wait_diagnostics",
+                requested: bad,
+                current: 2,
+            })
+        );
+    }
+    assert!(sess.request_wait_diagnostics(&mut layer, 1).is_ok());
+    assert!(sess.request_wait_diagnostics(&mut layer, 2).is_ok());
+
+    sess.close(&mut layer);
+    let _ = sess.cleanup_transport();
+}
+
+#[test]
 fn blob_incarnation_dir_cleanup_verification_and_overflow() {
     let root = TempDir::new("blobs");
     let mut blobs = BlobIncarnationDir::new(root.0.clone());
@@ -468,7 +544,12 @@ fn untrusted_error_strings_and_overflow_method_are_escaped_and_truncated() {
     let drained = blobs.poll_notifications().unwrap();
     assert_eq!(drained.len(), 1);
     match &drained[0] {
-        ServerNotification::Overflowed { method, bytes } => {
+        ServerNotification::Overflowed {
+            method,
+            version,
+            bytes,
+        } => {
+            assert_eq!(*version, None);
             assert_eq!(*bytes, 999);
             assert!(!method.contains('\x1b'), "raw ESC in Overflowed.method");
             assert!(method.contains("\\u{1b}"), "expected escaped ESC: {method}");
@@ -1746,6 +1827,7 @@ mod unix_worker_tests {
             notifs1,
             vec![ServerNotification::Overflowed {
                 method: "lsp_frame_limit".to_owned(),
+                version: None,
                 bytes: 0,
             }]
         );
@@ -2852,6 +2934,7 @@ mod unix_worker_tests {
             notifs2[1],
             ServerNotification::Overflowed {
                 method: "textDocument/publishDiagnostics".to_owned(),
+                version: Some(2),
                 bytes: MAX_NOTIFICATION_FILE_BYTES + 1,
             }
         );
