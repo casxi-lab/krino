@@ -15,24 +15,29 @@ memory budgets, and never produce proof-checking verdicts.
 - **Not selected:** Channel B (`leanprover-community/repl`).
 - **Recommendation and rationale:** Channel A is recommended and selected
   because it provides arbitrary-cursor structured tactic and term-mode goals,
-  per-unit elaboration progress and request cancellation, accurate
-  missing-import fatal diagnostics, and zero third-party dependencies; the
-  trade-offs are roughly double single-problem host memory (`100.6 MiB` vs
-  `45.9 MiB` with `-Dserver.reportDelayMs=0`), ~`154 ms` slower cold start
-  (`300 ms` vs `146 ms`), and a future device runtime requirement for child
-  processes, pipes, and multithreading.
+  per-unit elaboration progress, standardized request-cancellation semantics
+  (`$/cancelRequest`, noting the measured non-interrupting limitation below),
+  accurate missing-import fatal diagnostics, and zero third-party dependencies;
+  the trade-offs are roughly double single-problem host memory on the tested
+  core-library sample (`100.6 MiB` vs `45.9 MiB` with
+  `-Dserver.reportDelayMs=0`), ~`154 ms` slower cold start as measured with the
+  default `200 ms` report debounce (`300 ms` vs `146 ms`; cold start was not
+  measured with `-Dserver.reportDelayMs=0`), and a future device runtime
+  requirement for child processes, pipes, and multithreading.
 - **Implementation status:** Channel selection is settled; the interactive
   elaboration session itself is not implemented yet (`planned`).
 
 ## Experimental setup
 
-Both candidates were measured on 2027-01-02 by a one-off hosted CI probe (not
-merged into this repository; routine `cargo xtask check` does not re-run these
-benchmarks, and measurements must be repeated if the pinned Lean release
-changes) on the same `ubuntu-24.04-arm` Linux host with delegated systemd user
-scopes (`cgroup v2` `MemoryAccounting=yes`) against the pinned Lean v4.37.1
-release package and the same frozen 10-sample core-library corpus (zero
-external Lean packages):
+Both candidates were measured on 2027-01-02 by a one-off hosted CI probe (two
+probe runs were executed after refining the induction sample; all figures below
+come from the second run; the probe is not merged into this repository, routine
+`cargo xtask check` does not re-run these benchmarks, and measurements must be
+repeated if the pinned Lean release changes) on the same `ubuntu-24.04-arm`
+Linux host with delegated systemd user scopes (`cgroup v2`
+`MemoryAccounting=yes`, `LEAN_NUM_THREADS=2` on both channels) against the
+pinned Lean v4.37.1 release package and the same frozen 10-sample core-library
+corpus (zero external Lean packages):
 
 | Sample | What it tests |
 | --- | --- |
@@ -47,10 +52,11 @@ external Lean packages):
 | `unicode_astral` | Multi-byte UTF-8 (`𝔽` 4-byte astral scalar, `ℕ` 3-byte scalar, combining mark) comparing LSP UTF-16 vs `lean --json` codepoint columns |
 | `import_fatal` | Missing module import (`import NonExistentKrinoModule99999`) fatal failure behavior |
 
-Every timed and memory measurement was repeated three times and is reported as
-`median (min..max)`. Standalone `lean --json` served as the diagnostic
-reference, separating silent diagnostics from normal diagnostics before
-comparison.
+Every timed and memory measurement in the reference tables below was repeated
+three times and is reported as `median (min..max)` (the one-time REPL build
+duration below is a single run). Standalone `lean --json` served as the
+diagnostic reference, separating silent diagnostics from normal diagnostics
+before comparison.
 
 ### Candidates evaluated
 
@@ -63,8 +69,8 @@ comparison.
   `v4.37.1` tag exists upstream as of 2027-01-02 (tags jump past `v4.37.0` to
   `v4.38.0-rc1` / `rc2`); tag `v4.37.0` (commit
   `a82fa1a9e4bbfb669e9d2c36dab876dd0aa68b68`) built cleanly against Lean v4.37.1
-  in `6,973 ms` and was benchmarked in both command mode (`cmd`) and file mode
-  (`path` with `allTactics = true`).
+  in a single run (`6,973 ms`) and was benchmarked in both command mode (`cmd`)
+  and file mode (`path` with `allTactics = true`).
 
 ## Capability comparison
 
@@ -72,62 +78,76 @@ comparison.
 | --- | --- | --- |
 | Arbitrary-cursor goal query | Supported (`getInteractiveGoals`, `getInteractiveTermGoal`, `$/lean/plainGoal`, `$/lean/plainTermGoal`) at any `(line, character)` | Not supported; `allTactics = true` only dumps pre-recorded tactic nodes and cannot query blank lines or positions after `rfl` |
 | Structured goal skeleton | Full structure: case name, grouped hypotheses (`names`, `type`, `val`, `isInstance`, `isType`), `goalPrefix` (`\| `), goal type, and empty-goal vs no-goal distinction | Flat rendered text strings only (`goals` field on tactic entries); no hypothesis grouping, `let` value, `isInstance`, `isType`, or `goalPrefix` fields |
-| Term-mode goals | Supported (`getInteractiveTermGoal` returns expected type `Nat` and exact range `(0,33)..(0,34)`) | Not supported (`tactics = []` on `term_mode`) |
+| Term-mode goals | Supported (`getInteractiveTermGoal` returns expected type `Nat` and exact range `(0,33)..(0,34)`) | Not supported (omits the `tactics` field on `term_mode`, returning `{"env":4}`) |
 | Goal text fidelity | Flattened `getInteractiveGoals` matches `$/lean/plainGoal` byte-for-byte on all six samples that have a tactic goal, and both return no tactic goal on the remaining four (`term_mode`, `no_goal_blank`, `unicode_astral`, `import_fatal`) | Matches Channel A byte-for-byte on the six samples that contain tactic nodes; unavailable on the other four |
-| Normal diagnostics vs `lean --json` | 10/10 match in count, severity, and message; LSP positions are 0-based UTF-16 while `lean --json` is 1-based line / 0-based codepoint | 9/10 match; **fails on `import_fatal`** (see below). Positions use 1-based line / 0-based codepoint |
+| Normal diagnostics vs `lean --json` | 10/10 match in count and severity, and message text matched across the logged 160-character prefix (`let_and_inst` and `import_fatal` messages were truncated at 160 chars in probe logs); LSP positions are 0-based UTF-16 while `lean --json` is 1-based line / 0-based codepoint | 9/10 match; **fails on `import_fatal`** (see below). Positions use 1-based line / 0-based codepoint |
 | Silent `goalsAccomplished` diagnostic | Supported (`isSilent = true`, `leanTags = [2]`) when `silentDiagnosticSupport = true` | Not supported |
-| Missing-import fatal handling | Reports `unknown module prefix 'NonExistentKrinoModule99999'` error plus fatal `$/lean/fileProgress` (`kind = 2`) | **Drops the missing-import error** in command mode, file mode, and fresh single-file invocation; only emits `Unknown identifier 'trivial'` with empty `stderr` |
+| Missing-import fatal handling | Reports `unknown module prefix 'NonExistentKrinoModule99999'` error plus fatal `$/lean/fileProgress` (`kind = 2`) | **Drops the missing-import error** in command mode, file mode, and fresh single-file invocation; only emits ``Unknown identifier `trivial` `` with empty `stderr` |
 | Per-unit elaboration progress | Supported via `$/lean/fileProgress` (non-empty processing ranges observed on every edit with `-Dserver.reportDelayMs=0`) | No such command in the measured commit (`a82fa1a9`) |
 | Incremental elaboration | Command-level snapshot reuse via `textDocument/didChange`; inserting `section _krino_sep` / `end _krino_sep` isolates edits to body, first token, and leading whitespace without re-elaborating the prior unit (`delta = 0`) | Explicit `env` integer handle reuse; retains historical environments in memory unless the caller restarts the process |
-| Request cancellation | Supported via `$/cancelRequest` (returns JSON-RPC error `-32800` `requestCancelled`) | No such command in the measured commit (`a82fa1a9`; `runCommand` passes `cancelTk? := none`) |
-| Process teardown (`cgroup.kill`) | `lean --server` watchdog spawns `lean --worker` in a new session (`setsid`); `HostBackend` with `CgroupPolicy::RequireSystemdUserScope` keeps both in one scope and kills the entire tree (`TeardownScope::ProcessTreeConfirmed`, both PIDs `ESRCH`, `cgroup.procs` removed) | Single process inside the same scope; killed cleanly by `cgroup.kill` |
-| Blocking `lake setup-file` | Verified against a same-directory `lakefile.lean` positive control (default invocation runs `lake` and creates sentinel); setting `dependencyBuildMode = "never"` plus a nonexistent `LAKE` path (or using an `untitled:` URI) completely blocks `lake` execution (`sentinel_exists = false`) | Requires `lake build repl` beforehand; runtime commands do not invoke `lake` |
+| Request cancellation | `$/cancelRequest` returns JSON-RPC error `-32800`; however, on a blocking `IO.sleep 2000` elaboration the cancelled `waitForDiagnostics` request was answered only after elaboration finished (`2,332 ms`) — cancellation did not interrupt the running elaboration | No such command in the measured commit (`a82fa1a9`; `runCommand` passes `cancelTk? := none`) |
+| Process teardown (`cgroup.kill`) | `lean --server` watchdog spawns `lean --worker` in a new session (`setsid`); `HostBackend` with `CgroupPolicy::RequireSystemdUserScope` keeps both in one scope and kills the entire tree (`TeardownScope::ProcessTreeConfirmed`, both PIDs `ESRCH`, `cgroup.procs` removed) | Single process; forced teardown via `cgroup.kill` was not measured (probe closed stdin for normal exit) |
+| Blocking `lake setup-file` | Verified against a same-directory `lakefile.lean` positive control: passing `dependencyBuildMode = "never"` alone still invokes `lake` (passing `--no-build --no-cache`) and creates the sentinel; additionally setting `LAKE` to a nonexistent path (or using an `untitled:` URI) prevents `lake` execution (`sentinel_exists = false`) | Requires `lake build repl` beforehand; runtime commands do not invoke `lake` |
 | RPC handle lifecycle | `rpcWireFormat = "v1"` (`{"__rpcref":"..."}`), verified `$/lean/rpc/connect`, `keepAlive`, and immediate `$/lean/rpc/release` after flattening | No RPC handles |
 | Third-party dependency & version lag | Zero third-party dependencies; always matches the pinned Lean release | External repository and build step; no `v4.37.1` tag exists upstream as of 2027-01-02 (`v4.37.0` source builds against Lean v4.37.1, while newer tags target `v4.38.0-rc*`) |
 
 ## Reference latency and memory measurements
 
 All figures below are host reference measurements on `ubuntu-24.04-arm` (3 runs
-each, `median (min..max)`). Single-edit benchmarks use the exact same induction
-theorem (`add_assoc_ind`), the same single-line proof edit, and the same query
-position on both channels.
+each, `median (min..max)`, `LEAN_NUM_THREADS=2`). Single-edit benchmarks use
+the exact same induction theorem (`add_assoc_ind`) and single-line proof edit:
+Channel A times `didChange` + `waitForDiagnostics` + goal query at the edit
+position, while Channel B times re-submitting the edited unit with
+`allTactics = true` reusing the prior `env` (without a position-addressed
+query).
 
 | Metric | Channel A (`lean --server` + RPC) | Channel B (`repl` v4.37.0) |
 | --- | --- | --- |
-| Cold start to first minimal elaboration | `300 ms (297..301 ms)` (`initialize`: `57 ms (53..58 ms)`) | `146 ms (145..147 ms)` |
-| Single edit to goal query (same theorem, edit, and position) | `-Dserver.reportDelayMs=0`: `15 ms (13..16 ms)`<br>Default (`200 ms` debounce): `205 ms (205..205 ms)` | `13 ms (13..13 ms)` (reusing prior `env`) |
+| Cold start to first minimal elaboration | Default `200 ms` debounce: `300 ms (297..301 ms)` (`initialize`: `57 ms (53..58 ms)`); not measured with `-Dserver.reportDelayMs=0` | `146 ms (145..147 ms)` |
+| Single edit to goal result (same theorem and edit; scope noted above) | `-Dserver.reportDelayMs=0`: `15 ms (13..16 ms)`<br>Default (`200 ms` debounce): `205 ms (205..205 ms)` | `13 ms (13..13 ms)` (reusing prior `env`) |
 | Single-problem `memory.peak` (fresh scope) | `-Dserver.reportDelayMs=0`: `100.6 MiB (94.5..100.8 MiB)`<br>Default debounce: `126.3 MiB (124.3..126.6 MiB)` | `45.9 MiB (44.0..46.0 MiB)` |
 
 Non-comparable multi-sample observations (recorded separately because the
 workloads differ in structure and must not be compared head-to-head):
 
-- **Channel A — 10 concurrent open documents in one server process:** opening
-  all 10 corpus documents took `2,410 ms (2,403..2,417 ms)` plus
-  `40 ms (39..48 ms)` for goal queries, with `memory.peak`
-  `755.2 MiB (752.0..865.3 MiB)`.
+- **Channel A — 10 concurrent open documents in one server (watchdog plus one
+  `lean --worker` per document, default `200 ms` debounce):** opening and
+  waiting for all 10 corpus documents sequentially took
+  `2,410 ms (2,403..2,417 ms)` (roughly `2,000 ms` of which is the default
+  `200 ms` debounce across 10 sequential opens). Across the 3 runs, goal
+  queries took `40 ms (39..48 ms)` and `memory.peak` was
+  `755.2 MiB (752.0..865.3 MiB)`. Run 1 additionally ran secondary-position
+  goal queries and opened an 11th `import Lean` document for the cancellation
+  probe before reading `memory.peak`, producing the `48 ms` and `865.3 MiB`
+  upper bounds; the two clean 10-document runs recorded `39 ms` / `40 ms` and
+  `752.0 MiB` / `755.2 MiB`.
 - **Channel B — 20 sequential fresh-import runs in one process without restart:**
-  running all 10 samples sequentially in command mode (`3,591 ms (3,552..3,629 ms)`)
-  and again in file mode (`3,606 ms (3,588..3,640 ms)`) inside one REPL process
-  re-imported on each run and retained 20 separate environments (`memory.peak`
-  `7.98 GiB`). The normal single-import pattern that reuses one base environment
-  across units was not measured in that sequential loop, so that peak reflects
-  retained duplicate imports rather than steady-state single-problem memory.
+  running all 10 samples sequentially in command mode
+  (`3,591 ms (3,552..3,629 ms)`) and again in file mode
+  (`3,606 ms (3,588..3,640 ms)`) inside one REPL process re-imported on each
+  run and retained 20 separate environments
+  (`memory.peak` `7.98 GiB (7.98..7.98 GiB)`, raw
+  `8,564,916,224..8,567,578,624 B`). The normal single-import pattern that
+  reuses one base environment across units was not measured in that sequential
+  loop, so that peak reflects retained duplicate imports rather than
+  steady-state single-problem memory.
 
 ### Key takeaways from the numbers
 
 1. **Interactive edit latency is effectively tied once server debounce is disabled.**
    On the same single-edit benchmark with `-Dserver.reportDelayMs=0`, Channel A
    answers in `15 ms` versus `13 ms` for Channel B.
-2. **Single-problem memory overhead is bounded (~101 MiB vs ~46 MiB).**
+2. **Single-problem memory overhead on this small core-library problem is ~2.2x (~101 MiB vs ~46 MiB).**
    Channel B uses less memory for a single short-lived environment, while
-   Channel A keeps a single active problem near `101 MiB` (and ten concurrent
-   open documents near `755 MiB`).
+   Channel A keeps this single active problem near `101 MiB` (and ten
+   concurrent open documents near `752–755 MiB` across the two clean runs).
+   This single small problem does not establish a general memory upper bound.
 3. **Channel B has structural capability gaps that cannot be patched cleanly on the client side.**
    Missing arbitrary-cursor queries, flat-only goal strings, absent term-mode
-   goals, missing progress/cancellation, dropped `import_fatal` errors, and
-   maintaining an external package without patch-aligned tags make Channel B
-   unable to satisfy structured goals, per-unit progress, or clean fatal-import
-   reporting without maintaining a custom fork of `repl`.
+   goals, missing progress/cancellation commands, dropped `import_fatal`
+   errors, and maintaining an external package without patch-aligned tags make
+   Channel B unable to satisfy structured goals, per-unit progress, or clean
+   fatal-import reporting without maintaining a custom fork of `repl`.
 
 ## Device prerequisites and host boundary
 
@@ -151,4 +171,5 @@ When implementing the interactive session, adopt **Channel A (`lean --server`
 nonexistent `LAKE` path, `silentDiagnosticSupport = true`,
 `rpcWireFormat = "v1"`, immediate `WithRpcRef` flattening plus
 `$/lean/rpc/release`, and mandatory `CgroupPolicy::RequireSystemdUserScope`
-teardown.
+teardown (relying on session-level hung-request teardown when a blocking
+elaboration does not respond to `$/cancelRequest` within its grace window).
