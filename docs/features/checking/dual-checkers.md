@@ -5,11 +5,10 @@ krino validates exported Lean proofs with two independent, pinned checkers:
 `--from-export` mode, linked with a memory allocator that detects more errors).
 The combined checker verdict is `Accepted` if and only if both checkers accept
 the sealed proof-side export and post-check handoff reverification succeeds.
-This verdict is not the final acceptance decision: proof-side axiom analysis is
-a separate stage implemented in `krino-check` (see
-[Proof analysis and statement comparison](analysis-comparison.md)), while
-statement-side comparison and the acceptance policy remain separate planned
-stages.
+This verdict is not the final acceptance decision: proof-side axiom analysis
+and statement-side comparison are separate stages implemented in `krino-check`
+(see [Proof analysis and statement comparison](analysis-comparison.md)), while
+the acceptance policy remains a separate planned stage.
 
 This document specifies the pinned binary contract, exact command-line
 invocations, exit-code classification rules, the exhaustive 5x4 six-state
@@ -43,11 +42,13 @@ rules, and the host trust boundary.
   7 accepted core theorems, 3 declined cases (`native_decide`, custom axiom,
   and `sorry`), 2 rejected cases (a bad proof term and a tampered `Quot.mk`
   quotient post-check), and 2 cgroup v2 memory-OOM cases.
-- Implemented in `crates/krino-check/src/analyze.rs` and
-  `crates/krino-check/src/canon.rs`: proof-side axiom, `sorryAx`, `_native`,
-  legacy-native, and standard-axiom canonical digest analysis; see
+- Implemented in `crates/krino-check/src/analyze.rs`,
+  `crates/krino-check/src/canon.rs`, `crates/krino-check/src/compare.rs`, and
+  `crates/krino-check/src/render.rs`: proof-side axiom, `sorryAx`, `_native`,
+  legacy-native, and standard-axiom canonical digest analysis, statement-side
+  comparison, and minimal proposition and safe-name rendering; see
   [Proof analysis and statement comparison](analysis-comparison.md).
-- Planned: statement-side comparison and acceptance policy evaluation.
+- Planned: acceptance policy evaluation.
 
 ## Pinned Binaries and Dynamic Libraries
 

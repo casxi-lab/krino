@@ -425,7 +425,8 @@ fn analyze_target_ids(
 }
 
 /// Computes in strict `O(E)` bottom-up topological order whether each `ExprId`
-/// contains a `Const("sorryAx", _)` anywhere in its DAG.
+/// contains a `Const("sorryAx", _)` or a `Proj` whose `type_name` is `sorryAx`
+/// anywhere in its DAG.
 fn compute_expr_uses_sorry(export: &ParsedExport, sorry_id: Option<NameId>) -> Vec<bool> {
     let count = export.expr_count();
     let mut uses = vec![false; count];

@@ -67,7 +67,8 @@ virtual-module segment coordinates, and fixed-seed property tests;
 `krino-check`, which verifies export headers, streaming format 3.1.0 closure,
 single-pass retained export loading, canonical JCS/SHA-256 sealing, safe
 private check handoff, `.olean` rejection, pure-byte statement-side source
-rewriting, and proof-side axiom and standard-axiom canonical digest analysis;
+rewriting, proof-side axiom and standard-axiom canonical digest analysis,
+statement-side comparison, and bounded safe proposition rendering;
 `krino-check-runner`, which runs the pinned dual proof checkers (`con-ron` and
 `leanchecker-paranoid`) through `krino-job` on a Linux host for development;
 `krino-export`, which runs pinned `lean` and `leanexport` jobs through
