@@ -12,13 +12,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use krino_check::analyze::{
     ALL_ANALYSIS_ERROR_KINDS, AnalysisErrorKind, AxiomClass, StandardAxiomKind, analyze_export,
-    analyze_handoff_proof, expected_standard_axiom_digest,
+    analyze_export_targets, analyze_handoff_proof, expected_standard_axiom_digest,
 };
 use krino_check::checker::{
     CheckerKind, CombinedVerdict, ConRonOutcome, ParanoidOutcome, synthesize,
 };
 use krino_check::compare::{
-    ALL_COMPARE_ERROR_KINDS, CompareErrorKind, compare_exports, compare_handoff,
+    ALL_COMPARE_ERROR_KINDS, CompareErrorKind, compare_export_targets, compare_exports,
+    compare_handoff,
 };
 use krino_check::export::{
     ExportLimits, ExportLoadErrorKind, NameComponent, ParsedExport, parse_export_stream,
@@ -3294,7 +3295,26 @@ fn in_process_seal_binding_validation_rejects_mismatched_export_and_digest() {
     assert_eq!(same_a.summary().lines, same_b.summary().lines);
     assert_ne!(same_a.summary().sha256, same_b.summary().sha256);
     let (manifest_same_a, digest_same_a) = make_manifest(&same_a, None, &["T"]);
+    let analysis_same_a = analyze_export(&same_a).unwrap();
     let analysis_same_b = analyze_export(&same_b).unwrap();
+    // Both manifest and analysis belong to `same_a`, while only `proof_export` is `same_b`
+    // (identical bytes & lines, differing SHA-256): isolates `summary.sha256 == manifest.proof.sha256`.
+    let err_same_len_only_export = AnalysisFacts::from_in_process_inputs(
+        &manifest_same_a,
+        digest_same_a,
+        &same_b,
+        ProofAnalysisInput::Computed(&analysis_same_a),
+        ComparisonInput::Unavailable {
+            kind: CompareUnavailableKind::NotRun,
+            note: "not run",
+        },
+        MemoryEnforcementStatus::EnforcedCgroupV2,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_same_len_only_export.kind(),
+        FactsErrorKind::SealMismatch
+    );
     let err_same_len = AnalysisFacts::from_in_process_inputs(
         &manifest_same_a,
         digest_same_a,
@@ -3455,6 +3475,132 @@ fn in_process_seal_binding_validation_rejects_mismatched_export_and_digest() {
         .unwrap_err()
         .kind(),
         FactsErrorKind::SealMismatch
+    );
+
+    // Non-semantic (`Unavailable`) CompareError carrying a foreign proof_sha256 or
+    // foreign statement_sha256 MUST fail closed with SealMismatch (not fall through to Ok(Unavailable)).
+    let unavail_err_wrong_proof =
+        compare_export_targets(&export_b, &stmt_a, &["NoSuch"]).unwrap_err();
+    assert_eq!(
+        unavail_err_wrong_proof.kind(),
+        CompareErrorKind::MissingTarget
+    );
+    assert_eq!(
+        AnalysisFacts::from_in_process(
+            &manifest_with_stmt_a,
+            digest_with_stmt_a,
+            &export_a,
+            Ok(&analysis_a),
+            Err(&unavail_err_wrong_proof),
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::SealMismatch
+    );
+    let unavail_err_wrong_stmt =
+        compare_export_targets(&export_a, &stmt_b_match, &["NoSuch"]).unwrap_err();
+    assert_eq!(
+        unavail_err_wrong_stmt.kind(),
+        CompareErrorKind::MissingTarget
+    );
+    assert_eq!(
+        AnalysisFacts::from_in_process(
+            &manifest_with_stmt_a,
+            digest_with_stmt_a,
+            &export_a,
+            Ok(&analysis_a),
+            Err(&unavail_err_wrong_stmt),
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::SealMismatch
+    );
+
+    // In-process target-order and target-count mismatches (for both ExportAnalysis and ExportComparison).
+    let two_proof = parse_export(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"Alpha"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"Beta"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":0,"all":[1]}}"#,
+            r#"{"thm":{"name":2,"levelParams":[],"type":0,"value":0,"all":[2]}}"#,
+        ],
+        &["Alpha", "Beta"],
+    );
+    let two_stmt = parse_export(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"Alpha"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"Beta"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"sorryAx"}}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"const":{"name":3,"us":[]}}"#,
+            r#"{"axiom":{"name":3,"levelParams":[],"type":0,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":1,"levelParams":[],"type":0,"value":1,"all":[1]}}"#,
+            r#"{"thm":{"name":2,"levelParams":[],"type":0,"value":1,"all":[2]}}"#,
+        ],
+        &["Alpha", "Beta"],
+    );
+    let (two_manifest, two_digest) = make_manifest(&two_proof, Some(&two_stmt), &["Alpha", "Beta"]);
+    let two_ana_ok = analyze_export(&two_proof).unwrap();
+    let two_ana_rev = analyze_export_targets(&two_proof, &["Beta", "Alpha"]).unwrap();
+    let two_ana_sub = analyze_export_targets(&two_proof, &["Alpha"]).unwrap();
+    let two_cmp_ok = compare_exports(&two_proof, &two_stmt).unwrap();
+    let two_cmp_rev = compare_export_targets(&two_proof, &two_stmt, &["Beta", "Alpha"]).unwrap();
+    let two_cmp_sub = compare_export_targets(&two_proof, &two_stmt, &["Alpha"]).unwrap();
+
+    assert_eq!(
+        AnalysisFacts::from_in_process(
+            &two_manifest,
+            two_digest,
+            &two_proof,
+            Ok(&two_ana_rev),
+            Ok(&two_cmp_ok),
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::TargetMismatch
+    );
+    assert_eq!(
+        AnalysisFacts::from_in_process(
+            &two_manifest,
+            two_digest,
+            &two_proof,
+            Ok(&two_ana_sub),
+            Ok(&two_cmp_ok),
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::TargetCountMismatch
+    );
+    assert_eq!(
+        AnalysisFacts::from_in_process(
+            &two_manifest,
+            two_digest,
+            &two_proof,
+            Ok(&two_ana_ok),
+            Ok(&two_cmp_rev),
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::TargetMismatch
+    );
+    assert_eq!(
+        AnalysisFacts::from_in_process(
+            &two_manifest,
+            two_digest,
+            &two_proof,
+            Ok(&two_ana_ok),
+            Ok(&two_cmp_sub),
+            MemoryEnforcementStatus::EnforcedCgroupV2,
+        )
+        .unwrap_err()
+        .kind(),
+        FactsErrorKind::TargetCountMismatch
     );
 }
 

@@ -98,7 +98,7 @@ staleness evaluation, and the host trusted-base declaration remain planned; see
 [Dual proof checkers and synthesis](features/checking/dual-checkers.md),
 [Proof analysis and statement comparison](features/checking/analysis-comparison.md),
 and
-[Acceptance policy, check records, and staleness](features/checking/policy-record-staleness.md). When
+[Acceptance policy, verdicts, and check records](features/checking/policy-record-staleness.md). When
 the release changes, the accepted format changes with it; two formats are never
 accepted at the same time.
 

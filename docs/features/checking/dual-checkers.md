@@ -10,7 +10,7 @@ and statement-side comparison are separate stages implemented in `krino-check`
 (see [Proof analysis and statement comparison](analysis-comparison.md)), and
 acceptance policy resolution and the exhaustive verdict combination table are
 implemented in `krino-check` (see
-[Acceptance policy, check records, and staleness](policy-record-staleness.md)),
+[Acceptance policy, verdicts, and check records](policy-record-staleness.md)),
 while check-record serialization, staleness evaluation, and the host trusted-base
 declaration remain planned.
 
@@ -56,7 +56,7 @@ rules, and the host trust boundary.
   `crates/krino-check/src/facts.rs`, and `crates/krino-check/src/verdict.rs`:
   pure-data acceptance policies, three-layer meet resolution, cross-process
   analysis facts, and the exhaustive nine-level verdict combination table; see
-  [Acceptance policy, check records, and staleness](policy-record-staleness.md).
+  [Acceptance policy, verdicts, and check records](policy-record-staleness.md).
 - Planned: check-record serialization, staleness evaluation, host trusted-base
   declaration, and isolated analysis-worker execution.
 

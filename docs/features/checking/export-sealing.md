@@ -23,7 +23,7 @@ untrusted host dual-checker orchestration and pinned-toolchain frozen-sample
 end-to-end checker runs (`krino-check-runner`), plus pure-data acceptance
 policy resolution, cross-process analysis facts, and the exhaustive verdict
 combination table (`policy`, `facts`, `verdict`; see
-[Acceptance policy, check records, and staleness](policy-record-staleness.md)).
+[Acceptance policy, verdicts, and check records](policy-record-staleness.md)).
 Check-record serialization, staleness evaluation, and the host trusted-base
 declaration remain planned.
 
@@ -647,7 +647,7 @@ KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path c
   [Proof analysis and statement comparison](analysis-comparison.md). Pure-data
   acceptance policy resolution, cross-process analysis facts, and the exhaustive
   verdict combination table are implemented in `krino-check`; see
-  [Acceptance policy, check records, and staleness](policy-record-staleness.md).
+  [Acceptance policy, verdicts, and check records](policy-record-staleness.md).
   Check-record serialization, staleness evaluation, and the host trusted-base
   declaration remain planned. See [Scope](../../scope.md),
   [Repository layout](../../layout.md), and
