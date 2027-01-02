@@ -600,23 +600,24 @@ mod linux_e2e {
         let _ = assert_completed_no_error(&r3, "cross-unit 3");
         let d3 = latest_diags_for_version(&n3, 3).expect("case unclosed_comment expected diags");
         let b3 = attribute_diagnostics(&s3.assembled, &d3).expect("attr unclosed_comment");
-        assert!(
-            b3.diagnostics.iter().any(|ad| {
-                ad.raw.severity == Some(1)
-                    && ad.raw.message.contains("unterminated comment")
-                    && matches!(
-                        &ad.owner,
-                        DiagnosticOwner::Unit { range, .. } if range.unit.as_str() == "u2"
-                    )
-            }),
-            "expected unclosed /- diagnostic attributed to final unit u2, got: {:?}",
+        let b3_errors: Vec<_> = b3
+            .diagnostics
+            .iter()
+            .filter(|ad| ad.raw.severity == Some(1))
+            .collect();
+        assert_eq!(
+            b3_errors.len(),
+            1,
+            "expected exactly one error diagnostic (unterminated comment, with swallowed u2 unelaborated), got: {:?}",
             b3.diagnostics
         );
         assert!(
-            !b3.diagnostics
-                .iter()
-                .any(|ad| ad.raw.message.contains("type mismatch")),
-            "swallowed u2 should not have been elaborated, got: {:?}",
+            b3_errors[0].raw.message.contains("unterminated comment")
+                && matches!(
+                    &b3_errors[0].owner,
+                    DiagnosticOwner::Unit { range, .. } if range.unit.as_str() == "u2"
+                ),
+            "expected sole error to be unclosed /- attributed to final unit u2, got: {:?}",
             b3.diagnostics
         );
 
@@ -1194,7 +1195,7 @@ mod linux_e2e {
         assert!(
             batch.diagnostics.iter().any(|ad| {
                 ad.raw.severity == Some(1)
-                    && ad.raw.message.contains("type mismatch")
+                    && ad.raw.message.contains("Type mismatch")
                     && matches!(
                         &ad.owner,
                         DiagnosticOwner::Unit { range, .. } if range.unit.as_str() == "u1"
