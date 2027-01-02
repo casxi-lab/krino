@@ -1409,6 +1409,70 @@ mod tests {
             ExportLoadError::new(ExportLoadErrorKind::DigestMismatch, huge).into();
         assert!(cmp_err.message().starts_with("bad\\u{202E}key "));
         assert!(cmp_err.message().ends_with(" more characters]"));
+        // Side-labeled missing-implicit-literal and undeclared-constant errors
+        // from `collect_statement_closure` on both proof and statement sides.
+        let lit_exp = parse_body(
+            concat!(
+                "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+                "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"MissingConst\"}}\n",
+                "{\"ie\":0,\"sort\":0}\n",
+                "{\"ie\":1,\"natVal\":\"7\"}\n",
+                "{\"ie\":2,\"strVal\":\"hi\"}\n",
+                "{\"ie\":3,\"const\":{\"name\":2,\"us\":[]}}\n",
+                "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}",
+            ),
+            &["T"],
+        );
+        for (side, root, want) in [
+            ("proof", ExprId::from_raw(1), "proof: missing implicit Nat"),
+            (
+                "statement",
+                ExprId::from_raw(1),
+                "statement: missing implicit Nat",
+            ),
+            (
+                "proof",
+                ExprId::from_raw(2),
+                "proof: missing implicit Char.ofNat",
+            ),
+            (
+                "statement",
+                ExprId::from_raw(2),
+                "statement: missing implicit Char.ofNat",
+            ),
+            ("proof", ExprId::from_raw(3), "proof: undeclared constant"),
+            (
+                "statement",
+                ExprId::from_raw(3),
+                "statement: undeclared constant",
+            ),
+        ] {
+            let err = collect_statement_closure(side, &lit_exp, root).unwrap_err();
+            assert_eq!(err.kind(), E::UndeclaredConstant);
+            assert_eq!(err.message(), want);
+        }
+        // Also cover missing `String.ofList` when `Char.ofNat` is present.
+        let str_list_exp = parse_body(
+            concat!(
+                "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+                "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Char\"}}\n",
+                "{\"in\":3,\"str\":{\"pre\":2,\"str\":\"ofNat\"}}\n",
+                "{\"ie\":0,\"sort\":0}\n",
+                "{\"ie\":1,\"strVal\":\"hi\"}\n",
+                "{\"axiom\":{\"name\":1,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}\n",
+                "{\"axiom\":{\"name\":3,\"levelParams\":[],\"type\":0,\"isUnsafe\":false}}",
+            ),
+            &["T"],
+        );
+        for (side, want) in [
+            ("proof", "proof: missing implicit String.ofList"),
+            ("statement", "statement: missing implicit String.ofList"),
+        ] {
+            let err =
+                collect_statement_closure(side, &str_list_exp, ExprId::from_raw(1)).unwrap_err();
+            assert_eq!(err.kind(), E::UndeclaredConstant);
+            assert_eq!(err.message(), want);
+        }
     }
 
     #[test]

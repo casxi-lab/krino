@@ -27,7 +27,8 @@ use krino_check::export::{
 use krino_check::header::HeaderErrorKind;
 use krino_check::render::{
     MAX_RENDERED_NAME_CHARS, MAX_RENDERED_PROPOSITION_CHARS, RenderErrorKind, is_display_id_shaped,
-    is_display_unsafe_char, render_name_components_bounded, render_target_proposition,
+    is_display_unsafe_char, render_name_bounded, render_name_components_bounded,
+    render_target_proposition,
 };
 use krino_check::seal::{SealBundleRequest, open_for_check, seal_export_bundle};
 use krino_check::sha256::sha256;
@@ -140,6 +141,10 @@ struct GraphSpec {
     stmt_is_hole: bool,
     target_lp_arity_extra: bool,
     target_type_flip: bool,
+    target_const_rename: bool,
+    nat_lit_flip: bool,
+    str_lit_flip: bool,
+    interior_step_flip: bool,
     dep_kind_flip: bool,
     dep_lp_arity_extra: bool,
     dep_type_flip: bool,
@@ -169,6 +174,10 @@ impl GraphSpec {
             stmt_is_hole: is_stmt,
             target_lp_arity_extra: false,
             target_type_flip: false,
+            target_const_rename: false,
+            nat_lit_flip: false,
+            str_lit_flip: false,
+            interior_step_flip: false,
             dep_kind_flip: false,
             dep_lp_arity_extra: false,
             dep_type_flip: false,
@@ -283,11 +292,21 @@ impl GraphSpec {
         lines.push(format!(r#"{{"ie":{e_sort_w},"sort":{l_w}}}"#));
         next_e += 1;
         let e_nat_lit = next_e;
-        let lit_n = 10 + rng.next_usize(900);
+        let base_lit_n = 10 + rng.next_usize(900);
+        let lit_n = if self.nat_lit_flip {
+            base_lit_n + 1000
+        } else {
+            base_lit_n
+        };
         lines.push(format!(r#"{{"ie":{e_nat_lit},"natVal":"{lit_n}"}}"#));
         next_e += 1;
         let e_str_lit = next_e;
-        let lit_s = format!("tok_{}", rng.next_usize(999));
+        let base_lit_k = rng.next_usize(999);
+        let lit_s = if self.str_lit_flip {
+            format!("mut_{base_lit_k}")
+        } else {
+            format!("tok_{base_lit_k}")
+        };
         lines.push(format!(r#"{{"ie":{e_str_lit},"strVal":"{lit_s}"}}"#));
         next_e += 1;
         let e_proj = next_e;
@@ -403,6 +422,11 @@ impl GraphSpec {
         // Target theorem type: genuinely randomized multi-depth DAG incorporating
         // every dependency kind, `u`/`v` asymmetric `Sort(imax)`, `letE`, `lam`,
         // `forallE`, `proj`, `natVal`, and `strVal`.
+        let e_const_slot = if self.target_const_rename {
+            e_alt
+        } else {
+            e_ax
+        };
         let deps_chain = [
             e_def_ref,
             e_opq_ref,
@@ -413,6 +437,7 @@ impl GraphSpec {
             e_nat_lit,
             e_str_lit,
             e_sort_imax,
+            e_const_slot,
         ];
         let mut acc = e_ax;
         for &d in &deps_chain {
@@ -436,8 +461,10 @@ impl GraphSpec {
             e_sort_imax,
         ];
         let ty_steps = 3 + rng.next_usize(6);
+        let flip_idx = rng.next_usize(ty_steps);
         let mut ty_rand = acc;
-        for _ in 0..ty_steps {
+        let mut ty_chain = acc;
+        for step_i in 0..ty_steps {
             let cur = next_e;
             let op = rng.next_usize(7);
             let a = ty_pool[rng.next_usize(ty_pool.len())];
@@ -449,48 +476,75 @@ impl GraphSpec {
             let lvl = def_levels[rng.next_usize(def_levels.len())];
             let pidx = rng.next_usize(4);
             let lit_k = rng.next_usize(100_000);
+            let do_flip = self.interior_step_flip && step_i == flip_idx;
             match op {
-                0 => lines.push(format!(
-                    r#"{{"ie":{cur},"app":{{"fn":{ty_rand},"arg":{a}}}}}"#
-                )),
+                0 => {
+                    let arg = if do_flip { e_alt } else { a };
+                    lines.push(format!(
+                        r#"{{"ie":{cur},"app":{{"fn":{ty_rand},"arg":{arg}}}}}"#
+                    ));
+                }
                 1 => {
+                    let ty_a = if do_flip { e_alt } else { a };
                     let body = if use_bvar { e_bvar0 } else { ty_rand };
                     lines.push(format!(
-                        r#"{{"ie":{cur},"lam":{{"name":{bn},"type":{a},"body":{body},"binderInfo":"{bi}"}}}}"#
+                        r#"{{"ie":{cur},"lam":{{"name":{bn},"type":{ty_a},"body":{body},"binderInfo":"{bi}"}}}}"#
                     ));
                 }
                 2 => {
+                    let ty_a = if do_flip { e_alt } else { a };
                     let body = if use_bvar { e_bvar0 } else { ty_rand };
                     lines.push(format!(
-                        r#"{{"ie":{cur},"forallE":{{"name":{bn},"type":{a},"body":{body},"binderInfo":"{bi}"}}}}"#
+                        r#"{{"ie":{cur},"forallE":{{"name":{bn},"type":{ty_a},"body":{body},"binderInfo":"{bi}"}}}}"#
                     ));
                 }
                 3 => {
+                    let val_b = if do_flip { e_alt } else { b };
                     let body = if use_bvar { e_bvar0 } else { ty_rand };
                     lines.push(format!(
-                        r#"{{"ie":{cur},"letE":{{"name":{bn},"type":{a},"value":{b},"body":{body},"nondep":{nondep}}}}}"#
+                        r#"{{"ie":{cur},"letE":{{"name":{bn},"type":{a},"value":{val_b},"body":{body},"nondep":{nondep}}}}}"#
                     ));
                 }
-                4 => lines.push(format!(
-                    r#"{{"ie":{cur},"proj":{{"typeName":{n_ind},"idx":{pidx},"struct":{a}}}}}"#
-                )),
-                5 => lines.push(format!(r#"{{"ie":{cur},"sort":{lvl}}}"#)),
-                _ => {
-                    if use_bvar {
-                        lines.push(format!(r#"{{"ie":{cur},"natVal":"{lit_k}"}}"#));
+                4 => {
+                    let idx_val = if do_flip { pidx + 1 } else { pidx };
+                    lines.push(format!(
+                        r#"{{"ie":{cur},"proj":{{"typeName":{n_ind},"idx":{idx_val},"struct":{a}}}}}"#
+                    ));
+                }
+                5 => {
+                    let lvl_val = if do_flip {
+                        if lvl == 0 { l_one } else { 0 }
                     } else {
-                        lines.push(format!(r#"{{"ie":{cur},"strVal":"t_{lit_k}"}}"#));
+                        lvl
+                    };
+                    lines.push(format!(r#"{{"ie":{cur},"sort":{lvl_val}}}"#));
+                }
+                _ => {
+                    let lit_val = if do_flip { lit_k + 1 } else { lit_k };
+                    if use_bvar {
+                        lines.push(format!(r#"{{"ie":{cur},"natVal":"{lit_val}"}}"#));
+                    } else {
+                        lines.push(format!(r#"{{"ie":{cur},"strVal":"t_{lit_val}"}}"#));
                     }
                 }
             }
             next_e += 1;
             ty_pool.push(cur);
             ty_rand = cur;
+            // Chain every step into `ty_chain` so every interior step remains
+            // reachable from `TargetThm.type` even if a later step emits a leaf.
+            let chained = next_e;
+            lines.push(format!(
+                r#"{{"ie":{chained},"app":{{"fn":{ty_chain},"arg":{cur}}}}}"#
+            ));
+            next_e += 1;
+            ty_chain = chained;
         }
-        // Anchor all required deps and `letE` (`nondep`) into `TargetThm.type`.
+        // Anchor all required deps, `letE` (`nondep`), and the full randomized
+        // step chain into `TargetThm.type`.
         let e_target_let = next_e;
         lines.push(format!(
-            r#"{{"ie":{e_target_let},"letE":{{"name":{n_b1},"type":{e_sort_imax},"value":{acc},"body":{ty_rand},"nondep":{}}}}}"#,
+            r#"{{"ie":{e_target_let},"letE":{{"name":{n_b1},"type":{e_sort_imax},"value":{acc},"body":{ty_chain},"nondep":{}}}}}"#,
             self.let_nondep
         ));
         next_e += 1;
@@ -703,10 +757,23 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
                 }
             }
             _ => {
-                // Valid export analyzes cleanly and renders safely.
+                // Valid export analyzes cleanly with exact expected axiom set
+                // and renders safely.
                 let exp = parse_lines(&spec.build_lines(), &["TargetThm"]);
                 let res = analyze_export(&exp).expect("valid fuzz export must analyze");
                 assert_eq!(res.targets().len(), 1);
+                let rec = &res.targets()[0];
+                assert!(rec.sorry_ax().is_none(), "valid fuzz export has no sorryAx");
+                let ax_names: Vec<String> = rec
+                    .axioms()
+                    .iter()
+                    .map(|a| render_name_bounded(&exp, a.name()).as_str().to_owned())
+                    .collect();
+                assert_eq!(
+                    ax_names,
+                    vec!["BaseAx", "Char.ofNat", "Nat", "String.ofList"],
+                    "valid fuzz export axiom closure drifted"
+                );
                 let tid = exp.resolve_target("TargetThm").unwrap();
                 let rendered = render_target_proposition(&exp, tid).expect("valid render");
                 assert!(
@@ -1207,8 +1274,9 @@ fn property_alpha_invariance_and_single_point_semantic_sensitivity() {
             .target_type_digest();
         assert_eq!(dp, ds, "trial {trial}: target_type_digest drifted");
 
-        // Single-point semantic mutations MUST reject with exact expected kind.
-        let single_mut = trial % 7;
+        // Single-point semantic mutations across 10 categories MUST reject with
+        // the exact expected `CompareErrorKind`.
+        let single_mut = trial % 10;
         match single_mut {
             0 => {
                 // Swap `levelParams` order on 2-param `DepDef`.
@@ -1220,8 +1288,8 @@ fn property_alpha_invariance_and_single_point_semantic_sensitivity() {
                 );
             }
             1 => {
-                // Constant name/type mutation inside target type.
-                s_spec.target_type_flip = true;
+                // Pure constant-name substitution (`BaseAx` -> `AltAx`, same node kind).
+                s_spec.target_const_rename = true;
                 let s_bad = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
                 assert_eq!(
                     compare_exports(&p, &s_bad).unwrap_err().kind(),
@@ -1229,6 +1297,33 @@ fn property_alpha_invariance_and_single_point_semantic_sensitivity() {
                 );
             }
             2 => {
+                // `NatVal` literal content mutation inside `TargetThm.type`.
+                s_spec.nat_lit_flip = true;
+                let s_bad = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
+                assert_eq!(
+                    compare_exports(&p, &s_bad).unwrap_err().kind(),
+                    CompareErrorKind::TargetTypeMismatch
+                );
+            }
+            3 => {
+                // `StrVal` literal content mutation inside `TargetThm.type`.
+                s_spec.str_lit_flip = true;
+                let s_bad = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
+                assert_eq!(
+                    compare_exports(&p, &s_bad).unwrap_err().kind(),
+                    CompareErrorKind::TargetTypeMismatch
+                );
+            }
+            4 => {
+                // Perturb one randomly selected interior step in `TargetThm.type`.
+                s_spec.interior_step_flip = true;
+                let s_bad = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
+                assert_eq!(
+                    compare_exports(&p, &s_bad).unwrap_err().kind(),
+                    CompareErrorKind::TargetTypeMismatch
+                );
+            }
+            5 => {
                 // Same-hints `def` value mutation.
                 s_spec.def_val_flip = true;
                 let s_bad = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
@@ -1237,7 +1332,7 @@ fn property_alpha_invariance_and_single_point_semantic_sensitivity() {
                     CompareErrorKind::DefValueMismatch
                 );
             }
-            3 => {
+            6 => {
                 // Same-value `def` hints mutation.
                 s_spec.def_hints = r#"{"regular":5}"#.into();
                 let s_bad = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
@@ -1246,7 +1341,7 @@ fn property_alpha_invariance_and_single_point_semantic_sensitivity() {
                     CompareErrorKind::DefHintsMismatch
                 );
             }
-            4 => {
+            7 => {
                 // `opaque` value mutation.
                 s_spec.opaque_val_flip = true;
                 let s_bad = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
@@ -1255,16 +1350,16 @@ fn property_alpha_invariance_and_single_point_semantic_sensitivity() {
                     CompareErrorKind::OpaqueValueMismatch
                 );
             }
-            5 => {
-                // `inductive` block/recursor single-field mutation.
-                s_spec.ind_mut = Some(trial % 4);
+            8 => {
+                // `inductive` block/recursor single-field mutation (all 4 variants evenly).
+                s_spec.ind_mut = Some((trial / 10) % 4);
                 let s_bad = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
                 assert_eq!(
                     compare_exports(&p, &s_bad).unwrap_err().kind(),
                     CompareErrorKind::InductiveMismatch
                 );
             }
-            6 => {
+            9 => {
                 // `quot` kind mutation.
                 s_spec.quot_kind = "lift";
                 let s_bad = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
@@ -1281,8 +1376,67 @@ fn property_alpha_invariance_and_single_point_semantic_sensitivity() {
 #[test]
 fn exhaustive_unicode_render_tables_and_randomized_adversarial_safety() {
     // 1. Exhaustive sweep over all 1,112,064 Unicode scalar values verifying
-    //    exact Lean 4.37.1 `isIdFirst` / `isIdRest` & `con-ron`
-    //    `display_unsafe_char` counts and strict disjointness.
+    //    exact per-scalar set equality against independent Lean 4.37.1
+    //    `isIdFirst` / `isIdRest` and `con-ron` `display_unsafe_char` range
+    //    tables, exact counts, and strict disjointness.
+    fn ref_letter_like(v: u32) -> bool {
+        (0x03B1..=0x03C9).contains(&v) && v != 0x03BB
+            || (0x0391..=0x03A9).contains(&v) && v != 0x03A0 && v != 0x03A3
+            || (0x03CA..=0x03FB).contains(&v)
+            || (0x1F00..=0x1FFE).contains(&v)
+            || (0x2100..=0x214F).contains(&v)
+            || (0x1D49C..=0x1D59F).contains(&v)
+            || (0x0100..=0x017F).contains(&v)
+            || (0x00C0..=0x00FF).contains(&v) && v != 0x00D7 && v != 0x00F7
+    }
+    fn ref_sub_alnum(v: u32) -> bool {
+        (0x2080..=0x2089).contains(&v)
+            || (0x2090..=0x209C).contains(&v)
+            || (0x1D62..=0x1D6A).contains(&v)
+            || v == 0x2C7C
+    }
+    fn ref_is_id_first(ch: char) -> bool {
+        ch.is_ascii_alphabetic() || ch == '_' || ref_letter_like(ch as u32)
+    }
+    fn ref_is_id_rest(ch: char) -> bool {
+        let v = ch as u32;
+        ch.is_ascii_alphanumeric()
+            || matches!(ch, '_' | '\'' | '!' | '?')
+            || ref_letter_like(v)
+            || ref_sub_alnum(v)
+    }
+    fn ref_is_display_unsafe(ch: char) -> bool {
+        const UNSAFE_RANGES: &[(u32, u32)] = &[
+            (0x0000, 0x001F),
+            (0x007F, 0x00A0),
+            (0x00AD, 0x00AD),
+            (0x0600, 0x0605),
+            (0x061C, 0x061C),
+            (0x06DD, 0x06DD),
+            (0x070F, 0x070F),
+            (0x0890, 0x0891),
+            (0x08E2, 0x08E2),
+            (0x1680, 0x1680),
+            (0x180E, 0x180E),
+            (0x2000, 0x200F),
+            (0x2028, 0x202F),
+            (0x205F, 0x2064),
+            (0x2066, 0x206F),
+            (0x3000, 0x3000),
+            (0xFEFF, 0xFEFF),
+            (0xFFF9, 0xFFFB),
+            (0x110BD, 0x110BD),
+            (0x110CD, 0x110CD),
+            (0x13430, 0x1343F),
+            (0x1BCA0, 0x1BCA3),
+            (0x1D173, 0x1D17A),
+            (0xE0001, 0xE0001),
+            (0xE0020, 0xE007F),
+        ];
+        let v = ch as u32;
+        UNSAFE_RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&v))
+    }
+
     let mut first_count = 0usize;
     let mut rest_count = 0usize;
     let mut unsafe_count = 0usize;
@@ -1298,6 +1452,25 @@ fn exhaustive_unicode_render_tables_and_randomized_adversarial_safety() {
         let s2 = std::str::from_utf8(&pair_buf[..1 + n]).unwrap();
         let is_rest = is_display_id_shaped(s2);
         let is_unsafe = is_display_unsafe_char(ch);
+
+        assert_eq!(
+            is_first,
+            ref_is_id_first(ch),
+            "isIdFirst set mismatch at U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            is_rest,
+            ref_is_id_rest(ch),
+            "isIdRest set mismatch at U+{:04X}",
+            ch as u32
+        );
+        assert_eq!(
+            is_unsafe,
+            ref_is_display_unsafe(ch),
+            "display_unsafe_char set mismatch at U+{:04X}",
+            ch as u32
+        );
 
         if is_first {
             first_count += 1;
@@ -1335,15 +1508,18 @@ fn exhaustive_unicode_render_tables_and_randomized_adversarial_safety() {
         '\u{03A0}',
         '\u{03A3}',
         '\u{03AA}',
+        '\u{03B0}',
         '\u{03BB}',
         '\u{03FC}',
         '\u{1D61}',
         '\u{1D6B}',
+        '\u{1EFF}',
         '\u{1FFF}',
         '\u{207F}',
         '\u{208A}',
         '\u{208F}',
         '\u{209D}',
+        '\u{20FF}',
         '\u{2150}',
         '\u{2C7B}',
         '\u{2C7D}',
@@ -1560,7 +1736,9 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
     );
 
     // 2. Worst-case boundary (1): deeply nested hierarchical name chain
-    //    (128 components referenced across 128 expressions).
+    //    (128 components referenced across 128 DISTINCT `Const` nodes, so
+    //    canonical expression hashing encodes the full 128-component chain 128
+    //    separate times without `ExprId` memo collapsing them).
     {
         let build = |is_stmt: bool| {
             let mut ls = vec![r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#.to_string()];
@@ -1574,15 +1752,28 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
             let deep_name = parent;
             let t_name = 130usize;
             ls.push(format!(r#"{{"in":{t_name},"str":{{"pre":0,"str":"T"}}}}"#));
+            ls.push(r#"{"il":1,"succ":0}"#.into());
             ls.push(r#"{"ie":0,"sort":0}"#.into());
             ls.push(r#"{"ie":1,"const":{"name":1,"us":[]}}"#.into());
-            ls.push(format!(
-                r#"{{"ie":2,"const":{{"name":{deep_name},"us":[]}}}}"#
-            ));
-            let mut acc = 2usize;
-            for k in 3..131 {
-                ls.push(format!(r#"{{"ie":{k},"app":{{"fn":{acc},"arg":2}}}}"#));
-                acc = k;
+            let mut next_e = 2usize;
+            let mut acc = 0usize;
+            for k in 0..128usize {
+                let c_id = next_e;
+                next_e += 1;
+                // Distinct `Const` node per occurrence (alternating level args
+                // is unnecessary for `ExprId` distinctness, and each has its own
+                // `ExprId` so `canonical_expr_digest` hashes the full name chain
+                // 128 separate times).
+                let us = if k % 2 == 0 { "[]" } else { "[0]" };
+                ls.push(format!(
+                    r#"{{"ie":{c_id},"const":{{"name":{deep_name},"us":{us}}}}}"#
+                ));
+                let a_id = next_e;
+                next_e += 1;
+                ls.push(format!(
+                    r#"{{"ie":{a_id},"app":{{"fn":{acc},"arg":{c_id}}}}}"#
+                ));
+                acc = a_id;
             }
             ls.push(r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#.into());
             ls.push(format!(
@@ -1597,27 +1788,39 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
         let p = build(false);
         let s = build(true);
         assert!(analyze_export(&p).is_ok());
+        // `render_target_proposition` exercises `canonical_target_type_digest`
+        // across all 128 distinct `Const` occurrences of the 128-component name.
+        let r = render_target_proposition(&p, p.resolve_target("T").unwrap())
+            .expect("deep name proposition render");
+        assert!(r.text().is_truncated());
         let cmp = compare_exports(&p, &s).expect("deep hierarchical name chain must match");
-        assert!(cmp.expr_comparison_steps() >= 128);
+        assert!(cmp.expr_comparison_steps() >= 256);
         assert!(cmp.expr_comparison_steps() <= p.expr_count() + s.expr_count());
     }
 
-    // 3. Worst-case boundary (2): mutual inductive block with B = 24 members.
+    // 3. Worst-case boundary (2): mutual inductive block with B = 24 members
+    //    referenced by a `propext`-named axiom so `analyze_export` actually
+    //    runs `canonical_axiom_bundle_digest` across all 3*B = 72 members
+    //    (O(B^2) block-list hashing) and detects a single-bit change on the
+    //    last sorted member `Mut_23.rec`.
     {
         const B: usize = 24;
-        let build = |is_stmt: bool| {
+        let build = |is_stmt: bool, flip_last_rec_k: bool| {
             let mut ls = vec![
                 r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#.to_string(),
                 r#"{"in":2,"str":{"pre":0,"str":"T"}}"#.to_string(),
+                r#"{"in":3,"str":{"pre":0,"str":"propext"}}"#.to_string(),
             ];
-            let mut next_n = 3usize;
+            let mut next_n = 4usize;
             let mut t_ids = Vec::with_capacity(B);
             let mut c_ids = Vec::with_capacity(B);
             let mut r_ids = Vec::with_capacity(B);
             for i in 0..B {
                 let tid = next_n;
                 next_n += 1;
-                ls.push(format!(r#"{{"in":{tid},"str":{{"pre":0,"str":"M{i}"}}}}"#));
+                ls.push(format!(
+                    r#"{{"in":{tid},"str":{{"pre":0,"str":"Mut_{i:02}"}}}}"#
+                ));
                 let cid = next_n;
                 next_n += 1;
                 ls.push(format!(
@@ -1638,6 +1841,7 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
                 r#"{{"ie":2,"const":{{"name":{},"us":[]}}}}"#,
                 t_ids[0]
             ));
+            ls.push(r#"{"ie":3,"const":{"name":3,"us":[]}}"#.into());
             ls.push(r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#.into());
             let all_json = format!(
                 "[{}]",
@@ -1667,8 +1871,9 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
                 .join(",");
             let recs_json = (0..B)
                 .map(|i| {
+                    let k_flag = flip_last_rec_k && i == B - 1;
                     format!(
-                        r#"{{"name":{},"levelParams":[],"type":0,"all":{all_json},"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{},"nfields":0,"rhs":0}}],"k":false,"isUnsafe":false}}"#,
+                        r#"{{"name":{},"levelParams":[],"type":0,"all":{all_json},"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{},"nfields":0,"rhs":0}}],"k":{k_flag},"isUnsafe":false}}"#,
                         r_ids[i], c_ids[i]
                     )
                 })
@@ -1677,19 +1882,28 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
             ls.push(format!(
                 r#"{{"inductive":{{"types":[{types_json}],"ctors":[{ctors_json}],"recs":[{recs_json}]}}}}"#
             ));
+            ls.push(r#"{"axiom":{"name":3,"levelParams":[],"type":2,"isUnsafe":false}}"#.into());
             let val = if is_stmt { 1 } else { 0 };
             ls.push(format!(
-                r#"{{"thm":{{"name":2,"levelParams":[],"type":2,"value":{val},"all":[2]}}}}"#
+                r#"{{"thm":{{"name":2,"levelParams":[],"type":3,"value":{val},"all":[2]}}}}"#
             ));
             parse_lines(&ls, &["T"])
         };
-        let p = build(false);
-        let s = build(true);
-        assert!(analyze_export(&p).is_ok());
+        let p = build(false, false);
+        let p_mut = build(false, true);
+        let s = build(true, false);
+        let an_p = analyze_export(&p).expect("analyze 24-member block bundle");
+        let an_m = analyze_export(&p_mut).expect("analyze mutated 24-member block bundle");
+        let rec_p = &an_p.targets()[0].other()[0];
+        let rec_m = &an_m.targets()[0].other()[0];
+        assert!(rec_p.impersonated_standard() && rec_m.impersonated_standard());
+        assert_ne!(
+            rec_p.canonical_digest().unwrap(),
+            rec_m.canonical_digest().unwrap(),
+            "bundle digest must hash the last sorted block member Mut_23.rec"
+        );
         let cmp = compare_exports(&p, &s).expect("24-member mutual inductive must match");
-        assert_eq!(cmp.targets()[0].compared_dep_count(), 3 * B);
-        assert!(cmp.expr_comparison_steps() > 0);
-        assert!(cmp.expr_comparison_steps() <= p.expr_count() + s.expr_count());
+        assert_eq!(cmp.targets()[0].compared_dep_count(), 3 * B + 1);
     }
 
     // 4. Worst-case boundary (3): 48 declarations sharing a 24-layer parametric DAG.
@@ -1766,33 +1980,43 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
         assert!(cmp.level_comparison_steps() <= (DECLS + 1) * (p.level_count() + s.level_count()));
     }
 
-    // 5. Worst-case boundary (4): 48 distinct targets sharing a 48-decl closure.
+    // 5. Worst-case boundary (4): 48 distinct targets sharing a 48-decl
+    //    parametric closure. Each target walks its own closure independently,
+    //    while `CompareCtx::verified_shared` skips re-comparing the 48 shared
+    //    parametric `def`s across targets so total comparison steps equal a
+    //    single target's steps (directly catching removal of `verified_shared`).
     {
         const N: usize = 48;
         let build = |is_stmt: bool| {
-            let mut ls = vec![r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#.to_string()];
+            let mut ls = vec![
+                r#"{"in":1,"str":{"pre":0,"str":"sorryAx"}}"#.to_string(),
+                r#"{"in":2,"str":{"pre":0,"str":"u"}}"#.to_string(),
+            ];
             for i in 0..N {
                 ls.push(format!(
                     r#"{{"in":{},"str":{{"pre":0,"str":"D{i:02}"}}}}"#,
-                    2 + i
+                    3 + i
                 ));
             }
             for i in 0..N {
                 ls.push(format!(
-                    r#"{{"in":{},"str":{{"pre":0,"str":"T{i:02}"}}}}"#,
-                    2 + N + i
+                    r#"{{"in":{},"str":{{"pre":0,"str":"Goal_{i:02}"}}}}"#,
+                    3 + N + i
                 ));
             }
+            ls.push(r#"{"il":1,"param":2}"#.into());
             ls.push(r#"{"ie":0,"sort":0}"#.into());
             ls.push(r#"{"ie":1,"const":{"name":1,"us":[]}}"#.into());
+            ls.push(r#"{"ie":2,"sort":1}"#.into());
+            ls.push(r#"{"ie":3,"app":{"fn":2,"arg":2}}"#.into());
             let mut prev_e = 0usize;
-            let mut next_e = 2usize;
+            let mut next_e = 4usize;
             for i in 0..N {
                 let ce = next_e;
                 next_e += 1;
                 ls.push(format!(
-                    r#"{{"ie":{ce},"const":{{"name":{},"us":[]}}}}"#,
-                    2 + i
+                    r#"{{"ie":{ce},"const":{{"name":{},"us":[0]}}}}"#,
+                    3 + i
                 ));
                 let ae = next_e;
                 next_e += 1;
@@ -1804,9 +2028,9 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
             ls.push(r#"{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}"#.into());
             for i in 0..N {
                 ls.push(format!(
-                    r#"{{"def":{{"name":{},"levelParams":[],"type":0,"value":0,"hints":"opaque","safety":"safe","all":[{}]}}}}"#,
-                    2 + i,
-                    2 + i
+                    r#"{{"def":{{"name":{},"levelParams":[2],"type":2,"value":3,"hints":"opaque","safety":"safe","all":[{}]}}}}"#,
+                    3 + i,
+                    3 + i
                 ));
             }
             let val = if is_stmt { 1 } else { 0 };
@@ -1814,10 +2038,10 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
             for i in 0..N {
                 ls.push(format!(
                     r#"{{"thm":{{"name":{},"levelParams":[],"type":{prev_e},"value":{val},"all":[{}]}}}}"#,
-                    2 + N + i,
-                    2 + N + i
+                    3 + N + i,
+                    3 + N + i
                 ));
-                tnames.push(format!("T{i:02}"));
+                tnames.push(format!("Goal_{i:02}"));
             }
             let trefs: Vec<&str> = tnames.iter().map(String::as_str).collect();
             parse_lines(&ls, &trefs)
@@ -1826,9 +2050,20 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
         let s = build(true);
         let an = analyze_export(&p).expect("48 overlapping targets must analyze");
         assert_eq!(an.targets().len(), N);
-        let cmp = compare_exports(&p, &s).expect("48 overlapping targets must compare");
-        assert_eq!(cmp.targets().len(), N);
-        assert!(cmp.expr_comparison_steps() <= p.expr_count() + s.expr_count());
+        let cmp_one = compare_export_targets(&p, &s, &["Goal_00"])
+            .expect("single overlapping target compare");
+        let cmp_all = compare_exports(&p, &s).expect("48 overlapping targets must compare");
+        assert_eq!(cmp_all.targets().len(), N);
+        assert_eq!(
+            cmp_all.expr_comparison_steps(),
+            cmp_one.expr_comparison_steps(),
+            "verified_shared must skip re-comparing 48 shared parametric defs across targets"
+        );
+        assert_eq!(
+            cmp_all.level_comparison_steps(),
+            cmp_one.level_comparison_steps(),
+            "verified_shared must avoid extra parametric level steps across targets"
+        );
     }
 }
 
@@ -1959,6 +2194,42 @@ fn synthetic_large_dual_export_memory_matches_analytical_model() {
         assert_eq!(size_of::<InductiveBlock>(), 72);
         assert_eq!(size_of::<DeclKind>(), 88);
         assert_eq!(size_of::<DeclRecord>(), 120);
+
+        // Check `estimated_heap_bytes()` directly against the power-of-two
+        // analytical formula (`<= 5%` tolerance; expected within `< 1%`).
+        let cap = |n: usize| if n == 0 { 0 } else { n.next_power_of_two() };
+        let buckets = |n: usize| {
+            if n == 0 {
+                0
+            } else {
+                (n * 8).div_ceil(7).max(4).next_power_of_two()
+            }
+        };
+        let (n, l, e, d) = (
+            proof.unique_name_count(),
+            proof.level_count(),
+            proof.expr_count(),
+            proof.decls().len(),
+        );
+        // Each `Sym_XXXX` segment is 8 bytes; `sorryAx` (7) and `TargetLarge` (11).
+        let avg_seg = 8usize;
+        let predicted_side = 32 * cap(n)
+            + avg_seg * n
+            + 41 * buckets(n)
+            + avg_seg * n
+            + 12 * cap(l)
+            + 24 * cap(e)
+            + 120 * cap(d)
+            + 9 * buckets(d)
+            + 4 * d;
+        assert!(
+            p_heap.abs_diff(predicted_side) * 20 <= p_heap,
+            "proof heap {p_heap} deviated >5% from power-of-two analytical model {predicted_side}"
+        );
+        assert!(
+            s_heap.abs_diff(predicted_side) * 20 <= s_heap,
+            "stmt heap {s_heap} deviated >5% from power-of-two analytical model {predicted_side}"
+        );
     }
     // Retained dual-side heap stays compact (< 4x raw NDJSON bytes) and above
     // the exact lower bound of compact `ExprNode` (24 B) + `DeclRecord` tables.

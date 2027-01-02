@@ -1,0 +1,8 @@
+[package]
+name = "krino-source"
+version = "0.1.0-dev.1"
+description = "Source versions, UTF-8 byte-range position conversion, goals and diagnostics for krino"
+edition = "2024"
+license = "MIT"
+publish = false
+rust-version = "1.99"
