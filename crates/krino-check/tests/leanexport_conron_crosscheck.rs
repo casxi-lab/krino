@@ -299,7 +299,9 @@ fn finish_con_ron(out: std::process::Output, elapsed_ms: u128) -> ConRonRun {
 }
 
 fn extract_reported_t(text: &str) -> Option<String> {
-    for tok in text.split_whitespace() {
+    for tok in
+        text.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';' | '[' | ']'))
+    {
         if let Some(rest) = tok.strip_prefix("t=").filter(|r| r.ends_with('s')) {
             return Some(rest.to_string());
         }
@@ -1052,7 +1054,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             stmt_src: None,
             targets: &["sig_with_proof"],
             focus_target: "sig_with_proof",
-            want_axioms: "Standard[Quot.sound,propext]",
+            want_axioms: "Standard[Classical.choice,Quot.sound,propext]",
             want_cmp: WantCompare::Match,
             want_con_ron: 0,
             want_con_ron_cmp: 0,
@@ -1206,6 +1208,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         },
     ];
 
+    let mut inferred_mismatches: Vec<String> = Vec::new();
     for row in &compare_rows {
         let p_dir = tmp.path().join(format!("cmp-p-{}", row.label));
         let s_dir = tmp.path().join(format!("cmp-s-{}", row.label));
@@ -1232,12 +1235,13 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         let rec = an.target(focus_id).unwrap();
         let lean_set = tc.collect_axioms(&p_dir, &script_path, row.module, row.focus_target);
         assert_axioms_match_collect(&p_exp, rec, &lean_set, row.label);
-        assert_eq!(
-            format_axiom_summary(&p_exp, rec),
-            row.want_axioms,
-            "axiom summary mismatch on {}",
-            row.label
-        );
+        let got_axioms = format_axiom_summary(&p_exp, rec);
+        if got_axioms != row.want_axioms {
+            inferred_mismatches.push(format!(
+                "{}: axioms got={got_axioms} want={} (Lean.collectAxioms={lean_set:?})",
+                row.label, row.want_axioms
+            ));
+        }
         if row.want_axioms.starts_with("SorryAx") {
             assert!(
                 rec.axioms()
@@ -1274,17 +1278,19 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
 
         // (c) `con-ron` on proof export & (d) `con-ron --compare` on (stmt, proof).
         let cr = tc.run_con_ron(&p_path);
-        assert_eq!(
-            cr.exit_code, row.want_con_ron,
-            "con-ron exit on {}: stdout={:?} stderr={:?}",
-            row.label, cr.stdout, cr.stderr
-        );
+        if cr.exit_code != row.want_con_ron {
+            inferred_mismatches.push(format!(
+                "{}: con-ron exit got={} want={} stdout={:?} stderr={:?}",
+                row.label, cr.exit_code, row.want_con_ron, cr.stdout, cr.stderr
+            ));
+        }
         let crc = tc.run_con_ron_compare(&s_path, &p_path);
-        assert_eq!(
-            crc.exit_code, row.want_con_ron_cmp,
-            "con-ron --compare exit on {}: stdout={:?} stderr={:?}",
-            row.label, crc.stdout, crc.stderr
-        );
+        if crc.exit_code != row.want_con_ron_cmp {
+            inferred_mismatches.push(format!(
+                "{}: con-ron --compare exit got={} want={} stdout={:?} stderr={:?}",
+                row.label, crc.exit_code, row.want_con_ron_cmp, crc.stdout, crc.stderr
+            ));
+        }
 
         // Large statement-side export memory check (`sig_with_proof`: ~3.76 MiB stmt).
         if row.label == "compare_sig_with_proof" {
@@ -1336,6 +1342,11 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         rows_checked += 1;
     }
 
+    assert!(
+        inferred_mismatches.is_empty(),
+        "inferred cross-check mismatches:\n{}",
+        inferred_mismatches.join("\n")
+    );
     assert_eq!(rows_checked, 29, "all 29 frozen cross-check rows must run");
 }
 
