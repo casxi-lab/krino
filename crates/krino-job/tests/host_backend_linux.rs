@@ -8,11 +8,24 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+// Serialize tests that spawn subprocesses in this integration test binary:
+// concurrent fork()/exec() across threads can briefly inherit another child's
+// stdio pipe write end during fallback-mode teardown.
+static SUBPROCESS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+fn lock_subprocess_tests() -> MutexGuard<'static, ()> {
+    SUBPROCESS_TEST_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
 
 use krino_job::host::cgroup;
 use krino_job::host::reap_adopted_child_if_owned;
@@ -457,6 +470,7 @@ fn run_shared_session_and_shutdown_contract<B, FStart, FFinish>(
 
 #[test]
 fn shared_contracts_pass_on_controllable_and_host_backends() {
+    let _guard = lock_subprocess_tests();
     run_shared_completion_contract(
         ControllableBackend::new(),
         ManualClock::new(10),
@@ -579,6 +593,7 @@ fn shared_contracts_pass_on_controllable_and_host_backends() {
 
 #[test]
 fn cgroup_infinite_and_cooperative_loop_stop_timelines() {
+    let _guard = lock_subprocess_tests();
     let clock = ManualClock::new(1_000);
     let backend = require_cgroup_backend(
         &clock,
@@ -707,6 +722,7 @@ fn cgroup_infinite_and_cooperative_loop_stop_timelines() {
 
 #[test]
 fn cgroup_output_flood_and_silent_stdout_stderr_interleaving() {
+    let _guard = lock_subprocess_tests();
     let clock = ManualClock::new(10);
     let mut cfg = HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits());
     cfg.channel_max_chunks = 2;
@@ -832,6 +848,7 @@ fn cgroup_output_flood_and_silent_stdout_stderr_interleaving() {
 
 #[test]
 fn cgroup_slow_memory_growth_soft_threshold_cooperative_and_forced() {
+    let _guard = lock_subprocess_tests();
     let clock = ManualClock::new(10);
     let backend = require_cgroup_backend(
         &clock,
@@ -920,6 +937,7 @@ fn cgroup_slow_memory_growth_soft_threshold_cooperative_and_forced() {
 
 #[test]
 fn cgroup_sudden_oom_and_prior_cancel_oom_classification() {
+    let _guard = lock_subprocess_tests();
     let clock = ManualClock::new(10);
     let backend = require_cgroup_backend(
         &clock,
@@ -1003,6 +1021,7 @@ fn cgroup_sudden_oom_and_prior_cancel_oom_classification() {
 
 #[test]
 fn setsid_escape_killed_atomically_in_cgroup_and_non_hanging_in_fallback() {
+    let _guard = lock_subprocess_tests();
     // A. Cgroup v2 mode kills the setsid grandchild atomically via cgroup.kill.
     let cg_pid_file = unique_temp_path("setsid-cg.pid");
     let _ = fs::remove_file(&cg_pid_file);
@@ -1182,6 +1201,7 @@ fn setsid_escape_killed_atomically_in_cgroup_and_non_hanging_in_fallback() {
 
 #[test]
 fn bg_closed_stdio_descendant_is_swept_on_normal_exit_in_both_modes() {
+    let _guard = lock_subprocess_tests();
     for policy in [
         CgroupPolicy::RequireSystemdUserScope,
         CgroupPolicy::ForceFallbackNoCgroup,
@@ -1241,6 +1261,7 @@ fn bg_closed_stdio_descendant_is_swept_on_normal_exit_in_both_modes() {
 
 #[test]
 fn setsid_closed_stdio_killed_in_cgroup_and_documented_in_fallback() {
+    let _guard = lock_subprocess_tests();
     // A. Cgroup v2 mode kills setsid + closed-stdio grandchild and leaves zero zombie.
     let cg_pid_file = unique_temp_path("setsid-closed-cg.pid");
     let cg_stop_file = unique_temp_path("setsid-closed-cg.stop");
@@ -1383,6 +1404,7 @@ fn setsid_closed_stdio_killed_in_cgroup_and_documented_in_fallback() {
 
 #[test]
 fn cgroup_wrapper_killed_without_done_file_yields_internal_error_and_sweeps_worker() {
+    let _guard = lock_subprocess_tests();
     let pid_file = unique_temp_path("kill-parent.pid");
     let _ = fs::remove_file(&pid_file);
     let pid_str = pid_file.to_string_lossy().into_owned();
@@ -1428,6 +1450,7 @@ fn cgroup_wrapper_killed_without_done_file_yields_internal_error_and_sweeps_work
 
 #[test]
 fn exit_code_200_maps_to_non_zero_exit_in_both_cgroup_and_fallback_modes() {
+    let _guard = lock_subprocess_tests();
     for policy in [
         CgroupPolicy::RequireSystemdUserScope,
         CgroupPolicy::ForceFallbackNoCgroup,
@@ -1465,6 +1488,7 @@ fn exit_code_200_maps_to_non_zero_exit_in_both_cgroup_and_fallback_modes() {
 
 #[test]
 fn real_worker_observes_derived_threads_memory_and_heartbeats() {
+    let _guard = lock_subprocess_tests();
     let out_file = unique_temp_path("worker-env.txt");
     let _ = fs::remove_file(&out_file);
     let out_str = out_file.to_string_lossy().into_owned();
@@ -1520,6 +1544,7 @@ fn real_worker_observes_derived_threads_memory_and_heartbeats() {
 
 #[test]
 fn cgroup_scope_path_verification_rejects_unverified_paths() {
+    let _guard = lock_subprocess_tests();
     let unit = "krino-job-1234-1-1.scope";
     let self_cg = "/user.slice/user-1000.slice/session-1.scope";
 
@@ -1596,6 +1621,7 @@ fn wait_until_pid_zombie_or_gone(pid_file: &Path, timeout: Duration) {
 
 #[test]
 fn post_finalization_cancel_and_output_budget_race_preserve_stop_timeline() {
+    let _guard = lock_subprocess_tests();
     // (a) Short job finalizes while Finished is buffered behind Started; late
     // cancel + grace expiry after advancing clock must NOT mutate StopTimeline.
     let pid_a = unique_temp_path("post-fin-a.pid");
@@ -1718,6 +1744,7 @@ fn post_finalization_cancel_and_output_budget_race_preserve_stop_timeline() {
 
 #[test]
 fn host_job_record_preserves_verbatim_and_truncated_stream_snapshots() {
+    let _guard = lock_subprocess_tests();
     // (a) Verbatim stdout/stderr preserved on HostJobRecord without --out-file.
     let clock = ManualClock::new(0);
     let backend = require_cgroup_backend(
@@ -1817,6 +1844,7 @@ fn host_job_record_preserves_verbatim_and_truncated_stream_snapshots() {
 
 #[test]
 fn stop_queued_terminates_live_worker_in_both_cgroup_and_fallback_modes() {
+    let _guard = lock_subprocess_tests();
     for policy in [
         CgroupPolicy::RequireSystemdUserScope,
         CgroupPolicy::ForceFallbackNoCgroup,
@@ -1878,6 +1906,7 @@ fn stop_queued_terminates_live_worker_in_both_cgroup_and_fallback_modes() {
 
 #[test]
 fn wait_next_event_deadline_wakes_before_long_poll_slice() {
+    let _guard = lock_subprocess_tests();
     let clock = ManualClock::new(100);
     let mut cfg = HostBackendConfig::new(CgroupPolicy::RequireSystemdUserScope, default_limits());
     cfg.poll_slice_ms = 30_000;
@@ -1937,6 +1966,7 @@ fn wait_next_event_deadline_wakes_before_long_poll_slice() {
 
 #[test]
 fn cgroup_child_oom_while_parent_lives_triggers_immediate_kill() {
+    let _guard = lock_subprocess_tests();
     let clock = ManualClock::new(10);
     let backend = require_cgroup_backend(
         &clock,
@@ -1972,6 +2002,7 @@ fn cgroup_child_oom_while_parent_lives_triggers_immediate_kill() {
 
 #[test]
 fn self_sigkill_maps_to_worker_crash_and_exit_137_cross_mode_pinned() {
+    let _guard = lock_subprocess_tests();
     for policy in [
         CgroupPolicy::RequireSystemdUserScope,
         CgroupPolicy::ForceFallbackNoCgroup,
@@ -2036,6 +2067,7 @@ fn self_sigkill_maps_to_worker_crash_and_exit_137_cross_mode_pinned() {
 
 #[test]
 fn cgroup_verified_scope_records_cgroup_v2_while_worker_waits() {
+    let _guard = lock_subprocess_tests();
     let stop_file = unique_temp_path("verified-scope.stop");
     let _ = fs::remove_file(&stop_file);
     let stop_str = stop_file.to_string_lossy().into_owned();
@@ -2097,6 +2129,7 @@ fn cgroup_verified_scope_records_cgroup_v2_while_worker_waits() {
 
 #[test]
 fn take_record_releases_only_finalized_jobs() {
+    let _guard = lock_subprocess_tests();
     let stop_file = unique_temp_path("take-record.stop");
     let _ = fs::remove_file(&stop_file);
     let stop_str = stop_file.to_string_lossy().into_owned();
@@ -2146,6 +2179,7 @@ fn take_record_releases_only_finalized_jobs() {
 
 #[test]
 fn clean_host_env_stripped_for_all_roles_in_cgroup_and_fallback() {
+    let _guard = lock_subprocess_tests();
     const CHILD_GUARD: &str = "KRINO_CLEAN_ENV_ALL_ROLES_CHILD";
     if std::env::var_os(CHILD_GUARD).is_none() {
         let exe = std::env::current_exe().expect("current test exe");
@@ -2327,6 +2361,7 @@ fn clean_host_env_stripped_for_all_roles_in_cgroup_and_fallback() {
 
 #[test]
 fn invalid_host_command_spec_rejected_with_zero_launch() {
+    let _guard = lock_subprocess_tests();
     let cases: [(&str, HostCommandSpec); 8] = [
         (
             "empty_program",
@@ -2428,6 +2463,7 @@ fn invalid_host_command_spec_rejected_with_zero_launch() {
 
 #[test]
 fn initial_stdin_none_gives_eof_and_some_delivers_exact_bytes_in_both_modes() {
+    let _guard = lock_subprocess_tests();
     assert_eq!(MAX_INITIAL_STDIN_BYTES, 1_048_576);
     let payload = b"line one\nline two\n".to_vec();
 
@@ -2566,6 +2602,7 @@ fn initial_stdin_none_gives_eof_and_some_delivers_exact_bytes_in_both_modes() {
 
 #[test]
 fn termination_signal_locks_cgroup_shell_folding_vs_fallback_waitpid() {
+    let _guard = lock_subprocess_tests();
     for (policy, expected_term, expected_sig) in [
         (
             CgroupPolicy::RequireSystemdUserScope,
@@ -2614,6 +2651,7 @@ fn termination_signal_locks_cgroup_shell_folding_vs_fallback_waitpid() {
 
 #[test]
 fn no_core_dump_rlimit_applied_and_sigabrt_leaves_no_core_files() {
+    let _guard = lock_subprocess_tests();
     let core_pattern_res = fs::read_to_string("/proc/sys/kernel/core_pattern");
     let core_pattern_err = core_pattern_res.is_err();
     let core_pattern = core_pattern_res.unwrap_or_default();
@@ -2761,6 +2799,7 @@ fn no_core_dump_rlimit_applied_and_sigabrt_leaves_no_core_files() {
 
 #[test]
 fn check_role_rejects_parse_sideband_report_false_before_spawn() {
+    let _guard = lock_subprocess_tests();
     let mut work = HandoffDir::new("check-no-sideband").expect("handoff");
     let marker = work.path().join("spawned");
     let marker_str = marker.to_string_lossy().into_owned();
@@ -2809,6 +2848,7 @@ fn check_role_rejects_parse_sideband_report_false_before_spawn() {
 
 #[test]
 fn parse_sideband_report_false_rejects_structured_report_and_handoff_root() {
+    let _guard = lock_subprocess_tests();
     let mut work = HandoffDir::new("no-sideband-incompat").expect("handoff");
     let marker = work.path().join("spawned");
     let handoff = work.path().join("handoff");
@@ -2872,6 +2912,7 @@ fn parse_sideband_report_false_rejects_structured_report_and_handoff_root() {
 
 #[test]
 fn is_job_settled_true_on_pre_record_submit_failure() {
+    let _guard = lock_subprocess_tests();
     let clock = ManualClock::new(10);
     let mut backend = HostBackend::new(
         clock.fork(),
@@ -2907,4 +2948,175 @@ fn is_job_settled_true_on_pre_record_submit_failure() {
         })
     );
     backend.shutdown();
+}
+
+fn create_test_fifo(path: &Path) {
+    let _ = fs::remove_file(path);
+    let status = Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(
+        status.success(),
+        "mkfifo {} failed with {status}",
+        path.display()
+    );
+}
+
+fn spawn_fallback_detached_pipe_holder_job(
+    label: &str,
+) -> (
+    JobLayer<HostBackend, ManualClock>,
+    JobId,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    fs::File,
+) {
+    let worker_pid_file = unique_temp_path(&format!("{label}-worker.pid"));
+    let holder_pid_file = unique_temp_path(&format!("{label}-holder.pid"));
+    let gate_fifo = unique_temp_path(&format!("{label}-gate.fifo"));
+    let _ = fs::remove_file(&worker_pid_file);
+    let _ = fs::remove_file(&holder_pid_file);
+    create_test_fifo(&gate_fifo);
+    let gate_rw = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate_fifo)
+        .expect("open gate fifo O_RDWR");
+
+    let w_str = worker_pid_file.to_string_lossy().into_owned();
+    let h_str = holder_pid_file.to_string_lossy().into_owned();
+    let f_str = gate_fifo.to_string_lossy().into_owned();
+    let clock = ManualClock::new(10);
+    let backend = HostBackend::new(
+        clock.fork(),
+        HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
+        move |_| {
+            HostCommandSpec::new("/bin/sh")
+                .with_args([
+                    "-c",
+                    concat!(
+                        "printf '%s\\n' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
+                        "setsid /bin/sh -c ",
+                        "'exec 3< \"$2\"; printf \"%s\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; ",
+                        "read -r _ <&3' ",
+                        "krino-pipe-holder \"$2\" \"$3\" </dev/null &\n",
+                        "while [ ! -e \"$2\" ]; do sleep 0.005; done\n",
+                        "exit 0\n",
+                    ),
+                    "krino-pipe-worker",
+                    &w_str,
+                    &h_str,
+                    &f_str,
+                ])
+                .with_extra_env([("PATH", "/usr/bin:/bin")])
+                .with_forward_budget_args(false)
+                .with_parse_sideband_report(false)
+        },
+    )
+    .expect("fallback backend");
+    assert!(!backend.uses_cgroup_v2());
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 200),
+            sample_digest(0x77),
+        )
+        .expect("submit fallback pipe-holder job");
+    (
+        layer,
+        job,
+        worker_pid_file,
+        holder_pid_file,
+        gate_fifo,
+        gate_rw,
+    )
+}
+
+fn cleanup_detached_pipe_holder(
+    holder_pid: u32,
+    worker_pid_file: &Path,
+    holder_pid_file: &Path,
+    gate_fifo: &Path,
+) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while is_pid_alive(holder_pid) && Instant::now() < deadline {
+        let _ = reap_adopted_child_if_owned(holder_pid);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = reap_adopted_child_if_owned(holder_pid);
+    assert!(
+        !is_pid_alive(holder_pid),
+        "detached pipe holder {holder_pid} must exit and be reaped"
+    );
+    let _ = fs::remove_file(worker_pid_file);
+    let _ = fs::remove_file(holder_pid_file);
+    let _ = fs::remove_file(gate_fifo);
+}
+
+#[test]
+fn fallback_persistent_open_pipe_times_out_as_unconfirmed() {
+    let _guard = lock_subprocess_tests();
+    let (mut layer, job, worker_pid_file, holder_pid_file, gate_fifo, mut gate_rw) =
+        spawn_fallback_detached_pipe_holder_job("fb-persistent-eof");
+
+    // Wait until the worker has exited and been reaped by HostBackend while the
+    // detached holder continues holding the inherited pipe open past the grace window.
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let (holder_pid, last_before_reap) = loop {
+        let before_poll = Instant::now();
+        layer.poll_backend();
+        if worker_pid_file.exists() && holder_pid_file.exists() {
+            let w_pid = read_pid_file(&worker_pid_file);
+            let h_pid = read_pid_file(&holder_pid_file);
+            if !Path::new(&format!("/proc/{w_pid}/stat")).exists() {
+                break (h_pid, before_poll);
+            }
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out waiting for fallback worker to exit and be reaped"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(is_pid_alive(holder_pid));
+
+    drain_until(&mut layer, Duration::from_secs(5), |l| {
+        l.terminal(job).is_some()
+    });
+    // Lower-bound guard proving the production 150 ms grace window actually ran
+    // (load can only extend elapsed time, never shorten it).
+    assert!(
+        last_before_reap.elapsed() >= Duration::from_millis(150),
+        "fallback teardown finalized in {:?}, before the 150 ms pipe-EOF grace window",
+        last_before_reap.elapsed()
+    );
+    assert_eq!(
+        layer.terminal(job),
+        Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+            CompletionKind::Standard
+        )))
+    );
+    let rec = layer.backend().record(job).expect("fallback record");
+    assert_eq!(rec.teardown_scope, TeardownScope::Unconfirmed);
+    assert_eq!(rec.stop_timeline.last_worker_stopped_ns, None);
+    assert_eq!(rec.stop_timeline.reusable_ns, None);
+    assert!(
+        rec.teardown_note
+            .as_deref()
+            .is_some_and(|n| n.contains("inherited pipes remained open")),
+        "expected open-pipe teardown note, got {:?}",
+        rec.teardown_note
+    );
+    assert!(layer.shutdown().is_empty());
+
+    // Now release the detached holder and reap it cleanly.
+    gate_rw.write_all(b"go\n").expect("signal holder");
+    gate_rw.flush().expect("flush gate fifo");
+    drop(gate_rw);
+    cleanup_detached_pipe_holder(holder_pid, &worker_pid_file, &holder_pid_file, &gate_fifo);
 }
