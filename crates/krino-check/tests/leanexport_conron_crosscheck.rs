@@ -552,11 +552,16 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
                 crc.stderr
             );
         }
-        let _ = (
+        println!(
+            "XCHECK_ROW row={} sample=core_{stem} target={target} axioms={} cmp=Match con_ron=exit{}(ms={},t={}) con_ron_cmp=exit{}(ms={},t={})",
+            rows_checked + 1,
+            format_axiom_summary(&p_exp, rec),
+            cr.exit_code,
             cr.elapsed_ms,
-            &cr.reported_t,
+            cr.reported_t.as_deref().unwrap_or("-"),
+            crc.exit_code,
             crc.elapsed_ms,
-            &crc.reported_t,
+            crc.reported_t.as_deref().unwrap_or("-"),
         );
         rows_checked += 1;
     }
@@ -603,9 +608,26 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         let s_heap = s_exp.estimated_heap_bytes();
         assert!(p_heap < p_bytes.len() * 4, "quotient proof heap={p_heap}");
         assert!(s_heap < s_bytes.len() * 6, "quotient stmt heap={s_heap}");
-        if let Some(hwm) = read_linux_vm_hwm_kib() {
+        let hwm = read_linux_vm_hwm_kib();
+        if let Some(hwm) = hwm {
             assert!(hwm > 0 && hwm < 512 * 1024, "unexpected VmHWM={hwm} KiB");
         }
+        println!(
+            "XCHECK_MEM case=quotient_dual proof_raw={} proof_n={} proof_l={} proof_e={} proof_d={} proof_heap={} stmt_raw={} stmt_n={} stmt_l={} stmt_e={} stmt_d={} stmt_heap={} vm_hwm_kib={:?}",
+            p_bytes.len(),
+            p_exp.unique_name_count(),
+            p_exp.level_count(),
+            p_exp.expr_count(),
+            p_exp.decls().len(),
+            p_heap,
+            s_bytes.len(),
+            s_exp.unique_name_count(),
+            s_exp.level_count(),
+            s_exp.expr_count(),
+            s_exp.decls().len(),
+            s_heap,
+            hwm,
+        );
     }
     {
         let (p_path, p_bytes, s_path, s_bytes) = export_core_pair(
@@ -738,6 +760,14 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             combined.contains(want_substr),
             "con-ron output missing {want_substr:?} on {label}: {combined:?}"
         );
+        println!(
+            "XCHECK_ROW row={} sample={label} target={} axioms={want_summary} cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=-",
+            rows_checked + 1,
+            targets[0],
+            cr.exit_code,
+            cr.elapsed_ms,
+            cr.reported_t.as_deref().unwrap_or("-"),
+        );
         rows_checked += 1;
     }
 
@@ -805,6 +835,13 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         );
         let cr = tc.run_con_ron(&p_path);
         assert_eq!(cr.exit_code, 2, "spoof1 con-ron: {}", cr.stderr);
+        println!(
+            "XCHECK_ROW row={} sample=spoof_propext_type target=bad axioms=Other[propext,impersonated_standard] cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=-",
+            rows_checked + 1,
+            cr.exit_code,
+            cr.elapsed_ms,
+            cr.reported_t.as_deref().unwrap_or("-"),
+        );
         rows_checked += 1;
     }
 
@@ -833,6 +870,13 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
         );
         let cr = tc.run_con_ron(&p_path);
         assert_eq!(cr.exit_code, 2, "spoof2 con-ron: {}", cr.stderr);
+        println!(
+            "XCHECK_ROW row={} sample=spoof_propext_dep target=uses_bogus_propext axioms=Other[propext,impersonated_standard] cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=-",
+            rows_checked + 1,
+            cr.exit_code,
+            cr.elapsed_ms,
+            cr.reported_t.as_deref().unwrap_or("-"),
+        );
         rows_checked += 1;
     }
 
@@ -931,6 +975,13 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
             cr.stderr.contains("hidden_rec_ax"),
             "expected hidden_rec_ax in con-ron stderr: {}",
             cr.stderr
+        );
+        println!(
+            "XCHECK_ROW row={} sample=rec_rule_only_axiom target=uses_rec_rule axioms=Other[hidden_rec_ax] cmp=- con_ron=exit{}(ms={},t={}) con_ron_cmp=-",
+            rows_checked + 1,
+            cr.exit_code,
+            cr.elapsed_ms,
+            cr.reported_t.as_deref().unwrap_or("-"),
         );
         rows_checked += 1;
     }
@@ -1220,12 +1271,42 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
                 "expected large sig_with_proof statement export, got {} B",
                 s_bytes.len()
             );
+            let p_heap = p_exp.estimated_heap_bytes();
             let s_heap = s_exp.estimated_heap_bytes();
             assert!(
                 s_heap < s_bytes.len() * 4,
                 "sig_with_proof stmt heap={s_heap}"
             );
+            println!(
+                "XCHECK_MEM case=sig_with_proof proof_raw={} proof_n={} proof_l={} proof_e={} proof_d={} proof_heap={} stmt_raw={} stmt_n={} stmt_l={} stmt_e={} stmt_d={} stmt_heap={} vm_hwm_kib={:?}",
+                p_bytes.len(),
+                p_exp.unique_name_count(),
+                p_exp.level_count(),
+                p_exp.expr_count(),
+                p_exp.decls().len(),
+                p_heap,
+                s_bytes.len(),
+                s_exp.unique_name_count(),
+                s_exp.level_count(),
+                s_exp.expr_count(),
+                s_exp.decls().len(),
+                s_heap,
+                read_linux_vm_hwm_kib(),
+            );
         }
+        println!(
+            "XCHECK_ROW row={} sample={} target={} axioms={} con_ron=exit{}(ms={},t={}) con_ron_cmp=exit{}(ms={},t={})",
+            rows_checked + 1,
+            row.label,
+            row.focus_target,
+            format_axiom_summary(&p_exp, rec),
+            cr.exit_code,
+            cr.elapsed_ms,
+            cr.reported_t.as_deref().unwrap_or("-"),
+            crc.exit_code,
+            crc.elapsed_ms,
+            crc.reported_t.as_deref().unwrap_or("-"),
+        );
         rows_checked += 1;
     }
 

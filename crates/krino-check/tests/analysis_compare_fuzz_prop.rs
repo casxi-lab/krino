@@ -1765,4 +1765,27 @@ fn synthetic_large_dual_export_memory_matches_analytical_model() {
         combined_heap < combined_raw * 4,
         "heap estimate {combined_heap} exceeded 4x raw bytes {combined_raw}"
     );
+    let vm_hwm_kib = fs::read_to_string("/proc/self/status").ok().and_then(|s| {
+        s.lines().find_map(|l| {
+            l.strip_prefix("VmHWM:")?
+                .split_whitespace()
+                .next()?
+                .parse::<u64>()
+                .ok()
+        })
+    });
+    println!(
+        "SYNTH_MEM proof_raw={} proof_n={} proof_l={} proof_e={} proof_d={} proof_heap={} stmt_raw={} stmt_heap={} combined_raw={} combined_heap={} vm_hwm_kib={:?}",
+        p_bytes.len(),
+        proof.unique_name_count(),
+        proof.level_count(),
+        proof.expr_count(),
+        proof.decls().len(),
+        p_heap,
+        s_bytes.len(),
+        s_heap,
+        combined_raw,
+        combined_heap,
+        vm_hwm_kib,
+    );
 }
