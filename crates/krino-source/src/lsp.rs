@@ -1,16 +1,17 @@
 //! Bounded LSP `Content-Length` framing and inbound Lean notification decoders.
 //!
-//! All inbound frames are treated as untrusted input and validated against
-//! [`MAX_LSP_FRAME_BYTES`] (`16 MiB`), [`crate::json::MAX_JSON_DEPTH`] (`64`),
-//! and [`crate::json::MAX_JSON_STRING_BYTES`] (`1 MiB`).
+//! All inbound frames are untrusted input validated against [`MAX_LSP_FRAME_BYTES`],
+//! [`crate::json::MAX_JSON_DEPTH`], [`crate::json::MAX_JSON_STRING_BYTES`], and
+//! [`crate::json::MAX_JSON_NODES`].
 
 #![forbid(unsafe_code)]
 
 use std::fmt;
-use std::io::{BufRead, Write};
+use std::io::{self, BufRead, Write};
 
 use crate::json::{
     JsonError, JsonLimits, JsonValue, MAX_LSP_FRAME_BYTES, parse_json_bytes_with_limits,
+    truncate_for_error,
 };
 use crate::position::{LspPosition, LspRange};
 
@@ -20,7 +21,7 @@ pub const MAX_LSP_HEADER_LINE_BYTES: usize = 8 * 1024;
 /// Maximum number of header lines preceding one LSP frame (`32`).
 pub const MAX_LSP_HEADER_LINES: usize = 32;
 
-/// Frozen upper bound on retained diagnostics per unit (`1024`).
+/// Frozen upper bound on retained diagnostics per unit bucket (`1024`).
 pub const MAX_DIAGNOSTICS_PER_UNIT: usize = 1024;
 
 /// Typed errors returned by bounded LSP framing and message decoding.
@@ -82,7 +83,13 @@ pub fn read_lsp_frame_with_limits<R: BufRead>(
         line_buf.clear();
         let mut total = 0usize;
         loop {
-            let avail = reader.fill_buf().map_err(|e| LspError::Io(e.to_string()))?;
+            let avail = loop {
+                match reader.fill_buf() {
+                    Ok(buf) => break buf,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(LspError::Io(e.to_string())),
+                }
+            };
             if avail.is_empty() {
                 if total == 0 && header_lines == 0 && content_length.is_none() {
                     return Ok(None);
@@ -122,9 +129,9 @@ pub fn read_lsp_frame_with_limits<R: BufRead>(
                 max_headers: MAX_LSP_HEADER_LINES,
             });
         }
-        let (name, value) = trimmed
-            .split_once(':')
-            .ok_or_else(|| LspError::InvalidHeader(format!("missing ':' in '{trimmed}'")))?;
+        let (name, value) = trimmed.split_once(':').ok_or_else(|| {
+            LspError::InvalidHeader(format!("missing ':' in '{}'", truncate_for_error(trimmed)))
+        })?;
         if name.trim().eq_ignore_ascii_case("content-length") {
             if content_length.is_some() {
                 return Err(LspError::DuplicateContentLength);
@@ -132,11 +139,15 @@ pub fn read_lsp_frame_with_limits<R: BufRead>(
             let digits = value.trim();
             if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(LspError::InvalidHeader(format!(
-                    "invalid Content-Length '{digits}'"
+                    "invalid Content-Length '{}'",
+                    truncate_for_error(digits)
                 )));
             }
             let len: usize = digits.parse().map_err(|_| {
-                LspError::InvalidHeader(format!("Content-Length overflow '{digits}'"))
+                LspError::InvalidHeader(format!(
+                    "Content-Length overflow '{}'",
+                    truncate_for_error(digits)
+                ))
             })?;
             if len > limits.max_bytes {
                 return Err(LspError::FrameTooLarge {
@@ -150,9 +161,13 @@ pub fn read_lsp_frame_with_limits<R: BufRead>(
 
     let len = content_length.ok_or(LspError::MissingContentLength)?;
     let mut body = vec![0u8; len];
-    reader
-        .read_exact(&mut body)
-        .map_err(|_| LspError::UnexpectedEof)?;
+    reader.read_exact(&mut body).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            LspError::UnexpectedEof
+        } else {
+            LspError::Io(e.to_string())
+        }
+    })?;
     parse_json_bytes_with_limits(&body, limits)
         .map(Some)
         .map_err(LspError::Json)
@@ -194,11 +209,18 @@ pub struct PublishDiagnosticsNotification {
     pub diagnostics: Vec<RawLspDiagnostic>,
 }
 
-/// One processing range entry in `$/lean/fileProgress` (`kind`: 1=Processing, 2=FatalError).
+/// Strict `$/lean/fileProgress` processing kind (unknown numeric kinds are rejected).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FileProgressKind {
+    Processing = 1,
+    FatalError = 2,
+}
+
+/// One processing range entry in `$/lean/fileProgress`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileProgressRange {
     pub range: LspRange,
-    pub kind: u32,
+    pub kind: FileProgressKind,
 }
 
 /// Decoded `$/lean/fileProgress` notification preserving `Option<i64>` version.
@@ -260,6 +282,19 @@ pub fn parse_lsp_range(val: &JsonValue) -> Result<LspRange, LspError> {
 pub fn parse_publish_diagnostics(
     params: &JsonValue,
 ) -> Result<PublishDiagnosticsNotification, LspError> {
+    match params.get("isIncremental") {
+        None | Some(JsonValue::Null) | Some(JsonValue::Bool(false)) => {}
+        Some(JsonValue::Bool(true)) => {
+            return Err(LspError::Protocol(
+                "incremental publishDiagnostics is not supported".into(),
+            ));
+        }
+        Some(_) => {
+            return Err(LspError::Protocol(
+                "invalid publishDiagnostics.isIncremental".into(),
+            ));
+        }
+    }
     let uri = params
         .get("uri")
         .and_then(JsonValue::as_str)
@@ -344,7 +379,15 @@ pub fn parse_file_progress(params: &JsonValue) -> Result<FileProgressNotificatio
             item.get("range")
                 .ok_or_else(|| LspError::Protocol("fileProgress missing range".into()))?,
         )?;
-        let kind = opt_u32(item, "kind", "fileProgress")?.unwrap_or(1);
+        let kind = match opt_u32(item, "kind", "fileProgress")? {
+            None | Some(1) => FileProgressKind::Processing,
+            Some(2) => FileProgressKind::FatalError,
+            Some(other) => {
+                return Err(LspError::Protocol(format!(
+                    "unknown fileProgress kind {other}"
+                )));
+            }
+        };
         processing.push(FileProgressRange { range, kind });
     }
     Ok(FileProgressNotification {

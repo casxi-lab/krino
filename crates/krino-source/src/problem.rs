@@ -10,10 +10,11 @@ use std::fs;
 use std::io::{self, Read};
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
+use crate::json::truncate_for_error;
 use crate::lsp::{MAX_DIAGNOSTICS_PER_UNIT, PublishDiagnosticsNotification, RawLspDiagnostic};
-use crate::position::{ByteRange, PositionError, SourceIndex};
+use crate::position::{ByteRange, LenientAdjustment, PositionError, SourceIndex};
 use crate::segment::{
     ModuleSegment, SegmentTable, UnitByteRange, UnitId, VirtualModuleIndex, VirtualRangeMapping,
 };
@@ -27,6 +28,11 @@ pub const PROBLEM_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_HEADER_IMPORTS: usize = 64;
 pub const MAX_HEADER_OPTIONS: usize = 64;
+
+/// Named zero-effect sentinel closing `[header].imports` before `options` and
+/// `preamble` when a preamble is present, preventing `preamble` from smuggling
+/// `import`, `prelude`, or `module` directives past `[header].imports`.
+pub const HEADER_PREAMBLE_SENTINEL: &str = "section _krino_pre\nend _krino_pre\n";
 
 /// Named zero-effect sentinel closing the problem header before unit 1.
 pub const HEADER_SENTINEL: &str = "section _krino_hdr\nend _krino_hdr\n";
@@ -76,15 +82,24 @@ impl fmt::Display for LeanOptionValue {
 /// Validated whitelisted Lean frontend option (`set_option <name> <value>`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct LeanOption {
-    pub name: String,
-    pub value: LeanOptionValue,
+    name: String,
+    value: LeanOptionValue,
 }
 
 impl LeanOption {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub const fn value(&self) -> LeanOptionValue {
+        self.value
+    }
+
     pub fn parse_whitelisted(raw: &str) -> Result<Self, ProblemError> {
+        let preview = || truncate_for_error(raw);
         let Some((name, val_str)) = raw.split_once('=') else {
             return Err(ProblemError::InvalidOption {
-                entry: raw.to_owned(),
+                entry: preview(),
                 detail: "expected 'name=value'".to_owned(),
             });
         };
@@ -95,7 +110,7 @@ impl LeanOption {
                 "false" => LeanOptionValue::Bool(false),
                 _ => {
                     return Err(ProblemError::InvalidOption {
-                        entry: raw.to_owned(),
+                        entry: preview(),
                         detail: format!("boolean option '{name}' requires 'true' or 'false'"),
                     });
                 }
@@ -108,17 +123,17 @@ impl LeanOption {
         if let Some(&(_, min, max)) = ALLOWED_NAT_OPTIONS.iter().find(|&&(n, _, _)| n == name) {
             if val_str.is_empty() || !val_str.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(ProblemError::InvalidOption {
-                    entry: raw.to_owned(),
+                    entry: preview(),
                     detail: format!("integer option '{name}' requires unsigned digits"),
                 });
             }
             let n: u64 = val_str.parse().map_err(|_| ProblemError::InvalidOption {
-                entry: raw.to_owned(),
+                entry: preview(),
                 detail: format!("integer option '{name}' overflowed u64"),
             })?;
             if !(min..=max).contains(&n) {
                 return Err(ProblemError::InvalidOption {
-                    entry: raw.to_owned(),
+                    entry: preview(),
                     detail: format!("integer option '{name}' must be in {min}..={max}"),
                 });
             }
@@ -128,7 +143,7 @@ impl LeanOption {
             });
         }
         Err(ProblemError::DisallowedOption {
-            name: name.to_owned(),
+            name: truncate_for_error(name),
         })
     }
 }
@@ -214,11 +229,12 @@ impl fmt::Display for ProblemError {
 
 impl std::error::Error for ProblemError {}
 
+/// Validated problem header shared across all proof units.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProblemHeader {
-    pub imports: Vec<String>,
-    pub options: Vec<LeanOption>,
-    pub preamble: Option<NormalizedSource>,
+    imports: Vec<String>,
+    options: Vec<LeanOption>,
+    preamble: Option<NormalizedSource>,
 }
 
 impl ProblemHeader {
@@ -234,8 +250,16 @@ impl ProblemHeader {
                 max: MAX_HEADER_IMPORTS,
             });
         }
+        let mut seen_imports = BTreeSet::new();
         for m in &imports {
             validate_lean_module_name(m)?;
+            if !seen_imports.insert(m.as_str()) {
+                return Err(ProblemError::InvalidField {
+                    field: "import",
+                    value: truncate_for_error(m),
+                    detail: "duplicate import".to_owned(),
+                });
+            }
         }
         if options.len() > MAX_HEADER_OPTIONS {
             return Err(ProblemError::LimitExceeded {
@@ -243,6 +267,15 @@ impl ProblemHeader {
                 found: options.len(),
                 max: MAX_HEADER_OPTIONS,
             });
+        }
+        let mut seen_opts = BTreeSet::new();
+        for opt in &options {
+            if !seen_opts.insert(opt.name()) {
+                return Err(ProblemError::InvalidOption {
+                    entry: truncate_for_error(opt.name()),
+                    detail: "duplicate option".to_owned(),
+                });
+            }
         }
         let preamble = match preamble_raw {
             Some(raw) if !raw.is_empty() => {
@@ -261,34 +294,94 @@ impl ProblemHeader {
             preamble,
         })
     }
+
+    pub fn imports(&self) -> &[String] {
+        &self.imports
+    }
+    pub fn options(&self) -> &[LeanOption] {
+        &self.options
+    }
+    pub fn preamble(&self) -> Option<&NormalizedSource> {
+        self.preamble.as_ref()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitManifestEntry {
-    pub id: UnitId,
-    pub file: String,
+    id: UnitId,
+    file: String,
+}
+
+impl UnitManifestEntry {
+    pub fn id(&self) -> &UnitId {
+        &self.id
+    }
+    pub fn file(&self) -> &str {
+        &self.file
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProblemManifest {
-    pub schema_version: u32,
-    pub header: ProblemHeader,
-    pub units: Vec<UnitManifestEntry>,
+    schema_version: u32,
+    header: ProblemHeader,
+    units: Vec<UnitManifestEntry>,
 }
 
+impl ProblemManifest {
+    pub const fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+    pub fn header(&self) -> &ProblemHeader {
+        &self.header
+    }
+    pub fn units(&self) -> &[UnitManifestEntry] {
+        &self.units
+    }
+}
+
+/// One validated proof unit inside a [`ProblemSnapshot`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProblemUnit {
-    pub id: UnitId,
-    pub relative_path: Option<String>,
-    pub source: NormalizedSource,
+    id: UnitId,
+    relative_path: Option<String>,
+    source: NormalizedSource,
+}
+
+impl ProblemUnit {
+    pub fn new(
+        id: &str,
+        relative_path: Option<String>,
+        source: NormalizedSource,
+    ) -> Result<Self, ProblemError> {
+        let id = validate_manifest_unit_id(id)?;
+        if let Some(rel) = &relative_path {
+            validate_relative_lean_path(rel)?;
+        }
+        Ok(Self {
+            id,
+            relative_path,
+            source,
+        })
+    }
+
+    pub fn id(&self) -> &UnitId {
+        &self.id
+    }
+    pub fn relative_path(&self) -> Option<&str> {
+        self.relative_path.as_deref()
+    }
+    pub fn source(&self) -> &NormalizedSource {
+        &self.source
+    }
 }
 
 /// Validated immutable snapshot of a problem's header and ordered proof units.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProblemSnapshot {
-    pub header: ProblemHeader,
-    pub units: Vec<ProblemUnit>,
-    pub total_raw_bytes: usize,
+    header: ProblemHeader,
+    units: Vec<ProblemUnit>,
+    total_raw_bytes: usize,
     problem_sha256: [u8; 32],
 }
 
@@ -316,32 +409,32 @@ impl ProblemSnapshot {
             });
         }
         let mut seen = BTreeSet::new();
-        let mut norm_total = header.preamble.as_ref().map_or(0, |p| p.text().len());
+        let mut norm_total = header.preamble().map_or(0, |p| p.text().len());
         let mut digest_in = Vec::new();
-        for imp in &header.imports {
+        for imp in header.imports() {
             digest_in.extend_from_slice(format!("import:{imp}\n").as_bytes());
         }
-        for opt in &header.options {
-            digest_in.extend_from_slice(format!("opt:{}={}\n", opt.name, opt.value).as_bytes());
+        for opt in header.options() {
+            digest_in.extend_from_slice(format!("opt:{}={}\n", opt.name(), opt.value()).as_bytes());
         }
-        if let Some(p) = &header.preamble {
+        if let Some(p) = header.preamble() {
             digest_in.extend_from_slice(b"preamble:");
             digest_in.extend_from_slice(p.snapshot_sha256());
             digest_in.push(b'\n');
         }
         for unit in &units {
-            if !seen.insert(unit.id.clone()) {
+            if !seen.insert(unit.id().clone()) {
                 return Err(ProblemError::InvalidField {
                     field: "unit id",
-                    value: unit.id.as_str().to_owned(),
+                    value: unit.id().as_str().to_owned(),
                     detail: "duplicate unit id".to_owned(),
                 });
             }
-            norm_total = norm_total.saturating_add(unit.source.text().len());
+            norm_total = norm_total.saturating_add(unit.source().text().len());
             digest_in.extend_from_slice(b"unit:");
-            digest_in.extend_from_slice(unit.id.as_str().as_bytes());
+            digest_in.extend_from_slice(unit.id().as_str().as_bytes());
             digest_in.push(b':');
-            digest_in.extend_from_slice(unit.source.snapshot_sha256());
+            digest_in.extend_from_slice(unit.source().snapshot_sha256());
             digest_in.push(b'\n');
         }
         let total_raw_bytes = raw_total_override.unwrap_or(norm_total).max(norm_total);
@@ -361,18 +454,14 @@ impl ProblemSnapshot {
     }
 
     pub fn load_dir(dir: &Path) -> Result<Self, ProblemError> {
-        ensure_regular_dir(dir)?;
+        let dir_clean = ensure_regular_dir(dir)?;
         let manifest_bytes =
-            read_bounded_no_symlink(&dir.join("problem.toml"), MAX_MANIFEST_BYTES)?;
+            read_bounded_no_symlink(&dir_clean.join("problem.toml"), MAX_MANIFEST_BYTES)?;
         let manifest = parse_problem_manifest(&manifest_bytes)?;
-        let mut total_raw = manifest
-            .header
-            .preamble
-            .as_ref()
-            .map_or(0, |p| p.text().len());
+        let mut total_raw = manifest.header.preamble().map_or(0, |p| p.text().len());
         let mut units = Vec::with_capacity(manifest.units.len());
         for entry in manifest.units {
-            let path = resolve_safe_relative_path(dir, &entry.file)?;
+            let path = resolve_safe_relative_path(&dir_clean, &entry.file)?;
             let raw = read_bounded_no_symlink(&path, MAX_UNIT_BYTES)?;
             total_raw = total_raw.saturating_add(raw.len());
             if total_raw > MAX_PROBLEM_BYTES {
@@ -400,7 +489,7 @@ impl ProblemSnapshot {
         let raw = read_bounded_no_symlink(path, MAX_UNIT_BYTES)?;
         let total_raw = raw
             .len()
-            .saturating_add(header.preamble.as_ref().map_or(0, |p| p.text().len()));
+            .saturating_add(header.preamble().map_or(0, |p| p.text().len()));
         let source = NormalizedSource::ingest_bytes(&raw, SourceTextLimits::UNIT_DEFAULT).map_err(
             |error| ProblemError::SourceText {
                 context: path.display().to_string(),
@@ -419,6 +508,15 @@ impl ProblemSnapshot {
         )
     }
 
+    pub fn header(&self) -> &ProblemHeader {
+        &self.header
+    }
+    pub fn units(&self) -> &[ProblemUnit] {
+        &self.units
+    }
+    pub const fn total_raw_bytes(&self) -> usize {
+        self.total_raw_bytes
+    }
     pub const fn problem_sha256(&self) -> &[u8; 32] {
         &self.problem_sha256
     }
@@ -445,6 +543,14 @@ pub enum DiagnosticOwner {
     },
 }
 
+/// Typed key for per-bucket diagnostic truncation counts (cannot collide with unit IDs).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DiagnosticBucket {
+    Header,
+    Unit(UnitId),
+    CrossBoundary,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct UnitAssemblyBounds {
     pub id: UnitId,
@@ -466,23 +572,18 @@ impl AssembledModule {
     pub fn text(&self) -> &str {
         self.index.source().text()
     }
-
     pub fn index(&self) -> &VirtualModuleIndex {
         &self.index
     }
-
     pub const fn header_sentinel_range(&self) -> ByteRange {
         self.header_sentinel_range
     }
-
     pub const fn header_sentinel_end_line_start(&self) -> usize {
         self.header_sentinel_end_line_start
     }
-
     pub fn unit_bounds(&self) -> &[UnitAssemblyBounds] {
         &self.unit_bounds
     }
-
     pub const fn virtual_sha256(&self) -> &[u8; 32] {
         &self.virtual_sha256
     }
@@ -539,6 +640,7 @@ impl AssembledModule {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AttributedDiagnostic {
     pub owner: DiagnosticOwner,
+    pub adjustments: Vec<LenientAdjustment>,
     pub raw: RawLspDiagnostic,
 }
 
@@ -546,73 +648,89 @@ pub struct AttributedDiagnostic {
 pub struct AttributedDiagnosticsBatch {
     pub version: Option<i64>,
     pub diagnostics: Vec<AttributedDiagnostic>,
-    pub truncated_units: BTreeMap<String, usize>,
+    pub truncated_buckets: BTreeMap<DiagnosticBucket, usize>,
 }
 
-/// Maps raw LSP diagnostics onto an [`AssembledModule`] while enforcing
-/// [`MAX_DIAGNOSTICS_PER_UNIT`] (`1024`) without silently dropping overflows.
+/// Maps raw LSP diagnostics onto an [`AssembledModule`] using `fullRange` when
+/// present (falling back to `range`), preserving lenient position adjustments,
+/// and enforcing [`MAX_DIAGNOSTICS_PER_UNIT`] (`1024`) per [`DiagnosticBucket`].
 pub fn attribute_diagnostics(
     assembled: &AssembledModule,
     notif: &PublishDiagnosticsNotification,
-) -> AttributedDiagnosticsBatch {
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut truncated_units: BTreeMap<String, usize> = BTreeMap::new();
+) -> Result<AttributedDiagnosticsBatch, PositionError> {
+    let mut counts: BTreeMap<DiagnosticBucket, usize> = BTreeMap::new();
+    let mut truncated_buckets: BTreeMap<DiagnosticBucket, usize> = BTreeMap::new();
     let mut out = Vec::new();
     for raw in &notif.diagnostics {
+        let target_range = raw.full_range.unwrap_or(raw.range);
         let utf8 = assembled
             .index()
             .source()
-            .lsp_range_to_utf8_lenient(raw.range);
-        let owner =
-            assembled
-                .attribute_virtual_range(utf8.value)
-                .unwrap_or(DiagnosticOwner::Header {
-                    virtual_range: utf8.value,
-                });
+            .lsp_range_to_utf8_lenient(target_range);
+        let owner = assembled.attribute_virtual_range(utf8.value)?;
         let bucket = match &owner {
-            DiagnosticOwner::Unit { range, .. } => range.unit.as_str().to_owned(),
-            DiagnosticOwner::Header { .. } => "_header".to_owned(),
-            DiagnosticOwner::CrossBoundary { .. } => "_cross_boundary".to_owned(),
+            DiagnosticOwner::Unit { range, .. } => DiagnosticBucket::Unit(range.unit.clone()),
+            DiagnosticOwner::Header { .. } => DiagnosticBucket::Header,
+            DiagnosticOwner::CrossBoundary { .. } => DiagnosticBucket::CrossBoundary,
         };
         let count = counts.entry(bucket.clone()).or_insert(0);
         *count += 1;
         if *count <= MAX_DIAGNOSTICS_PER_UNIT {
             out.push(AttributedDiagnostic {
                 owner,
+                adjustments: utf8.adjustments,
                 raw: raw.clone(),
             });
         } else {
-            truncated_units.insert(bucket, *count);
+            truncated_buckets.insert(bucket, *count);
         }
     }
-    AttributedDiagnosticsBatch {
+    Ok(AttributedDiagnosticsBatch {
         version: notif.version,
         diagnostics: out,
-        truncated_units,
-    }
+        truncated_buckets,
+    })
 }
 
 /// Pure, deterministic virtual-module assembler.
 pub fn assemble_problem(problem: &ProblemSnapshot) -> Result<AssembledModule, ProblemError> {
     let mut text = String::new();
     let mut segments = Vec::new();
-    for imp in &problem.header.imports {
+
+    for imp in problem.header().imports() {
         text.push_str("import ");
         text.push_str(imp);
         text.push('\n');
     }
-    for opt in &problem.header.options {
-        text.push_str(&format!("set_option {} {}\n", opt.name, opt.value));
+    if !text.is_empty() {
+        segments.push(ModuleSegment::header(
+            ByteRange::new(0, text.len()).map_err(ProblemError::Position)?,
+        ));
     }
-    if let Some(p) = &problem.header.preamble {
+
+    // Close Lean's module header structurally before options/preamble whenever a
+    // preamble is present so `preamble` cannot smuggle `import`/`prelude`/`module`.
+    if problem.header().preamble().is_some() {
+        let pre_start = text.len();
+        text.push_str(HEADER_PREAMBLE_SENTINEL);
+        segments.push(ModuleSegment::synthetic(
+            ByteRange::new(pre_start, text.len()).map_err(ProblemError::Position)?,
+        ));
+    }
+
+    let hdr_rest_start = text.len();
+    for opt in problem.header().options() {
+        text.push_str(&format!("set_option {} {}\n", opt.name(), opt.value()));
+    }
+    if let Some(p) = problem.header().preamble() {
         text.push_str(p.text());
         if !p.text().ends_with('\n') {
             text.push('\n');
         }
     }
-    if !text.is_empty() {
+    if text.len() > hdr_rest_start {
         segments.push(ModuleSegment::header(
-            ByteRange::new(0, text.len()).map_err(ProblemError::Position)?,
+            ByteRange::new(hdr_rest_start, text.len()).map_err(ProblemError::Position)?,
         ));
     }
 
@@ -623,21 +741,21 @@ pub fn assemble_problem(problem: &ProblemSnapshot) -> Result<AssembledModule, Pr
         ByteRange::new(sent_start, text.len()).map_err(ProblemError::Position)?;
     segments.push(ModuleSegment::synthetic(header_sentinel_range));
 
-    let mut unit_bounds = Vec::with_capacity(problem.units.len());
+    let mut unit_bounds = Vec::with_capacity(problem.units().len());
     let mut next_ws_boundary = header_sentinel_end_line_start;
-    for (idx, unit) in problem.units.iter().enumerate() {
+    for (idx, unit) in problem.units().iter().enumerate() {
         let u_start = text.len();
-        let u_text = unit.source.text();
+        let u_text = unit.source().text();
         text.push_str(u_text);
         let u_range = ByteRange::new(u_start, text.len()).map_err(ProblemError::Position)?;
-        segments.push(ModuleSegment::unit(u_range, unit.id.clone(), 0));
+        segments.push(ModuleSegment::unit(u_range, unit.id().clone(), 0));
         unit_bounds.push(UnitAssemblyBounds {
-            id: unit.id.clone(),
+            id: unit.id().clone(),
             unit_virtual_range: u_range,
             unit_byte_len: u_text.len(),
             leading_ws_boundary_byte: next_ws_boundary,
         });
-        let is_last = idx + 1 == problem.units.len();
+        let is_last = idx + 1 == problem.units().len();
         let needs_nl = !u_text.is_empty() && !u_text.ends_with('\n');
         if !is_last || needs_nl {
             let sep_start = text.len();
@@ -670,8 +788,8 @@ pub fn assemble_problem(problem: &ProblemSnapshot) -> Result<AssembledModule, Pr
 fn validate_lean_module_name(module: &str) -> Result<(), ProblemError> {
     let bad = || ProblemError::InvalidField {
         field: "import",
-        value: module.to_owned(),
-        detail: "invalid Lean module name".to_owned(),
+        value: truncate_for_error(module),
+        detail: "invalid ASCII Lean module name".to_owned(),
     };
     if module.is_empty() || module.len() > 256 {
         return Err(bad());
@@ -699,13 +817,13 @@ fn validate_manifest_unit_id(raw: &str) -> Result<UnitId, ProblemError> {
     {
         return Err(ProblemError::InvalidField {
             field: "unit id",
-            value: raw.to_owned(),
+            value: truncate_for_error(raw),
             detail: "must be 1..=128 ASCII [A-Za-z0-9_.-] bytes".to_owned(),
         });
     }
     UnitId::new(raw).map_err(|_| ProblemError::InvalidField {
         field: "unit id",
-        value: raw.to_owned(),
+        value: truncate_for_error(raw),
         detail: "invalid unit id".to_owned(),
     })
 }
@@ -713,7 +831,7 @@ fn validate_manifest_unit_id(raw: &str) -> Result<UnitId, ProblemError> {
 fn validate_relative_lean_path(raw: &str) -> Result<(), ProblemError> {
     let err = |detail: &str| ProblemError::InvalidField {
         field: "unit path",
-        value: raw.to_owned(),
+        value: truncate_for_error(raw),
         detail: detail.to_owned(),
     };
     if raw.is_empty() || raw.len() > 512 {
@@ -722,38 +840,56 @@ fn validate_relative_lean_path(raw: &str) -> Result<(), ProblemError> {
     if raw.contains('\0') || raw.contains('\\') || raw.bytes().any(|b| b < 0x20) {
         return Err(err("forbidden control char or backslash"));
     }
+    if raw.starts_with('/') || raw.ends_with('/') {
+        return Err(err(
+            "unit file path must be relative with no leading/trailing '/'",
+        ));
+    }
     if !raw.ends_with(".lean") {
         return Err(err("unit file must end with '.lean'"));
     }
-    let p = Path::new(raw);
-    if p.is_absolute() {
-        return Err(err("unit file path must be relative"));
-    }
-    if p.components().any(|c| !matches!(c, Component::Normal(_))) {
-        return Err(err("only normal relative path segments allowed"));
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(err("only normal non-empty relative path segments allowed"));
+        }
     }
     Ok(())
 }
 
-fn ensure_regular_dir(dir: &Path) -> Result<(), ProblemError> {
-    let meta = fs::symlink_metadata(dir).map_err(|e| ProblemError::Io {
-        path: dir.display().to_string(),
+fn strip_trailing_slashes(path: &Path) -> PathBuf {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    if end == bytes.len() {
+        path.to_path_buf()
+    } else {
+        let s = path.to_string_lossy();
+        PathBuf::from(s.trim_end_matches('/'))
+    }
+}
+
+fn ensure_regular_dir(dir: &Path) -> Result<PathBuf, ProblemError> {
+    let clean = strip_trailing_slashes(dir);
+    let meta = fs::symlink_metadata(&clean).map_err(|e| ProblemError::Io {
+        path: clean.display().to_string(),
         detail: e.to_string(),
     })?;
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(ProblemError::Io {
-            path: dir.display().to_string(),
+            path: clean.display().to_string(),
             detail: "problem root must be a regular directory, not a symlink".to_owned(),
         });
     }
-    Ok(())
+    Ok(clean)
 }
 
 fn resolve_safe_relative_path(root: &Path, rel: &str) -> Result<PathBuf, ProblemError> {
     let mut cur = root.to_path_buf();
-    let comps: Vec<_> = Path::new(rel).components().collect();
-    for (idx, comp) in comps.iter().enumerate() {
-        cur.push(comp);
+    let segs: Vec<&str> = rel.split('/').collect();
+    for (idx, seg) in segs.iter().enumerate() {
+        cur.push(seg);
         let meta = fs::symlink_metadata(&cur).map_err(|e| ProblemError::Io {
             path: cur.display().to_string(),
             detail: e.to_string(),
@@ -764,7 +900,7 @@ fn resolve_safe_relative_path(root: &Path, rel: &str) -> Result<PathBuf, Problem
                 detail: "symlinks are forbidden in problem directories".to_owned(),
             });
         }
-        if idx + 1 < comps.len() && !meta.is_dir() {
+        if idx + 1 < segs.len() && !meta.is_dir() {
             return Err(ProblemError::Io {
                 path: cur.display().to_string(),
                 detail: "expected directory component".to_owned(),
@@ -786,9 +922,9 @@ fn read_bounded_no_symlink(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Pro
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    opts.custom_flags(0o400000 | 0o4000);
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    opts.custom_flags(0o100000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
+    opts.custom_flags(0o100000 | 0o4000);
     let file = opts.open(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             io_err("file not found".to_owned())
@@ -823,7 +959,7 @@ fn set_once<T>(slot: &mut Option<T>, section: &str, key: &str, val: T) -> Result
     if slot.is_some() {
         return Err(ProblemError::KeyError {
             section: section.to_owned(),
-            key: key.to_owned(),
+            key: truncate_for_error(key),
             detail: "duplicate key",
         });
     }
@@ -895,7 +1031,7 @@ pub fn parse_problem_manifest(raw: &[u8]) -> Result<ProblemManifest, ProblemErro
     };
 
     loop {
-        cur.skip_ws_and_comments();
+        cur.skip_ws_and_comments()?;
         let Some(b) = cur.peek() else { break };
         let line = cur.line;
         if b == b'[' {
@@ -906,7 +1042,9 @@ pub fn parse_problem_manifest(raw: &[u8]) -> Result<ProblemManifest, ProblemErro
                 cur.advance(2);
                 let name = cur.read_table_name(b"]]")?;
                 if name != "units" {
-                    return Err(cur.syn(line, format!("unknown '[[{name}]]'")));
+                    return Err(
+                        cur.syn(line, format!("unknown '[[{}]]'", truncate_for_error(&name)))
+                    );
                 }
                 cur.expect_line_end()?;
                 sec = Section::Unit;
@@ -914,7 +1052,7 @@ pub fn parse_problem_manifest(raw: &[u8]) -> Result<ProblemManifest, ProblemErro
                 cur.advance(1);
                 let name = cur.read_table_name(b"]")?;
                 if name != "header" {
-                    return Err(cur.syn(line, format!("unknown '[{name}]'")));
+                    return Err(cur.syn(line, format!("unknown '[{}]'", truncate_for_error(&name))));
                 }
                 if seen_hdr {
                     return Err(ProblemError::KeyError {
@@ -932,7 +1070,10 @@ pub fn parse_problem_manifest(raw: &[u8]) -> Result<ProblemManifest, ProblemErro
         let key = cur.read_bare_key()?;
         cur.skip_inline_ws();
         if cur.peek() != Some(b'=') {
-            return Err(cur.syn(line, format!("expected '=' after '{key}'")));
+            return Err(cur.syn(
+                line,
+                format!("expected '=' after '{}'", truncate_for_error(&key)),
+            ));
         }
         cur.advance(1);
         cur.skip_inline_ws();
@@ -990,7 +1131,7 @@ pub fn parse_problem_manifest(raw: &[u8]) -> Result<ProblemManifest, ProblemErro
                 };
                 return Err(ProblemError::KeyError {
                     section: name.into(),
-                    key,
+                    key: truncate_for_error(&key),
                     detail: "unknown key",
                 });
             }
@@ -1048,18 +1189,15 @@ impl<'a> TomlCursor<'a> {
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
-
     fn starts_with(&self, p: &[u8]) -> bool {
         self.bytes[self.pos..].starts_with(p)
     }
-
     fn syn(&self, line: u32, detail: impl Into<String>) -> ProblemError {
         ProblemError::ManifestSyntax {
             line,
             detail: detail.into(),
         }
     }
-
     fn advance(&mut self, n: usize) {
         for &b in &self.bytes[self.pos..self.pos + n] {
             if b == b'\n' {
@@ -1068,31 +1206,35 @@ impl<'a> TomlCursor<'a> {
         }
         self.pos += n;
     }
-
     fn skip_inline_ws(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t')) {
             self.pos += 1;
         }
     }
-
-    fn skip_ws_and_comments(&mut self) {
+    fn consume_comment_line(&mut self) -> Result<(), ProblemError> {
+        while let Some(b) = self.peek() {
+            if matches!(b, 0x00..=0x08 | 0x0b..=0x1f | 0x7f) {
+                return Err(self.syn(self.line, "control character forbidden in comment"));
+            }
+            self.advance(1);
+            if b == b'\n' {
+                break;
+            }
+        }
+        Ok(())
+    }
+    fn skip_ws_and_comments(&mut self) -> Result<(), ProblemError> {
         loop {
             while matches!(self.peek(), Some(b' ' | b'\t' | b'\n')) {
                 self.advance(1);
             }
             if self.peek() == Some(b'#') {
-                while let Some(b) = self.peek() {
-                    self.advance(1);
-                    if b == b'\n' {
-                        break;
-                    }
-                }
+                self.consume_comment_line()?;
             } else {
-                break;
+                return Ok(());
             }
         }
     }
-
     fn expect_line_end(&mut self) -> Result<(), ProblemError> {
         self.skip_inline_ws();
         match self.peek() {
@@ -1101,19 +1243,10 @@ impl<'a> TomlCursor<'a> {
                 self.advance(1);
                 Ok(())
             }
-            Some(b'#') => {
-                while let Some(b) = self.peek() {
-                    self.advance(1);
-                    if b == b'\n' {
-                        break;
-                    }
-                }
-                Ok(())
-            }
+            Some(b'#') => self.consume_comment_line(),
             Some(_) => Err(self.syn(self.line, "unexpected trailing tokens on line")),
         }
     }
-
     fn read_table_name(&mut self, close: &[u8]) -> Result<String, ProblemError> {
         self.skip_inline_ws();
         let start = self.pos;
@@ -1128,7 +1261,6 @@ impl<'a> TomlCursor<'a> {
         self.advance(close.len());
         Ok(name)
     }
-
     fn read_bare_key(&mut self) -> Result<String, ProblemError> {
         let start = self.pos;
         while matches!(self.peek(), Some(b) if b.is_ascii_alphanumeric() || b == b'_') {
@@ -1139,7 +1271,6 @@ impl<'a> TomlCursor<'a> {
         }
         Ok(self.src[start..self.pos].to_owned())
     }
-
     fn read_u32(&mut self) -> Result<u32, ProblemError> {
         let start = self.pos;
         while matches!(self.peek(), Some(b'0'..=b'9')) {
@@ -1152,7 +1283,6 @@ impl<'a> TomlCursor<'a> {
         s.parse()
             .map_err(|_| self.syn(self.line, "integer out of u32 range"))
     }
-
     fn read_string(&mut self, allow_multiline: bool) -> Result<String, ProblemError> {
         let start_line = self.line;
         let multi = self.starts_with(b"\"\"\"");
@@ -1216,7 +1346,6 @@ impl<'a> TomlCursor<'a> {
         }
         Err(self.syn(start_line, "unterminated string"))
     }
-
     fn read_string_array(&mut self, max: usize) -> Result<Vec<String>, ProblemError> {
         let start_line = self.line;
         if self.peek() != Some(b'[') {
@@ -1225,7 +1354,7 @@ impl<'a> TomlCursor<'a> {
         self.advance(1);
         let mut items = Vec::new();
         loop {
-            self.skip_ws_and_comments();
+            self.skip_ws_and_comments()?;
             if self.peek() == Some(b']') {
                 self.advance(1);
                 return Ok(items);
@@ -1234,7 +1363,7 @@ impl<'a> TomlCursor<'a> {
                 return Err(self.syn(self.line, format!("array exceeds limit {max}")));
             }
             items.push(self.read_string(false)?);
-            self.skip_ws_and_comments();
+            self.skip_ws_and_comments()?;
             match self.peek() {
                 Some(b',') => self.advance(1),
                 Some(b']') => {

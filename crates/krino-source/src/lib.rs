@@ -13,14 +13,15 @@ mod sha256;
 pub mod text;
 
 pub use json::{
-    JsonError, JsonLimits, JsonNumber, JsonValue, MAX_JSON_DEPTH, MAX_JSON_STRING_BYTES,
-    MAX_LSP_FRAME_BYTES, parse_json_bytes, parse_json_bytes_with_limits,
+    JsonError, JsonLimits, JsonNumber, JsonValue, MAX_JSON_DEPTH, MAX_JSON_NODES,
+    MAX_JSON_STRING_BYTES, MAX_LSP_FRAME_BYTES, parse_json_bytes, parse_json_bytes_with_limits,
 };
 pub use lsp::{
-    FileProgressNotification, FileProgressRange, LspError, MAX_DIAGNOSTICS_PER_UNIT,
-    MAX_LSP_HEADER_LINE_BYTES, MAX_LSP_HEADER_LINES, PublishDiagnosticsNotification,
-    RawLspDiagnostic, parse_file_progress, parse_lsp_position, parse_lsp_range,
-    parse_publish_diagnostics, read_lsp_frame, read_lsp_frame_with_limits, write_lsp_frame,
+    FileProgressKind, FileProgressNotification, FileProgressRange, LspError,
+    MAX_DIAGNOSTICS_PER_UNIT, MAX_LSP_HEADER_LINE_BYTES, MAX_LSP_HEADER_LINES,
+    PublishDiagnosticsNotification, RawLspDiagnostic, parse_file_progress, parse_lsp_position,
+    parse_lsp_range, parse_publish_diagnostics, read_lsp_frame, read_lsp_frame_with_limits,
+    write_lsp_frame,
 };
 pub use position::{
     ByteRange, LeanJsonPosition, LeanJsonRange, LenientAdjustment, LenientResult, LspPosition,
@@ -28,11 +29,12 @@ pub use position::{
 };
 pub use problem::{
     ALLOWED_BOOL_OPTIONS, ALLOWED_NAT_OPTIONS, AssembledModule, AttributedDiagnostic,
-    AttributedDiagnosticsBatch, DiagnosticOwner, HEADER_SENTINEL, LeanOption, LeanOptionValue,
-    MAX_HEADER_IMPORTS, MAX_HEADER_OPTIONS, MAX_MANIFEST_BYTES, PROBLEM_MANIFEST_SCHEMA_VERSION,
-    ProblemError, ProblemHeader, ProblemManifest, ProblemSnapshot, ProblemUnit,
-    SyntheticAttribution, UNIT_SEPARATOR, UnitAssemblyBounds, UnitManifestEntry, assemble_problem,
-    attribute_diagnostics, parse_problem_manifest,
+    AttributedDiagnosticsBatch, DiagnosticBucket, DiagnosticOwner, HEADER_PREAMBLE_SENTINEL,
+    HEADER_SENTINEL, LeanOption, LeanOptionValue, MAX_HEADER_IMPORTS, MAX_HEADER_OPTIONS,
+    MAX_MANIFEST_BYTES, PROBLEM_MANIFEST_SCHEMA_VERSION, ProblemError, ProblemHeader,
+    ProblemManifest, ProblemSnapshot, ProblemUnit, SyntheticAttribution, UNIT_SEPARATOR,
+    UnitAssemblyBounds, UnitManifestEntry, assemble_problem, attribute_diagnostics,
+    parse_problem_manifest,
 };
 pub use segment::{
     ModuleSegment, SegmentKind, SegmentTable, UnitByteOffset, UnitByteRange, UnitId,

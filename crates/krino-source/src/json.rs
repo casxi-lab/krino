@@ -2,7 +2,8 @@
 //! language-server and worker frames.
 //!
 //! Enforces frozen caps: `MAX_JSON_DEPTH = 64`, `MAX_JSON_STRING_BYTES = 1 MiB`,
-//! `MAX_LSP_FRAME_BYTES = 16 MiB`, and rejects duplicate object keys.
+//! `MAX_LSP_FRAME_BYTES = 16 MiB`, `MAX_JSON_NODES = 262_144`, and rejects
+//! duplicate object keys.
 
 #![forbid(unsafe_code)]
 
@@ -18,12 +19,32 @@ pub const MAX_JSON_STRING_BYTES: usize = 1024 * 1024;
 /// Frozen upper bound on a single LSP JSON-RPC message payload (`16 MiB`).
 pub const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Size and nesting bounds enforced while parsing JSON payloads.
+/// Frozen upper bound on total parsed JSON values per frame (`262_144`).
+///
+/// Caps heap amplification from adversarial compact frames (such as a `16 MiB`
+/// `[0,0,...]` array containing millions of nodes) to roughly `12–16 MiB`.
+pub const MAX_JSON_NODES: usize = 262_144;
+
+const ERROR_PREVIEW_BYTES: usize = 64;
+
+pub(crate) fn truncate_for_error(raw: &str) -> String {
+    if raw.len() <= ERROR_PREVIEW_BYTES {
+        return raw.to_owned();
+    }
+    let mut end = ERROR_PREVIEW_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &raw[..end])
+}
+
+/// Size, nesting, and node-count bounds enforced while parsing JSON payloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct JsonLimits {
     pub max_bytes: usize,
     pub max_depth: usize,
     pub max_string_bytes: usize,
+    pub max_nodes: usize,
 }
 
 impl JsonLimits {
@@ -31,6 +52,7 @@ impl JsonLimits {
         max_bytes: MAX_LSP_FRAME_BYTES,
         max_depth: MAX_JSON_DEPTH,
         max_string_bytes: MAX_JSON_STRING_BYTES,
+        max_nodes: MAX_JSON_NODES,
     };
 }
 
@@ -39,6 +61,7 @@ impl JsonLimits {
 pub enum JsonError {
     ExceedsMaxBytes { len: usize, max_bytes: usize },
     DepthExceeded { max_depth: usize },
+    TooManyNodes { max_nodes: usize },
     StringTooLong { len: usize, max_string_bytes: usize },
     DuplicateKey { key: String },
     InvalidUtf8 { valid_up_to: usize },
@@ -53,6 +76,9 @@ impl fmt::Display for JsonError {
             }
             Self::DepthExceeded { max_depth } => {
                 write!(f, "JSON nesting depth exceeds limit {max_depth}")
+            }
+            Self::TooManyNodes { max_nodes } => {
+                write!(f, "JSON node count exceeds limit {max_nodes}")
             }
             Self::StringTooLong {
                 len,
@@ -135,53 +161,45 @@ impl JsonValue {
             Self::Number(JsonNumber::Int(v))
         }
     }
-
     pub const fn uint(v: u64) -> Self {
         Self::Number(JsonNumber::Uint(v))
     }
-
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
-
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Number(n) => n.as_i64(),
             _ => None,
         }
     }
-
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Number(n) => n.as_u64(),
             _ => None,
         }
     }
-
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s),
             _ => None,
         }
     }
-
     pub fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(a) => Some(a),
             _ => None,
         }
     }
-
     pub fn as_object(&self) -> Option<&BTreeMap<String, Self>> {
         match self {
             Self::Object(o) => Some(o),
             _ => None,
         }
     }
-
     pub fn get(&self, key: &str) -> Option<&Self> {
         self.as_object().and_then(|o| o.get(key))
     }
@@ -272,6 +290,7 @@ pub fn parse_json_bytes_with_limits(
         src,
         bytes: src.as_bytes(),
         pos: 0,
+        nodes: 0,
         limits,
     };
     p.skip_ws();
@@ -287,6 +306,7 @@ struct Parser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    nodes: usize,
     limits: JsonLimits,
 }
 
@@ -297,17 +317,14 @@ impl<'a> Parser<'a> {
             message: msg.into(),
         }
     }
-
     fn peek(&self) -> Option<u8> {
         self.bytes.get(self.pos).copied()
     }
-
     fn skip_ws(&mut self) {
         while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
             self.pos += 1;
         }
     }
-
     fn expect_lit(&mut self, lit: &[u8]) -> Result<(), JsonError> {
         if self.bytes[self.pos..].starts_with(lit) {
             self.pos += lit.len();
@@ -319,6 +336,12 @@ impl<'a> Parser<'a> {
 
     fn parse_value(&mut self, depth: usize) -> Result<JsonValue, JsonError> {
         self.skip_ws();
+        self.nodes = self.nodes.saturating_add(1);
+        if self.nodes > self.limits.max_nodes {
+            return Err(JsonError::TooManyNodes {
+                max_nodes: self.limits.max_nodes,
+            });
+        }
         match self
             .peek()
             .ok_or_else(|| self.err("unexpected end of JSON"))?
@@ -398,7 +421,9 @@ impl<'a> Parser<'a> {
             self.pos += 1;
             let val = self.parse_value(next)?;
             if map.insert(key.clone(), val).is_some() {
-                return Err(JsonError::DuplicateKey { key });
+                return Err(JsonError::DuplicateKey {
+                    key: truncate_for_error(&key),
+                });
             }
             self.skip_ws();
             match self.peek() {
@@ -487,16 +512,24 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Decodes 4 ASCII hex digits directly from `self.bytes` without slicing
+    /// `self.src` across arbitrary byte offsets (safe on multi-byte UTF-8 input).
     fn parse_hex4(&mut self) -> Result<u16, JsonError> {
-        if self.pos + 4 > self.bytes.len() {
+        let Some(slice) = self.bytes.get(self.pos..self.pos + 4) else {
             return Err(self.err("incomplete \\uXXXX escape"));
-        }
-        let hex = &self.src[self.pos..self.pos + 4];
-        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(self.err("non-hex digit in \\uXXXX escape"));
+        };
+        let mut acc: u16 = 0;
+        for &b in slice {
+            let nibble = match b {
+                b'0'..=b'9' => u16::from(b - b'0'),
+                b'a'..=b'f' => u16::from(b - b'a' + 10),
+                b'A'..=b'F' => u16::from(b - b'A' + 10),
+                _ => return Err(self.err("non-hex digit in \\uXXXX escape")),
+            };
+            acc = (acc << 4) | nibble;
         }
         self.pos += 4;
-        u16::from_str_radix(hex, 16).map_err(|_| self.err("invalid \\uXXXX escape"))
+        Ok(acc)
     }
 
     fn parse_number(&mut self) -> Result<JsonNumber, JsonError> {
