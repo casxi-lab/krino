@@ -5,9 +5,12 @@
 //! the pinned `con-ron --verified --jobs=1` and `con-ron --verified --jobs=1
 //! --compare` binaries across all 29 frozen corpus/inline/generated cases,
 //! verifying `Lean.collectAxioms` parity on every inline comparison sample and
-//! dual-target axiom analysis on multi-target core corpus bundles, and
-//! checking dual-side retained memory bounds (`estimated_heap_bytes` and Linux
-//! `VmHWM` peak RSS) on the largest core and proof-in-signature exports.
+//! dual-target axiom analysis on multi-target core corpus bundles, plus
+//! dedicated standalone dual-side memory tests (`measure_quotient_dual_memory`
+//! and `measure_sig_with_proof_memory`) so each large real-world export pair
+//! can be measured in an isolated process (`--exact --test-threads=1`) alongside
+//! standing `estimated_heap_bytes` ratios and wide `< 512 MiB` Linux `VmHWM`
+//! process-peak guards.
 //!
 //! `con-ron` is invoked here strictly as a test oracle for cross-checking;
 //! `krino-check` library code itself never spawns subprocesses.
@@ -1277,6 +1280,10 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
                 s_heap < s_bytes.len() * 4,
                 "sig_with_proof stmt heap={s_heap}"
             );
+            let hwm = read_linux_vm_hwm_kib();
+            if let Some(hwm) = hwm {
+                assert!(hwm > 0 && hwm < 512 * 1024, "unexpected VmHWM={hwm} KiB");
+            }
             println!(
                 "XCHECK_MEM case=sig_with_proof proof_raw={} proof_n={} proof_l={} proof_e={} proof_d={} proof_heap={} stmt_raw={} stmt_n={} stmt_l={} stmt_e={} stmt_d={} stmt_heap={} vm_hwm_kib={:?}",
                 p_bytes.len(),
@@ -1291,7 +1298,7 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
                 s_exp.expr_count(),
                 s_exp.decls().len(),
                 s_heap,
-                read_linux_vm_hwm_kib(),
+                hwm,
             );
         }
         println!(
@@ -1311,4 +1318,124 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
     }
 
     assert_eq!(rows_checked, 29, "all 29 frozen cross-check rows must run");
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn measure_quotient_dual_memory() {
+    let tc = Toolchain::from_env();
+    let tmp = TempDir::new("krino-mem-quot-dual");
+    let src = corpus_source("quotient.lean");
+    let targets = &["Same.equivalence", "Difference.shift"];
+    let p_dir = tmp.path().join("proof");
+    let s_dir = tmp.path().join("stmt");
+    fs::create_dir(&p_dir).unwrap();
+    fs::create_dir(&s_dir).unwrap();
+    let p_bytes = tc.compile_and_export(&p_dir, "MemQuotDual", &src, targets);
+    let stmt_src = tc.rewrite_to_statement_source(&s_dir, "MemQuotDual", &src, targets);
+    let s_bytes = tc.compile_and_export(&s_dir, "MemQuotDual", &stmt_src, targets);
+
+    let p_exp = parse_bytes(&p_bytes, targets);
+    let s_exp = parse_bytes(&s_bytes, targets);
+    let an = analyze_export(&p_exp).expect("analyze quotient dual");
+    assert_eq!(an.targets().len(), 2);
+    let cmp = compare_exports(&p_exp, &s_exp).expect("compare quotient dual");
+    assert_eq!(cmp.targets().len(), 2);
+
+    assert!(
+        p_bytes.len() > 3_500_000,
+        "quotient proof={}",
+        p_bytes.len()
+    );
+    let p_heap = p_exp.estimated_heap_bytes();
+    let s_heap = s_exp.estimated_heap_bytes();
+    assert!(p_heap < p_bytes.len() * 4, "quotient proof heap={p_heap}");
+    assert!(s_heap < s_bytes.len() * 6, "quotient stmt heap={s_heap}");
+    let hwm = read_linux_vm_hwm_kib();
+    if let Some(hwm) = hwm {
+        assert!(hwm > 0 && hwm < 512 * 1024, "unexpected VmHWM={hwm} KiB");
+    }
+    println!(
+        "ISOLATED_MEM case=quotient_dual proof_raw={} proof_n={} proof_l={} proof_e={} proof_d={} proof_heap={} stmt_raw={} stmt_n={} stmt_l={} stmt_e={} stmt_d={} stmt_heap={} vm_hwm_kib={:?}",
+        p_bytes.len(),
+        p_exp.unique_name_count(),
+        p_exp.level_count(),
+        p_exp.expr_count(),
+        p_exp.decls().len(),
+        p_heap,
+        s_bytes.len(),
+        s_exp.unique_name_count(),
+        s_exp.level_count(),
+        s_exp.expr_count(),
+        s_exp.decls().len(),
+        s_heap,
+        hwm,
+    );
+}
+
+#[test]
+#[ignore = "requires pinned Lean toolchain"]
+fn measure_sig_with_proof_memory() {
+    let tc = Toolchain::from_env();
+    let tmp = TempDir::new("krino-mem-sig-proof");
+    let src = concat!(
+        "def boundedVal (n : Nat) (h : n < 10) : Nat := n + 1\n",
+        "theorem sig_with_proof (a : Nat) (h : a < 5) :\n",
+        "    boundedVal a (by omega) = a + 1 ∧ (⟨a, by omega⟩ : Fin 10).val = a := by\n",
+        "  have p1 : a + 0 = a := by omega\n",
+        "  have p2 : a + 1 < 10 := by omega\n",
+        "  have p3 : (⟨a + 1, by omega⟩ : Fin 10).val = a + 1 := rfl\n",
+        "  exact ⟨by unfold boundedVal; omega, rfl⟩\n",
+    );
+    let targets = &["sig_with_proof"];
+    let p_dir = tmp.path().join("proof");
+    let s_dir = tmp.path().join("stmt");
+    fs::create_dir(&p_dir).unwrap();
+    fs::create_dir(&s_dir).unwrap();
+    let p_bytes = tc.compile_and_export(&p_dir, "MemSigProof", src, targets);
+    let stmt_src = tc.rewrite_to_statement_source(&s_dir, "MemSigProof", src, targets);
+    let s_bytes = tc.compile_and_export(&s_dir, "MemSigProof", &stmt_src, targets);
+
+    let p_exp = parse_bytes(&p_bytes, targets);
+    let s_exp = parse_bytes(&s_bytes, targets);
+    let an = analyze_export(&p_exp).expect("analyze sig_with_proof");
+    assert_eq!(an.targets().len(), 1);
+    let cmp = compare_exports(&p_exp, &s_exp).expect("compare sig_with_proof");
+    assert_eq!(cmp.targets().len(), 1);
+
+    assert!(
+        s_bytes.len() > 3_500_000,
+        "sig_with_proof stmt={}",
+        s_bytes.len()
+    );
+    let p_heap = p_exp.estimated_heap_bytes();
+    let s_heap = s_exp.estimated_heap_bytes();
+    assert!(
+        p_heap < p_bytes.len() * 6,
+        "sig_with_proof proof heap={p_heap}"
+    );
+    assert!(
+        s_heap < s_bytes.len() * 4,
+        "sig_with_proof stmt heap={s_heap}"
+    );
+    let hwm = read_linux_vm_hwm_kib();
+    if let Some(hwm) = hwm {
+        assert!(hwm > 0 && hwm < 512 * 1024, "unexpected VmHWM={hwm} KiB");
+    }
+    println!(
+        "ISOLATED_MEM case=sig_with_proof proof_raw={} proof_n={} proof_l={} proof_e={} proof_d={} proof_heap={} stmt_raw={} stmt_n={} stmt_l={} stmt_e={} stmt_d={} stmt_heap={} vm_hwm_kib={:?}",
+        p_bytes.len(),
+        p_exp.unique_name_count(),
+        p_exp.level_count(),
+        p_exp.expr_count(),
+        p_exp.decls().len(),
+        p_heap,
+        s_bytes.len(),
+        s_exp.unique_name_count(),
+        s_exp.level_count(),
+        s_exp.expr_count(),
+        s_exp.decls().len(),
+        s_heap,
+        hwm,
+    );
 }

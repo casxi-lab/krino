@@ -321,7 +321,9 @@ impl GraphSpec {
         ));
         next_e += 1;
 
-        // Randomized compound expression for `DepDef.value` (parametric in u, v).
+        // Randomized multi-depth expression DAG for `DepDef.value` (parametric
+        // in `u`, `v`; rooted over `e_lam` / `e_let` so `u` vs `v` asymmetry is
+        // always present and every trial exercises distinct random AST shapes).
         let e_lam = next_e;
         lines.push(format!(
             r#"{{"ie":{e_lam},"lam":{{"name":{n_b0},"type":{e_sort_imax},"body":{e_bvar0},"binderInfo":"{}"}}}}"#,
@@ -334,25 +336,83 @@ impl GraphSpec {
             self.let_nondep
         ));
         next_e += 1;
+        let def_levels = [0usize, l_one, l_u, l_v, l_su, l_max, l_imax];
+        let binder_pool = [n_b0, n_b1, n_b2];
+        let mut def_pool = vec![e_let, e_prop, e_ax, e_sort_imax, e_nat_lit, e_str_lit];
+        let def_steps = 3 + rng.next_usize(6);
         let mut e_def_body = e_let;
-        for _ in 0..2 {
-            let pick = if rng.next_bool() { e_ax } else { e_prop };
+        for _ in 0..def_steps {
             let cur = next_e;
-            lines.push(format!(
-                r#"{{"ie":{cur},"app":{{"fn":{e_def_body},"arg":{pick}}}}}"#
-            ));
+            let op = rng.next_usize(6);
+            let a = def_pool[rng.next_usize(def_pool.len())];
+            let b = def_pool[rng.next_usize(def_pool.len())];
+            let bn = binder_pool[rng.next_usize(binder_pool.len())];
+            let bi = self.binder_infos[rng.next_usize(self.binder_infos.len())];
+            let use_bvar = rng.next_bool();
+            let nondep = self.let_nondep ^ rng.next_bool();
+            let lvl = def_levels[rng.next_usize(def_levels.len())];
+            let lit_k = rng.next_usize(100_000);
+            match op {
+                0 => lines.push(format!(
+                    r#"{{"ie":{cur},"app":{{"fn":{e_def_body},"arg":{a}}}}}"#
+                )),
+                1 => {
+                    let body = if use_bvar { e_bvar0 } else { e_def_body };
+                    lines.push(format!(
+                        r#"{{"ie":{cur},"lam":{{"name":{bn},"type":{a},"body":{body},"binderInfo":"{bi}"}}}}"#
+                    ));
+                }
+                2 => {
+                    let body = if use_bvar { e_bvar0 } else { e_def_body };
+                    lines.push(format!(
+                        r#"{{"ie":{cur},"forallE":{{"name":{bn},"type":{a},"body":{body},"binderInfo":"{bi}"}}}}"#
+                    ));
+                }
+                3 => {
+                    let body = if use_bvar { e_bvar0 } else { e_def_body };
+                    lines.push(format!(
+                        r#"{{"ie":{cur},"letE":{{"name":{bn},"type":{a},"value":{b},"body":{body},"nondep":{nondep}}}}}"#
+                    ));
+                }
+                4 => lines.push(format!(r#"{{"ie":{cur},"sort":{lvl}}}"#)),
+                _ => {
+                    if use_bvar {
+                        lines.push(format!(r#"{{"ie":{cur},"natVal":"{lit_k}"}}"#));
+                    } else {
+                        lines.push(format!(r#"{{"ie":{cur},"strVal":"d_{lit_k}"}}"#));
+                    }
+                }
+            }
             next_e += 1;
+            def_pool.push(cur);
             e_def_body = cur;
         }
+        // Always re-anchor `e_let` so `u`/`v` asymmetry cannot be shadowed away.
+        let e_def_anchored = next_e;
+        lines.push(format!(
+            r#"{{"ie":{e_def_anchored},"app":{{"fn":{e_def_body},"arg":{e_let}}}}}"#
+        ));
+        next_e += 1;
+        e_def_body = e_def_anchored;
         let e_def_body_alt = next_e;
         lines.push(format!(
             r#"{{"ie":{e_def_body_alt},"app":{{"fn":{e_def_body},"arg":{e_alt}}}}}"#
         ));
         next_e += 1;
 
-        // Target theorem type referencing every dependency kind.
+        // Target theorem type: genuinely randomized multi-depth DAG incorporating
+        // every dependency kind, `u`/`v` asymmetric `Sort(imax)`, `letE`, `lam`,
+        // `forallE`, `proj`, `natVal`, and `strVal`.
         let deps_chain = [
-            e_def_ref, e_opq_ref, e_quot_ref, e_thm_ref, e_ctor_ref, e_proj, e_nat_lit, e_str_lit,
+            e_def_ref,
+            e_opq_ref,
+            e_quot_ref,
+            e_thm_ref,
+            e_ctor_ref,
+            e_proj,
+            e_nat_lit,
+            e_str_lit,
+            e_sort_imax,
         ];
         let mut acc = e_ax;
         for &d in &deps_chain {
@@ -361,15 +421,88 @@ impl GraphSpec {
             next_e += 1;
             acc = cur;
         }
+        let mut ty_pool = vec![
+            acc,
+            e_prop,
+            e_ax,
+            e_def_ref,
+            e_opq_ref,
+            e_quot_ref,
+            e_thm_ref,
+            e_ctor_ref,
+            e_proj,
+            e_nat_lit,
+            e_str_lit,
+            e_sort_imax,
+        ];
+        let ty_steps = 3 + rng.next_usize(6);
+        let mut ty_rand = acc;
+        for _ in 0..ty_steps {
+            let cur = next_e;
+            let op = rng.next_usize(7);
+            let a = ty_pool[rng.next_usize(ty_pool.len())];
+            let b = ty_pool[rng.next_usize(ty_pool.len())];
+            let bn = binder_pool[rng.next_usize(binder_pool.len())];
+            let bi = self.binder_infos[rng.next_usize(self.binder_infos.len())];
+            let use_bvar = rng.next_bool();
+            let nondep = self.let_nondep ^ rng.next_bool();
+            let lvl = def_levels[rng.next_usize(def_levels.len())];
+            let pidx = rng.next_usize(4);
+            let lit_k = rng.next_usize(100_000);
+            match op {
+                0 => lines.push(format!(
+                    r#"{{"ie":{cur},"app":{{"fn":{ty_rand},"arg":{a}}}}}"#
+                )),
+                1 => {
+                    let body = if use_bvar { e_bvar0 } else { ty_rand };
+                    lines.push(format!(
+                        r#"{{"ie":{cur},"lam":{{"name":{bn},"type":{a},"body":{body},"binderInfo":"{bi}"}}}}"#
+                    ));
+                }
+                2 => {
+                    let body = if use_bvar { e_bvar0 } else { ty_rand };
+                    lines.push(format!(
+                        r#"{{"ie":{cur},"forallE":{{"name":{bn},"type":{a},"body":{body},"binderInfo":"{bi}"}}}}"#
+                    ));
+                }
+                3 => {
+                    let body = if use_bvar { e_bvar0 } else { ty_rand };
+                    lines.push(format!(
+                        r#"{{"ie":{cur},"letE":{{"name":{bn},"type":{a},"value":{b},"body":{body},"nondep":{nondep}}}}}"#
+                    ));
+                }
+                4 => lines.push(format!(
+                    r#"{{"ie":{cur},"proj":{{"typeName":{n_ind},"idx":{pidx},"struct":{a}}}}}"#
+                )),
+                5 => lines.push(format!(r#"{{"ie":{cur},"sort":{lvl}}}"#)),
+                _ => {
+                    if use_bvar {
+                        lines.push(format!(r#"{{"ie":{cur},"natVal":"{lit_k}"}}"#));
+                    } else {
+                        lines.push(format!(r#"{{"ie":{cur},"strVal":"t_{lit_k}"}}"#));
+                    }
+                }
+            }
+            next_e += 1;
+            ty_pool.push(cur);
+            ty_rand = cur;
+        }
+        // Anchor all required deps and `letE` (`nondep`) into `TargetThm.type`.
+        let e_target_let = next_e;
+        lines.push(format!(
+            r#"{{"ie":{e_target_let},"letE":{{"name":{n_b1},"type":{e_sort_imax},"value":{acc},"body":{ty_rand},"nondep":{}}}}}"#,
+            self.let_nondep
+        ));
+        next_e += 1;
         let e_target_ty = next_e;
         lines.push(format!(
-            r#"{{"ie":{e_target_ty},"forallE":{{"name":{n_b2},"type":{e_prop},"body":{acc},"binderInfo":"{}"}}}}"#,
+            r#"{{"ie":{e_target_ty},"forallE":{{"name":{n_b2},"type":{e_prop},"body":{e_target_let},"binderInfo":"{}"}}}}"#,
             self.binder_infos[2]
         ));
         next_e += 1;
         let e_target_ty_alt = next_e;
         lines.push(format!(
-            r#"{{"ie":{e_target_ty_alt},"forallE":{{"name":{n_b2},"type":{e_alt},"body":{acc},"binderInfo":"{}"}}}}"#,
+            r#"{{"ie":{e_target_ty_alt},"forallE":{{"name":{n_b2},"type":{e_alt},"body":{e_target_let},"binderInfo":"{}"}}}}"#,
             self.binder_infos[2]
         ));
 
@@ -454,13 +587,13 @@ impl GraphSpec {
             r#"{{"inductive":{{"types":[{{"name":{n_ind},"levelParams":[],"type":{e_prop},"numParams":0,"numIndices":0,"all":[{n_ind}],"ctors":[{n_ctor}],"numNested":0,"isRec":{ind_is_rec},"isReflexive":false,"isUnsafe":false}}],"ctors":[{{"name":{n_ctor},"levelParams":[],"type":{e_prop},"induct":{n_ind},"cidx":0,"numParams":0,"numFields":{ctor_nfields},"isUnsafe":false}}],"recs":[{{"name":{n_rec},"levelParams":[],"type":{e_prop},"all":[{n_ind}],"numParams":0,"numIndices":0,"numMotives":1,"numMinors":1,"rules":[{{"ctor":{n_ctor},"nfields":0,"rhs":{rec_rhs}}}],"k":{rec_k},"isUnsafe":false}}]}}}}"#
         ));
 
-        // TargetThm.
+        // TargetThm (2 level params `[u, v]` used in `TargetThm.type`).
         let t_lps = if self.dup_lp_on == Some("TargetThm") {
             format!("[{n_u},{n_u}]")
         } else if self.target_lp_arity_extra {
-            format!("[{n_u}]")
+            format!("[{n_u},{n_v},{n_w}]")
         } else {
-            "[]".into()
+            format!("[{n_u},{n_v}]")
         };
         let t_ty = if self.undecl_lp_on == Some("TargetThm") {
             e_sort_w
@@ -510,6 +643,7 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
                 // Valid export -> empty target slice -> EmptyTargets.
                 let exp = parse_lines(&spec.build_lines(), &["TargetThm"]);
                 let err = analyze_export_targets(&exp, &[]).unwrap_err();
+                assert_eq!(err.kind(), AnalysisErrorKind::EmptyTargets);
                 *a_hits.entry(err.kind()).or_insert(0) += 1;
             }
             1 => {
@@ -517,12 +651,14 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
                 let exp = parse_lines(&spec.build_lines(), &["TargetThm"]);
                 let bad = ["", "a..b", ".lead", "trail.", "a\0b"][a_rng.next_usize(5)];
                 let err = analyze_export_targets(&exp, &[bad]).unwrap_err();
+                assert_eq!(err.kind(), AnalysisErrorKind::InvalidTarget);
                 *a_hits.entry(err.kind()).or_insert(0) += 1;
             }
             2 => {
                 // Duplicate target -> DuplicateTarget.
                 let exp = parse_lines(&spec.build_lines(), &["TargetThm"]);
                 let err = analyze_export_targets(&exp, &["TargetThm", "TargetThm"]).unwrap_err();
+                assert_eq!(err.kind(), AnalysisErrorKind::DuplicateTarget);
                 *a_hits.entry(err.kind()).or_insert(0) += 1;
             }
             3 => {
@@ -530,8 +666,10 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
                 let exp = parse_lines(&spec.build_lines(), &["TargetThm"]);
                 let missing = if a_rng.next_bool() { "NoSuchDecl" } else { "x" };
                 let err = analyze_export_targets(&exp, &[missing]).unwrap_err();
+                assert_eq!(err.kind(), AnalysisErrorKind::MissingTarget);
                 *a_hits.entry(err.kind()).or_insert(0) += 1;
                 let r_err = render_target_proposition(&exp, NameId::ANONYMOUS).unwrap_err();
+                assert_eq!(r_err.kind(), RenderErrorKind::MissingTarget);
                 *r_hits.entry(r_err.kind()).or_insert(0) += 1;
             }
             4 => {
@@ -540,10 +678,12 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
                 spec.dup_lp_on = Some(if on_target { "TargetThm" } else { "DepDef" });
                 let exp = parse_lines(&spec.build_lines(), &["TargetThm"]);
                 let err = analyze_export(&exp).unwrap_err();
+                assert_eq!(err.kind(), AnalysisErrorKind::DuplicateLevelParam);
                 *a_hits.entry(err.kind()).or_insert(0) += 1;
                 if on_target {
                     let tid = exp.resolve_target("TargetThm").unwrap();
                     let r_err = render_target_proposition(&exp, tid).unwrap_err();
+                    assert_eq!(r_err.kind(), RenderErrorKind::DuplicateLevelParam);
                     *r_hits.entry(r_err.kind()).or_insert(0) += 1;
                 }
             }
@@ -553,10 +693,12 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
                 spec.undecl_lp_on = Some(if on_target { "TargetThm" } else { "DepDef" });
                 let exp = parse_lines(&spec.build_lines(), &["TargetThm"]);
                 let err = analyze_export(&exp).unwrap_err();
+                assert_eq!(err.kind(), AnalysisErrorKind::UndeclaredLevelParam);
                 *a_hits.entry(err.kind()).or_insert(0) += 1;
                 if on_target {
                     let tid = exp.resolve_target("TargetThm").unwrap();
                     let r_err = render_target_proposition(&exp, tid).unwrap_err();
+                    assert_eq!(r_err.kind(), RenderErrorKind::UndeclaredLevelParam);
                     *r_hits.entry(r_err.kind()).or_insert(0) += 1;
                 }
             }
@@ -695,8 +837,16 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
             c_rng.next_usize(23)
         };
 
-        let mut record_err = |res: Result<_, krino_check::compare::CompareError>| {
+        let mut record_err = |res: Result<_, krino_check::compare::CompareError>,
+                              want: CompareErrorKind| {
             let err = res.expect_err("fuzz mutation must reject");
+            assert_eq!(
+                err.kind(),
+                want,
+                "compare fuzz mode {mode} iter {iter}: expected {want:?}, got {:?} ({})",
+                err.kind(),
+                err.message()
+            );
             assert!(err.message().chars().all(|c| !is_display_unsafe_char(c)));
             *c_hits.entry(err.kind()).or_insert(0) += 1;
         };
@@ -705,28 +855,43 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
             0 => {
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_export_targets(&p, &s, &[]));
+                record_err(
+                    compare_export_targets(&p, &s, &[]),
+                    CompareErrorKind::EmptyTargets,
+                );
             }
             1 => {
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
                 let bad = ["", "a..b", ".x", "x."][c_rng.next_usize(4)];
-                record_err(compare_export_targets(&p, &s, &[bad]));
+                record_err(
+                    compare_export_targets(&p, &s, &[bad]),
+                    CompareErrorKind::InvalidTarget,
+                );
             }
             2 => {
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_export_targets(&p, &s, &["TargetThm", "TargetThm"]));
+                record_err(
+                    compare_export_targets(&p, &s, &["TargetThm", "TargetThm"]),
+                    CompareErrorKind::DuplicateTarget,
+                );
             }
             3 => {
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["DepThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(
+                    compare_exports(&p, &s),
+                    CompareErrorKind::TargetListMismatch,
+                );
             }
             4 => {
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_export_targets(&p, &s, &["NonexistentTarget"]));
+                record_err(
+                    compare_export_targets(&p, &s, &["NonexistentTarget"]),
+                    CompareErrorKind::MissingTarget,
+                );
             }
             5 => {
                 if c_rng.next_bool() {
@@ -736,13 +901,16 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
                 }
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(
+                    compare_exports(&p, &s),
+                    CompareErrorKind::TargetKindMismatch,
+                );
             }
             6 => {
                 s_spec.stmt_is_hole = false;
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(compare_exports(&p, &s), CompareErrorKind::StatementNotAHole);
             }
             7 => {
                 let which = if c_rng.next_bool() {
@@ -757,7 +925,10 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
                 }
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(
+                    compare_exports(&p, &s),
+                    CompareErrorKind::DuplicateLevelParam,
+                );
             }
             8 => {
                 let which = if c_rng.next_bool() {
@@ -772,68 +943,83 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
                 }
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(
+                    compare_exports(&p, &s),
+                    CompareErrorKind::UndeclaredLevelParam,
+                );
             }
             9 => {
                 s_spec.target_lp_arity_extra = true;
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(
+                    compare_exports(&p, &s),
+                    CompareErrorKind::TargetLevelParamsMismatch,
+                );
             }
             10 => {
                 s_spec.target_type_flip = true;
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(
+                    compare_exports(&p, &s),
+                    CompareErrorKind::TargetTypeMismatch,
+                );
             }
             11 => {
                 s_spec.dep_kind_flip = true;
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(compare_exports(&p, &s), CompareErrorKind::DepKindMismatch);
             }
             12 => {
                 s_spec.dep_lp_arity_extra = true;
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(
+                    compare_exports(&p, &s),
+                    CompareErrorKind::DepLevelParamsMismatch,
+                );
             }
             13 => {
                 s_spec.dep_type_flip = true;
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(compare_exports(&p, &s), CompareErrorKind::DepTypeMismatch);
             }
             14 => {
                 s_spec.def_val_flip = true;
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(compare_exports(&p, &s), CompareErrorKind::DefValueMismatch);
             }
             15 => {
                 s_spec.def_hints =
                     [r#"{"regular":3}"#, r#""abbrev""#, r#""opaque""#][c_rng.next_usize(3)].into();
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(compare_exports(&p, &s), CompareErrorKind::DefHintsMismatch);
             }
             16 => {
                 s_spec.opaque_val_flip = true;
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(
+                    compare_exports(&p, &s),
+                    CompareErrorKind::OpaqueValueMismatch,
+                );
             }
             17 => {
                 s_spec.ind_mut = Some(c_rng.next_usize(4));
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(compare_exports(&p, &s), CompareErrorKind::InductiveMismatch);
             }
             18 => {
                 s_spec.quot_kind = ["ctor", "lift", "ind"][c_rng.next_usize(3)];
                 let p = parse_lines(&p_spec.build_lines(), &["TargetThm"]);
                 let s = parse_lines(&s_spec.build_lines(), &["TargetThm"]);
-                record_err(compare_exports(&p, &s));
+                record_err(compare_exports(&p, &s), CompareErrorKind::QuotKindMismatch);
             }
             19 if iter < 32 => {
                 // Proof-only handoff -> MissingStatementExport.
@@ -863,7 +1049,10 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
                     ExportLimits::default(),
                 )
                 .unwrap();
-                record_err(compare_handoff(&handoff, ExportLimits::default()));
+                record_err(
+                    compare_handoff(&handoff, ExportLimits::default()),
+                    CompareErrorKind::MissingStatementExport,
+                );
             }
             20 | 21 if iter < 40 => {
                 // Tampered proof or statement side in CheckedHandoff -> ExportLoad.
@@ -908,6 +1097,10 @@ fn fixed_seed_fuzz_hits_every_reachable_analysis_compare_and_render_error() {
                 fs::remove_file(&path).unwrap();
                 fs::write(&path, &bytes).unwrap();
                 let err = compare_handoff(&handoff, ExportLimits::default()).unwrap_err();
+                assert_eq!(
+                    err.kind(),
+                    CompareErrorKind::ExportLoad(ExportLoadErrorKind::DigestMismatch)
+                );
                 assert!(err.message().starts_with(side_prefix));
                 *c_hits.entry(err.kind()).or_insert(0) += 1;
             }
@@ -1003,7 +1196,9 @@ fn property_alpha_invariance_and_single_point_semantic_sensitivity() {
         let cmp = compare_exports(&p, &s).expect("alpha-equivalent pair must match");
         assert_eq!(cmp.targets()[0].outcome(), CompareOutcome::Match);
 
-        // `target_type_digest` is invariant under all non-semantic changes.
+        // `target_type_digest` is invariant under all non-semantic changes
+        // (including 2-param `levelParams` renaming, `letE.nondep`,
+        // `binderInfo`, and binder names directly inside `TargetThm.type`).
         let dp = render_target_proposition(&p, p.resolve_target("TargetThm").unwrap())
             .unwrap()
             .target_type_digest();
@@ -1402,7 +1597,9 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
         let p = build(false);
         let s = build(true);
         assert!(analyze_export(&p).is_ok());
-        assert!(compare_exports(&p, &s).is_ok());
+        let cmp = compare_exports(&p, &s).expect("deep hierarchical name chain must match");
+        assert!(cmp.expr_comparison_steps() >= 128);
+        assert!(cmp.expr_comparison_steps() <= p.expr_count() + s.expr_count());
     }
 
     // 3. Worst-case boundary (2): mutual inductive block with B = 24 members.
@@ -1491,6 +1688,8 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
         assert!(analyze_export(&p).is_ok());
         let cmp = compare_exports(&p, &s).expect("24-member mutual inductive must match");
         assert_eq!(cmp.targets()[0].compared_dep_count(), 3 * B);
+        assert!(cmp.expr_comparison_steps() > 0);
+        assert!(cmp.expr_comparison_steps() <= p.expr_count() + s.expr_count());
     }
 
     // 4. Worst-case boundary (3): 48 declarations sharing a 24-layer parametric DAG.
@@ -1558,7 +1757,13 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
         let p = build(false);
         let s = build(true);
         assert!(analyze_export(&p).is_ok());
-        assert!(compare_exports(&p, &s).is_ok());
+        let cmp = compare_exports(&p, &s).expect("48 parametric decls must match");
+        assert_eq!(cmp.targets()[0].compared_dep_count(), DECLS);
+        // Each declaration resets parametric memo (`>= DECLS * DEPTH` steps)
+        // while staying bounded by `O(DECLS * (E_p + E_s))` (never `2^DEPTH`).
+        assert!(cmp.expr_comparison_steps() >= DECLS * DEPTH);
+        assert!(cmp.expr_comparison_steps() <= (DECLS + 1) * (p.expr_count() + s.expr_count()));
+        assert!(cmp.level_comparison_steps() <= (DECLS + 1) * (p.level_count() + s.level_count()));
     }
 
     // 5. Worst-case boundary (4): 48 distinct targets sharing a 48-decl closure.
@@ -1774,6 +1979,9 @@ fn synthetic_large_dual_export_memory_matches_analytical_model() {
                 .ok()
         })
     });
+    if let Some(hwm) = vm_hwm_kib {
+        assert!(hwm > 0 && hwm < 512 * 1024, "unexpected VmHWM={hwm} KiB");
+    }
     println!(
         "SYNTH_MEM proof_raw={} proof_n={} proof_l={} proof_e={} proof_d={} proof_heap={} stmt_raw={} stmt_heap={} combined_raw={} combined_heap={} vm_hwm_kib={:?}",
         p_bytes.len(),

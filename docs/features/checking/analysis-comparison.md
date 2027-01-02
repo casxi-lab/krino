@@ -618,21 +618,29 @@ disjoint `JointNames` (`N_j = N_p + N_s`):
 | 256 MiB cap dual-large (`bv_decide` density, both sides) | `256.0 + 256.0 MiB` | `281.8 / 406.3 MiB` | `204.2 MiB` (`165.0 MiB`) | `~610.5 MiB` |
 | 256 MiB cap dual-large worst-case expr-dense (`~38 B/expr`, `7.06M` exprs/side) | `256.0 + 256.0 MiB` | `339.5 / 508.4 MiB` | `290.0 MiB` (`242.5 MiB`) | `~798.4 MiB` |
 
-Thus a `512 MiB` worker limit comfortably accommodates `80.2 MiB` exports on
-both sides (`~195 MiB`) and a single `256 MiB` proof paired with a typical
-statement (`~304 MiB`), whereas worst-case dual `256 MiB` exports require
-`~610--800 MiB` (or `~1 GiB` with allocator overhead). Hosted `ubuntu-24.04-arm`
-CI verifies retained `estimated_heap_bytes()` and Linux `/proc/self/status`
-`VmHWM` bounds continuously on `quotient` dual-target (`3.96 MiB` proof),
-`sig_with_proof` (`3.76 MiB` statement), and the synthetic `~2 MiB/side` dual
-export in `analysis_compare_fuzz_prop.rs`.
+Under this analytical model (not empirically measured above `4 MiB` and
+excluding allocator fragmentation overhead), a `512 MiB` worker limit is
+estimated to accommodate `80.2 MiB` exports on both sides (`~195 MiB`) and a
+single `256 MiB` proof paired with a typical statement (`~304 MiB`), whereas
+worst-case dual `256 MiB` exports are estimated to require `~610--800 MiB`
+(or `~1 GiB` with allocator overhead). In standing `cargo xtask check` runs on
+hosted `ubuntu-24.04-arm` CI, `leanexport_conron_crosscheck.rs` and
+`analysis_compare_fuzz_prop.rs` verify compact `estimated_heap_bytes()` ratios
+and a wide `< 512 MiB` process-level Linux `/proc/self/status` `VmHWM` guard
+on `quotient` dual-target (`3.96 MiB` proof), `sig_with_proof` (`3.76 MiB`
+statement), and the synthetic `~1.6 MiB/side` dual export. Because Linux
+`VmHWM` tracks the peak RSS of an entire test process (including sibling tests
+when run together), isolated per-case peak RSS numbers are measured with one
+test case per process (`--exact --test-threads=1`) against the dedicated
+`measure_quotient_dual_memory`, `measure_sig_with_proof_memory`, and
+`synthetic_large_dual_export_memory_matches_analytical_model` tests.
 
 ## Reusable negative recipes for end-to-end regression testing
 
 Downstream end-to-end regression suites can reuse the following minimal Lean
 4.37.1 source and format 3.1.0 export recipes to verify that the full export,
 sealing, dual-checker, axiom-analysis, statement-comparison, and acceptance
-policy pipeline rejects every unsafe proof class:
+policy pipeline rejects the unsafe proof classes listed below:
 
 | Recipe | Minimal input | Expected `krino-check` outcome |
 | --- | --- | --- |
@@ -699,18 +707,21 @@ policy pipeline rejects every unsafe proof class:
   and single-pass `compare_handoff` including both `proof:` and `statement:`
   tamper rejection and missing-statement rejection.
 - `crates/krino-check/tests/analysis_compare_fuzz_prop.rs`: deterministic
-  fixed-seed fuzzing (`1,024` analysis + `2,048` comparison iterations)
-  asserting non-zero hit counts on every end-to-end reachable
+  fixed-seed fuzzing (`1,024` analysis + `2,048` comparison iterations) over
+  randomized multi-depth expression DAGs asserting exact per-mode expected
+  rejection kinds and non-zero hit counts on every end-to-end reachable
   `AnalysisErrorKind`, `CompareErrorKind`, `RenderErrorKind`, and `ExportLoad`
   variant and pinning the exact defensive-only remainder set; `256`-trial
-  alpha-invariance and single-point semantic sensitivity property suite;
-  exhaustive sweep over all `1,112,064` Unicode scalar values pinning Lean
-  4.37.1 `isIdFirst` (`935`), `isIdRest` (`981`), `con-ron`
+  alpha-invariance (including 2-level-parameter `TargetThm.type` with `letE`
+  under `target_type_digest`) and single-point semantic sensitivity property
+  suite; exhaustive sweep over all `1,112,064` Unicode scalar values pinning
+  Lean 4.37.1 `isIdFirst` (`935`), `isIdRest` (`981`), `con-ron`
   `display_unsafe_char` (`253`), strict disjointness, and every outer range
   boundary plus `5,000` randomized adversarial strings; 60-layer 5-copy/layer
   exponential DAG plus scaled instances of all four worst-case complexity
-  boundaries; and deterministic ~2 MiB/side synthetic dual-export memory model
-  verification pinning 64-bit table entry sizes.
+  boundaries with deterministic step-count bounds; and deterministic
+  `~1.6 MiB/side` synthetic dual-export memory model verification pinning
+  64-bit table entry sizes and a wide `< 512 MiB` Linux `VmHWM` guard.
 - `crates/krino-check/tests/leanexport_analyze.rs`,
   `crates/krino-check/tests/leanexport_compare.rs`, and
   `crates/krino-check/tests/leanexport_conron_crosscheck.rs` (pinned Lean
@@ -724,5 +735,7 @@ policy pipeline rejects every unsafe proof class:
   multi-target cross-target dependency, and shared-`match` positives;
   swapped-statement, `def`-to-`sorry`, same-hints `def`-value, `opaque`-value,
   and non-hole negatives; both-sides-`sorry` and line-shifted `sorry`/`panic!`
-  fail-closed boundaries; and hosted CI dual-side memory checks on `quotient`
-  dual-target and `sig_with_proof`.
+  fail-closed boundaries; and dedicated standalone memory tests
+  (`measure_quotient_dual_memory`, `measure_sig_with_proof_memory`) verifying
+  `estimated_heap_bytes()` ratios and a wide `< 512 MiB` process-level Linux
+  `VmHWM` guard.
