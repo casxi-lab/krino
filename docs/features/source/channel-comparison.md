@@ -13,6 +13,14 @@ memory budgets, and never produce proof-checking verdicts.
 - **Selected channel:** Channel A — Lean built-in language server
   (`lean --server` with LSP and Lean Widget RPC).
 - **Not selected:** Channel B (`leanprover-community/repl`).
+- **Recommendation and rationale:** Channel A is recommended and selected
+  because it provides arbitrary-cursor structured tactic and term-mode goals,
+  per-unit elaboration progress and request cancellation, accurate
+  missing-import fatal diagnostics, and zero third-party dependencies; the
+  trade-offs are roughly double single-problem host memory (`100.6 MiB` vs
+  `45.9 MiB` with `-Dserver.reportDelayMs=0`), ~`154 ms` slower cold start
+  (`300 ms` vs `146 ms`), and a future device runtime requirement for child
+  processes, pipes, and multithreading.
 - **Implementation status:** Channel selection is settled; the interactive
   elaboration session itself is not implemented yet (`planned`).
 
