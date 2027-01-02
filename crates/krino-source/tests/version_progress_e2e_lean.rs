@@ -230,6 +230,75 @@ mod linux_e2e {
         );
     }
 
+    fn wait_for_two_settled_with_log(
+        session: &mut HostSourceElabSession<HostMonotonicClock>,
+        req_a: ElabRequestId,
+        req_b: ElabRequestId,
+        tracker: &mut ProblemProgressTracker,
+        received_log: &mut Vec<String>,
+        timeout: Duration,
+    ) -> (SettledSourceResponse, SettledSourceResponse) {
+        let deadline = Instant::now() + timeout;
+        let generation = tracker.filter().generation();
+        let mut resp_a = None;
+        let mut resp_b = None;
+        while Instant::now() < deadline && (resp_a.is_none() || resp_b.is_none()) {
+            session.poll().expect("poll");
+            for notice in session.drain_notices() {
+                received_log.push(format!("notice: {notice:?}"));
+                if matches!(notice, ElabSessionNotice::StaleResponseDropped { .. }) {
+                    tracker.filter_mut().record_transport_stale_drop();
+                }
+            }
+            for notif in session.drain_notifications() {
+                received_log.push(format!("notif: {notif:?}"));
+                match &notif {
+                    ServerNotification::Diagnostics(d) => {
+                        let _ = tracker.on_diagnostics(d).expect("on_diagnostics");
+                    }
+                    ServerNotification::Progress(p) => {
+                        let _ = tracker.on_file_progress(p).expect("on_file_progress");
+                    }
+                    ServerNotification::Overflowed {
+                        method, version, ..
+                    } => {
+                        let _ = tracker
+                            .on_output_overflow(method.clone(), *version)
+                            .expect("on_output_overflow");
+                    }
+                }
+            }
+            for settled in session.drain_settled() {
+                received_log.push(format!("settled: {settled:?}"));
+                if let Some(lsp_ver) = settled
+                    .body
+                    .as_ref()
+                    .and_then(|b| b.get("lsp_version"))
+                    .and_then(JsonValue::as_i64)
+                {
+                    let _ = tracker
+                        .on_wait_for_diagnostics_settled(&settled, lsp_ver, generation)
+                        .expect("on_wait_for_diagnostics_settled");
+                }
+                if settled.request_id == req_a {
+                    resp_a = Some(settled);
+                } else if settled.request_id == req_b {
+                    resp_b = Some(settled);
+                }
+            }
+            if resp_a.is_none() || resp_b.is_none() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        match (resp_a, resp_b) {
+            (Some(a), Some(b)) => (a, b),
+            _ => panic!(
+                "timed out waiting for requests {req_a} and {req_b}; received messages:\n{}",
+                received_log.join("\n")
+            ),
+        }
+    }
+
     fn wait_for_document_symbols_with_log(
         session: &mut HostSourceElabSession<HostMonotonicClock>,
         req_id: ElabRequestId,
@@ -440,8 +509,14 @@ mod linux_e2e {
             .unwrap();
         let generation = tracker.filter().generation();
         let stale_req = sess.request_wait_diagnostics(1).expect("send old v1 wait");
-        let stale_resp =
-            wait_for_settled_with_log(&mut sess, stale_req, &mut tracker, &mut log, STEP_TIMEOUT);
+        let (stale_resp, r2) = wait_for_two_settled_with_log(
+            &mut sess,
+            stale_req,
+            s2.request_id,
+            &mut tracker,
+            &mut log,
+            STEP_TIMEOUT,
+        );
         assert!(
             matches!(stale_resp.outcome, ElabRequestOutcome::Completed { .. }),
             "expected Lean server to reply to old-version request (not filtered by Layer 1): {stale_resp:?}"
@@ -471,13 +546,6 @@ mod linux_e2e {
             }
         );
 
-        let r2 = wait_for_settled_with_log(
-            &mut sess,
-            s2.request_id,
-            &mut tracker,
-            &mut log,
-            STEP_TIMEOUT,
-        );
         assert!(matches!(r2.outcome, ElabRequestOutcome::Completed { .. }));
         wait_until_progress_clears(
             &mut sess,
