@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use krino_source::json::{JsonError, JsonValue, MAX_LSP_FRAME_BYTES};
+use krino_source::json::{JsonError, JsonValue, MAX_LSP_FRAME_BYTES, truncate_for_error};
 use krino_source::lsp::{
     LspError, MAX_SERVER_STDERR_BYTES, build_cancel_request_notification,
     build_did_change_full_notification, build_did_open_notification, build_exit_notification,
@@ -34,6 +34,7 @@ use krino_source::session::{
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_QUEUED_NOTIF_FILES: usize = 64;
+const MAX_FRAMES_PER_TICK: usize = 128;
 const NOTIF_OVERFLOW_FRAME_FILE: &str = "notif-overflow-frame.json";
 const MAX_STDERR_SNIPPET_CHARS: usize = 512;
 const STDERR_JOIN_TIMEOUT: Duration = Duration::from_millis(500);
@@ -44,6 +45,7 @@ struct Cli {
     lean_bin: PathBuf,
     root_uri: String,
     lake_blocked_path: Option<PathBuf>,
+    allow_lake_for_tests: bool,
     lean_args: Vec<String>,
 }
 
@@ -52,6 +54,7 @@ fn parse_cli() -> Result<Cli, String> {
     let (mut session_dir, mut blobs_dir, mut lean_bin) = (None, None, None);
     let mut root_uri = "file:///".to_owned();
     let mut lake_blocked_path = None;
+    let mut allow_lake_for_tests = false;
     let mut lean_args = Vec::new();
     while let Some(arg) = args.next() {
         let mut next = |flag: &str| {
@@ -66,9 +69,16 @@ fn parse_cli() -> Result<Cli, String> {
             "--lake-blocked-path" => {
                 lake_blocked_path = Some(PathBuf::from(next("--lake-blocked-path")?));
             }
+            "--allow-lake-for-tests" => allow_lake_for_tests = true,
             "--lean-arg" => lean_args.push(next("--lean-arg")?),
             other => return Err(format!("unknown argument '{other}'")),
         }
+    }
+    if lake_blocked_path.is_none() && !allow_lake_for_tests {
+        return Err("missing --lake-blocked-path (or --allow-lake-for-tests)".into());
+    }
+    if lake_blocked_path.is_some() && allow_lake_for_tests {
+        return Err("--lake-blocked-path and --allow-lake-for-tests are mutually exclusive".into());
     }
     Ok(Cli {
         session_dir: session_dir.ok_or("missing --session-dir")?,
@@ -76,6 +86,7 @@ fn parse_cli() -> Result<Cli, String> {
         lean_bin: lean_bin.ok_or("missing --lean-bin")?,
         root_uri,
         lake_blocked_path,
+        allow_lake_for_tests,
         lean_args,
     })
 }
@@ -104,6 +115,33 @@ fn is_jsonrpc_response(val: &JsonValue) -> bool {
 
 fn is_jsonrpc_request(val: &JsonValue) -> bool {
     val.get("id").is_some() && val.get("method").is_some()
+}
+
+fn validate_jsonrpc_response(val: &JsonValue) -> Result<(), String> {
+    if val.get("result").is_some() == val.get("error").is_some() {
+        return Err(
+            "malformed JSON-RPC response: must carry exactly one of 'result' or 'error'".into(),
+        );
+    }
+    if let Some(err) = val.get("error")
+        && !matches!(err, JsonValue::Object(_))
+    {
+        return Err("malformed JSON-RPC response: 'error' must be an object".into());
+    }
+    Ok(())
+}
+
+fn check_null_id_error(val: &JsonValue) -> Result<(), String> {
+    if matches!(val.get("id"), Some(JsonValue::Null))
+        && let Some(err_val) = val.get("error")
+        && !matches!(err_val, JsonValue::Null)
+    {
+        return Err(format!(
+            "lean --server JSON-RPC error with null id: {}",
+            truncate_for_error(&err_val.to_json_string())
+        ));
+    }
+    Ok(())
 }
 
 fn reply_method_not_found<W: Write>(stdin: &mut W, req_id: &JsonValue) -> Result<(), String> {
@@ -404,6 +442,115 @@ fn format_stderr_snippet(stderr_buf: &Arc<Mutex<Vec<u8>>>) -> String {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
+fn poll_host_requests_and_cancels<W: Write>(
+    cli: &Cli,
+    child_stdin: &mut W,
+    deferred: &mut DeferredNotifs,
+    notif_seq: &mut u64,
+    latest_source_version: &mut u64,
+    pending_reqs: &mut VecDeque<PendingSync>,
+    in_flight: &mut BTreeMap<u64, InFlightWait>,
+    worker_pid: u32,
+    incremental_seq: u64,
+) -> Result<(), String> {
+    for (_, req_path) in list_numbered_files(&cli.session_dir, "req-") {
+        let Ok(raw) = fs::read_to_string(&req_path) else {
+            continue;
+        };
+        let _ = fs::remove_file(&req_path);
+        let Some((req_id, source_version, payload)) = parse_req_file(&raw) else {
+            return Err(format!("malformed request file '{}'", req_path.display()));
+        };
+        *latest_source_version = (*latest_source_version).max(source_version);
+        let desc = BlobDescriptor::decode(&payload).map_err(|e| e.to_string())?;
+        let body = read_verified_blob(&cli.blobs_dir, &desc, MAX_LSP_FRAME_BYTES)
+            .map_err(|e| e.to_string())?;
+        if body.get("op").and_then(JsonValue::as_str) != Some("sync") {
+            return Err("unsupported worker op".into());
+        }
+        let lsp_version = body
+            .get("lsp_version")
+            .and_then(JsonValue::as_i64)
+            .ok_or("sync request missing lsp_version")?;
+        let uri = body
+            .get("uri")
+            .and_then(JsonValue::as_str)
+            .ok_or("sync request missing uri")?
+            .to_owned();
+        let text_blob_raw = body
+            .get("text_blob")
+            .and_then(JsonValue::as_str)
+            .ok_or("sync request missing text_blob")?;
+        let text_desc = BlobDescriptor::decode(text_blob_raw).map_err(|e| e.to_string())?;
+        if text_desc.kind != "src" {
+            return Err(format!(
+                "sync request text_blob has unexpected kind '{}'",
+                truncate_for_error(&text_desc.kind)
+            ));
+        }
+        let raw_text =
+            read_verified_raw_bytes(&cli.blobs_dir, &text_desc, MAX_ASSEMBLED_TEXT_BYTES)
+                .map_err(|e| e.to_string())?;
+        let text = String::from_utf8(raw_text).map_err(|e| {
+            format!(
+                "source blob '{}' is not valid UTF-8: {e}",
+                truncate_for_error(&text_desc.filename)
+            )
+        })?;
+        pending_reqs.push_back(PendingSync {
+            req_id,
+            source_version,
+            lsp_version,
+            uri,
+            text,
+        });
+    }
+
+    // List cancel-* BEFORE reading latest-source-version.txt: the host always
+    // atomically writes latest-source-version.txt before advance_versions emits
+    // superseding cancel-* files, so reading the version marker afterward
+    // guarantees any superseding cancel observes the newer version.
+    let cancel_files = list_numbered_files(&cli.session_dir, "cancel-");
+    if let Some(ver) = read_latest_source_version(&cli.blobs_dir) {
+        *latest_source_version = (*latest_source_version).max(ver);
+    }
+    for (_, cancel_path) in cancel_files {
+        let Ok(raw) = fs::read_to_string(&cancel_path) else {
+            continue;
+        };
+        let _ = fs::remove_file(&cancel_path);
+        let Some(target_id) = parse_cancel_file(&raw) else {
+            continue;
+        };
+        if let Some(pos) = pending_reqs.iter().position(|r| r.req_id == target_id) {
+            let removed = pending_reqs.remove(pos).expect("valid index");
+            deferred.flush_all(&cli.blobs_dir, notif_seq)?;
+            write_resp_cancelled(
+                &cli.session_dir,
+                removed.req_id,
+                removed.source_version,
+                worker_pid,
+                incremental_seq,
+            )?;
+            continue;
+        }
+        if let Some(entry) = in_flight.values_mut().find(|e| e.req_id == target_id) {
+            if *latest_source_version > entry.source_version {
+                entry.superseded = true;
+            } else if !entry.user_cancelled {
+                entry.user_cancelled = true;
+                write_lsp_frame(
+                    child_stdin,
+                    &build_cancel_request_notification(entry.lsp_id),
+                )
+                .map_err(|e| format!("send $/cancelRequest: {e}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_session<W: Write>(
     cli: &Cli,
     child: &mut Child,
@@ -424,6 +571,11 @@ fn run_session<W: Write>(
 
     let mut notif_seq: u64 = 0;
     let mut deferred = DeferredNotifs::default();
+    let mut incremental_seq: u64 = 0;
+    let mut latest_source_version: u64 = 0;
+    let mut pending_reqs: VecDeque<PendingSync> = VecDeque::new();
+    let mut in_flight: BTreeMap<u64, InFlightWait> = BTreeMap::new();
+
     let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     let mut initialized = false;
     while !initialized {
@@ -439,20 +591,33 @@ fn run_session<W: Write>(
             return Err(format!("lean --server exited before initialize: {status}"));
         }
         deferred.flush_available(&cli.blobs_dir, &mut notif_seq)?;
+        poll_host_requests_and_cancels(
+            cli,
+            child_stdin,
+            &mut deferred,
+            &mut notif_seq,
+            &mut latest_source_version,
+            &mut pending_reqs,
+            &mut in_flight,
+            worker_pid,
+            incremental_seq,
+        )?;
         match rx.recv_timeout(POLL_INTERVAL) {
             Ok(Inbound::Frame(val)) => {
-                if is_jsonrpc_response(&val)
-                    && val.get("id").and_then(JsonValue::as_u64) == Some(init_id)
-                {
-                    if let Some(err_val) = val.get("error")
-                        && !matches!(err_val, JsonValue::Null)
-                    {
-                        return Err(format!(
-                            "lean --server initialize returned error: {}",
-                            err_val.to_json_string()
-                        ));
+                if is_jsonrpc_response(&val) {
+                    check_null_id_error(&val)?;
+                    if val.get("id").and_then(JsonValue::as_u64) == Some(init_id) {
+                        validate_jsonrpc_response(&val)?;
+                        if let Some(err_val) = val.get("error")
+                            && !matches!(err_val, JsonValue::Null)
+                        {
+                            return Err(format!(
+                                "lean --server initialize returned error: {}",
+                                truncate_for_error(&err_val.to_json_string())
+                            ));
+                        }
+                        initialized = true;
                     }
-                    initialized = true;
                 } else if is_jsonrpc_request(&val)
                     && let Some(req_id) = val.get("id")
                 {
@@ -461,8 +626,10 @@ fn run_session<W: Write>(
                     .get("method")
                     .and_then(JsonValue::as_str)
                     .and_then(known_notif_method)
-                    && let Some(params) = val.get("params")
                 {
+                    let params = val
+                        .get("params")
+                        .ok_or_else(|| format!("LSP notification '{method}' missing params"))?;
                     emit_notification(
                         &mut deferred,
                         &cli.blobs_dir,
@@ -491,10 +658,6 @@ fn run_session<W: Write>(
         .map_err(|e| format!("send initialized: {e}"))?;
 
     let mut doc_opened = false;
-    let mut incremental_seq: u64 = 0;
-    let mut latest_source_version: u64 = 0;
-    let mut pending_reqs: VecDeque<PendingSync> = VecDeque::new();
-    let mut in_flight: BTreeMap<u64, InFlightWait> = BTreeMap::new();
 
     loop {
         if shutdown_path.exists() {
@@ -509,7 +672,11 @@ fn run_session<W: Write>(
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => Some(Inbound::Eof),
         };
-        while let Some(msg) = first.take().or_else(|| rx.try_recv().ok()) {
+        let mut processed = 0usize;
+        while processed < MAX_FRAMES_PER_TICK
+            && let Some(msg) = first.take().or_else(|| rx.try_recv().ok())
+        {
+            processed += 1;
             match msg {
                 Inbound::Eof => return Err("lean --server stdout closed unexpectedly".into()),
                 Inbound::ContentLimitExceeded => {
@@ -520,9 +687,11 @@ fn run_session<W: Write>(
                 }
                 Inbound::Frame(val) => {
                     if is_jsonrpc_response(&val) {
+                        check_null_id_error(&val)?;
                         if let Some(lsp_id) = val.get("id").and_then(JsonValue::as_u64)
                             && let Some(entry) = in_flight.remove(&lsp_id)
                         {
+                            validate_jsonrpc_response(&val)?;
                             deferred.flush_all(&cli.blobs_dir, &mut notif_seq)?;
                             if entry.user_cancelled {
                                 write_resp_cancelled(
@@ -567,8 +736,10 @@ fn run_session<W: Write>(
                         .get("method")
                         .and_then(JsonValue::as_str)
                         .and_then(known_notif_method)
-                        && let Some(params) = val.get("params")
                     {
+                        let params = val
+                            .get("params")
+                            .ok_or_else(|| format!("LSP notification '{method}' missing params"))?;
                         emit_notification(
                             &mut deferred,
                             &cli.blobs_dir,
@@ -585,100 +756,17 @@ fn run_session<W: Write>(
             return Err(format!("lean --server exited prematurely: {status}"));
         }
 
-        for (_, req_path) in list_numbered_files(&cli.session_dir, "req-") {
-            let Ok(raw) = fs::read_to_string(&req_path) else {
-                continue;
-            };
-            let _ = fs::remove_file(&req_path);
-            let Some((req_id, source_version, payload)) = parse_req_file(&raw) else {
-                return Err(format!("malformed request file '{}'", req_path.display()));
-            };
-            latest_source_version = latest_source_version.max(source_version);
-            let desc = BlobDescriptor::decode(&payload).map_err(|e| e.to_string())?;
-            let body = read_verified_blob(&cli.blobs_dir, &desc, MAX_LSP_FRAME_BYTES)
-                .map_err(|e| e.to_string())?;
-            if body.get("op").and_then(JsonValue::as_str) != Some("sync") {
-                return Err("unsupported worker op".into());
-            }
-            let lsp_version = body
-                .get("lsp_version")
-                .and_then(JsonValue::as_i64)
-                .ok_or("sync request missing lsp_version")?;
-            let uri = body
-                .get("uri")
-                .and_then(JsonValue::as_str)
-                .ok_or("sync request missing uri")?
-                .to_owned();
-            let text_blob_raw = body
-                .get("text_blob")
-                .and_then(JsonValue::as_str)
-                .ok_or("sync request missing text_blob")?;
-            let text_desc = BlobDescriptor::decode(text_blob_raw).map_err(|e| e.to_string())?;
-            if text_desc.kind != "src" {
-                return Err(format!(
-                    "sync request text_blob has unexpected kind '{}'",
-                    text_desc.kind
-                ));
-            }
-            let raw_text =
-                read_verified_raw_bytes(&cli.blobs_dir, &text_desc, MAX_ASSEMBLED_TEXT_BYTES)
-                    .map_err(|e| e.to_string())?;
-            let text = String::from_utf8(raw_text).map_err(|e| {
-                format!(
-                    "source blob '{}' is not valid UTF-8: {e}",
-                    text_desc.filename
-                )
-            })?;
-            pending_reqs.push_back(PendingSync {
-                req_id,
-                source_version,
-                lsp_version,
-                uri,
-                text,
-            });
-        }
-
-        // List cancel-* BEFORE reading latest-source-version.txt: the host always
-        // atomically writes latest-source-version.txt before advance_versions emits
-        // superseding cancel-* files, so reading the version marker afterward
-        // guarantees any superseding cancel observes the newer version.
-        let cancel_files = list_numbered_files(&cli.session_dir, "cancel-");
-        if let Some(ver) = read_latest_source_version(&cli.blobs_dir) {
-            latest_source_version = latest_source_version.max(ver);
-        }
-        for (_, cancel_path) in cancel_files {
-            let Ok(raw) = fs::read_to_string(&cancel_path) else {
-                continue;
-            };
-            let _ = fs::remove_file(&cancel_path);
-            let Some(target_id) = parse_cancel_file(&raw) else {
-                continue;
-            };
-            if let Some(pos) = pending_reqs.iter().position(|r| r.req_id == target_id) {
-                let removed = pending_reqs.remove(pos).expect("valid index");
-                deferred.flush_all(&cli.blobs_dir, &mut notif_seq)?;
-                write_resp_cancelled(
-                    &cli.session_dir,
-                    removed.req_id,
-                    removed.source_version,
-                    worker_pid,
-                    incremental_seq,
-                )?;
-                continue;
-            }
-            if let Some(entry) = in_flight.values_mut().find(|e| e.req_id == target_id) {
-                if latest_source_version > entry.source_version {
-                    entry.superseded = true;
-                } else if !entry.user_cancelled {
-                    entry.user_cancelled = true;
-                    write_lsp_frame(
-                        child_stdin,
-                        &build_cancel_request_notification(entry.lsp_id),
-                    )
-                    .map_err(|e| format!("send $/cancelRequest: {e}"))?;
-                }
-            }
-        }
+        poll_host_requests_and_cancels(
+            cli,
+            child_stdin,
+            &mut deferred,
+            &mut notif_seq,
+            &mut latest_source_version,
+            &mut pending_reqs,
+            &mut in_flight,
+            worker_pid,
+            incremental_seq,
+        )?;
 
         while let Some(req) = pending_reqs.pop_front() {
             if !doc_opened {
@@ -696,16 +784,22 @@ fn run_session<W: Write>(
                 .map_err(|e| format!("send didChange: {e}"))?;
             }
 
-            let superseded_lsp_ids: Vec<u64> = in_flight
+            let older_lsp_ids: Vec<u64> = in_flight
                 .iter()
                 .filter_map(|(&lid, e)| {
-                    (e.superseded && e.source_version < req.source_version).then_some(lid)
+                    ((e.superseded || e.user_cancelled) && e.source_version < req.source_version)
+                        .then_some(lid)
                 })
                 .collect();
-            for old_lid in superseded_lsp_ids {
+            for old_lid in older_lsp_ids {
                 if let Some(old) = in_flight.remove(&old_lid) {
-                    write_lsp_frame(child_stdin, &build_cancel_request_notification(old.lsp_id))
+                    if !old.user_cancelled {
+                        write_lsp_frame(
+                            child_stdin,
+                            &build_cancel_request_notification(old.lsp_id),
+                        )
                         .map_err(|e| format!("send superseded $/cancelRequest: {e}"))?;
+                    }
                     deferred.flush_all(&cli.blobs_dir, &mut notif_seq)?;
                     write_resp_cancelled(
                         &cli.session_dir,
@@ -736,6 +830,30 @@ fn run_session<W: Write>(
                 },
             );
         }
+
+        // If a superseding edit was itself cancelled while queued, settle any
+        // remaining in-flight superseded waits immediately so they cannot trip
+        // HungRequest.
+        if pending_reqs.is_empty() {
+            let orphan_superseded: Vec<u64> = in_flight
+                .iter()
+                .filter_map(|(&lid, e)| e.superseded.then_some(lid))
+                .collect();
+            for old_lid in orphan_superseded {
+                if let Some(old) = in_flight.remove(&old_lid) {
+                    write_lsp_frame(child_stdin, &build_cancel_request_notification(old.lsp_id))
+                        .map_err(|e| format!("send superseded $/cancelRequest: {e}"))?;
+                    deferred.flush_all(&cli.blobs_dir, &mut notif_seq)?;
+                    write_resp_cancelled(
+                        &cli.session_dir,
+                        old.req_id,
+                        old.source_version,
+                        worker_pid,
+                        incremental_seq,
+                    )?;
+                }
+            }
+        }
     }
 }
 
@@ -747,8 +865,14 @@ fn run(cli: Cli) -> Result<(), String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Some(blocked) = &cli.lake_blocked_path {
+        if fs::symlink_metadata(blocked).is_ok() {
+            return Err(format!(
+                "lake-blocked-path '{}' must not exist",
+                blocked.display()
+            ));
+        }
         cmd.env("LAKE", blocked);
-    } else {
+    } else if cli.allow_lake_for_tests {
         if env::var_os("HOME").is_none()
             && let Some(tmp) = env::var_os("TMPDIR")
         {

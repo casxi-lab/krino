@@ -43,14 +43,14 @@ pub use segment::{
 };
 #[cfg(target_os = "linux")]
 pub use session::host_session::{
-    HostSourceElabSession, HostSourceSessionConfig, build_source_worker_command,
+    HostCloseReport, HostSourceElabSession, HostSourceSessionConfig, build_source_worker_command,
 };
 pub use session::{
     BlobDescriptor, BlobIncarnationDir, DEFAULT_MAX_RESTARTS, DEFAULT_REQUEST_CANCEL_GRACE_NS,
     EditSubmission, LATEST_SOURCE_VERSION_FILE, MAX_ASSEMBLED_TEXT_BYTES, MAX_BLOB_FILES,
     MAX_BLOB_TOTAL_BYTES, MAX_NOTIFICATION_FILE_BYTES, ServerNotification, SettledSourceResponse,
-    SourceElabSession, SourceElabTransport, SourceSessionError, read_verified_blob,
-    read_verified_raw_bytes, write_file_atomic, write_response_blob,
+    SourceElabSession, SourceElabTransport, SourceSessionError, estimated_sync_lsp_frame_len,
+    read_verified_blob, read_verified_raw_bytes, write_file_atomic, write_response_blob,
 };
 pub use text::{
     MAX_LINE_BYTES, MAX_PROBLEM_BYTES, MAX_PROBLEM_UNITS, MAX_UNIT_BYTES, NormalizedSource,

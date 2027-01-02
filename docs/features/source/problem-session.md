@@ -8,44 +8,70 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
 
 ## Worker architecture and security boundaries
 
-- **Managed process lifecycle**: `HostSourceElabSession` (and `SourceElabSession`
-  over a shared caller-owned `JobLayer`) launches `krino-source-worker` as a
-  `Compile` (`ExecRight::None`) worker with mandatory
+- **Managed process lifecycle and quota scope**: `HostSourceElabSession` (and
+  `SourceElabSession` over a shared caller-owned `JobLayer`) launches
+  `krino-source-worker` as a `Compile` (`ExecRight::None`) worker with mandatory
   `CgroupPolicy::RequireSystemdUserScope` (`cgroup v2` delegated user scope).
   Host runs execute in `ExecutionMode::HostSimulated` and never emit
-  proof-checking verdicts.
-- **Worker threads and I/O bounds**: `krino-source-worker` reads `lean --server`
-  stdout on a dedicated LSP reader thread and drains stderr continuously on a
-  second dedicated thread capped at `64 KiB` (`MAX_SERVER_STDERR_BYTES`) so
-  inbound LSP reads do not stall the main loop (on error exit, the worker waits
-  at most `500 ms` for the stderr thread to finish so a lingering descendant
-  holding stderr open cannot stall worker exit, then attaches an escaped,
-  truncated snippet; clean shutdown returns without waiting). Writes to
-  `lean --server` stdin can still block if the child stops reading its pipe,
-  bounded by `request_cancel_grace_ns` (`HungRequest` teardown). The
-  `mpsc::channel` from the reader thread to the main loop has no message-count
-  cap; its memory growth is bounded by the worker's cgroup memory budget.
+  proof-checking verdicts. `HostSourceElabSession` owns a private `QuotaBackend`
+  scoped only to its own session; enforcing a cross-session concurrency limit
+  across multiple interactive sessions requires sharing a single caller-owned
+  `JobLayer<QuotaBackend<HostBackend>, C>` with `SourceElabSession`. On `close`,
+  `HostBackend` writes `shutdown.txt` and then immediately signals `SIGTERM` and
+  tears down the scope via `cgroup.kill`, so the worker's LSP `shutdown`/`exit`
+  handshake is best-effort while full process-tree reclamation is guaranteed by
+  `cgroup.kill`.
+- **Worker threads, tick cap, and conditional memory bounds**:
+  `krino-source-worker` reads `lean --server` stdout on a dedicated LSP reader
+  thread and drains stderr continuously on a second dedicated thread capped at
+  `64 KiB` (`MAX_SERVER_STDERR_BYTES`) so inbound LSP reads do not stall the
+  main loop (on error exit, the worker waits at most `500 ms` for the stderr
+  thread to finish so a lingering descendant holding stderr open cannot stall
+  worker exit, then attaches an escaped, truncated snippet; clean shutdown
+  returns without waiting). Each main-loop tick processes at most `128` inbound
+  frames before re-checking shutdown, host requests, cancellations, and child
+  liveness. Writes to `lean --server` stdin can still block if the child stops
+  reading its pipe, bounded by `request_cancel_grace_ns` (`HungRequest`
+  teardown). The `mpsc::channel` from the reader thread to the main loop has no
+  message-count cap; `HostBackend` applies a cgroup `MemoryMax` limit **only**
+  when `JobBudget::memory_hard_bytes` is `Some(...)`. Because `JobBudget::new`
+  defaults `memory_hard_bytes` to `None`, neither the reader-to-main channel nor
+  background elaboration threads have a cgroup memory cap by default; callers
+  handling untrusted inputs should configure an explicit `memory_hard_bytes`
+  limit and wall-time budget.
 - **JSON-RPC message classification**: Only frames carrying `"id"` without
   `"method"` are treated as JSON-RPC responses matching `initialize` or
-  in-flight `waitForDiagnostics` requests. Server-to-client requests (carrying
-  both `"id"` and `"method"`) receive JSON-RPC `-32601` (`method not
-  supported`) and never resolve pending client waits. An `initialize` response
-  carrying a non-null `"error"` exits the worker non-zero.
+  in-flight `waitForDiagnostics` requests, and matched responses must carry
+  exactly one of `"result"` or an object `"error"`. Null-`id` JSON-RPC errors
+  and known notifications missing `"params"` exit the worker non-zero.
+  Server-to-client requests (carrying both `"id"` and `"method"`) receive
+  JSON-RPC `-32601` (`method not supported`) and never resolve pending client
+  waits. An `initialize` response carrying a non-null `"error"` exits the worker
+  non-zero.
 - **Blocking `lake setup-file`**: `textDocument/didOpen` sets
-  `dependencyBuildMode = "never"`, and `krino-source-worker` sets `LAKE` to a
-  nonexistent path inside the private session root so `lean --server` never
-  spawns `lake` or evaluates a workspace `lakefile.lean`.
+  `dependencyBuildMode = "never"`. By default, `krino-source-worker` requires
+  `--lake-blocked-path`, verifies before spawning `lean --server` on every
+  incarnation that the sentinel path does not exist, and exports `LAKE` to that
+  path so `lean --server` skips `lake setup-file` and does not evaluate a
+  workspace `lakefile.lean`. Setting `HostSourceSessionConfig::block_lake =
+  false` passes the explicit test-only `--allow-lake-for-tests` flag for
+  positive-control tests (missing both flags or supplying both exits non-zero).
 - **Thread and progress settings**: `HostBackend` exports `LEAN_NUM_THREADS`
   from `JobBudget::parallelism`; `-Dserver.reportDelayMs=0` disables the
   server's 200 ms progress debounce so `$/lean/fileProgress` arrives promptly.
 - **Per-incarnation blob directory (`blobs-inc-<job_id>/`)**:
   `SourceElabTransport` creates a private `0o700` sibling directory alongside
-  `HostElabTransport`'s `inc-<job_id>/` in `begin_incarnation` and cleans it on
-  `finish_incarnation`, restart, close, and `Drop` (recording cleanup errors
-  rather than silencing them). Every blob is read via
-  `krino_job::read_regular_file_bounded` without following symlinks and verified
-  against its byte length and SHA-256 digest before use. Assembled source text
-  is stored as a separate raw UTF-8 file (`src-blob-<seq>.txt`, up to
+  `HostElabTransport`'s `inc-<job_id>/` in `begin_incarnation` (rejecting any
+  pre-existing directory, file, or symlink at that path so an incarnation never
+  adopts pre-populated contents) and cleans it on `finish_incarnation`, restart,
+  close, and `Drop`. Cleanup errors are recorded and returned from
+  `SourceElabSession::cleanup_transport` and `HostSourceElabSession::close` (via
+  `HostCloseReport { job_records, cleanup_errors }`) rather than silenced. Every
+  blob is read via `krino_job::read_regular_file_bounded` without following
+  symlinks and verified against its byte length and SHA-256 digest before use.
+  Untrusted strings echoed in protocol errors or `Overflowed.method` are
+  debug-escaped and truncated to `64` bytes. Assembled source text is stored as
+  a separate raw UTF-8 file (`src-blob-<seq>.txt`, up to
   `MAX_ASSEMBLED_TEXT_BYTES = 4.25 MiB`) referenced by descriptor from
   `req-blob-<seq>.json` so multi-megabyte problems never hit the `1 MiB` JSON
   string parser limit. Settled per-request blobs are removed immediately, and
@@ -55,8 +81,14 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
   so a `Completed` outcome always carries its verified JSON body even when the
   worker exits immediately after answering.
   - Frozen limits: `MAX_BLOB_FILES = 128`, `MAX_BLOB_TOTAL_BYTES = 16 MiB`,
-    `MAX_NOTIFICATION_FILE_BYTES = 256 KiB`. Before writing any file,
-    `apply_source_edit` checks the JSON-escaped `didOpen`/`didChange` frame size
+    `MAX_NOTIFICATION_FILE_BYTES = 256 KiB`. `MAX_BLOB_FILES` and
+    `MAX_BLOB_TOTAL_BYTES` are enforced on host-side writes (source and request
+    blobs); worker-side notifications are bounded separately by the 64-file
+    queue cap (plus up to 2 flushed deferred files and the fixed overflow
+    sentinel) and `MAX_NOTIFICATION_FILE_BYTES`. Before writing any file,
+    `apply_source_edit` checks `close_reason()` (returning
+    `SourceSessionError::Session(ElabSessionError::Closed(_))` on a closed
+    session) and checks the JSON-escaped `didOpen`/`didChange` frame size
     against `MAX_LSP_FRAME_BYTES` (`16 MiB`) so inputs dense with control
     characters (`\u00XX`, 6x expansion) return
     `SourceSessionError::BlobLimitExceeded` without affecting the session.
@@ -90,19 +122,42 @@ virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
     the active version may be incomplete, so callers must never mark that
     version `Elaborated`. On the host side, decoded notifications are queued as
     each file is read; if any notification file fails protocol or limit checks
-    (including during `finish_incarnation`), the error is latched and every
-    subsequent `poll`, `apply_source_edit`, and `cancel_request` returns the
-    same error until `close`.
-  - **Fatal worker exit (no auto-restart)**: Framing corruption (malformed
-    header, frame length `> 16 MiB`, truncated EOF, invalid JSON syntax),
+    (including during `finish_incarnation`), the error is latched. Subsequent
+    `poll` calls continue driving the underlying `JobLayer` (so budgets, cancel
+    deadlines, and pending settlements still progress) while returning the same
+    latched error—and `apply_source_edit` and `cancel_request` also return it—
+    until `close`.
+  - **Fatal worker exit vs. `lean --worker` crash**: Framing corruption
+    (malformed header, frame length `> 16 MiB`, truncated EOF, invalid JSON
+    syntax, malformed JSON-RPC response, null-`id` error, or missing `params`),
     `initialize` error, or worker file-write failure exits `krino-source-worker`
     non-zero. When an active worker terminates, `InteractiveElabSession` closes
     immediately with `SessionCloseReason::FatalWorkerExit(_)` (no automatic
-    restart); the caller must explicitly open a new session.
-- **Restricted-mode note**: interactive `lean --server` elaboration runs
-  arbitrary metaprograms during editing and is not a checking verdict. Admission
-  and isolation policy for restricted-mode interactive editing is handled
-  separately in the subsequent restricted-mode task.
+    restart); the caller must explicitly open a new session. By contrast, if the
+    child `lean --worker` crashes (for example due to a stack overflow) while
+    the `lean --server` watchdog stays alive, Lean replies to the in-flight
+    `waitForDiagnostics` request with a JSON-RPC error (`workerCrashed` or
+    `workerExited`) and silently restarts `lean --worker` on the next
+    `didChange` without emitting `IncrementalStateLost`. On the host,
+    `SettledSourceResponse::outcome` is still `Completed` while `body["error"]`
+    is non-null (`server_rpc_error()` is `Some(_)` and `is_completed_ok()` is
+    `false`); callers must therefore inspect `server_rpc_error()` or
+    `is_completed_ok()` rather than treating `Completed` as clean elaboration or
+    intact incremental state.
+- **Untrusted elaboration output and restricted-mode boundary**:
+  - Both `inc-<job_id>/` and `blobs-inc-<job_id>/` are writable by the worker
+    job user, so arbitrary Lean metaprograms running during elaboration can
+    forge diagnostic, progress, and response blobs together with matching
+    SHA-256 descriptors. Length and SHA-256 checks verify integrity against
+    corruption or truncation only, **not** authenticity; every diagnostic,
+    progress update, and response body returned by an interactive session is
+    **untrusted elaboration output** and is never a proof-checking verdict.
+  - Interactive `lean --server` sessions run arbitrary metaprograms during
+    editing and do **not** run `krino-build`'s pre-elaboration syntax check (see
+    [restricted-mode.md](../build/restricted-mode.md)). Opening an interactive
+    session directly in restricted mode would therefore bypass that syntax
+    check; restricted-mode interactive admission and isolation are not yet
+    implemented.
 
 ## Incremental lookback isolation and cross-unit boundaries
 
@@ -159,50 +214,63 @@ inserts `section _krino_hdr\nend _krino_hdr\n` after the header and
 ## Three-tier cancellation semantics and defaults
 
 `SourceElabSession` does not expose a bare version-advance method.
-`apply_source_edit` pre-checks the JSON-escaped LSP frame size, writes
-`src-blob-<seq>.txt` and `req-blob-<seq>.json` first, atomically writes
-`blobs-inc-<job_id>/latest-source-version.txt`, and calls
+`apply_source_edit` checks `close_reason()` and pre-checks the JSON-escaped LSP
+frame size, writes `src-blob-<seq>.txt` and `req-blob-<seq>.json` first,
+atomically writes `blobs-inc-<job_id>/latest-source-version.txt`, and calls
 `InteractiveElabSession::advance_versions` and `submit_request`. Failures before
 `advance_versions` succeeds roll back written files and the version marker; if
 `submit_request` fails after `advance_versions` succeeded, only the written
 blobs are removed while the advanced version remains aligned with the session.
-On the worker side, `krino-source-worker` lists `cancel-*.txt` **before**
-reading `latest-source-version.txt`: because the host always updates the version
-marker before `advance_versions` emits any superseding `cancel-*.txt`, any
-superseding cancel observed by the worker is guaranteed to read the newer
-version, cleanly separating explicit user cancellation from version superseding
-without races:
+On the worker side, `krino-source-worker` polls host requests and cancellations
+during both the `initialize` handshake loop and the main loop, listing
+`cancel-*.txt` **before** reading `latest-source-version.txt`: because the host
+always updates the version marker before `advance_versions` emits any
+superseding `cancel-*.txt`, any superseding cancel observed by the worker is
+guaranteed to read the newer version, separating explicit user cancellation from
+version superseding without races:
 
-1. **User cancel (queued or responsive)**: if the request has not been forwarded
-   to `lean --server`, the worker immediately replies `status=cancelled`. Once
-   forwarded, the worker sends `$/cancelRequest` and waits for a real reply from
-   Lean (never fabricating `cancelled` while elaboration is blocked). The worker
-   process stays alive and preserves incremental snapshots.
+1. **User cancel (queued or finishing within grace)**: if the request has not
+   yet been forwarded to `lean --server` (including while the initial
+   `initialize` handshake is still in progress), the worker immediately replies
+   `status=cancelled`. Once `textDocument/waitForDiagnostics` has been forwarded
+   to `lean --server`, the worker sends `$/cancelRequest` and waits for a real
+   reply from Lean (never fabricating `cancelled` while elaboration is running).
+   In Lean 4.37.1, `$/cancelRequest` on `waitForDiagnostics` does **not**
+   interrupt in-progress elaboration (`handleWaitForDiagnostics` waits for
+   remaining commands to finish before returning `requestCancelled`). Tier 1
+   therefore preserves the worker process and incremental snapshots **only**
+   when the request is still queued or when remaining elaboration finishes
+   within `request_cancel_grace_ns`.
 2. **Superseded by newer source edit (`apply_source_edit`)**: once the newer
    version's `textDocument/didChange` is sent to `lean --server`, the worker
-   forwards `$/cancelRequest` for the older wait and immediately writes
-   `status=cancelled` for the superseded request (meaning the worker is no
-   longer waiting on the old request, not claiming that uncooperative old
-   elaboration stopped). Unchanged prefix commands reuse snapshots without
-   triggering `HungRequest`; any uncooperative background elaboration thread
-   (e.g., `IO.sleep`) remains bounded by the worker's cgroup memory and lifetime
-   budgets.
-3. **Hung user cancel (uncooperative elaboration)**: because tier 1 never
-   fabricates `cancelled`, exceeding `request_cancel_grace_ns` triggers
-   `RestartReason::HungRequest`, tearing down the full process tree
-   (`krino-source-worker`, `lean --server` watchdog, and `setsid`
+   forwards `$/cancelRequest` (if not already sent) for every older in-flight
+   wait (whether marked `superseded` or already `user_cancelled`) and
+   immediately writes `status=cancelled` (meaning the worker is no longer
+   waiting on the old request, not claiming that old elaboration stopped). If a
+   superseding edit is itself cancelled while still queued, any orphaned
+   in-flight `superseded` wait is settled immediately with `$/cancelRequest` and
+   `status=cancelled` so it cannot trip `HungRequest`. Unchanged prefix commands
+   reuse snapshots without triggering `HungRequest`; any lingering background
+   elaboration thread remains bounded only by configured cgroup memory (when
+   `memory_hard_bytes` is `Some(_)`) and worker lifetime budgets.
+3. **Cancel grace exceeded (`HungRequest` teardown)**: because tier 1 never
+   fabricates `cancelled`, any forwarded user cancel whose remaining elaboration
+   exceeds `request_cancel_grace_ns`—whether due to uncooperative `IO` or normal
+   slow elaboration—triggers `RestartReason::HungRequest`, tearing down the full
+   process tree (`krino-source-worker`, `lean --server` watchdog, and `setsid`
    `lean --worker`) via `cgroup.kill` (`TeardownScope::ProcessTreeConfirmed`),
-   emitting `ElabSessionNotice::IncrementalStateLost`, and starting a fresh
-   incarnation up to `max_restarts`. Because the replacement worker starts with
-   no open document, callers must re-submit the current problem via
-   `apply_source_edit` after observing `IncrementalStateLost`.
+   settling in-flight requests as `ElabRequestOutcome::LostToRestart`, emitting
+   `ElabSessionNotice::IncrementalStateLost`, and starting a fresh incarnation
+   up to `max_restarts`. Because the replacement worker starts with no open
+   document, callers must re-submit the current problem via `apply_source_edit`
+   after observing `IncrementalStateLost`.
 
 Production defaults:
 
 - `DEFAULT_REQUEST_CANCEL_GRACE_NS = 2_000_000_000` (`2 s`).
-- `DEFAULT_MAX_RESTARTS = 3` (cumulative per session, never resets).
-  Force-stopping an uncooperative elaboration via tier 3 consumes one restart;
-  once exhausted, `InteractiveElabSession` permanently closes with
+- `DEFAULT_MAX_RESTARTS = 3` (cumulative per session, never resets). Each tier 3
+  `HungRequest` teardown consumes one restart; on the 4th cumulative restart,
+  `InteractiveElabSession` permanently closes with
   `SessionCloseReason::RestartLimitExceeded`, and callers should report the
   loss of incremental state to the user and explicitly open a new session if
   desired.

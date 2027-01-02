@@ -32,7 +32,8 @@ pub const MAX_JSON_NODES: usize = 262_144;
 
 const ERROR_PREVIEW_BYTES: usize = 64;
 
-pub(crate) fn truncate_for_error(raw: &str) -> String {
+/// Debug-escapes and truncates untrusted text to a safe preview for errors.
+pub fn truncate_for_error(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(ERROR_PREVIEW_BYTES + 3));
     for ch in raw.chars() {
         let mut piece = String::with_capacity(10);

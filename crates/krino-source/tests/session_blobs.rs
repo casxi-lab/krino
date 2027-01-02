@@ -14,15 +14,19 @@ use std::thread;
 
 use krino_job::{
     BackendEvent, ControllableBackend, ElabRequestId, ElabRequestOutcome, ElabResponseKind,
-    ElabSessionConfig, ElabTransport, FailureReason, FinishReport, JobBudget, JobId, JobLayer,
-    ManualClock, SnapshotDigest,
+    ElabSessionConfig, ElabSessionError, ElabTransport, FailureReason, FinishReport, JobBudget,
+    JobId, JobLayer, ManualClock, SessionCloseReason, SnapshotDigest,
 };
 use krino_source::{
     BlobDescriptor, BlobIncarnationDir, JsonValue, LATEST_SOURCE_VERSION_FILE,
-    MAX_ASSEMBLED_TEXT_BYTES, MAX_BLOB_FILES, MAX_NOTIFICATION_FILE_BYTES, NormalizedSource,
-    ProblemHeader, ProblemSnapshot, ProblemUnit, ServerNotification, SourceElabSession,
-    SourceElabTransport, SourceSessionError, assemble_problem,
-    lsp::{build_did_open_notification, build_initialize_request, json_obj},
+    MAX_ASSEMBLED_TEXT_BYTES, MAX_BLOB_FILES, MAX_LSP_FRAME_BYTES, MAX_NOTIFICATION_FILE_BYTES,
+    NormalizedSource, ProblemHeader, ProblemSnapshot, ProblemUnit, ServerNotification,
+    SettledSourceResponse, SourceElabSession, SourceElabTransport, SourceSessionError,
+    assemble_problem, estimated_sync_lsp_frame_len,
+    lsp::{
+        build_did_change_full_notification, build_did_open_notification, build_initialize_request,
+        json_obj,
+    },
     read_verified_blob, read_verified_raw_bytes, write_file_atomic, write_response_blob,
 };
 
@@ -275,7 +279,7 @@ fn apply_source_edit_rolls_back_blobs_and_version_on_failure() {
             .trim(),
         "1"
     );
-    sess.cleanup_transport();
+    assert!(sess.cleanup_transport().is_empty());
 }
 
 #[test]
@@ -313,7 +317,303 @@ fn apply_source_edit_rejects_control_char_escaped_frame_over_16mib() {
     let ok_prob = make_test_problem(&[("u1", "theorem ok : True := trivial\n")]);
     let sub = sess.apply_source_edit(&mut layer, &ok_prob).unwrap();
     assert_eq!(sub.source_version, 1);
-    sess.cleanup_transport();
+    assert!(sess.cleanup_transport().is_empty());
+}
+
+#[test]
+fn estimated_sync_lsp_frame_len_matches_serializer_and_exact_16mib_boundary() {
+    let uri = "file:///Problem.lean";
+    let mut samples = vec![
+        String::new(),
+        "theorem ok : True := trivial\n".to_owned(),
+        "quote\"backslash\\bs\u{0008}ff\u{000C}nl\ncr\rtab\t".to_owned(),
+        "utf8: café → ∀ α, α = α 🦀\n".to_owned(),
+    ];
+    let mut all_c0 = String::new();
+    for b in 0u8..0x20 {
+        all_c0.push(b as char);
+    }
+    samples.push(all_c0);
+
+    for (idx, text) in samples.iter().enumerate() {
+        let ver = (idx + 1) as u64;
+        let open_len = build_did_open_notification(uri, ver as i64, text)
+            .to_json_string()
+            .len();
+        let change_len = build_did_change_full_notification(uri, ver as i64, text)
+            .to_json_string()
+            .len();
+        assert_eq!(
+            estimated_sync_lsp_frame_len(uri, ver, text),
+            open_len.max(change_len),
+            "estimated_sync_lsp_frame_len mismatch on sample {idx}"
+        );
+    }
+
+    // Construct a problem whose estimated LSP frame length equals MAX_LSP_FRAME_BYTES to the
+    // exact byte, then add a single ASCII byte to cross MAX_LSP_FRAME_BYTES + 1.
+    let mut ctrl_unit = String::with_capacity(925_700);
+    for _ in 0..226 {
+        for _ in 0..4095 {
+            ctrl_unit.push('\x01');
+        }
+        ctrl_unit.push('\n');
+    }
+    let mut u3_base = String::with_capacity(900_000);
+    for _ in 0..200 {
+        for _ in 0..4095 {
+            u3_base.push('\x01');
+        }
+        u3_base.push('\n');
+    }
+    loop {
+        let probe = make_test_problem(&[("u1", &ctrl_unit), ("u2", &ctrl_unit), ("u3", &u3_base)]);
+        let asm = assemble_problem(&probe).unwrap();
+        let est = estimated_sync_lsp_frame_len(uri, 1, asm.text());
+        if MAX_LSP_FRAME_BYTES - est < 25_000 {
+            break;
+        }
+        for _ in 0..4095 {
+            u3_base.push('\x01');
+        }
+        u3_base.push('\n');
+    }
+    loop {
+        let probe = make_test_problem(&[("u1", &ctrl_unit), ("u2", &ctrl_unit), ("u3", &u3_base)]);
+        let asm = assemble_problem(&probe).unwrap();
+        let est = estimated_sync_lsp_frame_len(uri, 1, asm.text());
+        if MAX_LSP_FRAME_BYTES - est < 3_000 {
+            break;
+        }
+        for _ in 0..400 {
+            u3_base.push('\x01');
+        }
+        u3_base.push('\n');
+    }
+    let probe = make_test_problem(&[("u1", &ctrl_unit), ("u2", &ctrl_unit), ("u3", &u3_base)]);
+    let deficit = MAX_LSP_FRAME_BYTES
+        - estimated_sync_lsp_frame_len(uri, 1, assemble_problem(&probe).unwrap().text());
+    // End u3 with `\n` (2 JSON-escaped bytes) so assemble_problem does not append a synthetic `\n`.
+    let mut u3_exact = u3_base.clone();
+    for _ in 0..(deficit - 2) {
+        u3_exact.push('a');
+    }
+    u3_exact.push('\n');
+    let mut u3_over = u3_base;
+    for _ in 0..(deficit - 1) {
+        u3_over.push('a');
+    }
+    u3_over.push('\n');
+
+    let exact_prob =
+        make_test_problem(&[("u1", &ctrl_unit), ("u2", &ctrl_unit), ("u3", &u3_exact)]);
+    let over_prob = make_test_problem(&[("u1", &ctrl_unit), ("u2", &ctrl_unit), ("u3", &u3_over)]);
+    assert_eq!(
+        estimated_sync_lsp_frame_len(uri, 1, assemble_problem(&exact_prob).unwrap().text()),
+        MAX_LSP_FRAME_BYTES
+    );
+    assert_eq!(
+        estimated_sync_lsp_frame_len(uri, 1, assemble_problem(&over_prob).unwrap().text()),
+        MAX_LSP_FRAME_BYTES + 1
+    );
+
+    let (mut layer, mut sess, _job) = open_controllable_session("krino-source-exact-16mib");
+    let over_err = sess.apply_source_edit(&mut layer, &over_prob).unwrap_err();
+    assert!(
+        matches!(over_err, SourceSessionError::BlobLimitExceeded(_)),
+        "expected MAX_LSP_FRAME_BYTES + 1 rejection, got: {over_err:?}"
+    );
+    let exact_sub = sess
+        .apply_source_edit(&mut layer, &exact_prob)
+        .expect("exact MAX_LSP_FRAME_BYTES must be accepted");
+    assert_eq!(exact_sub.source_version, 1);
+    assert!(sess.cleanup_transport().is_empty());
+}
+
+#[test]
+fn untrusted_error_strings_and_overflow_method_are_escaped_and_truncated() {
+    let payload = format!("\x1b[31m{}", "X".repeat(200));
+
+    // 1. BlobDescriptor::decode escapes and bounds untrusted descriptor text.
+    let desc_err = BlobDescriptor::decode(&payload).unwrap_err().to_string();
+    assert!(!desc_err.contains('\x1b'), "raw ESC leaked: {desc_err:?}");
+    assert!(
+        desc_err.contains("\\u{1b}"),
+        "expected escaped ESC: {desc_err}"
+    );
+    assert!(desc_err.contains("..."), "expected truncation: {desc_err}");
+    assert!(
+        desc_err.len() < 160,
+        "unbounded error length: {}",
+        desc_err.len()
+    );
+
+    // 2. Unknown notification method and Overflowed.method are escaped and bounded.
+    let root = TempDir::new("escape-notifs");
+    let mut blobs = BlobIncarnationDir::new(root.0.clone());
+    let job = JobId::new(1).unwrap();
+    let dir = blobs.prepare(job).unwrap();
+
+    let overflow_json = json_obj(vec![
+        ("overflow", JsonValue::Bool(true)),
+        ("method", JsonValue::String(payload.clone())),
+        ("bytes", JsonValue::uint(999)),
+    ]);
+    write_file_atomic(
+        &dir,
+        "notif-00000001.json",
+        overflow_json.to_json_string().as_bytes(),
+    )
+    .unwrap();
+    let drained = blobs.poll_notifications().unwrap();
+    assert_eq!(drained.len(), 1);
+    match &drained[0] {
+        ServerNotification::Overflowed { method, bytes } => {
+            assert_eq!(*bytes, 999);
+            assert!(!method.contains('\x1b'), "raw ESC in Overflowed.method");
+            assert!(method.contains("\\u{1b}"), "expected escaped ESC: {method}");
+            assert!(method.contains("..."), "expected truncation: {method}");
+            assert!(method.len() <= 67);
+        }
+        other => panic!("expected Overflowed, got {other:?}"),
+    }
+
+    let unknown_notif = json_obj(vec![
+        ("method", JsonValue::String(payload.clone())),
+        ("params", json_obj(vec![])),
+    ]);
+    write_file_atomic(
+        &dir,
+        "notif-00000002.json",
+        unknown_notif.to_json_string().as_bytes(),
+    )
+    .unwrap();
+    let unk_err = blobs.poll_notifications().unwrap_err().to_string();
+    assert!(!unk_err.contains('\x1b'), "raw ESC leaked: {unk_err:?}");
+    assert!(
+        unk_err.contains("\\u{1b}"),
+        "expected escaped ESC: {unk_err}"
+    );
+    assert!(unk_err.contains("..."), "expected truncation: {unk_err}");
+    assert!(unk_err.len() < 160);
+
+    blobs.finish(job);
+}
+
+#[test]
+fn read_side_security_rejects_bad_names_lengths_symlinks_and_preexisting_dir() {
+    // 1. Table-driven BlobDescriptor::decode rejections (path traversal, separators,
+    //    leading dots, colons, overlong names, malformed version/sha256).
+    let good_sha = "a".repeat(64);
+    let long_name = "a".repeat(129);
+    let bad_names = [
+        "../escape",
+        "a/b.json",
+        "a\\b.json",
+        ".hidden",
+        "bad:name.json",
+        "",
+        long_name.as_str(),
+    ];
+    for name in bad_names {
+        let raw = format!("v1:req:{name}:10:{good_sha}");
+        assert!(
+            matches!(
+                BlobDescriptor::decode(&raw),
+                Err(SourceSessionError::Protocol(_))
+            ),
+            "expected Protocol error for unsafe blob filename {name:?}"
+        );
+    }
+    assert!(matches!(
+        BlobDescriptor::decode(&format!("v2:req:ok.json:10:{good_sha}")),
+        Err(SourceSessionError::Protocol(_))
+    ));
+    assert!(matches!(
+        BlobDescriptor::decode("v1:req:ok.json:10:not-a-sha"),
+        Err(SourceSessionError::Protocol(_))
+    ));
+
+    // 2. read_verified_raw_bytes rejects byte_len > max_bytes and wrong byte_len even with
+    //    matching SHA-256 on disk.
+    let root = TempDir::new("read-sec");
+    let mut blobs = BlobIncarnationDir::new(root.0.clone());
+    let job1 = JobId::new(1).unwrap();
+    let dir = blobs.prepare(job1).unwrap();
+    let src_desc = blobs.write_source_blob_named(1, "hello world").unwrap();
+    assert!(matches!(
+        read_verified_raw_bytes(&dir, &src_desc, src_desc.byte_len - 1),
+        Err(SourceSessionError::BlobLimitExceeded(_))
+    ));
+    let mut wrong_len_desc = src_desc.clone();
+    wrong_len_desc.byte_len += 1;
+    assert!(matches!(
+        read_verified_raw_bytes(&dir, &wrong_len_desc, 4096),
+        Err(SourceSessionError::Protocol(_))
+    ));
+
+    // 3. BlobIncarnationDir::prepare rejects pre-existing directory or regular file.
+    let pre_dir_job = JobId::new(2).unwrap();
+    fs::create_dir(root.0.join("blobs-inc-2")).unwrap();
+    let mut blobs2 = BlobIncarnationDir::new(root.0.clone());
+    assert!(matches!(
+        blobs2.prepare(pre_dir_job),
+        Err(SourceSessionError::Protocol(_))
+    ));
+    let pre_file_job = JobId::new(3).unwrap();
+    fs::write(root.0.join("blobs-inc-3"), b"not a dir").unwrap();
+    assert!(matches!(
+        blobs2.prepare(pre_file_job),
+        Err(SourceSessionError::Protocol(_))
+    ));
+
+    // 4. Unix symlink rejections: blob symlink, pre-existing dir symlink, and notification
+    //    symlink (target untouched, error latched across polls).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = TempDir::new("read-sec-outside");
+        let secret_path = outside.0.join("secret.txt");
+        fs::write(&secret_path, b"secret-contents").unwrap();
+
+        let link_blob = dir.join("sym-blob.txt");
+        symlink(&secret_path, &link_blob).unwrap();
+        let sym_desc = BlobDescriptor {
+            kind: "src".to_owned(),
+            filename: "sym-blob.txt".to_owned(),
+            byte_len: b"secret-contents".len(),
+            sha256_hex: good_sha.clone(),
+        };
+        assert!(matches!(
+            read_verified_raw_bytes(&dir, &sym_desc, 4096),
+            Err(SourceSessionError::Protocol(_))
+        ));
+        assert_eq!(fs::read(&secret_path).unwrap(), b"secret-contents");
+
+        let pre_sym_job = JobId::new(4).unwrap();
+        symlink(&outside.0, root.0.join("blobs-inc-4")).unwrap();
+        assert!(matches!(
+            blobs2.prepare(pre_sym_job),
+            Err(SourceSessionError::Protocol(_))
+        ));
+
+        let (mut layer, mut sess, _sjob) = open_controllable_session("krino-source-sym-notif");
+        let sblobs = sess.transport().blobs().active_dir().unwrap().to_path_buf();
+        symlink(&secret_path, sblobs.join("notif-00000001.json")).unwrap();
+        let err1 = sess.poll(&mut layer).unwrap_err();
+        assert!(matches!(err1, SourceSessionError::Protocol(_)));
+        let err2 = sess.poll(&mut layer).unwrap_err();
+        assert_eq!(err2, err1, "symlink notification error must latch");
+        assert!(
+            secret_path.exists() && fs::read(&secret_path).unwrap() == b"secret-contents",
+            "symlink notification target must neither be read nor deleted"
+        );
+        sess.close(&mut layer);
+        assert!(sess.cleanup_transport().is_empty());
+    }
+
+    blobs.finish(job1);
 }
 
 #[test]
@@ -381,11 +681,12 @@ fn transport_rejects_unexpected_resp_id_mismatched_filename_and_preserves_comple
         "mismatched filename must not delete latest-source-version.txt"
     );
     transport.finish_incarnation(job);
-    transport.cleanup_all();
+    assert!(transport.cleanup_all().is_empty());
 
     // 3. ControllableBackend: worker writes Ok response blob + resp-1.txt and immediately crashes
-    //    within the same poll() call -> Completed outcome MUST still carry its verified body and
-    //    the session closes without leaking retained bodies.
+    //    within the same poll() call -> Completed outcome MUST still carry its verified body,
+    //    close_reason() exposes FatalWorkerExit, and subsequent apply_source_edit returns
+    //    Session(Closed(FatalWorkerExit(_))) without touching blobs.
     let (mut layer, mut sess, sjob) = open_controllable_session("krino-source-crash-after-ok");
     let prob = make_test_problem(&[("u1", "theorem ok : True := trivial\n")]);
     let sub = sess.apply_source_edit(&mut layer, &prob).unwrap();
@@ -419,20 +720,32 @@ fn transport_rejects_unexpected_resp_id_mismatched_filename_and_preserves_comple
         sess.is_closed(),
         "session must close on FatalWorkerExit after worker crash"
     );
+    assert!(matches!(
+        sess.close_reason(),
+        Some(SessionCloseReason::FatalWorkerExit(_))
+    ));
     let settled = sess.drain_settled();
     assert_eq!(settled.len(), 1);
     assert_eq!(settled[0].request_id, sub.request_id);
-    assert!(matches!(
-        settled[0].outcome,
-        ElabRequestOutcome::Completed { .. }
-    ));
+    assert!(settled[0].is_completed_ok());
+    assert!(settled[0].server_rpc_error().is_none());
     assert_eq!(
         settled[0].body,
         Some(resp_body),
         "Completed response must retain verified body across finish_incarnation"
     );
     assert_eq!(sess.transport().verified_resp_body_count(), 0);
-    sess.cleanup_transport();
+    let closed_edit_err = sess.apply_source_edit(&mut layer, &prob).unwrap_err();
+    assert!(
+        matches!(
+            closed_edit_err,
+            SourceSessionError::Session(ElabSessionError::Closed(
+                SessionCloseReason::FatalWorkerExit(_)
+            ))
+        ),
+        "expected Session(Closed(FatalWorkerExit)), got: {closed_edit_err:?}"
+    );
+    assert!(sess.cleanup_transport().is_empty());
 }
 
 #[test]
@@ -473,6 +786,11 @@ fn notification_mid_batch_error_preserves_prior_and_latches_until_close() {
     assert_eq!(sink.len(), 1);
     assert!(matches!(sink[0], ServerNotification::Diagnostics(_)));
 
+    // Submit a live request before latching so we also verify that poll() continues driving
+    // JobLayer (settling requests and terminal worker transitions) even while latched.
+    let prob = make_test_problem(&[("u1", "theorem blocked : True := trivial\n")]);
+    let sub_live = sess.apply_source_edit(&mut layer, &prob).unwrap();
+
     // Now test session-level preservation + sticky error latching across subsequent polls.
     write_file_atomic(
         &blobs_dir,
@@ -492,23 +810,39 @@ fn notification_mid_batch_error_preserves_prior_and_latches_until_close() {
     // keep returning the exact same latched error until close().
     let err2 = sess.poll(&mut layer).unwrap_err();
     assert_eq!(err2, err1);
-    let prob = make_test_problem(&[("u1", "theorem blocked : True := trivial\n")]);
     assert_eq!(sess.apply_source_edit(&mut layer, &prob).unwrap_err(), err1);
     assert_eq!(
-        sess.cancel_request(&mut layer, ElabRequestId::new(1).unwrap())
+        sess.cancel_request(&mut layer, sub_live.request_id)
             .unwrap_err(),
         err1
     );
 
-    // Calling close clears the latch gate so shutdown polling succeeds cleanly.
-    sess.close(&mut layer);
+    // Push a backend terminal event while still latched: poll() must still drive JobLayer to
+    // close on FatalWorkerExit and settle sub_live as Failed while returning err1.
     layer.backend_mut().push_event(BackendEvent::Finished {
         job,
-        report: FinishReport::CompletedOk,
+        report: FinishReport::Failed(FailureReason::WorkerCrash),
     });
+    assert_eq!(sess.poll(&mut layer).unwrap_err(), err1);
+    assert!(sess.is_closed());
+    assert!(matches!(
+        sess.close_reason(),
+        Some(SessionCloseReason::FatalWorkerExit(_))
+    ));
+    let settled = sess.drain_settled();
+    assert_eq!(settled.len(), 1);
+    assert_eq!(settled[0].request_id, sub_live.request_id);
+    assert!(
+        matches!(settled[0].outcome, ElabRequestOutcome::Failed(_)),
+        "expected Failed outcome on FatalWorkerExit, got: {:?}",
+        settled[0].outcome
+    );
+
+    // Calling close clears the latch gate so shutdown polling succeeds cleanly.
+    sess.close(&mut layer);
     assert!(sess.poll(&mut layer).is_ok());
     assert!(sess.is_closed());
-    sess.cleanup_transport();
+    assert!(sess.cleanup_transport().is_empty());
 }
 
 #[test]
@@ -555,7 +889,7 @@ fn finish_incarnation_preserves_prior_notifications_and_latches_error() {
     assert!(matches!(preserved[0], ServerNotification::Diagnostics(_)));
     let sticky_err = direct_transport.poll_notifications_latched().unwrap_err();
     assert!(matches!(sticky_err, SourceSessionError::Protocol(_)));
-    direct_transport.cleanup_all();
+    assert!(direct_transport.cleanup_all().is_empty());
 
     // Also verify SourceElabSession keeps returning a latched error even if the worker exits
     // (closing the underlying elab session via FatalWorkerExit) until close() is called.
@@ -577,7 +911,7 @@ fn finish_incarnation_preserves_prior_notifications_and_latches_error() {
     assert_eq!(err2, err1);
     sess.close(&mut layer);
     assert!(sess.poll(&mut layer).is_ok());
-    sess.cleanup_transport();
+    assert!(sess.cleanup_transport().is_empty());
 }
 
 #[cfg(unix)]
@@ -753,7 +1087,15 @@ mod unix_worker_tests {
         .unwrap();
     }
 
+    fn blocked_lake_sentinel(inc_dir: &Path) -> PathBuf {
+        inc_dir
+            .parent()
+            .unwrap_or(inc_dir)
+            .join("no-lake-sentinel-missing")
+    }
+
     fn spawn_worker(inc_dir: &Path, blobs_dir: &Path, mock_lean: &Path) -> Child {
+        let blocked = blocked_lake_sentinel(inc_dir);
         Command::new(env!("CARGO_BIN_EXE_krino-source-worker"))
             .args([
                 "--session-dir",
@@ -762,12 +1104,38 @@ mod unix_worker_tests {
                 &blobs_dir.to_string_lossy(),
                 "--lean-bin",
                 &mock_lean.to_string_lossy(),
+                "--lake-blocked-path",
+                &blocked.to_string_lossy(),
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("spawn krino-source-worker")
+    }
+
+    fn run_worker_output(
+        inc_dir: &Path,
+        blobs_dir: &Path,
+        mock_lean: &Path,
+    ) -> std::process::Output {
+        let blocked = blocked_lake_sentinel(inc_dir);
+        Command::new(env!("CARGO_BIN_EXE_krino-source-worker"))
+            .args([
+                "--session-dir",
+                &inc_dir.to_string_lossy(),
+                "--blobs-dir",
+                &blobs_dir.to_string_lossy(),
+                "--lean-bin",
+                &mock_lean.to_string_lossy(),
+                "--lake-blocked-path",
+                &blocked.to_string_lossy(),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .expect("run krino-source-worker")
     }
 
     fn wait_for_file(child: &mut Child, path: &Path, timeout: Duration) -> String {
@@ -1222,40 +1590,39 @@ mod unix_worker_tests {
                 s.starts_with("notif-") && s.ends_with(".json")
             })
             .count();
-        assert!(
-            notif_file_count <= 66,
-            "expected at most 66 notification files on disk, got {notif_file_count}"
+        assert_eq!(
+            notif_file_count, 66,
+            "expected exactly 66 notification files (64 cap + 2 deferred flushed before resp), got {notif_file_count}"
         );
 
         let notifs2 = blobs.poll_notifications().unwrap();
+        assert_eq!(notifs2.len(), 66);
         assert!(
             !notifs2
                 .iter()
                 .any(|n| matches!(n, ServerNotification::Overflowed { .. })),
             "coalesced notifications must not emit Overflowed, got: {notifs2:?}"
         );
-        let last_diag = notifs2.iter().rev().find_map(|n| match n {
-            ServerNotification::Diagnostics(d) => Some(d),
-            _ => None,
-        });
-        assert_eq!(
-            last_diag
-                .and_then(|d| d.diagnostics.first())
-                .map(|d| d.message.as_str()),
-            Some("diag-20"),
-            "expected final coalesced diagnostics 'diag-20', got: {last_diag:?}"
-        );
-        let last_prog = notifs2.iter().rev().find_map(|n| match n {
-            ServerNotification::Progress(p) => Some(p),
-            _ => None,
-        });
-        assert_eq!(
-            last_prog
-                .and_then(|p| p.processing.first())
-                .map(|r| r.range.start.line),
-            Some(199),
-            "expected final coalesced progress line 199, got: {last_prog:?}"
-        );
+        match &notifs2[64] {
+            ServerNotification::Progress(p) => {
+                assert_eq!(
+                    p.processing.first().map(|r| r.range.start.line),
+                    Some(199),
+                    "expected second-to-last deferred notification to be progress line 199, got: {p:?}"
+                );
+            }
+            other => panic!("expected Progress(199) at index 64, got: {other:?}"),
+        }
+        match &notifs2[65] {
+            ServerNotification::Diagnostics(d) => {
+                assert_eq!(
+                    d.diagnostics.first().map(|diag| diag.message.as_str()),
+                    Some("diag-20"),
+                    "expected final deferred notification to be diag-20 in arrival order, got: {d:?}"
+                );
+            }
+            other => panic!("expected Diagnostics(diag-20) at index 65, got: {other:?}"),
+        }
 
         write_file_atomic(&inc_dir, "shutdown.txt", b"shutdown\n").unwrap();
         let status = child.wait().expect("wait worker");
@@ -1283,20 +1650,7 @@ mod unix_worker_tests {
         fs::set_permissions(&mock_lean, fs::Permissions::from_mode(0o700)).unwrap();
 
         let start = Instant::now();
-        let out = Command::new(env!("CARGO_BIN_EXE_krino-source-worker"))
-            .args([
-                "--session-dir",
-                &inc_dir.to_string_lossy(),
-                "--blobs-dir",
-                &blobs_dir.to_string_lossy(),
-                "--lean-bin",
-                &mock_lean.to_string_lossy(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .expect("run krino-source-worker");
+        let out = run_worker_output(&inc_dir, &blobs_dir, &mock_lean);
         let elapsed = start.elapsed();
 
         if let Ok(pid_str) = fs::read_to_string(&sleep_pid_path)
@@ -1454,20 +1808,7 @@ mod unix_worker_tests {
                 let _ = read_raw_lsp_frame(r);
             });
 
-            let out = Command::new(env!("CARGO_BIN_EXE_krino-source-worker"))
-                .args([
-                    "--session-dir",
-                    &inc_dir.to_string_lossy(),
-                    "--blobs-dir",
-                    &blobs_dir.to_string_lossy(),
-                    "--lean-bin",
-                    &mock.script_path.to_string_lossy(),
-                ])
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .expect("run krino-source-worker");
+            let out = run_worker_output(&inc_dir, &blobs_dir, &mock.script_path);
 
             assert!(
                 !out.status.success(),
@@ -1518,20 +1859,7 @@ mod unix_worker_tests {
             let _ = read_raw_lsp_frame(r);
         });
 
-        let out = Command::new(env!("CARGO_BIN_EXE_krino-source-worker"))
-            .args([
-                "--session-dir",
-                &inc_dir.to_string_lossy(),
-                "--blobs-dir",
-                &blobs_dir.to_string_lossy(),
-                "--lean-bin",
-                &mock.script_path.to_string_lossy(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .expect("run krino-source-worker");
+        let out = run_worker_output(&inc_dir, &blobs_dir, &mock.script_path);
 
         assert!(
             !out.status.success(),
@@ -1575,20 +1903,7 @@ mod unix_worker_tests {
         fs::write(&mock_lean, script).unwrap();
         fs::set_permissions(&mock_lean, fs::Permissions::from_mode(0o700)).unwrap();
 
-        let out = Command::new(env!("CARGO_BIN_EXE_krino-source-worker"))
-            .args([
-                "--session-dir",
-                &inc_dir.to_string_lossy(),
-                "--blobs-dir",
-                &blobs_dir.to_string_lossy(),
-                "--lean-bin",
-                &mock_lean.to_string_lossy(),
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .expect("run krino-source-worker");
+        let out = run_worker_output(&inc_dir, &blobs_dir, &mock_lean);
 
         assert!(
             !out.status.success(),
@@ -1600,5 +1915,840 @@ mod unix_worker_tests {
             "expected framing error stderr, got: {stderr}"
         );
         blobs.finish(job);
+    }
+
+    #[test]
+    fn worker_cli_requires_lake_blocked_path_and_rejects_existing_sentinel() {
+        let root = TempDir::new("worker-lake-cli");
+        let inc_dir = root.0.join("inc-1");
+        let blobs_dir = root.0.join("blobs-inc-1");
+        fs::create_dir_all(&inc_dir).unwrap();
+        fs::create_dir_all(&blobs_dir).unwrap();
+        let fake_lean = root.0.join("fake-lean.sh");
+        fs::write(&fake_lean, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_lean, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Missing both --lake-blocked-path and --allow-lake-for-tests -> exit code 2.
+        let out_missing = Command::new(env!("CARGO_BIN_EXE_krino-source-worker"))
+            .args([
+                "--session-dir",
+                &inc_dir.to_string_lossy(),
+                "--blobs-dir",
+                &blobs_dir.to_string_lossy(),
+                "--lean-bin",
+                &fake_lean.to_string_lossy(),
+            ])
+            .output()
+            .expect("run worker missing flag");
+        assert_eq!(out_missing.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&out_missing.stderr).contains("--lake-blocked-path"),
+            "stderr={}",
+            String::from_utf8_lossy(&out_missing.stderr)
+        );
+
+        // 2. Both flags together -> exit code 2.
+        let missing_sentinel = root.0.join("absent-lake");
+        let out_both = Command::new(env!("CARGO_BIN_EXE_krino-source-worker"))
+            .args([
+                "--session-dir",
+                &inc_dir.to_string_lossy(),
+                "--blobs-dir",
+                &blobs_dir.to_string_lossy(),
+                "--lean-bin",
+                &fake_lean.to_string_lossy(),
+                "--lake-blocked-path",
+                &missing_sentinel.to_string_lossy(),
+                "--allow-lake-for-tests",
+            ])
+            .output()
+            .expect("run worker both flags");
+        assert_eq!(out_both.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&out_both.stderr).contains("mutually exclusive"),
+            "stderr={}",
+            String::from_utf8_lossy(&out_both.stderr)
+        );
+
+        // 3. Existing sentinel path -> exits non-zero before launching lean.
+        let existing_sentinel = root.0.join("existing-lake");
+        fs::write(&existing_sentinel, b"poison").unwrap();
+        let out_exists = Command::new(env!("CARGO_BIN_EXE_krino-source-worker"))
+            .args([
+                "--session-dir",
+                &inc_dir.to_string_lossy(),
+                "--blobs-dir",
+                &blobs_dir.to_string_lossy(),
+                "--lean-bin",
+                &fake_lean.to_string_lossy(),
+                "--lake-blocked-path",
+                &existing_sentinel.to_string_lossy(),
+            ])
+            .output()
+            .expect("run worker existing sentinel");
+        assert!(!out_exists.status.success());
+        assert!(
+            String::from_utf8_lossy(&out_exists.stderr).contains("must not exist"),
+            "stderr={}",
+            String::from_utf8_lossy(&out_exists.stderr)
+        );
+    }
+
+    #[test]
+    fn worker_settles_orphan_superseded_and_user_cancelled_then_edited_without_hang() {
+        // Sub-case A: A is in-flight, B (v2) is submitted and immediately cancelled before
+        // dispatch -> BOTH A and B settle cancelled immediately without waiting for Lean's
+        // reply to A, and C (v3) completes on the same worker PID.
+        {
+            let root = TempDir::new("worker-edit-cancel-orphan");
+            let inc_dir = root.0.join("inc-1");
+            fs::create_dir_all(&inc_dir).unwrap();
+            let mut blobs = BlobIncarnationDir::new(root.0.clone());
+            let job = JobId::new(1).unwrap();
+            let blobs_dir = blobs.prepare(job).unwrap();
+
+            let (tx_wait1_seen, rx_wait1_seen) = std::sync::mpsc::channel();
+            let (tx_cancel1_seen, rx_cancel1_seen) = std::sync::mpsc::channel();
+            let mock = FifoMockServer::new(&root.0, None);
+            let server_handle = mock.spawn_handler(move |r, w| {
+                let init = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                let init_id = init.get("id").and_then(JsonValue::as_u64).unwrap();
+                send_raw_lsp_frame(
+                    w,
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":{init_id},"result":{{"capabilities":{{}}}}}}"#
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // initialized
+                let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // didOpen(v1)
+                let wait1 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                let w1_id = wait1.get("id").and_then(JsonValue::as_u64).unwrap();
+                tx_wait1_seen.send(w1_id).unwrap();
+
+                // Expect $/cancelRequest for w1_id (NEVER reply to w1_id!).
+                let cancel1 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                assert_eq!(
+                    cancel1.get("method").and_then(JsonValue::as_str),
+                    Some("$/cancelRequest")
+                );
+                assert_eq!(
+                    cancel1
+                        .get("params")
+                        .and_then(|p| p.get("id"))
+                        .and_then(JsonValue::as_u64),
+                    Some(w1_id)
+                );
+                tx_cancel1_seen.send(()).unwrap();
+
+                // Now handle C (v3) cleanly.
+                let change3 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                assert_eq!(
+                    change3.get("method").and_then(JsonValue::as_str),
+                    Some("textDocument/didChange")
+                );
+                let wait3 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                let w3_id = wait3.get("id").and_then(JsonValue::as_u64).unwrap();
+                send_raw_lsp_frame(
+                    w,
+                    format!(r#"{{"jsonrpc":"2.0","id":{w3_id},"result":{{}}}}"#).as_bytes(),
+                )
+                .unwrap();
+                while let Ok(Some(_)) = read_raw_lsp_frame(r) {}
+            });
+
+            write_file_atomic(&blobs_dir, LATEST_SOURCE_VERSION_FILE, b"1\n").unwrap();
+            write_sync_request(&inc_dir, &blobs, 1, 1, "file:///w.lean", "def v1 := 1\n");
+            let mut child = spawn_worker(&inc_dir, &blobs_dir, &mock.script_path);
+            let _w1_id = rx_wait1_seen
+                .recv_timeout(Duration::from_secs(10))
+                .expect("mock did not receive wait1");
+
+            // Host submits B (v2) and immediately cancels B before worker dispatches B.
+            write_file_atomic(&blobs_dir, LATEST_SOURCE_VERSION_FILE, b"2\n").unwrap();
+            write_sync_request(&inc_dir, &blobs, 2, 2, "file:///w.lean", "def v2 := 2\n");
+            write_file_atomic(&inc_dir, "cancel-1.txt", b"id=1\n").unwrap();
+            write_file_atomic(&inc_dir, "cancel-2.txt", b"id=2\n").unwrap();
+
+            let resp1 = wait_for_file(
+                &mut child,
+                &inc_dir.join("resp-1.txt"),
+                Duration::from_secs(10),
+            );
+            let resp2 = wait_for_file(
+                &mut child,
+                &inc_dir.join("resp-2.txt"),
+                Duration::from_secs(10),
+            );
+            assert!(resp1.contains("status=cancelled"), "resp1={resp1}");
+            assert!(resp2.contains("status=cancelled"), "resp2={resp2}");
+            rx_cancel1_seen
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expected $/cancelRequest for orphaned superseded A");
+
+            write_file_atomic(&blobs_dir, LATEST_SOURCE_VERSION_FILE, b"3\n").unwrap();
+            write_sync_request(&inc_dir, &blobs, 3, 3, "file:///w.lean", "def v3 := 3\n");
+            let resp3 = wait_for_file(
+                &mut child,
+                &inc_dir.join("resp-3.txt"),
+                Duration::from_secs(10),
+            );
+            assert!(resp3.contains("status=ok"), "resp3={resp3}");
+            assert_eq!(parse_pid(&resp1), parse_pid(&resp3));
+
+            write_file_atomic(&inc_dir, "shutdown.txt", b"shutdown\n").unwrap();
+            assert!(child.wait().unwrap().success());
+            server_handle.join().unwrap();
+            blobs.finish(job);
+        }
+
+        // Sub-case B: A is user-cancelled while in-flight, THEN B (v2) arrives before Lean
+        // replies to A -> A settles cancelled on didChange(v2) (no duplicate $/cancelRequest),
+        // and B completes on the same worker PID.
+        {
+            let root = TempDir::new("worker-cancel-then-edit");
+            let inc_dir = root.0.join("inc-1");
+            fs::create_dir_all(&inc_dir).unwrap();
+            let mut blobs = BlobIncarnationDir::new(root.0.clone());
+            let job = JobId::new(1).unwrap();
+            let blobs_dir = blobs.prepare(job).unwrap();
+
+            let (tx_wait1_seen, rx_wait1_seen) = std::sync::mpsc::channel();
+            let (tx_cancel1_seen, rx_cancel1_seen) = std::sync::mpsc::channel();
+            let mock = FifoMockServer::new(&root.0, None);
+            let server_handle = mock.spawn_handler(move |r, w| {
+                let init = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                let init_id = init.get("id").and_then(JsonValue::as_u64).unwrap();
+                send_raw_lsp_frame(
+                    w,
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":{init_id},"result":{{"capabilities":{{}}}}}}"#
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // initialized
+                let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // didOpen(v1)
+                let wait1 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                let w1_id = wait1.get("id").and_then(JsonValue::as_u64).unwrap();
+                tx_wait1_seen.send(()).unwrap();
+
+                // User cancel sends $/cancelRequest once; hold reply to w1_id.
+                let cancel1 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                assert_eq!(
+                    cancel1.get("method").and_then(JsonValue::as_str),
+                    Some("$/cancelRequest")
+                );
+                assert_eq!(
+                    cancel1
+                        .get("params")
+                        .and_then(|p| p.get("id"))
+                        .and_then(JsonValue::as_u64),
+                    Some(w1_id)
+                );
+                tx_cancel1_seen.send(()).unwrap();
+
+                // Next frames must be didChange(v2) followed directly by waitForDiagnostics(v2)
+                // (no duplicate $/cancelRequest for w1_id).
+                let change2 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                assert_eq!(
+                    change2.get("method").and_then(JsonValue::as_str),
+                    Some("textDocument/didChange")
+                );
+                let wait2 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                assert_eq!(
+                    wait2.get("method").and_then(JsonValue::as_str),
+                    Some("textDocument/waitForDiagnostics")
+                );
+                let w2_id = wait2.get("id").and_then(JsonValue::as_u64).unwrap();
+                send_raw_lsp_frame(
+                    w,
+                    format!(r#"{{"jsonrpc":"2.0","id":{w2_id},"result":{{}}}}"#).as_bytes(),
+                )
+                .unwrap();
+                while let Ok(Some(_)) = read_raw_lsp_frame(r) {}
+            });
+
+            write_file_atomic(&blobs_dir, LATEST_SOURCE_VERSION_FILE, b"1\n").unwrap();
+            write_sync_request(&inc_dir, &blobs, 1, 1, "file:///w.lean", "def v1 := 1\n");
+            let mut child = spawn_worker(&inc_dir, &blobs_dir, &mock.script_path);
+            rx_wait1_seen.recv_timeout(Duration::from_secs(10)).unwrap();
+
+            // User cancels req-1 (version stays 1).
+            write_file_atomic(&inc_dir, "cancel-1.txt", b"id=1\n").unwrap();
+            rx_cancel1_seen
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            assert!(
+                !inc_dir.join("resp-1.txt").exists(),
+                "tier-1 user cancel must not fabricate cancelled before Lean replies"
+            );
+
+            // Now submit v2 (host writes no second cancel-1.txt).
+            write_file_atomic(&blobs_dir, LATEST_SOURCE_VERSION_FILE, b"2\n").unwrap();
+            write_sync_request(&inc_dir, &blobs, 2, 2, "file:///w.lean", "def v2 := 2\n");
+            let resp1 = wait_for_file(
+                &mut child,
+                &inc_dir.join("resp-1.txt"),
+                Duration::from_secs(10),
+            );
+            let resp2 = wait_for_file(
+                &mut child,
+                &inc_dir.join("resp-2.txt"),
+                Duration::from_secs(10),
+            );
+            assert!(resp1.contains("status=cancelled"), "resp1={resp1}");
+            assert!(resp2.contains("status=ok"), "resp2={resp2}");
+            assert_eq!(parse_pid(&resp1), parse_pid(&resp2));
+
+            write_file_atomic(&inc_dir, "shutdown.txt", b"shutdown\n").unwrap();
+            assert!(child.wait().unwrap().success());
+            server_handle.join().unwrap();
+            blobs.finish(job);
+        }
+    }
+
+    #[test]
+    fn worker_cancels_queued_request_during_initialize_handshake() {
+        let root = TempDir::new("worker-handshake-cancel");
+        let inc_dir = root.0.join("inc-1");
+        fs::create_dir_all(&inc_dir).unwrap();
+        let mut blobs = BlobIncarnationDir::new(root.0.clone());
+        let job = JobId::new(1).unwrap();
+        let blobs_dir = blobs.prepare(job).unwrap();
+
+        let (tx_init_seen, rx_init_seen) = std::sync::mpsc::channel();
+        let (tx_release_init, rx_release_init) = std::sync::mpsc::channel();
+        let mock = FifoMockServer::new(&root.0, None);
+        let server_handle = mock.spawn_handler(move |r, w| {
+            let init = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+            let init_id = init.get("id").and_then(JsonValue::as_u64).unwrap();
+            tx_init_seen.send(()).unwrap();
+
+            // Hold initialize response until the host confirms resp-1.txt settled cancelled.
+            rx_release_init
+                .recv_timeout(Duration::from_secs(10))
+                .expect("release initialize");
+            send_raw_lsp_frame(
+                w,
+                format!(r#"{{"jsonrpc":"2.0","id":{init_id},"result":{{"capabilities":{{}}}}}}"#)
+                    .as_bytes(),
+            )
+            .unwrap();
+            let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // initialized
+            let open = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+            assert_eq!(
+                open.get("method").and_then(JsonValue::as_str),
+                Some("textDocument/didOpen")
+            );
+            let wait2 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+            let w2_id = wait2.get("id").and_then(JsonValue::as_u64).unwrap();
+            send_raw_lsp_frame(
+                w,
+                format!(r#"{{"jsonrpc":"2.0","id":{w2_id},"result":{{}}}}"#).as_bytes(),
+            )
+            .unwrap();
+            while let Ok(Some(_)) = read_raw_lsp_frame(r) {}
+        });
+
+        let mut child = spawn_worker(&inc_dir, &blobs_dir, &mock.script_path);
+        rx_init_seen.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        // Submit req-1 and immediately cancel it while initialize is still blocked.
+        write_file_atomic(&blobs_dir, LATEST_SOURCE_VERSION_FILE, b"1\n").unwrap();
+        write_sync_request(&inc_dir, &blobs, 1, 1, "file:///w.lean", "def v1 := 1\n");
+        write_file_atomic(&inc_dir, "cancel-1.txt", b"id=1\n").unwrap();
+        let resp1 = wait_for_file(
+            &mut child,
+            &inc_dir.join("resp-1.txt"),
+            Duration::from_secs(10),
+        );
+        assert!(resp1.contains("status=cancelled"), "resp1={resp1}");
+
+        // Release initialize and submit req-2; verify req-2 completes on the same worker PID.
+        tx_release_init.send(()).unwrap();
+        write_file_atomic(&blobs_dir, LATEST_SOURCE_VERSION_FILE, b"2\n").unwrap();
+        write_sync_request(&inc_dir, &blobs, 2, 2, "file:///w.lean", "def v2 := 2\n");
+        let resp2 = wait_for_file(
+            &mut child,
+            &inc_dir.join("resp-2.txt"),
+            Duration::from_secs(10),
+        );
+        assert!(resp2.contains("status=ok"), "resp2={resp2}");
+        assert_eq!(parse_pid(&resp1), parse_pid(&resp2));
+
+        write_file_atomic(&inc_dir, "shutdown.txt", b"shutdown\n").unwrap();
+        assert!(child.wait().unwrap().success());
+        server_handle.join().unwrap();
+        blobs.finish(job);
+    }
+
+    #[test]
+    fn worker_flushes_deferred_in_arrival_order_when_slots_open_and_enforces_256kib_cap() {
+        let root = TempDir::new("worker-mid-drain-256k");
+        let inc_dir = root.0.join("inc-1");
+        fs::create_dir_all(&inc_dir).unwrap();
+        let mut blobs = BlobIncarnationDir::new(root.0.clone());
+        let job = JobId::new(1).unwrap();
+        let blobs_dir = blobs.prepare(job).unwrap();
+
+        let (tx_queued_64, rx_queued_64) = std::sync::mpsc::channel();
+        let (tx_drained_64, rx_drained_64) = std::sync::mpsc::channel();
+
+        // Build two publishDiagnostics notifications: one whose emitted JSON file is EXACTLY
+        // MAX_NOTIFICATION_FILE_BYTES (256 KiB) and one that is MAX_NOTIFICATION_FILE_BYTES + 1.
+        let make_diag_params = |msg: &str| {
+            json_obj(vec![
+                ("uri", JsonValue::String("file:///w.lean".into())),
+                ("version", JsonValue::int(2)),
+                (
+                    "diagnostics",
+                    JsonValue::Array(vec![json_obj(vec![
+                        (
+                            "range",
+                            json_obj(vec![
+                                (
+                                    "start",
+                                    json_obj(vec![
+                                        ("line", JsonValue::uint(0)),
+                                        ("character", JsonValue::uint(0)),
+                                    ]),
+                                ),
+                                (
+                                    "end",
+                                    json_obj(vec![
+                                        ("line", JsonValue::uint(0)),
+                                        ("character", JsonValue::uint(1)),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                        ("severity", JsonValue::uint(1)),
+                        ("message", JsonValue::String(msg.to_owned())),
+                    ])]),
+                ),
+            ])
+        };
+        let empty_emitted_len = json_obj(vec![
+            (
+                "method",
+                JsonValue::String("textDocument/publishDiagnostics".into()),
+            ),
+            ("params", make_diag_params("")),
+        ])
+        .to_json_string()
+        .len();
+        let exact_msg = "a".repeat(MAX_NOTIFICATION_FILE_BYTES - empty_emitted_len);
+        let exact_params = make_diag_params(&exact_msg);
+        assert_eq!(
+            json_obj(vec![
+                (
+                    "method",
+                    JsonValue::String("textDocument/publishDiagnostics".into()),
+                ),
+                ("params", exact_params.clone()),
+            ])
+            .to_json_string()
+            .len(),
+            MAX_NOTIFICATION_FILE_BYTES
+        );
+        let exact_frame = json_obj(vec![
+            ("jsonrpc", JsonValue::String("2.0".into())),
+            (
+                "method",
+                JsonValue::String("textDocument/publishDiagnostics".into()),
+            ),
+            ("params", exact_params),
+        ])
+        .to_json_string();
+        let over_params = make_diag_params(&format!("{exact_msg}a"));
+        assert_eq!(
+            json_obj(vec![
+                (
+                    "method",
+                    JsonValue::String("textDocument/publishDiagnostics".into()),
+                ),
+                ("params", over_params.clone()),
+            ])
+            .to_json_string()
+            .len(),
+            MAX_NOTIFICATION_FILE_BYTES + 1
+        );
+        let over_frame = json_obj(vec![
+            ("jsonrpc", JsonValue::String("2.0".into())),
+            (
+                "method",
+                JsonValue::String("textDocument/publishDiagnostics".into()),
+            ),
+            ("params", over_params),
+        ])
+        .to_json_string();
+
+        let mock = FifoMockServer::new(&root.0, None);
+        let server_handle = mock.spawn_handler(move |r, w| {
+            let init = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+            let init_id = init.get("id").and_then(JsonValue::as_u64).unwrap();
+            send_raw_lsp_frame(
+                w,
+                format!(r#"{{"jsonrpc":"2.0","id":{init_id},"result":{{"capabilities":{{}}}}}}"#)
+                    .as_bytes(),
+            )
+            .unwrap();
+            let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // initialized
+
+            // Round 1: fill all 64 queue slots, then send deferred Progress(777) followed by
+            // deferred Diagnostics("deferred-diag"), then use a server->client barrier request so
+            // we know the worker has parked both in deferred before the host drains the 64 files.
+            let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // didOpen
+            let wait1 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+            let w1_id = wait1.get("id").and_then(JsonValue::as_u64).unwrap();
+            for i in 0..64u32 {
+                let prog = format!(
+                    r#"{{"jsonrpc":"2.0","method":"$/lean/fileProgress","params":{{"textDocument":{{"uri":"file:///w.lean","version":1}},"processing":[{{"range":{{"start":{{"line":{i},"character":0}},"end":{{"line":{i},"character":1}}}},"kind":1}}]}}}}"#
+                );
+                send_raw_lsp_frame(w, prog.as_bytes()).unwrap();
+            }
+            send_raw_lsp_frame(
+                w,
+                br#"{"jsonrpc":"2.0","method":"$/lean/fileProgress","params":{"textDocument":{"uri":"file:///w.lean","version":1},"processing":[{"range":{"start":{"line":777,"character":0},"end":{"line":777,"character":1}},"kind":1}]}}"#,
+            )
+            .unwrap();
+            send_raw_lsp_frame(
+                w,
+                br#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics","params":{"uri":"file:///w.lean","version":1,"diagnostics":[{"range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}},"severity":1,"message":"deferred-diag"}]}}"#,
+            )
+            .unwrap();
+            send_raw_lsp_frame(
+                w,
+                br#"{"jsonrpc":"2.0","id":999,"method":"test/barrier","params":{}}"#,
+            )
+            .unwrap();
+            let barrier = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+            assert_eq!(barrier.get("id").and_then(JsonValue::as_u64), Some(999));
+            tx_queued_64.send(()).unwrap();
+
+            // Wait for host to drain the 64 files, then send newer Progress(888) and reply to w1.
+            rx_drained_64
+                .recv_timeout(Duration::from_secs(10))
+                .expect("wait for drain");
+            send_raw_lsp_frame(
+                w,
+                br#"{"jsonrpc":"2.0","method":"$/lean/fileProgress","params":{"textDocument":{"uri":"file:///w.lean","version":1},"processing":[{"range":{"start":{"line":888,"character":0},"end":{"line":888,"character":1}},"kind":1}]}}"#,
+            )
+            .unwrap();
+            send_raw_lsp_frame(
+                w,
+                format!(r#"{{"jsonrpc":"2.0","id":{w1_id},"result":{{}}}}"#).as_bytes(),
+            )
+            .unwrap();
+
+            // Round 2: send exact 256 KiB notification (delivered intact) and 256 KiB + 1 byte
+            // notification (rewritten by worker as Overflowed).
+            let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // didChange
+            let wait2 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+            let w2_id = wait2.get("id").and_then(JsonValue::as_u64).unwrap();
+            send_raw_lsp_frame(w, exact_frame.as_bytes()).unwrap();
+            send_raw_lsp_frame(w, over_frame.as_bytes()).unwrap();
+            send_raw_lsp_frame(
+                w,
+                format!(r#"{{"jsonrpc":"2.0","id":{w2_id},"result":{{}}}}"#).as_bytes(),
+            )
+            .unwrap();
+            while let Ok(Some(_)) = read_raw_lsp_frame(r) {}
+        });
+
+        write_sync_request(&inc_dir, &blobs, 1, 1, "file:///w.lean", "def a := 1\n");
+        let mut child = spawn_worker(&inc_dir, &blobs_dir, &mock.script_path);
+        rx_queued_64.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let first_batch = blobs.poll_notifications().unwrap();
+        assert_eq!(first_batch.len(), 64);
+        tx_drained_64.send(()).unwrap();
+
+        let resp1 = wait_for_file(
+            &mut child,
+            &inc_dir.join("resp-1.txt"),
+            Duration::from_secs(10),
+        );
+        assert!(resp1.contains("status=ok"), "resp1={resp1}");
+        let post_drain = blobs.poll_notifications().unwrap();
+        assert_eq!(
+            post_drain.len(),
+            3,
+            "expected [Progress(777), Diagnostics(deferred-diag), Progress(888)], got {post_drain:?}"
+        );
+        assert!(matches!(
+            &post_drain[0],
+            ServerNotification::Progress(p)
+                if p.processing.first().map(|r| r.range.start.line) == Some(777)
+        ));
+        assert!(matches!(
+            &post_drain[1],
+            ServerNotification::Diagnostics(d)
+                if d.diagnostics.first().map(|x| x.message.as_str()) == Some("deferred-diag")
+        ));
+        assert!(matches!(
+            &post_drain[2],
+            ServerNotification::Progress(p)
+                if p.processing.first().map(|r| r.range.start.line) == Some(888)
+        ));
+
+        // Round 2: exact 256 KiB vs 256 KiB + 1 byte.
+        write_sync_request(&inc_dir, &blobs, 2, 2, "file:///w.lean", "def b := 2\n");
+        let resp2 = wait_for_file(
+            &mut child,
+            &inc_dir.join("resp-2.txt"),
+            Duration::from_secs(10),
+        );
+        assert!(resp2.contains("status=ok"), "resp2={resp2}");
+        assert_eq!(parse_pid(&resp1), parse_pid(&resp2));
+        let notifs2 = blobs.poll_notifications().unwrap();
+        assert_eq!(notifs2.len(), 2, "notifs2={notifs2:?}");
+        assert!(matches!(
+            &notifs2[0],
+            ServerNotification::Diagnostics(d)
+                if d.diagnostics.first().map(|x| x.message.len())
+                    == Some(MAX_NOTIFICATION_FILE_BYTES - empty_emitted_len)
+        ));
+        assert_eq!(
+            notifs2[1],
+            ServerNotification::Overflowed {
+                method: "textDocument/publishDiagnostics".to_owned(),
+                bytes: MAX_NOTIFICATION_FILE_BYTES + 1,
+            }
+        );
+
+        write_file_atomic(&inc_dir, "shutdown.txt", b"shutdown\n").unwrap();
+        assert!(child.wait().unwrap().success());
+        server_handle.join().unwrap();
+        blobs.finish(job);
+    }
+
+    #[test]
+    fn worker_delivers_jsonrpc_error_and_rejects_malformed_jsonrpc_frames() {
+        // Sub-case A: server returns JSON-RPC error (e.g. workerCrashed) -> Completed carries
+        // server_rpc_error() == Some(_) and !is_completed_ok(); next edit succeeds on same PID.
+        {
+            let root = TempDir::new("worker-rpc-err");
+            let inc_dir = root.0.join("inc-1");
+            fs::create_dir_all(&inc_dir).unwrap();
+            let mut blobs = BlobIncarnationDir::new(root.0.clone());
+            let job = JobId::new(1).unwrap();
+            let blobs_dir = blobs.prepare(job).unwrap();
+
+            let mock = FifoMockServer::new(&root.0, None);
+            let server_handle = mock.spawn_handler(move |r, w| {
+                let init = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                let init_id = init.get("id").and_then(JsonValue::as_u64).unwrap();
+                send_raw_lsp_frame(
+                    w,
+                    format!(r#"{{"jsonrpc":"2.0","id":{init_id},"result":{{"capabilities":{{}}}}}}"#)
+                        .as_bytes(),
+                )
+                .unwrap();
+                let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // initialized
+                let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // didOpen
+                let wait1 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                let w1_id = wait1.get("id").and_then(JsonValue::as_u64).unwrap();
+                send_raw_lsp_frame(
+                    w,
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":{w1_id},"error":{{"code":-32001,"message":"workerCrashed"}}}}"#
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // didChange
+                let wait2 = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                let w2_id = wait2.get("id").and_then(JsonValue::as_u64).unwrap();
+                send_raw_lsp_frame(
+                    w,
+                    format!(r#"{{"jsonrpc":"2.0","id":{w2_id},"result":{{}}}}"#).as_bytes(),
+                )
+                .unwrap();
+                while let Ok(Some(_)) = read_raw_lsp_frame(r) {}
+            });
+
+            write_sync_request(&inc_dir, &blobs, 1, 1, "file:///w.lean", "def a := 1\n");
+            let mut child = spawn_worker(&inc_dir, &blobs_dir, &mock.script_path);
+            let resp1 = wait_for_file(
+                &mut child,
+                &inc_dir.join("resp-1.txt"),
+                Duration::from_secs(10),
+            );
+            assert!(resp1.contains("status=ok"), "resp1={resp1}");
+            let payload1 = resp1
+                .lines()
+                .find_map(|l| l.strip_prefix("payload="))
+                .expect("payload1");
+            let body1 =
+                read_verified_blob(&blobs_dir, &BlobDescriptor::decode(payload1).unwrap(), 4096)
+                    .unwrap();
+            let settled1 = SettledSourceResponse {
+                request_id: ElabRequestId::new(1).unwrap(),
+                outcome: ElabRequestOutcome::Completed {
+                    source_version: 1,
+                    payload: payload1.to_owned(),
+                    worker_pid: Some(1),
+                    incremental_seq: 1,
+                },
+                body: Some(body1),
+            };
+            assert!(!settled1.is_completed_ok());
+            assert_eq!(
+                settled1
+                    .server_rpc_error()
+                    .and_then(|e| e.get("message"))
+                    .and_then(JsonValue::as_str),
+                Some("workerCrashed")
+            );
+
+            write_sync_request(&inc_dir, &blobs, 2, 2, "file:///w.lean", "def b := 2\n");
+            let resp2 = wait_for_file(
+                &mut child,
+                &inc_dir.join("resp-2.txt"),
+                Duration::from_secs(10),
+            );
+            assert_eq!(parse_pid(&resp1), parse_pid(&resp2));
+            let payload2 = resp2
+                .lines()
+                .find_map(|l| l.strip_prefix("payload="))
+                .expect("payload2");
+            let body2 =
+                read_verified_blob(&blobs_dir, &BlobDescriptor::decode(payload2).unwrap(), 4096)
+                    .unwrap();
+            let settled2 = SettledSourceResponse {
+                request_id: ElabRequestId::new(2).unwrap(),
+                outcome: ElabRequestOutcome::Completed {
+                    source_version: 2,
+                    payload: payload2.to_owned(),
+                    worker_pid: Some(1),
+                    incremental_seq: 2,
+                },
+                body: Some(body2),
+            };
+            assert!(settled2.is_completed_ok());
+            assert!(settled2.server_rpc_error().is_none());
+
+            write_file_atomic(&inc_dir, "shutdown.txt", b"shutdown\n").unwrap();
+            assert!(child.wait().unwrap().success());
+            server_handle.join().unwrap();
+            blobs.finish(job);
+        }
+
+        // Sub-cases B..E: malformed responses, null-id error, and known notification missing
+        // params must each terminate the worker non-zero.
+        let bad_frames = [
+            (
+                "missing-result-and-error",
+                r#"{"jsonrpc":"2.0","id":2}"#,
+                "malformed JSON-RPC response",
+                true,
+            ),
+            (
+                "null-error-without-result",
+                r#"{"jsonrpc":"2.0","id":2,"error":null}"#,
+                "malformed JSON-RPC response",
+                true,
+            ),
+            (
+                "null-id-error",
+                r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}"#,
+                "null id",
+                false,
+            ),
+            (
+                "notif-missing-params",
+                r#"{"jsonrpc":"2.0","method":"textDocument/publishDiagnostics"}"#,
+                "missing params",
+                false,
+            ),
+        ];
+        for (label, bad_frame, expect_stderr, needs_req) in bad_frames {
+            let root = TempDir::new(&format!("worker-bad-{label}"));
+            let inc_dir = root.0.join("inc-1");
+            fs::create_dir_all(&inc_dir).unwrap();
+            let mut blobs = BlobIncarnationDir::new(root.0.clone());
+            let job = JobId::new(1).unwrap();
+            let blobs_dir = blobs.prepare(job).unwrap();
+
+            let mock = FifoMockServer::new(&root.0, None);
+            let bad_owned = bad_frame.to_owned();
+            let server_handle = mock.spawn_handler(move |r, w| {
+                let init = parse_json_bytes(&read_raw_lsp_frame(r).unwrap().unwrap()).unwrap();
+                let init_id = init.get("id").and_then(JsonValue::as_u64).unwrap();
+                send_raw_lsp_frame(
+                    w,
+                    format!(
+                        r#"{{"jsonrpc":"2.0","id":{init_id},"result":{{"capabilities":{{}}}}}}"#
+                    )
+                    .as_bytes(),
+                )
+                .unwrap();
+                let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // initialized
+                if needs_req {
+                    let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // didOpen
+                    let _ = read_raw_lsp_frame(r).unwrap().unwrap(); // waitForDiagnostics (id=2)
+                }
+                let _ = send_raw_lsp_frame(w, bad_owned.as_bytes());
+                let _ = read_raw_lsp_frame(r);
+            });
+            if needs_req {
+                write_sync_request(&inc_dir, &blobs, 1, 1, "file:///w.lean", "def a := 1\n");
+            }
+            let out = run_worker_output(&inc_dir, &blobs_dir, &mock.script_path);
+            assert!(
+                !out.status.success(),
+                "{label}: malformed JSON-RPC frame must exit worker non-zero"
+            );
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains(expect_stderr),
+                "{label}: expected '{expect_stderr}' in stderr, got: {stderr}"
+            );
+            server_handle.join().unwrap();
+            blobs.finish(job);
+        }
+    }
+
+    #[test]
+    fn cleanup_transport_reports_errors_instead_of_silencing() {
+        // Verify whether 0o500 actually blocks deletion under the current UID (non-root).
+        let probe = TempDir::new("cleanup-perm-probe");
+        let probe_sub = probe.0.join("ro");
+        fs::create_dir(&probe_sub).unwrap();
+        let probe_file = probe_sub.join("f.txt");
+        fs::write(&probe_file, b"x").unwrap();
+        fs::set_permissions(&probe_sub, fs::Permissions::from_mode(0o500)).unwrap();
+        let perm_blocks_delete = fs::remove_file(&probe_file).is_err();
+        fs::set_permissions(&probe_sub, fs::Permissions::from_mode(0o700)).unwrap();
+        if !perm_blocks_delete {
+            return;
+        }
+
+        let mut transport = SourceElabTransport::new("krino-source-cleanup-err").unwrap();
+        let job = JobId::new(1).unwrap();
+        transport.begin_incarnation(job).unwrap();
+        let blobs_dir = transport.blobs().active_dir().unwrap().to_path_buf();
+        let locked_sub = blobs_dir.join("locked");
+        fs::create_dir(&locked_sub).unwrap();
+        fs::write(locked_sub.join("stuck.txt"), b"x").unwrap();
+        fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o500)).unwrap();
+
+        transport.finish_incarnation(job);
+        assert!(
+            !transport.blobs().cleanup_errors().is_empty(),
+            "finish_incarnation must record blob dir cleanup error"
+        );
+        let errs = transport.cleanup_all();
+        assert!(
+            !errs.is_empty(),
+            "cleanup_all must report cleanup errors instead of silencing them"
+        );
+
+        // Restore write bit so final cleanup succeeds without leaving temp debris.
+        fs::set_permissions(&locked_sub, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(transport.root());
     }
 }

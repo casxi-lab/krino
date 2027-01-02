@@ -21,10 +21,13 @@ use krino_job::{
     BoundedReadError, ElabRequest, ElabRequestId, ElabRequestOutcome, ElabResponse,
     ElabResponseKind, ElabSessionConfig, ElabSessionError, ElabSessionNotice, ElabTransport,
     HostElabTransport, InteractiveElabSession, JobBackend, JobClock, JobId, JobLayer,
-    MAX_ELAB_IN_FLIGHT_REQUESTS, SessionId, TerminalState, Versions, read_regular_file_bounded,
+    MAX_ELAB_IN_FLIGHT_REQUESTS, SessionCloseReason, SessionId, TerminalState, Versions,
+    read_regular_file_bounded,
 };
 
-use crate::json::{JsonError, JsonValue, MAX_LSP_FRAME_BYTES, parse_json_bytes};
+use crate::json::{
+    JsonError, JsonValue, MAX_LSP_FRAME_BYTES, parse_json_bytes, truncate_for_error,
+};
 use crate::lsp::{
     FileProgressNotification, LspError, PublishDiagnosticsNotification,
     build_did_change_full_notification, build_did_open_notification, json_obj, parse_file_progress,
@@ -119,18 +122,19 @@ impl BlobDescriptor {
             parts.next().unwrap_or(""),
             parts.next().unwrap_or(""),
         );
+        let safe_raw = truncate_for_error(raw);
         if ver != "v1" || parts.next().is_some() || kind.is_empty() || !is_safe_flat_name(filename)
         {
             return Err(SourceSessionError::Protocol(format!(
-                "malformed blob descriptor '{raw}'"
+                "malformed blob descriptor '{safe_raw}'"
             )));
         }
-        let byte_len: usize = len_s
-            .parse()
-            .map_err(|_| SourceSessionError::Protocol(format!("invalid byte_len in '{raw}'")))?;
+        let byte_len: usize = len_s.parse().map_err(|_| {
+            SourceSessionError::Protocol(format!("invalid byte_len in '{safe_raw}'"))
+        })?;
         if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(SourceSessionError::Protocol(format!(
-                "invalid sha256 in '{raw}'"
+                "invalid sha256 in '{safe_raw}'"
             )));
         }
         Ok(Self {
@@ -154,7 +158,8 @@ fn is_safe_flat_name(name: &str) -> bool {
 pub fn write_file_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), SourceSessionError> {
     if !is_safe_flat_name(name) {
         return Err(SourceSessionError::Protocol(format!(
-            "unsafe filename '{name}'"
+            "unsafe filename '{}'",
+            truncate_for_error(name)
         )));
     }
     let tmp = dir.join(format!("{name}.tmp"));
@@ -211,37 +216,34 @@ pub fn read_verified_raw_bytes(
     desc: &BlobDescriptor,
     max_bytes: usize,
 ) -> Result<Vec<u8>, SourceSessionError> {
+    let safe_name = truncate_for_error(&desc.filename);
     if desc.byte_len > max_bytes {
         return Err(SourceSessionError::BlobLimitExceeded(format!(
-            "blob '{}' length {} exceeds {max_bytes}",
-            desc.filename, desc.byte_len
+            "blob '{safe_name}' length {} exceeds {max_bytes}",
+            desc.byte_len
         )));
     }
     let bytes = match read_regular_file_bounded(&dir.join(&desc.filename), max_bytes) {
         Ok(Some(b)) => b,
         Ok(None) => {
             return Err(SourceSessionError::Protocol(format!(
-                "missing blob '{}'",
-                desc.filename
+                "missing blob '{safe_name}'"
             )));
         }
         Err(BoundedReadError::TooLarge { max_bytes }) => {
             return Err(SourceSessionError::BlobLimitExceeded(format!(
-                "blob '{}' exceeds limit {max_bytes}",
-                desc.filename
+                "blob '{safe_name}' exceeds limit {max_bytes}"
             )));
         }
         Err(err) => {
             return Err(SourceSessionError::Protocol(format!(
-                "rejected blob '{}': {err}",
-                desc.filename
+                "rejected blob '{safe_name}': {err}"
             )));
         }
     };
     if bytes.len() != desc.byte_len {
         return Err(SourceSessionError::Protocol(format!(
-            "blob '{}' length mismatch: expected {}, got {}",
-            desc.filename,
+            "blob '{safe_name}' length mismatch: expected {}, got {}",
             desc.byte_len,
             bytes.len()
         )));
@@ -249,8 +251,8 @@ pub fn read_verified_raw_bytes(
     let actual_hex = format_hex(&sha256_bytes(&bytes));
     if actual_hex != desc.sha256_hex {
         return Err(SourceSessionError::Protocol(format!(
-            "blob '{}' sha256 mismatch: expected {}, got {actual_hex}",
-            desc.filename, desc.sha256_hex
+            "blob '{safe_name}' sha256 mismatch: expected {}, got {actual_hex}",
+            desc.sha256_hex
         )));
     }
     Ok(bytes)
@@ -304,13 +306,10 @@ impl BlobIncarnationDir {
         match builder.create(&dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let meta = fs::symlink_metadata(&dir)
-                    .map_err(|err| SourceSessionError::Io(err.to_string()))?;
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(SourceSessionError::Protocol(
-                        "blobs dir is not a regular directory".into(),
-                    ));
-                }
+                return Err(SourceSessionError::Protocol(format!(
+                    "blobs dir '{}' already exists",
+                    dir.display()
+                )));
             }
             Err(e) => {
                 return Err(SourceSessionError::Io(format!(
@@ -470,30 +469,36 @@ impl BlobIncarnationDir {
         files.sort_by(|a, b| a.0.cmp(&b.0));
 
         for (name, path) in files {
+            let safe_name = truncate_for_error(&name);
             let read_res = read_regular_file_bounded(&path, MAX_NOTIFICATION_FILE_BYTES);
             let _ = fs::remove_file(&path);
             match read_res {
                 Ok(None) => {}
                 Err(BoundedReadError::TooLarge { max_bytes }) => {
                     sink.push_back(ServerNotification::Overflowed {
-                        method: name,
+                        method: safe_name,
                         bytes: max_bytes.saturating_add(1),
                     });
                 }
                 Err(err) => {
                     return Err(SourceSessionError::Protocol(format!(
-                        "notification '{name}' rejected: {err}"
+                        "notification '{safe_name}' rejected: {err}"
                     )));
                 }
                 Ok(Some(bytes)) => {
                     let val = parse_json_bytes(&bytes)
                         .map_err(|e| SourceSessionError::Protocol(e.to_string()))?;
                     if val.get("overflow").and_then(JsonValue::as_bool) == Some(true) {
-                        let method = val
+                        let raw_method = val
                             .get("method")
                             .and_then(JsonValue::as_str)
-                            .unwrap_or("unknown")
-                            .to_owned();
+                            .unwrap_or("unknown");
+                        let method = match raw_method {
+                            "textDocument/publishDiagnostics"
+                            | "$/lean/fileProgress"
+                            | "lsp_frame_limit" => raw_method.to_owned(),
+                            other => truncate_for_error(other),
+                        };
                         let sz = val
                             .get("bytes")
                             .and_then(JsonValue::as_u64)
@@ -526,7 +531,8 @@ impl BlobIncarnationDir {
                         )),
                         other => {
                             return Err(SourceSessionError::Protocol(format!(
-                                "unknown notification '{other}'"
+                                "unknown notification '{}'",
+                                truncate_for_error(other)
                             )));
                         }
                     }
@@ -578,7 +584,9 @@ fn json_escaped_str_len(s: &str) -> usize {
     len
 }
 
-fn estimated_sync_lsp_frame_len(uri: &str, lsp_version: u64, text: &str) -> usize {
+/// Computes the maximum serialized JSON byte length of a `didOpen` or
+/// `didChange` notification carrying `text` without allocating the full frame.
+pub fn estimated_sync_lsp_frame_len(uri: &str, lsp_version: u64, text: &str) -> usize {
     let ver = i64::try_from(lsp_version).unwrap_or(i64::MAX);
     let open_empty = build_did_open_notification(uri, ver, "")
         .to_json_string()
@@ -596,8 +604,30 @@ pub struct SettledSourceResponse {
     pub outcome: ElabRequestOutcome,
     /// Verified worker response JSON body. Always `Some(_)` when `outcome` is
     /// [`ElabRequestOutcome::Completed`], even if the worker exited immediately
-    /// after delivering the response.
+    /// after delivering the response. Note that `Completed` carries Lean's
+    /// JSON-RPC reply verbatim, so callers must inspect [`Self::server_rpc_error`]
+    /// (for example when `lean --worker` crashes while `lean --server` survives).
     pub body: Option<JsonValue>,
+}
+
+impl SettledSourceResponse {
+    /// Returns the non-null JSON-RPC `error` payload carried inside `body`, if any.
+    pub fn server_rpc_error(&self) -> Option<&JsonValue> {
+        self.body
+            .as_ref()
+            .and_then(|b| b.get("error"))
+            .filter(|v| !matches!(v, JsonValue::Null))
+    }
+
+    /// Returns `true` only when `outcome` is `Completed` and `body["error"]` is `null`.
+    pub fn is_completed_ok(&self) -> bool {
+        matches!(self.outcome, ElabRequestOutcome::Completed { .. })
+            && self
+                .body
+                .as_ref()
+                .and_then(|b| b.get("error"))
+                .is_some_and(|v| matches!(v, JsonValue::Null))
+    }
 }
 
 /// Transport pairing [`HostElabTransport`] (`inc-<job>/`) with
@@ -668,8 +698,17 @@ impl SourceElabTransport {
         &self.blobs
     }
 
-    pub fn cleanup_all(&mut self) {
-        let _ = self.inner.cleanup();
+    pub fn cleanup_all(&mut self) -> Vec<String> {
+        let mut errs: Vec<String> = self
+            .blobs
+            .cleanup_errors()
+            .iter()
+            .map(|(job, msg)| format!("incarnation {job}: {msg}"))
+            .collect();
+        if let Err(err) = self.inner.cleanup() {
+            errs.push(format!("transport root cleanup: {err}"));
+        }
+        errs
     }
 }
 
@@ -748,7 +787,7 @@ impl ElabTransport for SourceElabTransport {
                         if desc.filename != expected_name {
                             resp.kind = ElabResponseKind::ProtocolError(format!(
                                 "response blob filename '{}' does not match expected '{expected_name}'",
-                                desc.filename
+                                truncate_for_error(&desc.filename)
                             ));
                             continue;
                         }
@@ -838,6 +877,11 @@ impl SourceElabSession {
             && let Some(err) = self.elab.transport().sticky_notification_error()
         {
             return Err(err.clone());
+        }
+        if let Some(reason) = self.elab.close_reason() {
+            return Err(SourceSessionError::Session(ElabSessionError::Closed(
+                reason,
+            )));
         }
         if self.elab.in_flight_count() >= MAX_ELAB_IN_FLIGHT_REQUESTS {
             return Err(SourceSessionError::Session(
@@ -969,20 +1013,22 @@ impl SourceElabSession {
     ///
     /// Once a notification protocol or limit error occurs (including during
     /// `finish_incarnation`), already-decoded notifications remain queued for
-    /// [`Self::drain_notifications`] and every subsequent `poll` returns the
-    /// same latched error until [`Self::close`] is called.
+    /// [`Self::drain_notifications`]. Subsequent `poll` calls continue driving
+    /// the underlying [`JobLayer`] (so budgets, cancel deadlines, and pending
+    /// settlements still progress) and return the same latched error until
+    /// [`Self::close`] is called.
     pub fn poll<B: JobBackend, C: JobClock>(
         &mut self,
         layer: &mut JobLayer<B, C>,
     ) -> Result<(), SourceSessionError> {
-        if !self.user_closed {
-            let pre_err = self.elab.transport_mut().poll_notifications_latched().err();
+        let pre_err = if self.user_closed {
+            None
+        } else {
+            let err = self.elab.transport_mut().poll_notifications_latched().err();
             let drained = self.elab.transport_mut().drain_buffered_notifications();
             self.notifications.extend(drained);
-            if let Some(err) = pre_err {
-                return Err(err);
-            }
-        }
+            err
+        };
 
         let _ = layer.poll_backend();
         layer.tick_clock();
@@ -1018,7 +1064,7 @@ impl SourceElabSession {
         }
         self.tracked_requests = remaining;
         elab_res?;
-        if let Some(err) = post_err {
+        if let Some(err) = pre_err.or(post_err) {
             return Err(err);
         }
         Ok(())
@@ -1027,6 +1073,14 @@ impl SourceElabSession {
     pub fn close<B: JobBackend, C: JobClock>(&mut self, layer: &mut JobLayer<B, C>) {
         self.user_closed = true;
         self.elab.close(layer);
+    }
+
+    pub fn close_reason(&self) -> Option<SessionCloseReason> {
+        self.elab.close_reason()
+    }
+
+    pub fn cleanup_errors(&self) -> &[(JobId, String)] {
+        self.elab.transport().blobs.cleanup_errors()
     }
 
     pub fn transport(&self) -> &SourceElabTransport {
@@ -1061,8 +1115,8 @@ impl SourceElabSession {
         self.elab.transport().blobs.measure_usage()
     }
 
-    pub fn cleanup_transport(&mut self) {
-        self.elab.transport_mut().cleanup_all();
+    pub fn cleanup_transport(&mut self) -> Vec<String> {
+        self.elab.transport_mut().cleanup_all()
     }
 }
 
@@ -1143,6 +1197,8 @@ pub mod host_session {
         if cfg.block_lake {
             args.push("--lake-blocked-path".to_owned());
             args.push(lake_blocked.to_string_lossy().into_owned());
+        } else {
+            args.push("--allow-lake-for-tests".to_owned());
         }
         if let Ok(env) = WorkerBudgetEnv::from_budget(&req.budget)
             && let Some(hb) = env.max_heartbeats
@@ -1167,6 +1223,13 @@ pub mod host_session {
             .with_working_dir(cfg.working_dir.clone())
             .with_forward_budget_args(false)
             .with_parse_sideband_report(false)
+    }
+
+    /// Summary returned by [`HostSourceElabSession::close`].
+    #[derive(Clone, Debug)]
+    pub struct HostCloseReport {
+        pub job_records: Vec<HostJobRecord>,
+        pub cleanup_errors: Vec<String>,
     }
 
     /// Standalone Linux interactive session owning its [`JobLayer`] and
@@ -1252,11 +1315,15 @@ pub mod host_session {
             self.layer.backend().inner().record(job)
         }
 
+        pub fn close_reason(&self) -> Option<SessionCloseReason> {
+            self.session.close_reason()
+        }
+
         pub fn blob_usage(&self) -> Result<(usize, u64), SourceSessionError> {
             self.session.blob_usage()
         }
 
-        pub fn close(mut self) -> Vec<HostJobRecord> {
+        pub fn close(mut self) -> HostCloseReport {
             self.session.close(&mut self.layer);
             let deadline = Instant::now() + Duration::from_secs(5);
             while !self.session.is_closed() && Instant::now() < deadline {
@@ -1273,14 +1340,17 @@ pub mod host_session {
                 .iter()
                 .map(|(j, _)| *j)
                 .collect();
-            let mut records = Vec::new();
+            let mut job_records = Vec::new();
             for j in jobs {
                 if let Some(rec) = self.layer.backend().inner().record(j) {
-                    records.push(rec.clone());
+                    job_records.push(rec.clone());
                 }
             }
-            self.session.cleanup_transport();
-            records
+            let cleanup_errors = self.session.cleanup_transport();
+            HostCloseReport {
+                job_records,
+                cleanup_errors,
+            }
         }
     }
 }

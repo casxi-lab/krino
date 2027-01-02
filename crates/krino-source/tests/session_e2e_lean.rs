@@ -340,7 +340,28 @@ mod linux_e2e {
             Some(&JsonValue::Null),
             "{label}: expected null JSON-RPC error in response body, got: {body:?}"
         );
+        assert!(
+            resp.is_completed_ok(),
+            "{label}: expected is_completed_ok() == true"
+        );
         pid
+    }
+
+    fn wait_for_marker_file(
+        session: &mut HostSourceElabSession<HostMonotonicClock>,
+        path: &Path,
+        timeout: Duration,
+    ) {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            session.poll().expect("poll");
+            let _ = session.drain_notifications();
+            if path.exists() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timed out waiting for marker file {}", path.display());
     }
 
     fn earliest_progress_byte(
@@ -409,7 +430,12 @@ mod linux_e2e {
             let sub = sess.apply_source_edit(&prob).expect("edit");
             let (resp, _) = wait_for_settled(&mut sess, sub.request_id, STEP_TIMEOUT);
             let _ = assert_completed_no_error(&resp, "lake positive control");
-            let _ = sess.close();
+            let report = sess.close();
+            assert!(
+                report.cleanup_errors.is_empty(),
+                "positive control cleanup errors: {:?}",
+                report.cleanup_errors
+            );
             assert!(
                 sentinel.exists(),
                 "positive control failed: same-dir lakefile.lean did NOT run when block_lake=false"
@@ -434,13 +460,22 @@ mod linux_e2e {
             .expect("lean_pid") as u32;
         let child_pids = find_child_pids(lean_pid);
         assert!(
+            !child_pids.is_empty(),
+            "expected lean --worker child PID under lean --server"
+        );
+        assert!(
             !sentinel.exists(),
             "lakefile.lean executed despite block_lake=true"
         );
-        let records = sess.close();
-        assert_eq!(records.len(), 1);
+        let report = sess.close();
+        assert!(
+            report.cleanup_errors.is_empty(),
+            "blocked session cleanup errors: {:?}",
+            report.cleanup_errors
+        );
+        assert_eq!(report.job_records.len(), 1);
         assert_eq!(
-            records[0].teardown_scope,
+            report.job_records[0].teardown_scope,
             TeardownScope::ProcessTreeConfirmed
         );
         assert!(!pid_exists(worker_pid), "worker_pid still alive");
@@ -479,7 +514,19 @@ mod linux_e2e {
         let (r2, n2) = wait_for_settled(&mut sess, sub2.request_id, STEP_TIMEOUT);
         let _ = assert_completed_no_error(&r2, "u1 import");
         let d2 = latest_diags_for_version(&n2, 2).expect("v2 diags");
-        assert!(d2.diagnostics.iter().any(|d| d.severity == Some(1)));
+        let batch2 = attribute_diagnostics(&sub2.assembled, &d2).expect("attribute v2");
+        assert!(
+            batch2.diagnostics.iter().any(|ad| {
+                ad.raw.severity == Some(1)
+                    && ad.raw.message.contains("invalid 'import'")
+                    && matches!(
+                        &ad.owner,
+                        DiagnosticOwner::Unit { range, .. } if range.unit.as_str() == "u1"
+                    )
+            }),
+            "expected invalid 'import' error attributed to u1, got: {:?}",
+            batch2.diagnostics
+        );
 
         let p3 = make_problem(
             &["Init"],
@@ -492,7 +539,19 @@ mod linux_e2e {
         let (r3, n3) = wait_for_settled(&mut sess, sub3.request_id, STEP_TIMEOUT);
         let _ = assert_completed_no_error(&r3, "u2 import");
         let d3 = latest_diags_for_version(&n3, 3).expect("v3 diags");
-        assert!(d3.diagnostics.iter().any(|d| d.severity == Some(1)));
+        let batch3 = attribute_diagnostics(&sub3.assembled, &d3).expect("attribute v3");
+        assert!(
+            batch3.diagnostics.iter().any(|ad| {
+                ad.raw.severity == Some(1)
+                    && ad.raw.message.contains("invalid 'import'")
+                    && matches!(
+                        &ad.owner,
+                        DiagnosticOwner::Unit { range, .. } if range.unit.as_str() == "u2"
+                    )
+            }),
+            "expected invalid 'import' error attributed to u2, got: {:?}",
+            batch3.diagnostics
+        );
 
         // 4a. Incomplete declaration `:=` WITHOUT trailing newline -> Lean reports `unexpected
         //     token 'section'` spanning only synthetic separator bytes -> AttachedToPrecedingUnitEnd
@@ -592,13 +651,20 @@ mod linux_e2e {
         let batch5 = attribute_diagnostics(&sub5.assembled, &d5).expect("attribute v5");
         assert!(
             batch5.diagnostics.iter().any(|ad| {
-                ad.raw.severity == Some(1) && matches!(ad.owner, DiagnosticOwner::Header { .. })
+                ad.raw.severity == Some(1)
+                    && ad.raw.message.contains("invalid 'import'")
+                    && matches!(ad.owner, DiagnosticOwner::Header { .. })
             }),
             "expected preamble import smuggling error attributed to Header, got: {:?}",
             batch5.diagnostics
         );
 
-        let _ = sess.close();
+        let report = sess.close();
+        assert!(
+            report.cleanup_errors.is_empty(),
+            "{:?}",
+            report.cleanup_errors
+        );
     }
 
     pub fn test_six_cross_unit_boundary_cases() {
@@ -811,14 +877,19 @@ mod linux_e2e {
         let _ = assert_completed_no_error(&r_rec, "cross-unit recovery");
         assert_clean_diagnostics(&n_rec, s_rec.source_version as i64, "cross-unit recovery");
 
-        let _ = sess.close();
+        let report = sess.close();
+        assert!(
+            report.cleanup_errors.is_empty(),
+            "{:?}",
+            report.cleanup_errors
+        );
     }
 
     pub fn test_incremental_reuse_dual_evidence() {
         let _guard = SUBPROCESS_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let work = TempDir::new("sr04-inc");
+        let work = TempDir::new("incremental-reuse");
         let doc_path = work.0.join("Problem.lean");
         let counter_path = work.0.join("u1_counter.txt");
         let counter_esc = counter_path
@@ -934,7 +1005,12 @@ mod linux_e2e {
         let ep7 = earliest_progress_byte(&s7.assembled, &n7, 7).expect("progress v7");
         assert!(ep7 >= s7.assembled.header_sentinel_end_line_start());
 
-        let _ = sess.close();
+        let report = sess.close();
+        assert!(
+            report.cleanup_errors.is_empty(),
+            "{:?}",
+            report.cleanup_errors
+        );
     }
 
     pub fn test_three_tier_cancellation_and_blob_cleanup() {
@@ -946,12 +1022,18 @@ mod linux_e2e {
 
         {
             let counter_path = work.0.join("slow_u1_counter.txt");
-            let counter_esc = counter_path
-                .to_string_lossy()
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"");
+            let b1_started = work.0.join("b1_started.flag");
+            let b1_gate = work.0.join("b1_gate.flag");
+            let esc = |p: &Path| {
+                p.to_string_lossy()
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"")
+            };
             let slow_u1 = format!(
-                "open Lean Elab Command in\nrun_cmd do\n  IO.sleep 500\n  let p := System.FilePath.mk \"{counter_esc}\"\n  let prev ← if ← p.pathExists then IO.FS.readFile p else pure \"\"\n  IO.FS.writeFile p (prev ++ \"1\\n\")\ntheorem s_u1 : True := trivial\n"
+                "open Lean Elab Command in\nrun_cmd do\n  IO.FS.writeFile (System.FilePath.mk \"{}\") \"1\\n\"\n  let gate := System.FilePath.mk \"{}\"\n  let mut i : Nat := 0\n  while i < 1200 do\n    if ← gate.pathExists then break\n    IO.sleep 50\n    i := i + 1\n  let p := System.FilePath.mk \"{}\"\n  let prev ← if ← p.pathExists then IO.FS.readFile p else pure \"\"\n  IO.FS.writeFile p (prev ++ \"1\\n\")\ntheorem s_u1 : True := trivial\n",
+                esc(&b1_started),
+                esc(&b1_gate),
+                esc(&counter_path),
             );
 
             let mut sess = HostSourceElabSession::start(
@@ -979,21 +1061,24 @@ mod linux_e2e {
                 "tier-A cancel triggered IncrementalStateLost"
             );
 
-            // Tier B1: slow unit 1 + edit unit 2 -> Superseded, no HungRequest, u1 runs once.
+            // Tier B1 (causal gate, no wall-clock dependence): u1 blocks on b1_gate; once
+            // b1_started exists we edit u2 -> sb1 settles Superseded BEFORE b1_gate is released,
+            // then releasing b1_gate lets sb2 reuse u1's snapshot (counter == 1) on same PID.
             let pb1 = make_problem(
                 &["Lean"],
                 &[("u1", &slow_u1), ("u2", "theorem b1 : True := trivial\n")],
             );
             let sb1 = sess.apply_source_edit(&pb1).unwrap();
-            let _ = wait_for_non_empty_progress(&mut sess, 3, STEP_TIMEOUT);
+            wait_for_marker_file(&mut sess, &b1_started, STEP_TIMEOUT);
             let pb2 = make_problem(
                 &["Lean"],
                 &[("u1", &slow_u1), ("u2", "theorem b2 : 1 + 1 = 2 := rfl\n")],
             );
             let sb2 = sess.apply_source_edit(&pb2).unwrap();
-            let (rb1, rb2, _) =
-                wait_for_two_settled(&mut sess, sb1.request_id, sb2.request_id, STEP_TIMEOUT);
+            let (rb1, _) = wait_for_settled(&mut sess, sb1.request_id, STEP_TIMEOUT);
             assert_eq!(rb1.outcome, ElabRequestOutcome::Superseded);
+            fs::write(&b1_gate, "go\n").unwrap();
+            let (rb2, _) = wait_for_settled(&mut sess, sb2.request_id, STEP_TIMEOUT);
             assert_eq!(assert_completed_no_error(&rb2, "tier B1 v2"), pid1);
             assert!(
                 !sess
@@ -1004,15 +1089,28 @@ mod linux_e2e {
             );
             assert_eq!(read_counter_lines(&counter_path), 1);
 
-            // Tier B2: v1 unit 2 runs IO.sleep 3000; replaced in v2 immediately after non-empty progress.
-            let sleep_u2 = "open Lean Elab Command in\nrun_cmd do\n  IO.sleep 3000\ntheorem slow2 : True := trivial\n";
+            // Tier B2 (causal gate, no wall-clock dependence): v1 unit 2 blocks on b2_gate until
+            // released; once b2_started exists we replace u2 with fast2 and verify BOTH ss1
+            // (Superseded) and ss2 (Completed on pid1) settle strictly BEFORE b2_gate is created
+            // (and before b2_done exists), then release b2_gate so the background task exits.
+            let b2_started = work.0.join("b2_started.flag");
+            let b2_gate = work.0.join("b2_gate.flag");
+            let b2_done = work.0.join("b2_done.flag");
+            let sleep_u2 = format!(
+                "open Lean Elab Command in\nrun_cmd do\n  IO.FS.writeFile (System.FilePath.mk \"{}\") \"1\\n\"\n  let gate := System.FilePath.mk \"{}\"\n  let mut i : Nat := 0\n  while i < 1200 do\n    if ← gate.pathExists then break\n    IO.sleep 50\n    i := i + 1\n  IO.FS.writeFile (System.FilePath.mk \"{}\") \"1\\n\"\ntheorem slow2 : True := trivial\n",
+                esc(&b2_started),
+                esc(&b2_gate),
+                esc(&b2_done),
+            );
             let ps1 = make_problem(
                 &["Lean"],
-                &[("u1", "theorem base : True := trivial\n"), ("u2", sleep_u2)],
+                &[
+                    ("u1", "theorem base : True := trivial\n"),
+                    ("u2", &sleep_u2),
+                ],
             );
             let ss1 = sess.apply_source_edit(&ps1).unwrap();
-            let _ = wait_for_non_empty_progress(&mut sess, 5, STEP_TIMEOUT);
-            let t_edit = Instant::now();
+            wait_for_marker_file(&mut sess, &b2_started, STEP_TIMEOUT);
             let ps2 = make_problem(
                 &["Lean"],
                 &[
@@ -1021,16 +1119,15 @@ mod linux_e2e {
                 ],
             );
             let ss2 = sess.apply_source_edit(&ps2).unwrap();
-            let (rs1, rs2, t_v2_done) =
+            let (rs1, rs2, _) =
                 wait_for_two_settled(&mut sess, ss1.request_id, ss2.request_id, STEP_TIMEOUT);
-            let dt_v2 = t_v2_done.saturating_duration_since(t_edit);
             assert_eq!(rs1.outcome, ElabRequestOutcome::Superseded);
             assert_eq!(assert_completed_no_error(&rs2, "tier B2 v2"), pid1);
             assert!(
-                dt_v2 < Duration::from_millis(2500),
-                "v2 took {} ms (blocked by superseded v1 IO.sleep 3000)",
-                dt_v2.as_millis()
+                !b2_done.exists(),
+                "v2 must complete strictly before superseded v1's gated u2 is released"
             );
+            fs::write(&b2_gate, "go\n").unwrap();
 
             // 8 consecutive edits verify immediate per-request blob cleanup.
             for i in 0..8u32 {
@@ -1045,7 +1142,12 @@ mod linux_e2e {
             let (blob_files, blob_bytes) = sess.blob_usage().expect("blob_usage");
             assert!(blob_files <= 2 && blob_bytes < 4096);
 
-            let _ = sess.close();
+            let report = sess.close();
+            assert!(
+                report.cleanup_errors.is_empty(),
+                "{:?}",
+                report.cleanup_errors
+            );
         }
 
         // Tier C: Hung user cancel (IO.sleep 60000, grace = 300 ms) -> HungRequest + cgroup.kill + fresh incarnation.
@@ -1080,10 +1182,15 @@ mod linux_e2e {
             sess.cancel_request(s2.request_id).unwrap();
 
             let mut saw_lost = false;
+            let mut s2_outcome = None;
             let dl = Instant::now() + STEP_TIMEOUT;
             while Instant::now() < dl && !(saw_lost && sess.active_worker_job().is_some()) {
                 sess.poll().expect("poll");
-                let _ = sess.drain_settled();
+                for settled in sess.drain_settled() {
+                    if settled.request_id == s2.request_id {
+                        s2_outcome = Some(settled.outcome);
+                    }
+                }
                 for n in sess.drain_notices() {
                     if matches!(
                         n,
@@ -1100,7 +1207,16 @@ mod linux_e2e {
                 thread::sleep(Duration::from_millis(10));
             }
             assert!(saw_lost, "expected IncrementalStateLost(HungRequest)");
-            let _ = sess.drain_settled();
+            for settled in sess.drain_settled() {
+                if settled.request_id == s2.request_id {
+                    s2_outcome = Some(settled.outcome);
+                }
+            }
+            assert_eq!(
+                s2_outcome,
+                Some(ElabRequestOutcome::LostToRestart),
+                "HungRequest restart must settle the hung request as LostToRestart"
+            );
             assert_eq!(sess.terminated_workers().len(), 1);
             let old_job = sess.terminated_workers()[0].0;
             let old_rec = sess.host_record(old_job).expect("old host record");
@@ -1120,7 +1236,12 @@ mod linux_e2e {
             let new_wp = assert_completed_no_error(&r3, "tier C post_hang");
             assert_ne!(new_wp, old_worker_pid);
 
-            let _ = sess.close();
+            let report = sess.close();
+            assert!(
+                report.cleanup_errors.is_empty(),
+                "{:?}",
+                report.cleanup_errors
+            );
         }
     }
 
@@ -1219,7 +1340,7 @@ mod linux_e2e {
         );
         assert_eq!(layer.backend().max_observed_live(), 1);
         assert!(layer.shutdown().is_empty());
-        sess.cleanup_transport();
+        assert!(sess.cleanup_transport().is_empty());
     }
 
     pub fn test_dense_notifications_coalesce_without_overflow() {
@@ -1235,8 +1356,10 @@ mod linux_e2e {
         .expect("start");
 
         // Build ~300 small declarations in a single unit with a deliberate type
-        // error on the final theorem, and poll slowly (every 200 ms) so the
-        // worker exercises notification coalescing at the 64-file queue cap.
+        // error on the final theorem and poll slowly (every 200 ms) to exercise
+        // sustained notification traffic against real `lean --server` without
+        // emitting `Overflowed` (deterministic 64-file cap coalescing and flush
+        // ordering are verified in `session_blobs.rs`).
         let mut src = String::with_capacity(16 * 1024);
         for i in 0..299u32 {
             let _ = writeln!(src, "theorem dense_{i} : {i} = {i} := rfl");
@@ -1286,6 +1409,11 @@ mod linux_e2e {
             batch.diagnostics
         );
 
-        let _ = sess.close();
+        let report = sess.close();
+        assert!(
+            report.cleanup_errors.is_empty(),
+            "{:?}",
+            report.cleanup_errors
+        );
     }
 }
