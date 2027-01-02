@@ -18,6 +18,7 @@ const KIND_LEVEL: u8 = 0x02;
 const KIND_EXPR: u8 = 0x03;
 const KIND_DECL: u8 = 0x04;
 const KIND_AXIOM_BUNDLE: u8 = 0x05;
+const KIND_TARGET_TYPE: u8 = 0x06;
 
 /// Internal failure produced while validating level parameters or hashing a
 /// declaration/bundle canonically.
@@ -137,8 +138,8 @@ pub(crate) fn build_level_param_map(decl: &DeclRecord) -> Result<HashMap<NameId,
 /// expressions contain at least one `LevelNode::Param`, allowing
 /// [`validate_decl_level_params`] to prune ground subtrees in `O(1)`.
 pub(crate) struct LevelParamMask {
-    level_has_param: Vec<bool>,
-    expr_has_param: Vec<bool>,
+    pub(crate) level_has_param: Vec<bool>,
+    pub(crate) expr_has_param: Vec<bool>,
 }
 
 impl LevelParamMask {
@@ -664,6 +665,37 @@ pub(crate) fn canonical_decl_digest(
         }
     }
 
+    Ok(h.finalize())
+}
+
+/// Computes the canonical `krino.canon/0` SHA-256 digest of a declaration's
+/// `levelParams` arity and type expression alone, under a dedicated domain kind
+/// tag (`KIND_TARGET_TYPE`, disjoint from declaration and bundle digests).
+///
+/// Covers only the type expression itself and does NOT hash depended-on
+/// definitions; downstream policy must pair it with statement comparison rather
+/// than treating it as a standalone statement identity.
+pub(crate) fn canonical_target_type_digest(
+    export: &ParsedExport,
+    decl: &DeclRecord,
+) -> Result<Digest, CanonError> {
+    let lp_map = build_level_param_map(decl)?;
+    let mut expr_memo = HashMap::new();
+    let mut level_memo = HashMap::new();
+    let ty_d = canonical_expr_digest(
+        export,
+        decl.name(),
+        &lp_map,
+        decl.ty(),
+        &mut expr_memo,
+        &mut level_memo,
+    )?;
+
+    let mut h = Sha256::new();
+    h.update(DOMAIN_PREFIX);
+    h.update(&[KIND_TARGET_TYPE]);
+    h.update(&(decl.level_params().len() as u64).to_le_bytes());
+    h.update(ty_d.as_bytes());
     Ok(h.finalize())
 }
 
