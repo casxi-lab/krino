@@ -145,9 +145,10 @@ assert_eq!(&snap.text()[after_f..], " := Nat\n");
 
 - `SourceIndex` assumes coordinate counts fit in `u32` (inputs exceeding
   `u32::MAX` lines or columns return `PositionError::CoordinateOverflow`).
-- Problem-level assembly, `MAX_PROBLEM_BYTES`, and `MAX_PROBLEM_UNITS`
-  enforcement are not enforced yet; problem assembly in `krino-source` is
-  planned.
+- Problem-level assembly, `MAX_PROBLEM_BYTES`, and `MAX_PROBLEM_UNITS` are not
+  enforced yet; problem assembly in `krino-source` is planned. See
+  [channel-comparison.md](channel-comparison.md) for the selected interactive
+  elaboration channel (`lean --server` + RPC).
 
 ## Verification
 
