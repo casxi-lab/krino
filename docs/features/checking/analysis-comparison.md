@@ -517,43 +517,45 @@ names whose root component is numeric (`NameComponent::Num`) are prefixed with
 
 ### 29-sample cross-check matrix (Lean 4.37.1)
 
-Timings in the matrix report `con-ron`'s self-reported `t=` duration where
-emitted (on decline/reject lines) and direct hosted CI wall-clock timing
-(`std::time::Instant`) on exit-0 runs, avoiding coarse polling quantization.
-A `-` cell means that column does not apply to that sample (proof-only axiom
-samples do not have a statement-side export).
+Timings in the matrix come from a single hosted `ubuntu-24.04-arm` CI run
+(`--exact --test-threads=1 --nocapture`), reporting `con-ron`'s self-reported
+`t=` duration where emitted (on exit 1/2 decline and reject lines) together
+with direct `std::time::Instant` wall-clock `ms` around each `con-ron`
+invocation (avoiding coarse polling quantization). A `-` cell means that column
+does not apply to that sample (proof-only axiom samples do not have a
+statement-side export).
 
 | # | Sample | Target | `krino-check` axioms | `krino-check` compare | `con-ron` (proof) | `con-ron --compare` | Notes |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | `core_induction` | `total_append` | `Standard[Classical.choice,Quot.sound,propext]` | `Match` | `exit 0` | `exit 0` | Core corpus; 62/62 deps aligned |
-| 2 | `core_indexed` | `Vec.length_toList` | `Empty` | `Match` | `exit 0` | `exit 0` | Core corpus; 66/66 deps aligned |
-| 3 | `core_quotient_equiv` | `Same.equivalence` | `Standard[Classical.choice,Quot.sound,propext]` | `Match` | `exit 0` | `exit 0` | Single- and dual-target axiom + compare |
-| 4 | `core_quotient_shift` | `Difference.shift` | `Standard[Classical.choice,Quot.sound,propext]` | `Match` | `exit 0` | `exit 0` | Single- and dual-target (3.96 MiB proof) |
-| 5 | `core_numbers_mersenne` | `factors_of_mersenne_67` | `Empty` | `Match` | `exit 0` | `exit 0` | Single- and dual-target axiom + compare |
-| 6 | `core_numbers_remainder` | `remainder` | `Empty` | `Match` | `exit 0` | `exit 0` | Single- and dual-target; 142/142 deps |
-| 7 | `core_recursion` | `euclid_zero` | `Standard[Quot.sound,propext]` | `Match` | `exit 0` | `exit 0` | Core corpus; 147/147 deps aligned |
-| 8 | `unfinished_later` | `later` | `SorryAx[direct:later]` | `Match` | `exit 2` (`sorryAx`) | `exit 2` (`sorryAx`) | Both-sides `sorry`; analyzer catches |
-| 9 | `native_decide` | `uses_native` | `Native[uses_native._native.native_decide.ax_1_1]` | `-` | `exit 2` (`native_decide`, `t=0.029s`) | `-` | Report-only `_native` |
-| 10 | `decide_plus_native` | `uses_decide_native` | `Native[uses_decide_native._native.decide.ax_1_1]` | `-` | `exit 2` (`decide +native`, `t=0.024s`) | `-` | Report-only `_native` |
-| 11 | `fake_native` | `uses_fake` | `Native[fake_decl._native.native_decide.ax_1_1]` | `-` | `exit 2` (`native_decide`, `t=0.022s`) | `-` | Hand-written `_native`; never allowlisted |
-| 12 | `custom_axiom` | `uses_custom` | `Other[my_custom_ax]` | `-` | `exit 2` (`non-standard`, `t=0.022s`) | `-` | Ordinary custom axiom |
-| 13 | `unused_custom_axiom` | `ok_thm` | `Empty` | `-` | `exit 2` (`non-standard`, `t=0.022s`) | `-` | **Divergence:** whole-file vs per-target |
-| 14 | `legacy_trust_compiler` | `uses_trust` | `Other[Lean.trustCompiler,legacy_native]` | `-` | `exit 0` (accepted) | `-` | **Divergence:** legacy-native handoff |
-| 15 | `legacy_of_reduce_nat` | `uses_red_nat` | `Other[Lean.ofReduceNat,legacy_native]` | `-` | `exit 0` (accepted) | `-` | **Divergence:** legacy-native handoff |
-| 16 | `legacy_of_reduce_bool` | `uses_red_bool` | `Other[Lean.ofReduceBool,legacy_native]` | `-` | `exit 0` (accepted) | `-` | **Divergence:** legacy-native handoff |
-| 17 | `spoof_propext_type` | `bad` | `Other[propext,impersonated_standard]` | `-` | `exit 2` (shape mismatch) | `-` | `leanchecker-paranoid` exits `0` |
-| 18 | `spoof_propext_dep` | `uses_bogus_propext` | `Other[propext,impersonated_standard]` | `-` | `exit 2` (shape mismatch) | `-` | `leanchecker-paranoid` exits `0` |
-| 19 | `rec_rule_only_axiom` | `uses_rec_rule` | `Other[hidden_rec_ax]` | `-` | `exit 2` (`non-standard`) | `-` | Axiom only in `UnitR.rec.rules[0].rhs` |
-| 20 | `compare_sig_with_proof` | `sig_with_proof` | `Standard[Quot.sound,propext]` | `Match` | `exit 0` | `exit 0` | 3.76 MiB stmt export; `collectAxioms` parity |
-| 21 | `compare_sig_proof_heavy` | `sig_proof_heavy` | `Standard[propext]` | `Match` | `exit 0` | `exit 0` | Proof terms in signature; `collectAxioms` parity |
-| 22 | `compare_multi_dep` | `dep_thm` | `Empty` | `Match` | `exit 0` | `exit 0` | Dual-target `[base_thm,dep_thm]` |
-| 23 | `compare_multi_match` | `bbb` | `Empty` | `Match` | `exit 0` | `exit 0` | Dual-target `[aaa,bbb]` shared `match` |
-| 24 | `compare_swapped_stmt` | `target_thm` | `Empty` | `Reject(TargetTypeMismatch)` | `exit 0` | `exit 1` (not justified) | Swapped theorem statement |
-| 25 | `compare_def_sorry` | `uses_helper` | `Empty` | `Reject(DefValueMismatch(helper_val))` | `exit 0` | `exit 0` (justified) | **Divergence:** hollowed `def` hole |
-| 26 | `compare_def_val_diff` | `tk` | `Empty` | `Reject(DefValueMismatch(k))` | `exit 0` | `exit 1` (not justified) | Same `regular(2)` hints, differing value |
-| 27 | `compare_opaque_diff` | `about_secret` | `Empty` | `Reject(OpaqueValueMismatch(secret_num))` | `exit 0` | `exit 0` (justified) | **Divergence:** `opaque` value ignored |
-| 28 | `compare_both_def_sorry` | `uses_broken` | `SorryAx[direct:broken]` | `Match` | `exit 2` (`sorryAx`) | `exit 2` (`sorryAx`) | Both-sides `sorry` `def`; analyzer catches |
-| 29 | `compare_stmt_not_hole` | `exact_thm` | `Empty` | `Reject(StatementNotAHole(exact_thm))` | `exit 0` | `exit 0` (0 holes) | **Divergence:** non-hole statement side |
+| 1 | `core_induction` | `total_append` | `Standard[Classical.choice,Quot.sound,propext]` | `Match` | `exit 0` (`215 ms`) | `exit 0` (`256 ms`) | Core corpus; 62/62 deps aligned |
+| 2 | `core_indexed` | `Vec.length_toList` | `Empty` | `Match` | `exit 0` (`39 ms`) | `exit 0` (`79 ms`) | Core corpus; 66/66 deps aligned |
+| 3 | `core_quotient_equiv` | `Same.equivalence` | `Standard[Classical.choice,Quot.sound,propext]` | `Match` | `exit 0` (`232 ms`) | `exit 0` (`272 ms`) | Single- and dual-target axiom + compare |
+| 4 | `core_quotient_shift` | `Difference.shift` | `Standard[Classical.choice,Quot.sound,propext]` | `Match` | `exit 0` (`217 ms`) | `exit 0` (`257 ms`) | Single- and dual-target (3.96 MiB proof) |
+| 5 | `core_numbers_mersenne` | `factors_of_mersenne_67` | `Empty` | `Match` | `exit 0` (`39 ms`) | `exit 0` (`78 ms`) | Single- and dual-target axiom + compare |
+| 6 | `core_numbers_remainder` | `remainder` | `Empty` | `Match` | `exit 0` (`58 ms`) | `exit 0` (`97 ms`) | Single- and dual-target; 142/142 deps |
+| 7 | `core_recursion` | `euclid_zero` | `Standard[Quot.sound,propext]` | `Match` | `exit 0` (`64 ms`) | `exit 0` (`106 ms`) | Core corpus; 147/147 deps aligned |
+| 8 | `unfinished_later` | `later` | `SorryAx[direct:later]` | `Match` | `exit 2` (`sorryAx`, `t=0.068s`, `73 ms`) | `exit 2` (`sorryAx`, `t=0.070s`, `75 ms`) | Both-sides `sorry`; analyzer catches |
+| 9 | `native_decide` | `uses_native` | `Native[uses_native._native.native_decide.ax_1_1]` | `-` | `exit 2` (`native_decide`, `t=0.033s`, `38 ms`) | `-` | Report-only `_native` |
+| 10 | `decide_plus_native` | `uses_decide_native` | `Native[uses_decide_native._native.decide.ax_1_1]` | `-` | `exit 2` (`decide +native`, `t=0.032s`, `37 ms`) | `-` | Report-only `_native` |
+| 11 | `fake_native` | `uses_fake` | `Native[fake_decl._native.native_decide.ax_1_1]` | `-` | `exit 2` (`native_decide`, `t=0.030s`, `35 ms`) | `-` | Hand-written `_native`; never allowlisted |
+| 12 | `custom_axiom` | `uses_custom` | `Other[my_custom_ax]` | `-` | `exit 2` (`non-standard`, `t=0.030s`, `35 ms`) | `-` | Ordinary custom axiom |
+| 13 | `unused_custom_axiom` | `ok_thm` | `Empty` | `-` | `exit 2` (`non-standard`, `t=0.030s`, `35 ms`) | `-` | **Divergence:** whole-file vs per-target |
+| 14 | `legacy_trust_compiler` | `uses_trust` | `Other[Lean.trustCompiler,legacy_native]` | `-` | `exit 0` (`35 ms`) | `-` | **Divergence:** legacy-native handoff |
+| 15 | `legacy_of_reduce_nat` | `uses_red_nat` | `Other[Lean.ofReduceNat,legacy_native]` | `-` | `exit 0` (`34 ms`) | `-` | **Divergence:** legacy-native handoff |
+| 16 | `legacy_of_reduce_bool` | `uses_red_bool` | `Other[Lean.ofReduceBool,legacy_native]` | `-` | `exit 0` (`34 ms`) | `-` | **Divergence:** legacy-native handoff |
+| 17 | `spoof_propext_type` | `bad` | `Other[propext,impersonated_standard]` | `-` | `exit 2` (shape mismatch, `t=0.030s`, `34 ms`) | `-` | `leanchecker-paranoid` exits `0` |
+| 18 | `spoof_propext_dep` | `uses_bogus_propext` | `Other[propext,impersonated_standard]` | `-` | `exit 2` (shape mismatch, `t=0.030s`, `35 ms`) | `-` | `leanchecker-paranoid` exits `0` |
+| 19 | `rec_rule_only_axiom` | `uses_rec_rule` | `Other[hidden_rec_ax]` | `-` | `exit 2` (`non-standard`, `t=0.030s`, `34 ms`) | `-` | Axiom only in `UnitR.rec.rules[0].rhs` |
+| 20 | `compare_sig_with_proof` | `sig_with_proof` | `Standard[Classical.choice,Quot.sound,propext]` | `Match` | `exit 0` (`224 ms`) | `exit 0` (`418 ms`) | 3.76 MiB stmt export; Lean 4.37.1 `collectAxioms` parity |
+| 21 | `compare_sig_proof_heavy` | `sig_proof_heavy` | `Standard[propext]` | `Match` | `exit 0` (`43 ms`) | `exit 0` (`83 ms`) | Proof terms in signature; `collectAxioms` parity |
+| 22 | `compare_multi_dep` | `dep_thm` | `Empty` | `Match` | `exit 0` (`36 ms`) | `exit 0` (`77 ms`) | Dual-target `[base_thm,dep_thm]` |
+| 23 | `compare_multi_match` | `bbb` | `Empty` | `Match` | `exit 0` (`36 ms`) | `exit 0` (`76 ms`) | Dual-target `[aaa,bbb]` shared `match` |
+| 24 | `compare_swapped_stmt` | `target_thm` | `Empty` | `Reject(TargetTypeMismatch)` | `exit 0` (`34 ms`) | `exit 1` (not justified, `t=0.070s`, `74 ms`) | Swapped theorem statement |
+| 25 | `compare_def_sorry` | `uses_helper` | `Empty` | `Reject(DefValueMismatch(helper_val))` | `exit 0` (`37 ms`) | `exit 0` (justified, `76 ms`) | **Divergence:** hollowed `def` hole |
+| 26 | `compare_def_val_diff` | `tk` | `Empty` | `Reject(DefValueMismatch(k))` | `exit 0` (`34 ms`) | `exit 1` (not justified, `t=0.070s`, `75 ms`) | Same `regular(2)` hints, differing value |
+| 27 | `compare_opaque_diff` | `about_secret` | `Empty` | `Reject(OpaqueValueMismatch(secret_num))` | `exit 0` (`35 ms`) | `exit 0` (justified, `75 ms`) | **Divergence:** `opaque` value ignored |
+| 28 | `compare_both_def_sorry` | `uses_broken` | `SorryAx[direct:broken]` | `Match` | `exit 2` (`sorryAx`, `t=0.068s`, `73 ms`) | `exit 2` (`sorryAx`, `t=0.070s`, `74 ms`) | Both-sides `sorry` `def`; analyzer catches |
+| 29 | `compare_stmt_not_hole` | `exact_thm` | `Empty` | `Reject(StatementNotAHole(exact_thm))` | `exit 0` (`35 ms`) | `exit 0` (0 holes, `36 ms`) | **Divergence:** non-hole statement side |
 
 ## Dual-side memory model and CI measurements
 
@@ -602,6 +604,19 @@ Exact 64-bit table entry sizes (pinned in
     `ground_level_uf`, `param_level_uf`).
   - Explicit traversal visited bitsets and stacks: `~2 * E_tot + 8 * N_j` B.
 
+### Hosted CI isolated per-case measurements (`ubuntu-24.04-arm`)
+
+Measured with one test case per child process (`--exact --test-threads=1`) on
+hosted `ubuntu-24.04-arm` (`rustc 1.99.0`, Lean `4.37.1`) while holding both
+`ParsedExport` structures simultaneously in memory across proof-side analysis
+and statement-side comparison:
+
+| Case (`--exact` test) | Raw proof + stmt | Table counts (`N / L / E / D`) | Retained `estimated_heap_bytes()` (ratio) | Isolated Linux `VmHWM` |
+| --- | --- | --- | --- | --- |
+| `quotient` dual-target (`measure_quotient_dual_memory`) | `4,147,948 + 594,591 B` (`4.52 MiB`) | Proof `8,376 / 43 / 71,350 / 1,493`; Stmt `1,808 / 25 / 8,652 / 384` | `4,731,895 + 727,003 B` (`5.21 MiB`, `1.15x` raw) | `13,780 KiB` (`13.5 MiB`) |
+| `sig_with_proof` (`measure_sig_with_proof_memory`, dual-large) | `3,963,736 + 3,942,266 B` (`7.54 MiB`) | Proof `8,366 / 43 / 67,614 / 1,468`; Stmt `8,337 / 43 / 67,214 / 1,462` | `4,730,635 + 4,731,120 B` (`9.02 MiB`, `1.20x` raw) | `21,176 KiB` (`20.7 MiB`) |
+| Synthetic dual export (`synthetic_large_dual_export_memory_matches_analytical_model`) | `1,681,486 + 1,681,486 B` (`3.21 MiB`) | Both sides `2,003 / 1 / 36,003 / 402` | `1,910,852 + 1,910,852 B` (`3.64 MiB`, `1.14x` raw) | `11,216 KiB` (`11.0 MiB`) |
+
 ### Extrapolations to 80.2 MiB reference scale and 256 MiB stream cap
 
 Using the one-shot `bv_decide_sat` reference export (`84,127,604 B` / `80.2
@@ -618,19 +633,20 @@ disjoint `JointNames` (`N_j = N_p + N_s`):
 | 256 MiB cap dual-large (`bv_decide` density, both sides) | `256.0 + 256.0 MiB` | `281.8 / 406.3 MiB` | `204.2 MiB` (`165.0 MiB`) | `~610.5 MiB` |
 | 256 MiB cap dual-large worst-case expr-dense (`~38 B/expr`, `7.06M` exprs/side) | `256.0 + 256.0 MiB` | `339.5 / 508.4 MiB` | `290.0 MiB` (`242.5 MiB`) | `~798.4 MiB` |
 
-Under this analytical model (not empirically measured above `4 MiB` and
-excluding allocator fragmentation overhead), a `512 MiB` worker limit is
-estimated to accommodate `80.2 MiB` exports on both sides (`~195 MiB`) and a
-single `256 MiB` proof paired with a typical statement (`~304 MiB`), whereas
-worst-case dual `256 MiB` exports are estimated to require `~610--800 MiB`
-(or `~1 GiB` with allocator overhead). In standing `cargo xtask check` runs on
-hosted `ubuntu-24.04-arm` CI, `leanexport_conron_crosscheck.rs` and
-`analysis_compare_fuzz_prop.rs` verify compact `estimated_heap_bytes()` ratios
-and a wide `< 512 MiB` process-level Linux `/proc/self/status` `VmHWM` guard
-on `quotient` dual-target (`3.96 MiB` proof), `sig_with_proof` (`3.76 MiB`
-statement), and the synthetic `~1.6 MiB/side` dual export. Because Linux
-`VmHWM` tracks the peak RSS of an entire test process (including sibling tests
-when run together), isolated per-case peak RSS numbers are measured with one
+Under this analytical model (not empirically measured above `~4 MiB` per side /
+`7.5 MiB` combined and excluding allocator fragmentation overhead), a `512 MiB`
+worker limit is estimated to accommodate `80.2 MiB` exports on both sides
+(`~195 MiB`) and a single `256 MiB` proof paired with a typical statement
+(`~304 MiB`), whereas worst-case dual `256 MiB` exports are estimated to
+require `~610--800 MiB` (or `~1 GiB` with allocator overhead). In standing
+`cargo xtask check` runs on hosted `ubuntu-24.04-arm` CI,
+`leanexport_conron_crosscheck.rs` and `analysis_compare_fuzz_prop.rs` verify
+compact `estimated_heap_bytes()` ratios and a wide `< 512 MiB` process-level
+Linux `/proc/self/status` `VmHWM` guard on `quotient` dual-target (`3.96 MiB`
+proof), `sig_with_proof` (`3.76 MiB` statement), and the synthetic
+`~1.6 MiB/side` dual export. Because Linux `VmHWM` tracks the peak RSS of an
+entire test process (including sibling tests when run together), the isolated
+per-case peak RSS numbers reported in the table above were measured with one
 test case per process (`--exact --test-threads=1`) against the dedicated
 `measure_quotient_dual_memory`, `measure_sig_with_proof_memory`, and
 `synthetic_large_dual_export_memory_matches_analytical_model` tests.
@@ -675,8 +691,10 @@ policy pipeline rejects the unsafe proof classes listed below:
   `IndexOverflow` paths, `EpochUnionFind::reset` `u32::MAX` wraparound
   (verifying prior-epoch pairs are invalidated by `epoch.fill(0)`), bounded and
   side-attributed `compare_load_error` / `From<ExportLoadError>` diagnostics
-  with `\u{202E}` escaping inside the 512-character window, plus differential
-  parity confirming structural shared-declaration comparison agrees with
+  with `\u{202E}` escaping inside the 512-character window, side-labeled
+  `collect_statement_closure` missing-implicit-literal errors (`proof:` and
+  `statement:`), plus differential parity confirming structural
+  shared-declaration comparison agrees with
   `canonical_decl_digest` across all 8 declaration kinds, alpha renamings,
   every single inductive field mutation, and inductive block
   `types`/`ctors`/`recs` table orderings.
