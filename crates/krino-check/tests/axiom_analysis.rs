@@ -771,6 +771,25 @@ fn export_non_standard_excludes_genuine_standard_and_validates_unused_standard_l
     );
     let err = analyze_export(&dup_unused).unwrap_err();
     assert_eq!(err.kind(), AnalysisErrorKind::DuplicateLevelParam);
+
+    // 3. Unused declaration named `propext` (or a declaration in its type-dependency
+    //    closure) referencing an undeclared level parameter must also fail closed with
+    //    `UndeclaredLevelParam`.
+    let undecl_unused = parse(
+        &[
+            r#"{"in":1,"str":{"pre":0,"str":"u"}}"#,
+            r#"{"in":2,"str":{"pre":0,"str":"propext"}}"#,
+            r#"{"in":3,"str":{"pre":0,"str":"CleanThm"}}"#,
+            r#"{"il":1,"param":1}"#,
+            r#"{"ie":0,"sort":0}"#,
+            r#"{"ie":1,"sort":1}"#,
+            r#"{"axiom":{"name":2,"levelParams":[],"type":1,"isUnsafe":false}}"#,
+            r#"{"thm":{"name":3,"levelParams":[],"type":0,"value":0,"all":[3]}}"#,
+        ],
+        &["CleanThm"],
+    );
+    let err_undecl = analyze_export(&undecl_unused).unwrap_err();
+    assert_eq!(err_undecl.kind(), AnalysisErrorKind::UndeclaredLevelParam);
 }
 
 #[test]

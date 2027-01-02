@@ -81,7 +81,7 @@ Inputs use two strictly separated forms (`PolicySpec`):
 
 Policies form a bounded meet-semilattice ordered by `stricter_or_equal(a, b)`
 (`a` is at least as strict as `b` on every semantic requirement field), with
-`krino.default` as top element and `meet_policies(a, b)` computing the
+`krino.default` as the top element among validated policies and `meet_policies(a, b)` computing the
 pointwise infimum (intersection of `allowed_axioms`, union of
 `require_checkers`, logical OR of `forbid_admitted`/`forbid_native`/
 `require_statement_match`, logical AND of `admit_relative`, and `max` of
@@ -177,6 +177,18 @@ isolated analysis/comparison execution and verdict evaluation:
     `&SealError` and retain only its path-free `SealErrorKind`;
     `DualCheckFacts::runner_error` accepts only the closed
     `DualCheckRunnerErrorKind` enum (no free-form strings or host paths).
+  - **Current validation and sanitization boundaries**: The worker-JSON decoder
+    does not yet enforce canonical list-entry ordering across `axioms`,
+    `assumptions`, `export_non_standard_axioms`, and `sorry_direct_users`,
+    cross-target same-name digest agreement, or every self-contradiction an
+    honest worker cannot emit; none of those unvalidated contradictions can
+    loosen an acceptance verdict, and stricter canonicalization checks are
+    planned alongside check-record serialization. Host-side `Unavailable`
+    constructors (`AnalysisFacts::unavailable`,
+    `ProofAnalysisInput::Unavailable`, `ComparisonInput::Unavailable`) rely on
+    callers to omit host filesystem paths from `note`, and
+    `from_worker_json_bytes` preserves decoded `note` strings verbatim;
+    stricter note sanitization is planned at the check-record boundary.
 - **Strict codec**: `AnalysisFacts::from_worker_json_bytes` enforces the 3 MiB
   ceiling, rejects CR bytes, non-canonical JSON, duplicate/unknown/missing
   keys, unknown schemas, out-of-cap lists and text bounds (including exact
@@ -257,7 +269,7 @@ nine-level precedence order:
 | `MemoryLimitUnenforcedForLargeExport` | `false` | Large export refused because host lacked an enforced memory limit |
 | `AnalysisResultTooLarge` | `false` | Analysis worker payload exceeded `3 MiB` |
 | `AnalysisUnavailable` | `false` | Proof-side analysis unavailable for any other reason |
-| `ComparisonAbortedBySiblingFailure` | `false` | Fail-fast comparison stopped on an earlier target's semantic mismatch |
+| `ComparisonAbortedBySiblingFailure` | `false` | Fail-fast comparison stopped on a sibling target's semantic mismatch |
 | `ComparisonUnavailable` | `false` | Statement comparison unavailable for any of the remaining 10 non-semantic `CompareErrorKind` variants or worker failure |
 
 ### `HoldsRelativeTo`, `con-ron` first-hit caveat, and discrepancy boundary
@@ -326,6 +338,10 @@ Overall acceptance combines target outcomes by strict priority:
 `NotMet > NotEvaluated > HoldsRelativeTo > Met`. When every target is `Met` or
 `HoldsRelativeTo` (with at least one `HoldsRelativeTo`), `OverallAcceptance::HoldsRelativeTo`
 carries the deduplicated, deterministically sorted union of target assumptions.
+Lists inside `AnalysisFacts` are emitted in canonical name order, whereas
+`RelativeToken` and `OverallAcceptance::HoldsRelativeTo` currently sort
+relative assumptions by rendered name (aligning both to canonical name order
+is planned before freezing check-record goldens).
 
 `MetToken`, `RelativeToken`, `TargetEvaluation`, and `AcceptanceEvaluation`
 keep all fields private so external callers cannot mint live policy-met or

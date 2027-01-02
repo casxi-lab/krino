@@ -844,10 +844,11 @@ fn evaluate_level9_target(
             has_untruncated_name(impersonated_names, con_ron_name),
             export_contains_axiom(export_non_standard, con_ron_name),
         ),
-        // Defensive branch: on pinned `con-ron`, standard-axiom and legacy-native
-        // names are intercepted before `non_std_axiom_msg`, so this arm only fires
-        // on synthetic stderr; keeping it prevents misclassifying an in-closure
-        // impersonated or legacy-native axiom as `ExportDeclinedByOtherDeclaration`.
+        // The first operand is defensive: on pinned `con-ron`, standard-axiom
+        // and legacy-native names are intercepted before `non_std_axiom_msg`,
+        // so it only fires on synthetic stderr (preventing misclassification as
+        // `ExportDeclinedByOtherDeclaration`). The second operand is the normal
+        // path for a real decline caused by another declaration in the export.
         ConRonDeclineParsed::NonStandardAxiom { con_ron_name, .. } => (
             has_untruncated_name(impersonated_names, con_ron_name)
                 || has_untruncated_name(legacy_names, con_ron_name),
