@@ -1834,8 +1834,8 @@ fn exponential_dag_and_four_worst_case_complexity_boundaries() {
 
 #[test]
 fn synthetic_large_dual_export_memory_matches_analytical_model() {
-    // Build a deterministic pair of ~2 MiB exports (both sides simultaneously
-    // large: 36,000 exprs, 2,000 names, 400 decls per side), retain both in
+    // Build a deterministic pair of ~1.6 MiB/side exports (~3.2 MiB combined
+    // raw: 36,000 exprs, 2,000 names, 400 decls per side), retain both in
     // memory, run proof-side analysis + statement-side comparison, and check
     // `estimated_heap_bytes()` against the dual-side analytical memory model.
     const NAMES: usize = 2_000;

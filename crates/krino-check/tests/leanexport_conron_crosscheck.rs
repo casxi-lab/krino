@@ -657,90 +657,109 @@ fn cross_check_all_29_samples_against_con_ron_and_measure_dual_memory() {
     // `decide +native`, fake `_native`, custom axiom, unused custom axiom, and
     // the three legacy-native axioms).
     // -------------------------------------------------------------------------
-    let inline_axiom_cases: &[(&str, &str, &str, &[&str], &str, i32, &str)] = &[
-        (
-            "native_decide",
-            "XCNative",
-            "theorem uses_native : 2 + 2 = 4 := by native_decide\n",
-            &["uses_native"],
-            "Native[uses_native._native.native_decide.ax_1_1]",
-            2,
-            "native_decide",
-        ),
-        (
-            "decide_plus_native",
-            "XCDecideNat",
-            "theorem uses_decide_native : 2 + 2 = 4 := by decide +native\n",
-            &["uses_decide_native"],
-            "Native[uses_decide_native._native.decide.ax_1_1]",
-            2,
-            "decide +native",
-        ),
-        (
-            "fake_native",
-            "XCFakeNat",
-            "axiom fake_decl._native.native_decide.ax_1_1 : False\ntheorem uses_fake : False := fake_decl._native.native_decide.ax_1_1\n",
-            &["uses_fake"],
-            "Native[fake_decl._native.native_decide.ax_1_1]",
-            2,
-            "native_decide",
-        ),
-        (
-            "custom_axiom",
-            "XCCustom",
-            "axiom my_custom_ax : False\ntheorem uses_custom : False := my_custom_ax\n",
-            &["uses_custom"],
-            "Other[my_custom_ax]",
-            2,
-            "non-standard axiom",
-        ),
-        (
-            "unused_custom_axiom",
-            "XCUnused",
-            "axiom unused_ax : False\ntheorem ok_thm : True := trivial\n",
-            &["ok_thm", "unused_ax"],
-            "Empty",
-            2,
-            "non-standard axiom",
-        ),
-        (
-            "legacy_trust_compiler",
-            "XCLegTrust",
-            "axiom Lean.trustCompiler : True\ntheorem uses_trust : True := Lean.trustCompiler\n",
-            &["uses_trust"],
-            "Other[Lean.trustCompiler,legacy_native]",
-            0,
-            "accepted",
-        ),
-        (
-            "legacy_of_reduce_nat",
-            "XCLegNat",
-            concat!(
+    struct InlineAxiomCase<'a> {
+        label: &'a str,
+        module: &'a str,
+        src: &'a str,
+        targets: &'a [&'a str],
+        want_summary: &'a str,
+        want_exit: i32,
+        want_substr: &'a str,
+    }
+
+    let inline_axiom_cases: &[InlineAxiomCase<'_>] = &[
+        InlineAxiomCase {
+            label: "native_decide",
+            module: "XCNative",
+            src: "theorem uses_native : 2 + 2 = 4 := by native_decide\n",
+            targets: &["uses_native"],
+            want_summary: "Native[uses_native._native.native_decide.ax_1_1]",
+            want_exit: 2,
+            want_substr: "native_decide",
+        },
+        InlineAxiomCase {
+            label: "decide_plus_native",
+            module: "XCDecideNat",
+            src: "theorem uses_decide_native : 2 + 2 = 4 := by decide +native\n",
+            targets: &["uses_decide_native"],
+            want_summary: "Native[uses_decide_native._native.decide.ax_1_1]",
+            want_exit: 2,
+            want_substr: "decide +native",
+        },
+        InlineAxiomCase {
+            label: "fake_native",
+            module: "XCFakeNat",
+            src: "axiom fake_decl._native.native_decide.ax_1_1 : False\ntheorem uses_fake : False := fake_decl._native.native_decide.ax_1_1\n",
+            targets: &["uses_fake"],
+            want_summary: "Native[fake_decl._native.native_decide.ax_1_1]",
+            want_exit: 2,
+            want_substr: "native_decide",
+        },
+        InlineAxiomCase {
+            label: "custom_axiom",
+            module: "XCCustom",
+            src: "axiom my_custom_ax : False\ntheorem uses_custom : False := my_custom_ax\n",
+            targets: &["uses_custom"],
+            want_summary: "Other[my_custom_ax]",
+            want_exit: 2,
+            want_substr: "non-standard axiom",
+        },
+        InlineAxiomCase {
+            label: "unused_custom_axiom",
+            module: "XCUnused",
+            src: "axiom unused_ax : False\ntheorem ok_thm : True := trivial\n",
+            targets: &["ok_thm", "unused_ax"],
+            want_summary: "Empty",
+            want_exit: 2,
+            want_substr: "non-standard axiom",
+        },
+        InlineAxiomCase {
+            label: "legacy_trust_compiler",
+            module: "XCLegTrust",
+            src: "axiom Lean.trustCompiler : True\ntheorem uses_trust : True := Lean.trustCompiler\n",
+            targets: &["uses_trust"],
+            want_summary: "Other[Lean.trustCompiler,legacy_native]",
+            want_exit: 0,
+            want_substr: "accepted",
+        },
+        InlineAxiomCase {
+            label: "legacy_of_reduce_nat",
+            module: "XCLegNat",
+            src: concat!(
                 "opaque Lean.reduceNat : Nat -> Nat := fun x => x\n",
                 "axiom Lean.ofReduceNat : forall a b : Nat, Lean.reduceNat a = b -> a = b\n",
                 "theorem uses_red_nat (a b : Nat) (h : Lean.reduceNat a = b) : a = b := Lean.ofReduceNat a b h\n",
             ),
-            &["uses_red_nat"],
-            "Other[Lean.ofReduceNat,legacy_native]",
-            0,
-            "accepted",
-        ),
-        (
-            "legacy_of_reduce_bool",
-            "XCLegBool",
-            concat!(
+            targets: &["uses_red_nat"],
+            want_summary: "Other[Lean.ofReduceNat,legacy_native]",
+            want_exit: 0,
+            want_substr: "accepted",
+        },
+        InlineAxiomCase {
+            label: "legacy_of_reduce_bool",
+            module: "XCLegBool",
+            src: concat!(
                 "opaque Lean.reduceBool : Bool -> Bool := fun x => x\n",
                 "axiom Lean.ofReduceBool : forall a b : Bool, Lean.reduceBool a = b -> a = b\n",
                 "theorem uses_red_bool (a b : Bool) (h : Lean.reduceBool a = b) : a = b := Lean.ofReduceBool a b h\n",
             ),
-            &["uses_red_bool"],
-            "Other[Lean.ofReduceBool,legacy_native]",
-            0,
-            "accepted",
-        ),
+            targets: &["uses_red_bool"],
+            want_summary: "Other[Lean.ofReduceBool,legacy_native]",
+            want_exit: 0,
+            want_substr: "accepted",
+        },
     ];
 
-    for &(label, module, src, targets, want_summary, want_exit, want_substr) in inline_axiom_cases {
+    for case in inline_axiom_cases {
+        let &InlineAxiomCase {
+            label,
+            module,
+            src,
+            targets,
+            want_summary,
+            want_exit,
+            want_substr,
+        } = case;
         let d = tmp.path().join(format!("ax-{label}"));
         fs::create_dir(&d).unwrap();
         let bytes = tc.compile_and_export(&d, module, src, targets);
