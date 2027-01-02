@@ -2,9 +2,9 @@
 //! `krino-source` under `krino-job`'s `HostBackend` (`Compile`, `ExecRight::None`).
 //!
 //! Reads `lean --server` stdout on a dedicated thread and drains stderr bounded
-//! (`<= 64 KiB`) on a second dedicated thread so the main event loop never
-//! blocks on LSP I/O and always handles cancellation, `didChange`, and shutdown
-//! promptly.
+//! (`<= 64 KiB`) on a second dedicated thread so the main event loop handles
+//! inbound notifications, cancellation, `didChange`, and shutdown promptly
+//! without blocking on LSP stdout reads.
 
 #![forbid(unsafe_code)]
 
@@ -26,13 +26,17 @@ use krino_source::lsp::{
     build_wait_for_diagnostics_request, json_obj, read_lsp_frame, write_lsp_frame,
 };
 use krino_source::session::{
-    BlobDescriptor, LATEST_SOURCE_VERSION_FILE, MAX_NOTIFICATION_FILE_BYTES, read_verified_blob,
-    write_file_atomic, write_response_blob,
+    BlobDescriptor, LATEST_SOURCE_VERSION_FILE, MAX_ASSEMBLED_TEXT_BYTES,
+    MAX_NOTIFICATION_FILE_BYTES, read_verified_blob, read_verified_raw_bytes, write_file_atomic,
+    write_response_blob,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_QUEUED_NOTIF_FILES: usize = 64;
+const NOTIF_OVERFLOW_QUEUE_FILE: &str = "notif-overflow-queue.json";
+const NOTIF_OVERFLOW_FRAME_FILE: &str = "notif-overflow-frame.json";
+const MAX_STDERR_SNIPPET_CHARS: usize = 512;
 
 struct Cli {
     session_dir: PathBuf,
@@ -94,15 +98,44 @@ fn is_recoverable_content_limit(err: &LspError) -> bool {
     )
 }
 
-fn emit_limit_overflow(blobs_dir: &Path, notif_seq: &mut u64) {
-    *notif_seq += 1;
+fn is_jsonrpc_response(val: &JsonValue) -> bool {
+    val.get("id").is_some() && val.get("method").is_none()
+}
+
+fn is_jsonrpc_request(val: &JsonValue) -> bool {
+    val.get("id").is_some() && val.get("method").is_some()
+}
+
+fn reply_method_not_found<W: Write>(stdin: &mut W, req_id: &JsonValue) -> Result<(), String> {
+    let msg = json_obj(vec![
+        ("jsonrpc", JsonValue::String("2.0".to_owned())),
+        ("id", req_id.clone()),
+        (
+            "error",
+            json_obj(vec![
+                ("code", JsonValue::int(-32601)),
+                (
+                    "message",
+                    JsonValue::String("method not supported".to_owned()),
+                ),
+            ]),
+        ),
+    ]);
+    write_lsp_frame(stdin, &msg).map_err(|e| format!("send method-not-found reply: {e}"))
+}
+
+fn emit_limit_overflow(blobs_dir: &Path) -> Result<(), String> {
     let ov = json_obj(vec![
         ("overflow", JsonValue::Bool(true)),
         ("method", JsonValue::String("lsp_frame_limit".to_owned())),
         ("bytes", JsonValue::uint(0)),
     ]);
-    let name = format!("notif-{:08}.json", *notif_seq);
-    let _ = write_file_atomic(blobs_dir, &name, ov.to_json_string().as_bytes());
+    write_file_atomic(
+        blobs_dir,
+        NOTIF_OVERFLOW_FRAME_FILE,
+        ov.to_json_string().as_bytes(),
+    )
+    .map_err(|e| format!("write frame-limit overflow sentinel: {e}"))
 }
 
 struct PendingSync {
@@ -152,9 +185,16 @@ fn read_latest_source_version(blobs_dir: &Path) -> Option<u64> {
         .ok()
 }
 
-fn write_resp_cancelled(session_dir: &Path, req_id: u64, source: u64, pid: u32, seq: u64) {
+fn write_resp_cancelled(
+    session_dir: &Path,
+    req_id: u64,
+    source: u64,
+    pid: u32,
+    seq: u64,
+) -> Result<(), String> {
     let body = format!("id={req_id}\nsource={source}\npid={pid}\nseq={seq}\nstatus=cancelled\n");
-    let _ = write_file_atomic(session_dir, &format!("resp-{req_id}.txt"), body.as_bytes());
+    write_file_atomic(session_dir, &format!("resp-{req_id}.txt"), body.as_bytes())
+        .map_err(|e| format!("write cancelled response {req_id}: {e}"))
 }
 
 fn write_resp_ok(
@@ -164,40 +204,45 @@ fn write_resp_ok(
     pid: u32,
     seq: u64,
     desc: &BlobDescriptor,
-) {
+) -> Result<(), String> {
     let body = format!(
         "id={req_id}\nsource={source}\npid={pid}\nseq={seq}\nstatus=ok\npayload={}\n",
         desc.encode()
     );
-    let _ = write_file_atomic(session_dir, &format!("resp-{req_id}.txt"), body.as_bytes());
+    write_file_atomic(session_dir, &format!("resp-{req_id}.txt"), body.as_bytes())
+        .map_err(|e| format!("write ok response {req_id}: {e}"))
 }
 
-fn emit_notification(blobs_dir: &Path, notif_seq: &mut u64, method: &str, params: &JsonValue) {
-    let pending = fs::read_dir(blobs_dir)
-        .map(|rd| {
-            rd.flatten()
-                .filter(|e| {
-                    let s = e.file_name();
-                    let s = s.to_string_lossy();
-                    s.starts_with("notif-") && s.ends_with(".json")
-                })
-                .count()
+fn emit_notification(
+    blobs_dir: &Path,
+    notif_seq: &mut u64,
+    method: &str,
+    params: &JsonValue,
+) -> Result<(), String> {
+    let rd = fs::read_dir(blobs_dir).map_err(|e| format!("read blobs dir: {e}"))?;
+    let pending = rd
+        .flatten()
+        .filter(|e| {
+            let s = e.file_name();
+            let s = s.to_string_lossy();
+            s.starts_with("notif-") && s.ends_with(".json")
         })
-        .unwrap_or(0);
+        .count();
     if pending >= MAX_QUEUED_NOTIF_FILES {
-        if !blobs_dir.join("notif-overflow.json").exists() {
-            let val = json_obj(vec![
-                ("overflow", JsonValue::Bool(true)),
-                ("method", JsonValue::String(method.to_owned())),
-                ("bytes", JsonValue::uint(0)),
-            ]);
-            let _ = write_file_atomic(
-                blobs_dir,
-                "notif-overflow.json",
-                val.to_json_string().as_bytes(),
-            );
-        }
-        return;
+        let val = json_obj(vec![
+            ("overflow", JsonValue::Bool(true)),
+            (
+                "method",
+                JsonValue::String("notification_queue_overflow".to_owned()),
+            ),
+            ("bytes", JsonValue::uint(0)),
+        ]);
+        return write_file_atomic(
+            blobs_dir,
+            NOTIF_OVERFLOW_QUEUE_FILE,
+            val.to_json_string().as_bytes(),
+        )
+        .map_err(|e| format!("write notification queue overflow sentinel: {e}"));
     }
     *notif_seq += 1;
     let payload = json_obj(vec![
@@ -212,9 +257,11 @@ fn emit_notification(blobs_dir: &Path, notif_seq: &mut u64, method: &str, params
             ("method", JsonValue::String(method.to_owned())),
             ("bytes", JsonValue::uint(raw.len() as u64)),
         ]);
-        let _ = write_file_atomic(blobs_dir, &name, ov.to_json_string().as_bytes());
+        write_file_atomic(blobs_dir, &name, ov.to_json_string().as_bytes())
+            .map_err(|e| format!("write oversized notification sentinel '{name}': {e}"))
     } else {
-        let _ = write_file_atomic(blobs_dir, &name, raw.as_bytes());
+        write_file_atomic(blobs_dir, &name, raw.as_bytes())
+            .map_err(|e| format!("write notification '{name}': {e}"))
     }
 }
 
@@ -253,6 +300,347 @@ fn shutdown_child<W: Write>(stdin: &mut W, child: &mut Child, next_lsp_id: &mut 
     let _ = child.wait();
 }
 
+fn format_stderr_snippet(stderr_buf: &Arc<Mutex<Vec<u8>>>) -> String {
+    let Ok(guard) = stderr_buf.lock() else {
+        return String::new();
+    };
+    if guard.is_empty() {
+        return String::new();
+    }
+    let text = String::from_utf8_lossy(&guard);
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for ch in text.chars().flat_map(char::escape_debug) {
+        if count >= MAX_STDERR_SNIPPET_CHARS {
+            truncated = true;
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    if truncated {
+        out.push_str("...");
+    }
+    out
+}
+
+fn run_session<W: Write>(
+    cli: &Cli,
+    child: &mut Child,
+    child_stdin: &mut W,
+    rx: &mpsc::Receiver<Inbound>,
+    lean_pid: u32,
+) -> Result<(), String> {
+    let worker_pid = std::process::id();
+    let shutdown_path = cli.session_dir.join("shutdown.txt");
+    let mut next_lsp_id: u64 = 1;
+    let init_id = next_lsp_id;
+    next_lsp_id += 1;
+    write_lsp_frame(
+        child_stdin,
+        &build_initialize_request(init_id, &cli.root_uri),
+    )
+    .map_err(|e| format!("send initialize: {e}"))?;
+
+    let mut notif_seq: u64 = 0;
+    let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+    let mut initialized = false;
+    while !initialized {
+        if shutdown_path.exists() {
+            let _ = fs::remove_file(&shutdown_path);
+            shutdown_child(child_stdin, child, &mut next_lsp_id);
+            return Ok(());
+        }
+        if Instant::now() >= handshake_deadline {
+            return Err("lean --server initialize handshake timed out".to_owned());
+        }
+        match rx.recv_timeout(POLL_INTERVAL) {
+            Ok(Inbound::Frame(val)) => {
+                if is_jsonrpc_response(&val)
+                    && val.get("id").and_then(JsonValue::as_u64) == Some(init_id)
+                {
+                    if let Some(err_val) = val.get("error")
+                        && !matches!(err_val, JsonValue::Null)
+                    {
+                        return Err(format!(
+                            "lean --server initialize returned error: {}",
+                            err_val.to_json_string()
+                        ));
+                    }
+                    initialized = true;
+                } else if is_jsonrpc_request(&val)
+                    && let Some(req_id) = val.get("id")
+                {
+                    reply_method_not_found(child_stdin, req_id)?;
+                } else if let Some(method) = val.get("method").and_then(JsonValue::as_str)
+                    && matches!(
+                        method,
+                        "textDocument/publishDiagnostics" | "$/lean/fileProgress"
+                    )
+                    && let Some(params) = val.get("params")
+                {
+                    emit_notification(&cli.blobs_dir, &mut notif_seq, method, params)?;
+                }
+            }
+            Ok(Inbound::ContentLimitExceeded) => {
+                emit_limit_overflow(&cli.blobs_dir)?;
+            }
+            Ok(Inbound::Eof) => {
+                return Err("lean --server exited before initialize response".into());
+            }
+            Ok(Inbound::Err(e)) => {
+                return Err(format!("LSP stream framing error during initialize: {e}"));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("LSP reader disconnected".into());
+            }
+        }
+    }
+    write_lsp_frame(child_stdin, &build_initialized_notification())
+        .map_err(|e| format!("send initialized: {e}"))?;
+
+    let mut doc_opened = false;
+    let mut incremental_seq: u64 = 0;
+    let mut latest_source_version: u64 = 0;
+    let mut pending_reqs: VecDeque<PendingSync> = VecDeque::new();
+    let mut in_flight: BTreeMap<u64, InFlightWait> = BTreeMap::new();
+
+    loop {
+        if shutdown_path.exists() {
+            let _ = fs::remove_file(&shutdown_path);
+            shutdown_child(child_stdin, child, &mut next_lsp_id);
+            return Ok(());
+        }
+
+        let mut first = match rx.recv_timeout(POLL_INTERVAL) {
+            Ok(msg) => Some(msg),
+            Err(mpsc::RecvTimeoutError::Timeout) => None,
+            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Inbound::Eof),
+        };
+        while let Some(msg) = first.take().or_else(|| rx.try_recv().ok()) {
+            match msg {
+                Inbound::Eof => return Err("lean --server stdout closed unexpectedly".into()),
+                Inbound::ContentLimitExceeded => {
+                    emit_limit_overflow(&cli.blobs_dir)?;
+                }
+                Inbound::Err(e) => {
+                    return Err(format!("LSP stream framing error: {e}"));
+                }
+                Inbound::Frame(val) => {
+                    if is_jsonrpc_response(&val) {
+                        if let Some(lsp_id) = val.get("id").and_then(JsonValue::as_u64)
+                            && let Some(entry) = in_flight.remove(&lsp_id)
+                        {
+                            if entry.user_cancelled {
+                                write_resp_cancelled(
+                                    &cli.session_dir,
+                                    entry.req_id,
+                                    entry.source_version,
+                                    worker_pid,
+                                    incremental_seq,
+                                )?;
+                            } else {
+                                incremental_seq += 1;
+                                let resp_json = json_obj(vec![
+                                    ("lsp_version", JsonValue::int(entry.lsp_version)),
+                                    ("lean_pid", JsonValue::uint(u64::from(lean_pid))),
+                                    (
+                                        "result",
+                                        val.get("result").cloned().unwrap_or(JsonValue::Null),
+                                    ),
+                                    (
+                                        "error",
+                                        val.get("error").cloned().unwrap_or(JsonValue::Null),
+                                    ),
+                                ]);
+                                let desc =
+                                    write_response_blob(&cli.blobs_dir, entry.req_id, &resp_json)
+                                        .map_err(|e| e.to_string())?;
+                                write_resp_ok(
+                                    &cli.session_dir,
+                                    entry.req_id,
+                                    entry.source_version,
+                                    worker_pid,
+                                    incremental_seq,
+                                    &desc,
+                                )?;
+                            }
+                        }
+                    } else if is_jsonrpc_request(&val)
+                        && let Some(req_id) = val.get("id")
+                    {
+                        reply_method_not_found(child_stdin, req_id)?;
+                    } else if let Some(method) = val.get("method").and_then(JsonValue::as_str)
+                        && matches!(
+                            method,
+                            "textDocument/publishDiagnostics" | "$/lean/fileProgress"
+                        )
+                        && let Some(params) = val.get("params")
+                    {
+                        emit_notification(&cli.blobs_dir, &mut notif_seq, method, params)?;
+                    }
+                }
+            }
+        }
+
+        if let Ok(Some(status)) = child.try_wait() {
+            return Err(format!("lean --server exited prematurely: {status}"));
+        }
+
+        for (_, req_path) in list_numbered_files(&cli.session_dir, "req-") {
+            let Ok(raw) = fs::read_to_string(&req_path) else {
+                continue;
+            };
+            let _ = fs::remove_file(&req_path);
+            let Some((req_id, source_version, payload)) = parse_req_file(&raw) else {
+                return Err(format!("malformed request file '{}'", req_path.display()));
+            };
+            latest_source_version = latest_source_version.max(source_version);
+            let desc = BlobDescriptor::decode(&payload).map_err(|e| e.to_string())?;
+            let body = read_verified_blob(&cli.blobs_dir, &desc, MAX_LSP_FRAME_BYTES)
+                .map_err(|e| e.to_string())?;
+            if body.get("op").and_then(JsonValue::as_str) != Some("sync") {
+                return Err("unsupported worker op".into());
+            }
+            let lsp_version = body
+                .get("lsp_version")
+                .and_then(JsonValue::as_i64)
+                .ok_or("sync request missing lsp_version")?;
+            let uri = body
+                .get("uri")
+                .and_then(JsonValue::as_str)
+                .ok_or("sync request missing uri")?
+                .to_owned();
+            let text_blob_raw = body
+                .get("text_blob")
+                .and_then(JsonValue::as_str)
+                .ok_or("sync request missing text_blob")?;
+            let text_desc = BlobDescriptor::decode(text_blob_raw).map_err(|e| e.to_string())?;
+            if text_desc.kind != "src" {
+                return Err(format!(
+                    "sync request text_blob has unexpected kind '{}'",
+                    text_desc.kind
+                ));
+            }
+            let raw_text =
+                read_verified_raw_bytes(&cli.blobs_dir, &text_desc, MAX_ASSEMBLED_TEXT_BYTES)
+                    .map_err(|e| e.to_string())?;
+            let text = String::from_utf8(raw_text).map_err(|e| {
+                format!(
+                    "source blob '{}' is not valid UTF-8: {e}",
+                    text_desc.filename
+                )
+            })?;
+            pending_reqs.push_back(PendingSync {
+                req_id,
+                source_version,
+                lsp_version,
+                uri,
+                text,
+            });
+        }
+
+        // List cancel-* BEFORE reading latest-source-version.txt: the host always
+        // atomically writes latest-source-version.txt before advance_versions emits
+        // superseding cancel-* files, so reading the version marker afterward
+        // guarantees any superseding cancel observes the newer version.
+        let cancel_files = list_numbered_files(&cli.session_dir, "cancel-");
+        if let Some(ver) = read_latest_source_version(&cli.blobs_dir) {
+            latest_source_version = latest_source_version.max(ver);
+        }
+        for (_, cancel_path) in cancel_files {
+            let Ok(raw) = fs::read_to_string(&cancel_path) else {
+                continue;
+            };
+            let _ = fs::remove_file(&cancel_path);
+            let Some(target_id) = parse_cancel_file(&raw) else {
+                continue;
+            };
+            if let Some(pos) = pending_reqs.iter().position(|r| r.req_id == target_id) {
+                let removed = pending_reqs.remove(pos).expect("valid index");
+                write_resp_cancelled(
+                    &cli.session_dir,
+                    removed.req_id,
+                    removed.source_version,
+                    worker_pid,
+                    incremental_seq,
+                )?;
+                continue;
+            }
+            if let Some(entry) = in_flight.values_mut().find(|e| e.req_id == target_id) {
+                if latest_source_version > entry.source_version {
+                    entry.superseded = true;
+                } else if !entry.user_cancelled {
+                    entry.user_cancelled = true;
+                    write_lsp_frame(
+                        child_stdin,
+                        &build_cancel_request_notification(entry.lsp_id),
+                    )
+                    .map_err(|e| format!("send $/cancelRequest: {e}"))?;
+                }
+            }
+        }
+
+        while let Some(req) = pending_reqs.pop_front() {
+            if !doc_opened {
+                write_lsp_frame(
+                    child_stdin,
+                    &build_did_open_notification(&req.uri, req.lsp_version, &req.text),
+                )
+                .map_err(|e| format!("send didOpen: {e}"))?;
+                doc_opened = true;
+            } else {
+                write_lsp_frame(
+                    child_stdin,
+                    &build_did_change_full_notification(&req.uri, req.lsp_version, &req.text),
+                )
+                .map_err(|e| format!("send didChange: {e}"))?;
+            }
+
+            let superseded_lsp_ids: Vec<u64> = in_flight
+                .iter()
+                .filter_map(|(&lid, e)| {
+                    (e.superseded && e.source_version < req.source_version).then_some(lid)
+                })
+                .collect();
+            for old_lid in superseded_lsp_ids {
+                if let Some(old) = in_flight.remove(&old_lid) {
+                    write_lsp_frame(child_stdin, &build_cancel_request_notification(old.lsp_id))
+                        .map_err(|e| format!("send superseded $/cancelRequest: {e}"))?;
+                    write_resp_cancelled(
+                        &cli.session_dir,
+                        old.req_id,
+                        old.source_version,
+                        worker_pid,
+                        incremental_seq,
+                    )?;
+                }
+            }
+
+            let lsp_id = next_lsp_id;
+            next_lsp_id += 1;
+            write_lsp_frame(
+                child_stdin,
+                &build_wait_for_diagnostics_request(lsp_id, &req.uri, req.lsp_version),
+            )
+            .map_err(|e| format!("send waitForDiagnostics: {e}"))?;
+            in_flight.insert(
+                lsp_id,
+                InFlightWait {
+                    req_id: req.req_id,
+                    source_version: req.source_version,
+                    lsp_version: req.lsp_version,
+                    lsp_id,
+                    user_cancelled: false,
+                    superseded: false,
+                },
+            );
+        }
+    }
+}
+
 fn run(cli: Cli) -> Result<(), String> {
     let mut cmd = Command::new(&cli.lean_bin);
     cmd.arg("--server")
@@ -277,7 +665,6 @@ fn run(cli: Cli) -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("spawn lean --server: {e}"))?;
     let lean_pid = child.id();
-    let worker_pid = std::process::id();
 
     let mut child_stdin = BufWriter::new(child.stdin.take().ok_or("missing child stdin")?);
     let child_stdout = child.stdout.take().ok_or("missing child stdout")?;
@@ -312,7 +699,7 @@ fn run(cli: Cli) -> Result<(), String> {
 
     let stderr_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
     let stderr_clone = Arc::clone(&stderr_buf);
-    thread::spawn(move || {
+    let stderr_handle = thread::spawn(move || {
         let mut r = child_stderr;
         let mut chunk = [0u8; 4096];
         loop {
@@ -330,279 +717,22 @@ fn run(cli: Cli) -> Result<(), String> {
         }
     });
 
-    let shutdown_path = cli.session_dir.join("shutdown.txt");
-    let mut next_lsp_id: u64 = 1;
-    let init_id = next_lsp_id;
-    next_lsp_id += 1;
-    write_lsp_frame(
-        &mut child_stdin,
-        &build_initialize_request(init_id, &cli.root_uri),
-    )
-    .map_err(|e| format!("send initialize: {e}"))?;
-
-    let mut notif_seq: u64 = 0;
-    let handshake_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-    let mut initialized = false;
-    while !initialized {
-        if shutdown_path.exists() {
-            let _ = fs::remove_file(&shutdown_path);
-            shutdown_child(&mut child_stdin, &mut child, &mut next_lsp_id);
-            return Ok(());
+    let res = run_session(&cli, &mut child, &mut child_stdin, &rx, lean_pid);
+    match res {
+        Ok(()) => {
+            let _ = stderr_handle.join();
+            Ok(())
         }
-        if Instant::now() >= handshake_deadline {
+        Err(msg) => {
             let _ = child.kill();
             let _ = child.wait();
-            return Err("lean --server initialize handshake timed out".to_owned());
-        }
-        match rx.recv_timeout(POLL_INTERVAL) {
-            Ok(Inbound::Frame(val)) => {
-                if val.get("id").and_then(JsonValue::as_u64) == Some(init_id) {
-                    initialized = true;
-                } else if let Some(method) = val.get("method").and_then(JsonValue::as_str)
-                    && matches!(
-                        method,
-                        "textDocument/publishDiagnostics" | "$/lean/fileProgress"
-                    )
-                    && let Some(params) = val.get("params")
-                {
-                    emit_notification(&cli.blobs_dir, &mut notif_seq, method, params);
-                }
-            }
-            Ok(Inbound::ContentLimitExceeded) => {
-                emit_limit_overflow(&cli.blobs_dir, &mut notif_seq);
-            }
-            Ok(Inbound::Eof) => {
-                return Err("lean --server exited before initialize response".into());
-            }
-            Ok(Inbound::Err(e)) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("LSP stream framing error during initialize: {e}"));
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("LSP reader disconnected".into());
-            }
-        }
-    }
-    write_lsp_frame(&mut child_stdin, &build_initialized_notification())
-        .map_err(|e| format!("send initialized: {e}"))?;
-
-    let mut doc_opened = false;
-    let mut incremental_seq: u64 = 0;
-    let mut latest_source_version: u64 = 0;
-    let mut pending_reqs: VecDeque<PendingSync> = VecDeque::new();
-    let mut in_flight: BTreeMap<u64, InFlightWait> = BTreeMap::new();
-
-    loop {
-        if shutdown_path.exists() {
-            let _ = fs::remove_file(&shutdown_path);
-            shutdown_child(&mut child_stdin, &mut child, &mut next_lsp_id);
-            return Ok(());
-        }
-
-        let mut first = match rx.recv_timeout(POLL_INTERVAL) {
-            Ok(msg) => Some(msg),
-            Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => Some(Inbound::Eof),
-        };
-        while let Some(msg) = first.take().or_else(|| rx.try_recv().ok()) {
-            match msg {
-                Inbound::Eof => return Err("lean --server stdout closed unexpectedly".into()),
-                Inbound::ContentLimitExceeded => {
-                    emit_limit_overflow(&cli.blobs_dir, &mut notif_seq);
-                }
-                Inbound::Err(e) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("LSP stream framing error: {e}"));
-                }
-                Inbound::Frame(val) => {
-                    if let Some(lsp_id) = val.get("id").and_then(JsonValue::as_u64) {
-                        if let Some(entry) = in_flight.remove(&lsp_id) {
-                            if entry.user_cancelled {
-                                write_resp_cancelled(
-                                    &cli.session_dir,
-                                    entry.req_id,
-                                    entry.source_version,
-                                    worker_pid,
-                                    incremental_seq,
-                                );
-                            } else {
-                                incremental_seq += 1;
-                                let resp_json = json_obj(vec![
-                                    ("lsp_version", JsonValue::int(entry.lsp_version)),
-                                    ("lean_pid", JsonValue::uint(u64::from(lean_pid))),
-                                    (
-                                        "result",
-                                        val.get("result").cloned().unwrap_or(JsonValue::Null),
-                                    ),
-                                    (
-                                        "error",
-                                        val.get("error").cloned().unwrap_or(JsonValue::Null),
-                                    ),
-                                ]);
-                                let desc =
-                                    write_response_blob(&cli.blobs_dir, entry.req_id, &resp_json)
-                                        .map_err(|e| e.to_string())?;
-                                write_resp_ok(
-                                    &cli.session_dir,
-                                    entry.req_id,
-                                    entry.source_version,
-                                    worker_pid,
-                                    incremental_seq,
-                                    &desc,
-                                );
-                            }
-                        }
-                    } else if let Some(method) = val.get("method").and_then(JsonValue::as_str)
-                        && matches!(
-                            method,
-                            "textDocument/publishDiagnostics" | "$/lean/fileProgress"
-                        )
-                        && let Some(params) = val.get("params")
-                    {
-                        emit_notification(&cli.blobs_dir, &mut notif_seq, method, params);
-                    }
-                }
-            }
-        }
-
-        if let Ok(Some(status)) = child.try_wait() {
-            return Err(format!("lean --server exited prematurely: {status}"));
-        }
-
-        if let Some(ver) = read_latest_source_version(&cli.blobs_dir) {
-            latest_source_version = latest_source_version.max(ver);
-        }
-
-        for (_, req_path) in list_numbered_files(&cli.session_dir, "req-") {
-            let Ok(raw) = fs::read_to_string(&req_path) else {
-                continue;
-            };
-            let _ = fs::remove_file(&req_path);
-            let Some((req_id, source_version, payload)) = parse_req_file(&raw) else {
-                return Err(format!("malformed request file '{}'", req_path.display()));
-            };
-            latest_source_version = latest_source_version.max(source_version);
-            let desc = BlobDescriptor::decode(&payload).map_err(|e| e.to_string())?;
-            let body = read_verified_blob(&cli.blobs_dir, &desc, MAX_LSP_FRAME_BYTES)
-                .map_err(|e| e.to_string())?;
-            if body.get("op").and_then(JsonValue::as_str) != Some("sync") {
-                return Err("unsupported worker op".into());
-            }
-            let lsp_version = body
-                .get("lsp_version")
-                .and_then(JsonValue::as_i64)
-                .ok_or("sync request missing lsp_version")?;
-            let uri = body
-                .get("uri")
-                .and_then(JsonValue::as_str)
-                .ok_or("sync request missing uri")?
-                .to_owned();
-            let text = body
-                .get("text")
-                .and_then(JsonValue::as_str)
-                .ok_or("sync request missing text")?
-                .to_owned();
-            pending_reqs.push_back(PendingSync {
-                req_id,
-                source_version,
-                lsp_version,
-                uri,
-                text,
-            });
-        }
-
-        for (_, cancel_path) in list_numbered_files(&cli.session_dir, "cancel-") {
-            let Ok(raw) = fs::read_to_string(&cancel_path) else {
-                continue;
-            };
-            let _ = fs::remove_file(&cancel_path);
-            let Some(target_id) = parse_cancel_file(&raw) else {
-                continue;
-            };
-            if let Some(pos) = pending_reqs.iter().position(|r| r.req_id == target_id) {
-                let removed = pending_reqs.remove(pos).expect("valid index");
-                write_resp_cancelled(
-                    &cli.session_dir,
-                    removed.req_id,
-                    removed.source_version,
-                    worker_pid,
-                    incremental_seq,
-                );
-                continue;
-            }
-            if let Some(entry) = in_flight.values_mut().find(|e| e.req_id == target_id) {
-                if latest_source_version > entry.source_version {
-                    entry.superseded = true;
-                } else if !entry.user_cancelled {
-                    entry.user_cancelled = true;
-                    write_lsp_frame(
-                        &mut child_stdin,
-                        &build_cancel_request_notification(entry.lsp_id),
-                    )
-                    .map_err(|e| format!("send $/cancelRequest: {e}"))?;
-                }
-            }
-        }
-
-        while let Some(req) = pending_reqs.pop_front() {
-            if !doc_opened {
-                write_lsp_frame(
-                    &mut child_stdin,
-                    &build_did_open_notification(&req.uri, req.lsp_version, &req.text),
-                )
-                .map_err(|e| format!("send didOpen: {e}"))?;
-                doc_opened = true;
+            let _ = stderr_handle.join();
+            let snippet = format_stderr_snippet(&stderr_buf);
+            if snippet.is_empty() {
+                Err(msg)
             } else {
-                write_lsp_frame(
-                    &mut child_stdin,
-                    &build_did_change_full_notification(&req.uri, req.lsp_version, &req.text),
-                )
-                .map_err(|e| format!("send didChange: {e}"))?;
+                Err(format!("{msg}; lean stderr: {snippet}"))
             }
-
-            let superseded_lsp_ids: Vec<u64> = in_flight
-                .iter()
-                .filter_map(|(&lid, e)| {
-                    (e.superseded && e.source_version < req.source_version).then_some(lid)
-                })
-                .collect();
-            for old_lid in superseded_lsp_ids {
-                if let Some(old) = in_flight.remove(&old_lid) {
-                    let _ = write_lsp_frame(
-                        &mut child_stdin,
-                        &build_cancel_request_notification(old.lsp_id),
-                    );
-                    write_resp_cancelled(
-                        &cli.session_dir,
-                        old.req_id,
-                        old.source_version,
-                        worker_pid,
-                        incremental_seq,
-                    );
-                }
-            }
-
-            let lsp_id = next_lsp_id;
-            next_lsp_id += 1;
-            write_lsp_frame(
-                &mut child_stdin,
-                &build_wait_for_diagnostics_request(lsp_id, &req.uri, req.lsp_version),
-            )
-            .map_err(|e| format!("send waitForDiagnostics: {e}"))?;
-            in_flight.insert(
-                lsp_id,
-                InFlightWait {
-                    req_id: req.req_id,
-                    source_version: req.source_version,
-                    lsp_version: req.lsp_version,
-                    lsp_id,
-                    user_cancelled: false,
-                    superseded: false,
-                },
-            );
         }
     }
 }

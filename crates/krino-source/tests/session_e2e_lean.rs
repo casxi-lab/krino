@@ -251,6 +251,37 @@ mod linux_e2e {
         })
     }
 
+    fn assert_clean_diagnostics(notifs: &[ServerNotification], version: i64, label: &str) {
+        let d = latest_diags_for_version(notifs, version).unwrap_or_else(|| {
+            panic!("{label}: expected publishDiagnostics notification for v{version}, got none")
+        });
+        assert!(
+            d.diagnostics.is_empty(),
+            "{label}: expected empty diagnostics for v{version}, got: {:?}",
+            d.diagnostics
+        );
+    }
+
+    fn assert_completed_no_error(resp: &SettledSourceResponse, label: &str) -> u32 {
+        let pid = match resp.outcome {
+            ElabRequestOutcome::Completed {
+                worker_pid: Some(p),
+                ..
+            } => p,
+            ref other => panic!("{label}: expected Completed with worker_pid, got: {other:?}"),
+        };
+        let body = resp
+            .body
+            .as_ref()
+            .unwrap_or_else(|| panic!("{label}: missing response body"));
+        assert_eq!(
+            body.get("error"),
+            Some(&JsonValue::Null),
+            "{label}: expected null JSON-RPC error in response body, got: {body:?}"
+        );
+        pid
+    }
+
     fn earliest_progress_byte(
         assembled: &AssembledModule,
         notifs: &[ServerNotification],
@@ -316,7 +347,7 @@ mod linux_e2e {
             .expect("start positive control");
             let sub = sess.apply_source_edit(&prob).expect("edit");
             let (resp, _) = wait_for_settled(&mut sess, sub.request_id, STEP_TIMEOUT);
-            assert!(matches!(resp.outcome, ElabRequestOutcome::Completed { .. }));
+            let _ = assert_completed_no_error(&resp, "lake positive control");
             let _ = sess.close();
             assert!(
                 sentinel.exists(),
@@ -333,21 +364,13 @@ mod linux_e2e {
         .expect("start blocked session");
         let sub = sess.apply_source_edit(&prob).expect("edit");
         let (resp, _) = wait_for_settled(&mut sess, sub.request_id, STEP_TIMEOUT);
-        let (worker_pid, lean_pid) = match (&resp.outcome, &resp.body) {
-            (
-                ElabRequestOutcome::Completed {
-                    worker_pid: Some(wp),
-                    ..
-                },
-                Some(body),
-            ) => (
-                *wp,
-                body.get("lean_pid")
-                    .and_then(JsonValue::as_u64)
-                    .expect("lean_pid") as u32,
-            ),
-            other => panic!("unexpected response: {other:?}"),
-        };
+        let worker_pid = assert_completed_no_error(&resp, "lake blocked session");
+        let lean_pid = resp
+            .body
+            .as_ref()
+            .and_then(|b| b.get("lean_pid"))
+            .and_then(JsonValue::as_u64)
+            .expect("lean_pid") as u32;
         let child_pids = find_child_pids(lean_pid);
         assert!(
             !sentinel.exists(),
@@ -384,15 +407,16 @@ mod linux_e2e {
         );
         let sub1 = sess.apply_source_edit(&p1).unwrap();
         let (r1, n1) = wait_for_settled(&mut sess, sub1.request_id, STEP_TIMEOUT);
-        assert!(matches!(r1.outcome, ElabRequestOutcome::Completed { .. }));
-        assert!(latest_diags_for_version(&n1, 1).is_none_or(|d| d.diagnostics.is_empty()));
+        let _ = assert_completed_no_error(&r1, "indented u1");
+        assert_clean_diagnostics(&n1, 1, "indented u1");
 
         let p2 = make_problem(
             &["Init"],
             &[("u1", "import Init\ntheorem x : True := trivial\n")],
         );
         let sub2 = sess.apply_source_edit(&p2).unwrap();
-        let (_, n2) = wait_for_settled(&mut sess, sub2.request_id, STEP_TIMEOUT);
+        let (r2, n2) = wait_for_settled(&mut sess, sub2.request_id, STEP_TIMEOUT);
+        let _ = assert_completed_no_error(&r2, "u1 import");
         let d2 = latest_diags_for_version(&n2, 2).expect("v2 diags");
         assert!(d2.diagnostics.iter().any(|d| d.severity == Some(1)));
 
@@ -404,7 +428,8 @@ mod linux_e2e {
             ],
         );
         let sub3 = sess.apply_source_edit(&p3).unwrap();
-        let (_, n3) = wait_for_settled(&mut sess, sub3.request_id, STEP_TIMEOUT);
+        let (r3, n3) = wait_for_settled(&mut sess, sub3.request_id, STEP_TIMEOUT);
+        let _ = assert_completed_no_error(&r3, "u2 import");
         let d3 = latest_diags_for_version(&n3, 3).expect("v3 diags");
         assert!(d3.diagnostics.iter().any(|d| d.severity == Some(1)));
 
@@ -420,7 +445,8 @@ mod linux_e2e {
             ],
         );
         let sub4a = sess.apply_source_edit(&p4a).unwrap();
-        let (_, n4a) = wait_for_settled(&mut sess, sub4a.request_id, STEP_TIMEOUT);
+        let (r4a, n4a) = wait_for_settled(&mut sess, sub4a.request_id, STEP_TIMEOUT);
+        let _ = assert_completed_no_error(&r4a, "incomplete no nl");
         let d4a = latest_diags_for_version(&n4a, 4).expect("v4a diags");
         let batch4a = attribute_diagnostics(&sub4a.assembled, &d4a).expect("attribute v4a");
         assert!(
@@ -448,7 +474,8 @@ mod linux_e2e {
             ],
         );
         let sub4b = sess.apply_source_edit(&p4b).unwrap();
-        let (_, n4b) = wait_for_settled(&mut sess, sub4b.request_id, STEP_TIMEOUT);
+        let (r4b, n4b) = wait_for_settled(&mut sess, sub4b.request_id, STEP_TIMEOUT);
+        let _ = assert_completed_no_error(&r4b, "incomplete with nl");
         let d4b = latest_diags_for_version(&n4b, 5).expect("v4b diags");
         let batch4b = attribute_diagnostics(&sub4b.assembled, &d4b).expect("attribute v4b");
         assert!(
@@ -473,7 +500,8 @@ mod linux_e2e {
             ],
         );
         let sub4c = sess.apply_source_edit(&p4c).unwrap();
-        let (_, n4c) = wait_for_settled(&mut sess, sub4c.request_id, STEP_TIMEOUT);
+        let (r4c, n4c) = wait_for_settled(&mut sess, sub4c.request_id, STEP_TIMEOUT);
+        let _ = assert_completed_no_error(&r4c, "incomplete by");
         let d4c = latest_diags_for_version(&n4c, 6).expect("v4c diags");
         let batch4c = attribute_diagnostics(&sub4c.assembled, &d4c).expect("attribute v4c");
         assert!(
@@ -497,7 +525,8 @@ mod linux_e2e {
             &[("u1", "theorem ok : True := trivial\n")],
         );
         let sub5 = sess.apply_source_edit(&p5).unwrap();
-        let (_, n5) = wait_for_settled(&mut sess, sub5.request_id, STEP_TIMEOUT);
+        let (r5, n5) = wait_for_settled(&mut sess, sub5.request_id, STEP_TIMEOUT);
+        let _ = assert_completed_no_error(&r5, "preamble import");
         let d5 = latest_diags_for_version(&n5, 7).expect("v5 diags");
         let batch5 = attribute_diagnostics(&sub5.assembled, &d5).expect("attribute v5");
         assert!(
@@ -532,8 +561,8 @@ mod linux_e2e {
         );
         let s1 = sess.apply_source_edit(&p1).unwrap();
         let (r1, n1) = wait_for_settled(&mut sess, s1.request_id, STEP_TIMEOUT);
-        assert!(matches!(r1.outcome, ElabRequestOutcome::Completed { .. }));
-        assert!(latest_diags_for_version(&n1, 1).is_none_or(|d| d.diagnostics.is_empty()));
+        let _ = assert_completed_no_error(&r1, "cross-unit 1");
+        assert_clean_diagnostics(&n1, 1, "cross-unit 1");
 
         let p2 = make_problem(
             &["Init"],
@@ -544,8 +573,8 @@ mod linux_e2e {
         );
         let s2 = sess.apply_source_edit(&p2).unwrap();
         let (r2, n2) = wait_for_settled(&mut sess, s2.request_id, STEP_TIMEOUT);
-        assert!(matches!(r2.outcome, ElabRequestOutcome::Completed { .. }));
-        assert!(latest_diags_for_version(&n2, 2).is_none_or(|d| d.diagnostics.is_empty()));
+        let _ = assert_completed_no_error(&r2, "cross-unit 2");
+        assert_clean_diagnostics(&n2, 2, "cross-unit 2");
 
         // 3. Unclosed block comment `/-` swallows separator and u2; Lean reports `unterminated
         //    comment` at EOF, which attributes to final unit `u2` while `u2`'s deliberate error
@@ -559,7 +588,7 @@ mod linux_e2e {
         );
         let s3 = sess.apply_source_edit(&p3).unwrap();
         let (r3, n3) = wait_for_settled(&mut sess, s3.request_id, STEP_TIMEOUT);
-        assert!(matches!(r3.outcome, ElabRequestOutcome::Completed { .. }));
+        let _ = assert_completed_no_error(&r3, "cross-unit 3");
         let d3 = latest_diags_for_version(&n3, 3).expect("case unclosed_comment expected diags");
         let b3 = attribute_diagnostics(&s3.assembled, &d3).expect("attr unclosed_comment");
         assert!(
@@ -593,7 +622,7 @@ mod linux_e2e {
         );
         let s4 = sess.apply_source_edit(&p4).unwrap();
         let (r4, n4) = wait_for_settled(&mut sess, s4.request_id, STEP_TIMEOUT);
-        assert!(matches!(r4.outcome, ElabRequestOutcome::Completed { .. }));
+        let _ = assert_completed_no_error(&r4, "cross-unit 4");
         let d4 = latest_diags_for_version(&n4, 4).expect("case unclosed_string expected diags");
         let b4 = attribute_diagnostics(&s4.assembled, &d4).expect("attr unclosed_string");
         assert!(
@@ -635,12 +664,8 @@ mod linux_e2e {
         );
         let s5 = sess.apply_source_edit(&p5).unwrap();
         let (r5, n5) = wait_for_settled(&mut sess, s5.request_id, STEP_TIMEOUT);
-        assert!(matches!(r5.outcome, ElabRequestOutcome::Completed { .. }));
-        assert!(
-            latest_diags_for_version(&n5, 5).is_none_or(|d| d.diagnostics.is_empty()),
-            "expected zero diagnostics on leaking section/namespace, got: {:?}",
-            latest_diags_for_version(&n5, 5)
-        );
+        let _ = assert_completed_no_error(&r5, "cross-unit 5");
+        assert_clean_diagnostics(&n5, 5, "cross-unit 5");
 
         // 6. `#exit` in `u1` emits a severity-2 warning attributed to `u1` and halts elaboration
         //    as a terminal command so `u2`'s deliberate error is never elaborated.
@@ -653,7 +678,7 @@ mod linux_e2e {
         );
         let s6 = sess.apply_source_edit(&p6).unwrap();
         let (r6, n6) = wait_for_settled(&mut sess, s6.request_id, STEP_TIMEOUT);
-        assert!(matches!(r6.outcome, ElabRequestOutcome::Completed { .. }));
+        let _ = assert_completed_no_error(&r6, "cross-unit 6");
         let d6 = latest_diags_for_version(&n6, 6).expect("case hash_exit expected diags");
         let b6 = attribute_diagnostics(&s6.assembled, &d6).expect("attr hash_exit");
         assert!(
@@ -680,11 +705,8 @@ mod linux_e2e {
         let p_rec = make_problem(&["Init"], &[("u1", "theorem rec : True := trivial\n")]);
         let s_rec = sess.apply_source_edit(&p_rec).unwrap();
         let (r_rec, n_rec) = wait_for_settled(&mut sess, s_rec.request_id, STEP_TIMEOUT);
-        assert!(matches!(
-            r_rec.outcome,
-            ElabRequestOutcome::Completed { .. }
-        ));
-        assert!(latest_diags_for_version(&n_rec, 7).is_none_or(|d| d.diagnostics.is_empty()));
+        let _ = assert_completed_no_error(&r_rec, "cross-unit recovery");
+        assert_clean_diagnostics(&n_rec, 7, "cross-unit recovery");
 
         let _ = sess.close();
     }
@@ -719,13 +741,7 @@ mod linux_e2e {
         );
         let s1 = sess.apply_source_edit(&p1).unwrap();
         let (r1, _) = wait_for_settled(&mut sess, s1.request_id, STEP_TIMEOUT);
-        let pid1 = match r1.outcome {
-            ElabRequestOutcome::Completed {
-                worker_pid: Some(p),
-                ..
-            } => p,
-            other => panic!("v1 failed: {other:?}"),
-        };
+        let pid1 = assert_completed_no_error(&r1, "inc v1");
         assert_eq!(read_counter_lines(&counter_path), 1);
 
         // v2: u2 body edit
@@ -738,9 +754,7 @@ mod linux_e2e {
         );
         let s2 = sess.apply_source_edit(&p2).unwrap();
         let (r2, n2) = wait_for_settled(&mut sess, s2.request_id, STEP_TIMEOUT);
-        assert!(
-            matches!(r2.outcome, ElabRequestOutcome::Completed { worker_pid: Some(p), .. } if p == pid1)
-        );
+        assert_eq!(assert_completed_no_error(&r2, "inc v2"), pid1);
         assert_eq!(read_counter_lines(&counter_path), 1);
         let ep2 = earliest_progress_byte(&s2.assembled, &n2, 2).expect("progress v2");
         assert!(ep2 >= s2.assembled.unit_bounds()[1].unit_virtual_range.start());
@@ -752,9 +766,7 @@ mod linux_e2e {
         );
         let s3 = sess.apply_source_edit(&p3).unwrap();
         let (r3, n3) = wait_for_settled(&mut sess, s3.request_id, STEP_TIMEOUT);
-        assert!(
-            matches!(r3.outcome, ElabRequestOutcome::Completed { worker_pid: Some(p), .. } if p == pid1)
-        );
+        assert_eq!(assert_completed_no_error(&r3, "inc v3"), pid1);
         assert_eq!(read_counter_lines(&counter_path), 1);
         let ep3 = earliest_progress_byte(&s3.assembled, &n3, 3).expect("progress v3");
         assert!(ep3 >= s3.assembled.unit_bounds()[1].unit_virtual_range.start());
@@ -769,9 +781,7 @@ mod linux_e2e {
         );
         let s4 = sess.apply_source_edit(&p4).unwrap();
         let (r4, n4) = wait_for_settled(&mut sess, s4.request_id, STEP_TIMEOUT);
-        assert!(
-            matches!(r4.outcome, ElabRequestOutcome::Completed { worker_pid: Some(p), .. } if p == pid1)
-        );
+        assert_eq!(assert_completed_no_error(&r4, "inc v4"), pid1);
         assert_eq!(read_counter_lines(&counter_path), 1);
         let ep4 = earliest_progress_byte(&s4.assembled, &n4, 4).expect("progress v4");
         assert!(ep4 >= s4.assembled.unit_bounds()[1].leading_ws_boundary_byte);
@@ -788,9 +798,7 @@ mod linux_e2e {
         );
         let s5a = sess.apply_source_edit(&p5a).unwrap();
         let (r5a, _) = wait_for_settled(&mut sess, s5a.request_id, STEP_TIMEOUT);
-        assert!(
-            matches!(r5a.outcome, ElabRequestOutcome::Completed { worker_pid: Some(p), .. } if p == pid1)
-        );
+        assert_eq!(assert_completed_no_error(&r5a, "inc v5a"), pid1);
         assert_eq!(read_counter_lines(&counter_path), 1);
 
         let p5b = make_problem(
@@ -803,13 +811,11 @@ mod linux_e2e {
         );
         let s5b = sess.apply_source_edit(&p5b).unwrap();
         let (r5b, n5b) = wait_for_settled(&mut sess, s5b.request_id, STEP_TIMEOUT);
-        assert!(
-            matches!(r5b.outcome, ElabRequestOutcome::Completed { worker_pid: Some(p), .. } if p == pid1)
-        );
+        assert_eq!(assert_completed_no_error(&r5b, "inc v5b"), pid1);
         assert_eq!(read_counter_lines(&counter_path), 1);
         let ep5b = earliest_progress_byte(&s5b.assembled, &n5b, 6).expect("progress v6");
         assert!(ep5b >= s5b.assembled.unit_bounds()[1].unit_virtual_range.start());
-        assert!(latest_diags_for_version(&n5b, 6).is_none_or(|d| d.diagnostics.is_empty()));
+        assert_clean_diagnostics(&n5b, 6, "inc v6");
 
         // v7: u1 leading-whitespace & first-token edit (header untouched, same worker_pid)
         let p7 = make_problem(
@@ -821,9 +827,7 @@ mod linux_e2e {
         );
         let s7 = sess.apply_source_edit(&p7).unwrap();
         let (r7, n7) = wait_for_settled(&mut sess, s7.request_id, STEP_TIMEOUT);
-        assert!(
-            matches!(r7.outcome, ElabRequestOutcome::Completed { worker_pid: Some(p), .. } if p == pid1)
-        );
+        assert_eq!(assert_completed_no_error(&r7, "inc v7"), pid1);
         let ep7 = earliest_progress_byte(&s7.assembled, &n7, 7).expect("progress v7");
         assert!(ep7 >= s7.assembled.header_sentinel_end_line_start());
 
@@ -856,13 +860,7 @@ mod linux_e2e {
             let warm = make_problem(&["Lean"], &[("u1", "theorem w : True := trivial\n")]);
             let sw = sess.apply_source_edit(&warm).unwrap();
             let (rw, _) = wait_for_settled(&mut sess, sw.request_id, STEP_TIMEOUT);
-            let pid1 = match rw.outcome {
-                ElabRequestOutcome::Completed {
-                    worker_pid: Some(p),
-                    ..
-                } => p,
-                other => panic!("warm failed: {other:?}"),
-            };
+            let pid1 = assert_completed_no_error(&rw, "cancel warm");
 
             // Tier A: user cancel of queued/responsive request -> Cancelled, same PID, no IncrementalStateLost.
             let p_a = make_problem(&["Lean"], &[("u1", "theorem ca : True := trivial\n")]);
@@ -870,7 +868,13 @@ mod linux_e2e {
             sess.cancel_request(sa.request_id).unwrap();
             let (ra, _) = wait_for_settled(&mut sess, sa.request_id, STEP_TIMEOUT);
             assert_eq!(ra.outcome, ElabRequestOutcome::Cancelled);
-            assert!(sess.drain_notices().is_empty());
+            assert!(
+                !sess
+                    .drain_notices()
+                    .iter()
+                    .any(|n| matches!(n, ElabSessionNotice::IncrementalStateLost { .. })),
+                "tier-A cancel triggered IncrementalStateLost"
+            );
 
             // Tier B1: slow unit 1 + edit unit 2 -> Superseded, no HungRequest, u1 runs once.
             let pb1 = make_problem(
@@ -887,9 +891,7 @@ mod linux_e2e {
             let (rb1, _) = wait_for_settled(&mut sess, sb1.request_id, STEP_TIMEOUT);
             assert_eq!(rb1.outcome, ElabRequestOutcome::Superseded);
             let (rb2, _) = wait_for_settled(&mut sess, sb2.request_id, STEP_TIMEOUT);
-            assert!(
-                matches!(rb2.outcome, ElabRequestOutcome::Completed { worker_pid: Some(p), .. } if p == pid1)
-            );
+            assert_eq!(assert_completed_no_error(&rb2, "tier B1 v2"), pid1);
             assert!(
                 !sess
                     .drain_notices()
@@ -920,9 +922,7 @@ mod linux_e2e {
             assert_eq!(rs1.outcome, ElabRequestOutcome::Superseded);
             let (rs2, _) = wait_for_settled(&mut sess, ss2.request_id, STEP_TIMEOUT);
             let dt_v2 = t_edit.elapsed();
-            assert!(
-                matches!(rs2.outcome, ElabRequestOutcome::Completed { worker_pid: Some(p), .. } if p == pid1)
-            );
+            assert_eq!(assert_completed_no_error(&rs2, "tier B2 v2"), pid1);
             assert!(
                 dt_v2 < Duration::from_millis(2500),
                 "v2 took {} ms (blocked by superseded v1 IO.sleep 3000)",
@@ -937,9 +937,7 @@ mod linux_e2e {
                 );
                 let s = sess.apply_source_edit(&p).unwrap();
                 let (r, _) = wait_for_settled(&mut sess, s.request_id, STEP_TIMEOUT);
-                assert!(
-                    matches!(r.outcome, ElabRequestOutcome::Completed { worker_pid: Some(p), .. } if p == pid1)
-                );
+                assert_eq!(assert_completed_no_error(&r, "seq edit"), pid1);
             }
             let (blob_files, blob_bytes) = sess.blob_usage().expect("blob_usage");
             assert!(blob_files <= 2 && blob_bytes < 4096);
@@ -957,19 +955,13 @@ mod linux_e2e {
             let p1 = make_problem(&["Lean"], &[("u1", "theorem pre_hang : True := trivial\n")]);
             let s1 = sess.apply_source_edit(&p1).unwrap();
             let (r1, _) = wait_for_settled(&mut sess, s1.request_id, STEP_TIMEOUT);
-            let (old_worker_pid, old_lean_pid) = match (&r1.outcome, &r1.body) {
-                (
-                    ElabRequestOutcome::Completed {
-                        worker_pid: Some(wp),
-                        ..
-                    },
-                    Some(body),
-                ) => (
-                    *wp,
-                    body.get("lean_pid").and_then(JsonValue::as_u64).unwrap() as u32,
-                ),
-                other => panic!("v1 failed: {other:?}"),
-            };
+            let old_worker_pid = assert_completed_no_error(&r1, "tier C pre_hang");
+            let old_lean_pid = r1
+                .body
+                .as_ref()
+                .and_then(|b| b.get("lean_pid"))
+                .and_then(JsonValue::as_u64)
+                .unwrap() as u32;
             let old_children = find_child_pids(old_lean_pid);
             assert!(!old_children.is_empty(), "expected lean --worker child PID");
 
@@ -1021,15 +1013,8 @@ mod linux_e2e {
             );
             let s3 = sess.apply_source_edit(&p3).unwrap();
             let (r3, _) = wait_for_settled(&mut sess, s3.request_id, STEP_TIMEOUT);
-            match r3.outcome {
-                ElabRequestOutcome::Completed {
-                    worker_pid: Some(new_wp),
-                    ..
-                } => {
-                    assert_ne!(new_wp, old_worker_pid);
-                }
-                other => panic!("fresh incarnation failed: {other:?}"),
-            }
+            let new_wp = assert_completed_no_error(&r3, "tier C post_hang");
+            assert_ne!(new_wp, old_worker_pid);
 
             let _ = sess.close();
         }
@@ -1085,10 +1070,12 @@ mod linux_e2e {
         let mut done1 = false;
         while Instant::now() < dl && !done1 {
             sess.poll(&mut layer).unwrap();
-            if sess.drain_settled().iter().any(|r| {
-                r.request_id == s1.request_id
-                    && matches!(r.outcome, ElabRequestOutcome::Completed { .. })
-            }) {
+            if let Some(r) = sess
+                .drain_settled()
+                .into_iter()
+                .find(|r| r.request_id == s1.request_id)
+            {
+                let _ = assert_completed_no_error(&r, "quota warm-up");
                 done1 = true;
             } else {
                 thread::sleep(Duration::from_millis(10));
