@@ -486,6 +486,16 @@ impl ProblemSnapshot {
     }
 
     pub fn load_single_file(path: &Path, header: ProblemHeader) -> Result<Self, ProblemError> {
+        let rel = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+            .ok_or_else(|| ProblemError::InvalidField {
+                field: "unit path",
+                value: truncate_for_error(&path.to_string_lossy()),
+                detail: "standalone file must have a valid UTF-8 '.lean' filename".to_owned(),
+            })?;
+        validate_relative_lean_path(&rel)?;
         let raw = read_bounded_no_symlink(path, MAX_UNIT_BYTES)?;
         let total_raw = raw
             .len()
@@ -496,27 +506,22 @@ impl ProblemSnapshot {
                 error,
             },
         )?;
-        let rel = path.file_name().map(|n| n.to_string_lossy().into_owned());
-        Self::from_parts_with_raw_total(
-            header,
-            vec![ProblemUnit {
-                id: UnitId::new("main").expect("valid"),
-                relative_path: rel,
-                source,
-            }],
-            Some(total_raw),
-        )
+        let unit = ProblemUnit::new("main", Some(rel), source)?;
+        Self::from_parts_with_raw_total(header, vec![unit], Some(total_raw))
     }
 
     pub fn header(&self) -> &ProblemHeader {
         &self.header
     }
+
     pub fn units(&self) -> &[ProblemUnit] {
         &self.units
     }
+
     pub const fn total_raw_bytes(&self) -> usize {
         self.total_raw_bytes
     }
+
     pub const fn problem_sha256(&self) -> &[u8; 32] {
         &self.problem_sha256
     }
@@ -856,22 +861,8 @@ fn validate_relative_lean_path(raw: &str) -> Result<(), ProblemError> {
     Ok(())
 }
 
-fn strip_trailing_slashes(path: &Path) -> PathBuf {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let mut end = bytes.len();
-    while end > 1 && bytes[end - 1] == b'/' {
-        end -= 1;
-    }
-    if end == bytes.len() {
-        path.to_path_buf()
-    } else {
-        let s = path.to_string_lossy();
-        PathBuf::from(s.trim_end_matches('/'))
-    }
-}
-
 fn ensure_regular_dir(dir: &Path) -> Result<PathBuf, ProblemError> {
-    let clean = strip_trailing_slashes(dir);
+    let clean = dir.components().as_path().to_path_buf();
     let meta = fs::symlink_metadata(&clean).map_err(|e| ProblemError::Io {
         path: clean.display().to_string(),
         detail: e.to_string(),
@@ -922,9 +913,9 @@ fn read_bounded_no_symlink(path: &Path, max_bytes: usize) -> Result<Vec<u8>, Pro
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    opts.custom_flags(0o400000 | 0o4000);
+    opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
     #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    opts.custom_flags(0o100000 | 0o4000);
+    opts.custom_flags(0o100000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
     let file = opts.open(path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             io_err("file not found".to_owned())

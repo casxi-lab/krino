@@ -19,10 +19,14 @@ pub const MAX_JSON_STRING_BYTES: usize = 1024 * 1024;
 /// Frozen upper bound on a single LSP JSON-RPC message payload (`16 MiB`).
 pub const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
-/// Frozen upper bound on total parsed JSON values per frame (`262_144`).
+/// Implementation cap on total parsed JSON values per frame (`262_144`).
 ///
-/// Caps heap amplification from adversarial compact frames (such as a `16 MiB`
-/// `[0,0,...]` array containing millions of nodes) to roughly `12–16 MiB`.
+/// Prevents unbounded heap amplification from adversarial compact frames while
+/// leaving headroom for large diagnostic and goal payloads (to be calibrated
+/// against real goal snapshots when goal decoding is added). At this cap,
+/// worst-case heap usage depends on shape — flat numeric arrays (`[0,...]`)
+/// allocate far less per node than single-key objects (`[{"a":0},...]`), where
+/// each `BTreeMap` allocates a full leaf node (~83 MiB on 64-bit hosts).
 pub const MAX_JSON_NODES: usize = 262_144;
 
 const ERROR_PREVIEW_BYTES: usize = 64;
@@ -164,42 +168,49 @@ impl JsonValue {
     pub const fn uint(v: u64) -> Self {
         Self::Number(JsonNumber::Uint(v))
     }
+
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
             _ => None,
         }
     }
+
     pub fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Number(n) => n.as_i64(),
             _ => None,
         }
     }
+
     pub fn as_u64(&self) -> Option<u64> {
         match self {
             Self::Number(n) => n.as_u64(),
             _ => None,
         }
     }
+
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) => Some(s),
             _ => None,
         }
     }
+
     pub fn as_array(&self) -> Option<&[Self]> {
         match self {
             Self::Array(a) => Some(a),
             _ => None,
         }
     }
+
     pub fn as_object(&self) -> Option<&BTreeMap<String, Self>> {
         match self {
             Self::Object(o) => Some(o),
             _ => None,
         }
     }
+
     pub fn get(&self, key: &str) -> Option<&Self> {
         self.as_object().and_then(|o| o.get(key))
     }

@@ -19,7 +19,7 @@ A problem directory contains a `problem.toml` manifest and one to `256` relative
 - One to `256` (`MAX_PROBLEM_UNITS`) `[[units]]` entries, each containing only:
   - `id = "..."` — unique ASCII identifier (`[A-Za-z0-9_.-]+`, `1..=128` bytes).
   - `file = "<relative>.lean"` — relative `.lean` path split on `/` with non-empty normal segments only (no leading/trailing `/`, empty `//`, `.`, `..`, backslashes, or symlinks).
-- Inline tables, dotted keys, single-quoted strings, unknown tables, unknown keys, duplicate keys/imports/options, and symlinks (root directory including trailing-slash forms, intermediate directories, manifest, or unit files) are rejected. Note that checking intermediate directory segments before opening files is non-atomic on host filesystems; the leaf file open uses `O_NOFOLLOW | O_NONBLOCK` on Linux.
+- Inline tables, dotted keys, single-quoted strings, unknown tables, unknown keys, duplicate keys/imports/options, and symlinks (root directory including trailing `/` and `/.` forms, intermediate directories, manifest, or unit files) are rejected. Note that checking intermediate directory segments before opening files is non-atomic on host filesystems; the leaf file open uses `O_NOFOLLOW | O_NONBLOCK` on Linux.
 - Validated structs (`LeanOption`, `ProblemHeader`, `ProblemUnit`, `ProblemSnapshot`, `ProblemManifest`) keep private fields with read-only getters so invariants cannot be bypassed or mutated after construction. `ProblemSnapshot::problem_sha256` hashes the header, ordered unit IDs, and normalized unit digests (independent of on-disk relative file paths).
 
 ### Allowed `[header].options` whitelist
@@ -75,7 +75,7 @@ All JSON and LSP frames received from an interactive language server are untrust
 - Maximum LSP frame payload: `16 MiB` (`MAX_LSP_FRAME_BYTES`).
 - Maximum JSON nesting depth: `64` (`MAX_JSON_DEPTH`).
 - Maximum single JSON string length: `1 MiB` (`MAX_JSON_STRING_BYTES`).
-- Maximum parsed JSON nodes per frame: `262,144` (`MAX_JSON_NODES`), capping worst-case heap amplification on dense adversarial frames (such as `[0,0,...]`) to roughly `12–16 MiB`.
+- Implementation cap on parsed JSON nodes per frame: `262,144` (`MAX_JSON_NODES`; not a frozen protocol limit — to be calibrated against real goal snapshots when goal decoding is added). Peak heap allocation at this cap depends strongly on JSON shape (on 64-bit macOS aarch64: `~12.0 MiB` for flat `[0,...]`, `~20.0 MiB` for `[[0],...]`, `~63.6 MiB` for minimal diagnostic objects, and `~83.1 MiB` for single-key objects `[{"a":0},...]` because each `BTreeMap` allocates a full leaf node). Exceeding `MAX_JSON_NODES` rejects the entire frame before per-unit `1,024` truncation runs (at ~18 nodes per minimal diagnostic, roughly 14,500 diagnostics in one full-document `publishDiagnostics` frame hit this cap).
 - Maximum LSP header line length: `8 KiB` (`MAX_LSP_HEADER_LINE_BYTES`); maximum header lines per frame: `32` (`MAX_LSP_HEADER_LINES`).
 - Duplicate JSON object keys and duplicate `Content-Length` headers are rejected; untrusted values echoed in error messages are truncated to `64` bytes.
 - `krino-source` does not advertise `incrementalDiagnosticSupport`; `parse_publish_diagnostics` rejects `isIncremental: true` as a protocol error and preserves `version: Option<i64>` faithfully without fabricating `0`.

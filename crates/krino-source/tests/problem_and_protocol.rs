@@ -206,6 +206,74 @@ fn manifest_valid_full_crlf_and_byte_exact_assembly() {
             .expect("load_single_file");
     assert_eq!(single.units().len(), 1);
     assert_eq!(single.units()[0].id().as_str(), "main");
+
+    // Standalone file without `.lean` extension is rejected.
+    fs::write(dir.0.join("notes.txt"), "def x := 1\n").unwrap();
+    assert!(matches!(
+        ProblemSnapshot::load_single_file(&dir.0.join("notes.txt"), ProblemHeader::default()),
+        Err(ProblemError::InvalidField {
+            field: "unit path",
+            ..
+        })
+    ));
+
+    // Options only (no preamble) -> MUST NOT emit `section _krino_pre`.
+    let opts_only_hdr = ProblemHeader::new(
+        vec![],
+        vec![LeanOption::parse_whitelisted("autoImplicit=false").unwrap()],
+        None,
+    )
+    .unwrap();
+    let opts_only_snap = ProblemSnapshot::from_parts(
+        opts_only_hdr,
+        vec![
+            ProblemUnit::new(
+                "u1",
+                None,
+                NormalizedSource::ingest_unit_bytes(b"def x := 1\n").unwrap(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let opts_only_asm = assemble_problem(&opts_only_snap).unwrap();
+    assert_eq!(
+        opts_only_asm.text(),
+        concat!(
+            "set_option autoImplicit false\n",
+            "section _krino_hdr\n",
+            "end _krino_hdr\n",
+            "def x := 1\n",
+        )
+    );
+
+    // Preamble only (no imports, no options) -> `section _krino_pre` MUST appear at byte 0
+    // before `preamble = "import Lean\n"`.
+    let pre_only_hdr = ProblemHeader::new(vec![], vec![], Some(b"import Lean\n")).unwrap();
+    let pre_only_snap = ProblemSnapshot::from_parts(
+        pre_only_hdr,
+        vec![
+            ProblemUnit::new(
+                "u1",
+                None,
+                NormalizedSource::ingest_unit_bytes(b"def x := 1\n").unwrap(),
+            )
+            .unwrap(),
+        ],
+    )
+    .unwrap();
+    let pre_only_asm = assemble_problem(&pre_only_snap).unwrap();
+    assert_eq!(
+        pre_only_asm.text(),
+        concat!(
+            "section _krino_pre\n",
+            "end _krino_pre\n",
+            "import Lean\n",
+            "section _krino_hdr\n",
+            "end _krino_hdr\n",
+            "def x := 1\n",
+        )
+    );
 }
 
 #[test]
@@ -456,6 +524,11 @@ fn load_dir_rejects_symlinks_including_trailing_slash_root() {
     let trailing = PathBuf::from(format!("{}/", link_root.display()));
     assert!(matches!(
         ProblemSnapshot::load_dir(&trailing),
+        Err(ProblemError::Io { .. })
+    ));
+    let trailing_dot = PathBuf::from(format!("{}/.", link_root.display()));
+    assert!(matches!(
+        ProblemSnapshot::load_dir(&trailing_dot),
         Err(ProblemError::Io { .. })
     ));
 }
