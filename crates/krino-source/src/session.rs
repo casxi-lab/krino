@@ -69,6 +69,11 @@ pub enum SourceSessionError {
     Session(ElabSessionError),
     CgroupRequired(String),
     BlobLimitExceeded(String),
+    InvalidRequestVersion {
+        op: &'static str,
+        requested: i64,
+        current: u64,
+    },
     Protocol(String),
     Io(String),
 }
@@ -80,6 +85,14 @@ impl fmt::Display for SourceSessionError {
             Self::Session(err) => write!(f, "elab session error: {err}"),
             Self::CgroupRequired(msg) => write!(f, "cgroup v2 user scope required: {msg}"),
             Self::BlobLimitExceeded(msg) => write!(f, "blob directory limit exceeded: {msg}"),
+            Self::InvalidRequestVersion {
+                op,
+                requested,
+                current,
+            } => write!(
+                f,
+                "invalid LSP version {requested} for '{op}' (current source version is {current})"
+            ),
             Self::Protocol(msg) => write!(f, "worker protocol error: {msg}"),
             Self::Io(msg) => write!(f, "session I/O error: {msg}"),
         }
@@ -483,6 +496,7 @@ impl BlobIncarnationDir {
                 Err(BoundedReadError::TooLarge { max_bytes }) => {
                     sink.push_back(ServerNotification::Overflowed {
                         method: safe_name,
+                        version: None,
                         bytes: max_bytes.saturating_add(1),
                     });
                 }
@@ -505,12 +519,17 @@ impl BlobIncarnationDir {
                             | "lsp_frame_limit" => raw_method.to_owned(),
                             other => truncate_for_error(other),
                         };
+                        let version = val.get("version").and_then(JsonValue::as_i64);
                         let sz = val
                             .get("bytes")
                             .and_then(JsonValue::as_u64)
                             .and_then(|v| usize::try_from(v).ok())
                             .unwrap_or(0);
-                        sink.push_back(ServerNotification::Overflowed { method, bytes: sz });
+                        sink.push_back(ServerNotification::Overflowed {
+                            method,
+                            version,
+                            bytes: sz,
+                        });
                         continue;
                     }
                     let method =
@@ -568,7 +587,11 @@ impl Drop for BlobIncarnationDir {
 pub enum ServerNotification {
     Diagnostics(PublishDiagnosticsNotification),
     Progress(FileProgressNotification),
-    Overflowed { method: String, bytes: usize },
+    Overflowed {
+        method: String,
+        version: Option<i64>,
+        bytes: usize,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -1018,6 +1041,98 @@ impl SourceElabSession {
         })
     }
 
+    /// Submits a read-only `textDocument/waitForDiagnostics` request for a
+    /// specific `lsp_version` in `1..=current` without modifying or advancing
+    /// the source version.
+    pub fn request_wait_diagnostics<B: JobBackend, C: JobClock>(
+        &mut self,
+        layer: &mut JobLayer<B, C>,
+        lsp_version: i64,
+    ) -> Result<ElabRequestId, SourceSessionError> {
+        let current_i64 = i64::try_from(self.source_version).map_err(|_| {
+            SourceSessionError::Protocol("source version exceeds i64::MAX".to_owned())
+        })?;
+        if self.source_version == 0 || lsp_version < 1 || lsp_version > current_i64 {
+            return Err(SourceSessionError::InvalidRequestVersion {
+                op: "wait_diagnostics",
+                requested: lsp_version,
+                current: self.source_version,
+            });
+        }
+        self.submit_readonly_op(layer, "wait_diagnostics", lsp_version)
+    }
+
+    /// Submits a read-only `textDocument/documentSymbol` request tagged with
+    /// `lsp_version` (which must equal the session's current `source_version`
+    /// because LSP `documentSymbol` carries no document version on the wire).
+    pub fn request_document_symbols<B: JobBackend, C: JobClock>(
+        &mut self,
+        layer: &mut JobLayer<B, C>,
+        lsp_version: i64,
+    ) -> Result<ElabRequestId, SourceSessionError> {
+        let current_i64 = i64::try_from(self.source_version).map_err(|_| {
+            SourceSessionError::Protocol("source version exceeds i64::MAX".to_owned())
+        })?;
+        if self.source_version == 0 || lsp_version != current_i64 {
+            return Err(SourceSessionError::InvalidRequestVersion {
+                op: "document_symbols",
+                requested: lsp_version,
+                current: self.source_version,
+            });
+        }
+        self.submit_readonly_op(layer, "document_symbols", lsp_version)
+    }
+
+    fn submit_readonly_op<B: JobBackend, C: JobClock>(
+        &mut self,
+        layer: &mut JobLayer<B, C>,
+        op: &str,
+        lsp_version: i64,
+    ) -> Result<ElabRequestId, SourceSessionError> {
+        if !self.user_closed
+            && let Some(err) = self.elab.transport().sticky_notification_error()
+        {
+            return Err(err.clone());
+        }
+        if let Some(reason) = self.elab.close_reason() {
+            return Err(SourceSessionError::Session(ElabSessionError::Closed(
+                reason,
+            )));
+        }
+        if self.elab.in_flight_count() >= MAX_ELAB_IN_FLIGHT_REQUESTS {
+            return Err(SourceSessionError::Session(
+                ElabSessionError::InFlightLimitReached {
+                    limit: MAX_ELAB_IN_FLIGHT_REQUESTS,
+                },
+            ));
+        }
+        let blob_seq = self.next_blob_seq;
+        let body = json_obj(vec![
+            ("op", JsonValue::String(op.to_owned())),
+            ("lsp_version", JsonValue::int(lsp_version)),
+            ("uri", JsonValue::String(self.document_uri.clone())),
+        ]);
+        let desc = self
+            .elab
+            .transport()
+            .blobs
+            .write_request_blob_named(blob_seq, &body)?;
+        let req_id = match self.elab.submit_request(layer, desc.encode()) {
+            Ok(id) => id,
+            Err(err) => {
+                self.elab.transport().blobs.remove_blob_file(&desc.filename);
+                return Err(err.into());
+            }
+        };
+        self.elab
+            .transport_mut()
+            .pending_req_blobs
+            .insert(req_id, vec![desc.filename]);
+        self.tracked_requests.push(req_id);
+        self.next_blob_seq += 1;
+        Ok(req_id)
+    }
+
     /// Explicitly cancels an active request on behalf of the user WITHOUT
     /// advancing `latest-source-version.txt`.
     pub fn cancel_request<B: JobBackend, C: JobClock>(
@@ -1307,6 +1422,22 @@ pub mod host_session {
             problem: &ProblemSnapshot,
         ) -> Result<EditSubmission, SourceSessionError> {
             self.session.apply_source_edit(&mut self.layer, problem)
+        }
+
+        pub fn request_wait_diagnostics(
+            &mut self,
+            lsp_version: i64,
+        ) -> Result<ElabRequestId, SourceSessionError> {
+            self.session
+                .request_wait_diagnostics(&mut self.layer, lsp_version)
+        }
+
+        pub fn request_document_symbols(
+            &mut self,
+            lsp_version: i64,
+        ) -> Result<ElabRequestId, SourceSessionError> {
+            self.session
+                .request_document_symbols(&mut self.layer, lsp_version)
         }
 
         pub fn cancel_request(&mut self, id: ElabRequestId) -> Result<(), SourceSessionError> {

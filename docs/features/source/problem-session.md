@@ -4,7 +4,9 @@
 `krino-source-worker` under `krino-job`'s `InteractiveElabSession`,
 `QuotaBackend`, and Linux `HostBackend`. For the on-disk `problem.toml` format,
 virtual-module assembly, diagnostic attribution, and JSON/LSP framing caps, see
-[problem-format.md](problem-format.md).
+[problem-format.md](problem-format.md). For version-stamp filtering, per-unit
+elaboration progress, and problem-wide staleness evaluation, see
+[version-progress-staleness.md](version-progress-staleness.md).
 
 ## Worker architecture and security boundaries
 

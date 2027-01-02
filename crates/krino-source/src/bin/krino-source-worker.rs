@@ -21,9 +21,10 @@ use std::time::{Duration, Instant};
 use krino_source::json::{JsonError, JsonValue, MAX_LSP_FRAME_BYTES, truncate_for_error};
 use krino_source::lsp::{
     LspError, MAX_SERVER_STDERR_BYTES, build_cancel_request_notification,
-    build_did_change_full_notification, build_did_open_notification, build_exit_notification,
-    build_initialize_request, build_initialized_notification, build_shutdown_request,
-    build_wait_for_diagnostics_request, json_obj, read_lsp_frame, write_lsp_frame,
+    build_did_change_full_notification, build_did_open_notification, build_document_symbol_request,
+    build_exit_notification, build_initialize_request, build_initialized_notification,
+    build_shutdown_request, build_wait_for_diagnostics_request, json_obj, read_lsp_frame,
+    write_lsp_frame,
 };
 use krino_source::session::{
     BlobDescriptor, LATEST_SOURCE_VERSION_FILE, MAX_ASSEMBLED_TEXT_BYTES,
@@ -176,12 +177,18 @@ fn emit_limit_overflow(blobs_dir: &Path) -> Result<(), String> {
     .map_err(|e| format!("write frame-limit overflow sentinel: {e}"))
 }
 
+enum WorkerOp {
+    Sync(String),
+    WaitDiagnostics,
+    DocumentSymbols,
+}
+
 struct PendingSync {
     req_id: u64,
     source_version: u64,
     lsp_version: i64,
     uri: String,
-    text: String,
+    op: WorkerOp,
 }
 
 struct InFlightWait {
@@ -277,9 +284,18 @@ fn write_one_notification(
     let raw = payload.to_json_string();
     let name = format!("notif-{:08}.json", *notif_seq);
     if raw.len() > MAX_NOTIFICATION_FILE_BYTES {
+        let version = match method {
+            "textDocument/publishDiagnostics" => params.get("version").and_then(JsonValue::as_i64),
+            "$/lean/fileProgress" => params
+                .get("textDocument")
+                .and_then(|td| td.get("version"))
+                .and_then(JsonValue::as_i64),
+            _ => None,
+        };
         let ov = json_obj(vec![
             ("overflow", JsonValue::Bool(true)),
             ("method", JsonValue::String(method.to_owned())),
+            ("version", version.map_or(JsonValue::Null, JsonValue::int)),
             ("bytes", JsonValue::uint(raw.len() as u64)),
         ]);
         write_file_atomic(blobs_dir, &name, ov.to_json_string().as_bytes())
@@ -482,44 +498,53 @@ fn poll_host_requests_and_cancels<W: Write>(
         let desc = BlobDescriptor::decode(&payload).map_err(|e| e.to_string())?;
         let body = read_verified_blob(&cli.blobs_dir, &desc, MAX_LSP_FRAME_BYTES)
             .map_err(|e| e.to_string())?;
-        if body.get("op").and_then(JsonValue::as_str) != Some("sync") {
-            return Err("unsupported worker op".into());
-        }
+        let op = body
+            .get("op")
+            .and_then(JsonValue::as_str)
+            .ok_or("worker request missing op")?;
         let lsp_version = body
             .get("lsp_version")
             .and_then(JsonValue::as_i64)
-            .ok_or("sync request missing lsp_version")?;
+            .ok_or("worker request missing lsp_version")?;
         let uri = body
             .get("uri")
             .and_then(JsonValue::as_str)
-            .ok_or("sync request missing uri")?
+            .ok_or("worker request missing uri")?
             .to_owned();
-        let text_blob_raw = body
-            .get("text_blob")
-            .and_then(JsonValue::as_str)
-            .ok_or("sync request missing text_blob")?;
-        let text_desc = BlobDescriptor::decode(text_blob_raw).map_err(|e| e.to_string())?;
-        if text_desc.kind != "src" {
-            return Err(format!(
-                "sync request text_blob has unexpected kind '{}'",
-                truncate_for_error(&text_desc.kind)
-            ));
-        }
-        let raw_text =
-            read_verified_raw_bytes(&cli.blobs_dir, &text_desc, MAX_ASSEMBLED_TEXT_BYTES)
-                .map_err(|e| e.to_string())?;
-        let text = String::from_utf8(raw_text).map_err(|e| {
-            format!(
-                "source blob '{}' is not valid UTF-8: {e}",
-                truncate_for_error(&text_desc.filename)
-            )
-        })?;
+        let worker_op = match op {
+            "sync" => {
+                let text_blob_raw = body
+                    .get("text_blob")
+                    .and_then(JsonValue::as_str)
+                    .ok_or("sync request missing text_blob")?;
+                let text_desc = BlobDescriptor::decode(text_blob_raw).map_err(|e| e.to_string())?;
+                if text_desc.kind != "src" {
+                    return Err(format!(
+                        "sync request text_blob has unexpected kind '{}'",
+                        truncate_for_error(&text_desc.kind)
+                    ));
+                }
+                let raw_text =
+                    read_verified_raw_bytes(&cli.blobs_dir, &text_desc, MAX_ASSEMBLED_TEXT_BYTES)
+                        .map_err(|e| e.to_string())?;
+                let text = String::from_utf8(raw_text).map_err(|e| {
+                    format!(
+                        "source blob '{}' is not valid UTF-8: {e}",
+                        truncate_for_error(&text_desc.filename)
+                    )
+                })?;
+                WorkerOp::Sync(text)
+            }
+            "wait_diagnostics" => WorkerOp::WaitDiagnostics,
+            "document_symbols" => WorkerOp::DocumentSymbols,
+            _ => return Err("unsupported worker op".into()),
+        };
         pending_reqs.push_back(PendingSync {
             req_id,
             source_version,
             lsp_version,
             uri,
-            text,
+            op: worker_op,
         });
     }
 
@@ -777,55 +802,61 @@ fn run_session<W: Write>(
         )?;
 
         while let Some(req) = pending_reqs.pop_front() {
-            if !doc_opened {
-                write_lsp_frame(
-                    child_stdin,
-                    &build_did_open_notification(&req.uri, req.lsp_version, &req.text),
-                )
-                .map_err(|e| format!("send didOpen: {e}"))?;
-                doc_opened = true;
-            } else {
-                write_lsp_frame(
-                    child_stdin,
-                    &build_did_change_full_notification(&req.uri, req.lsp_version, &req.text),
-                )
-                .map_err(|e| format!("send didChange: {e}"))?;
-            }
+            if let WorkerOp::Sync(text) = &req.op {
+                if !doc_opened {
+                    write_lsp_frame(
+                        child_stdin,
+                        &build_did_open_notification(&req.uri, req.lsp_version, text),
+                    )
+                    .map_err(|e| format!("send didOpen: {e}"))?;
+                    doc_opened = true;
+                } else {
+                    write_lsp_frame(
+                        child_stdin,
+                        &build_did_change_full_notification(&req.uri, req.lsp_version, text),
+                    )
+                    .map_err(|e| format!("send didChange: {e}"))?;
+                }
 
-            let older_lsp_ids: Vec<u64> = in_flight
-                .iter()
-                .filter_map(|(&lid, e)| {
-                    ((e.superseded || e.user_cancelled) && e.source_version < req.source_version)
-                        .then_some(lid)
-                })
-                .collect();
-            for old_lid in older_lsp_ids {
-                if let Some(old) = in_flight.remove(&old_lid) {
-                    if !old.user_cancelled {
-                        write_lsp_frame(
-                            child_stdin,
-                            &build_cancel_request_notification(old.lsp_id),
-                        )
-                        .map_err(|e| format!("send superseded $/cancelRequest: {e}"))?;
+                let older_lsp_ids: Vec<u64> = in_flight
+                    .iter()
+                    .filter_map(|(&lid, e)| {
+                        ((e.superseded || e.user_cancelled)
+                            && e.source_version < req.source_version)
+                            .then_some(lid)
+                    })
+                    .collect();
+                for old_lid in older_lsp_ids {
+                    if let Some(old) = in_flight.remove(&old_lid) {
+                        if !old.user_cancelled {
+                            write_lsp_frame(
+                                child_stdin,
+                                &build_cancel_request_notification(old.lsp_id),
+                            )
+                            .map_err(|e| format!("send superseded $/cancelRequest: {e}"))?;
+                        }
+                        deferred.flush_all(&cli.blobs_dir, &mut notif_seq)?;
+                        write_resp_cancelled(
+                            &cli.session_dir,
+                            old.req_id,
+                            old.source_version,
+                            worker_pid,
+                            incremental_seq,
+                        )?;
                     }
-                    deferred.flush_all(&cli.blobs_dir, &mut notif_seq)?;
-                    write_resp_cancelled(
-                        &cli.session_dir,
-                        old.req_id,
-                        old.source_version,
-                        worker_pid,
-                        incremental_seq,
-                    )?;
                 }
             }
 
             let lsp_id = next_lsp_id;
             next_lsp_id += 1;
-            write_lsp_frame(
-                child_stdin,
-                &build_wait_for_diagnostics_request(lsp_id, &req.uri, req.lsp_version),
-            )
-            .map_err(|e| format!("send waitForDiagnostics: {e}"))?;
+            let frame = match req.op {
+                WorkerOp::Sync(_) | WorkerOp::WaitDiagnostics => {
+                    build_wait_for_diagnostics_request(lsp_id, &req.uri, req.lsp_version)
+                }
+                WorkerOp::DocumentSymbols => build_document_symbol_request(lsp_id, &req.uri),
+            };
+            write_lsp_frame(child_stdin, &frame)
+                .map_err(|e| format!("send LSP request {lsp_id}: {e}"))?;
             in_flight.insert(
                 lsp_id,
                 InFlightWait {

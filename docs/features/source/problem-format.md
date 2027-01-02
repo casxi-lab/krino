@@ -126,11 +126,11 @@ Assembly layout:
    Because Lean parses an `import` command after the header as a terminal
    command, smuggling `import` inside `preamble` emits an error attributed to
    `DiagnosticOwner::Header` and halts elaboration before any unit runs (zero
-   unit diagnostics does not mean the units elaborated; per-unit progress
-   tracking in `krino-source` is planned, and until then callers must not treat
-   missing unit diagnostics as successful elaboration). Similarly, `#exit` in
-   `preamble` is a terminal command that emits only a warning (not an error)
-   while still halting elaboration before any unit runs.
+   unit diagnostics does not mean the units elaborated; see
+   [version-progress-staleness.md](version-progress-staleness.md) for fail-closed
+   per-unit progress tracking and `documentSymbol` separator verification).
+   Similarly, `#exit` in `preamble` is a terminal command that emits only a
+   warning (not an error) while still halting elaboration before any unit runs.
 3. Header options and preamble (`SegmentKind::Header`, when non-empty): emitted
    `set_option ...` lines followed by `preamble` (if `preamble` lacks a
    trailing `\n`, one newline is appended inside the `Header` segment).
