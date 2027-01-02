@@ -1414,6 +1414,26 @@ fn render_safety_escaping_disambiguation_and_truncation() {
         atomic_trunc.as_str(),
         "\u{00AB}a\u{2026}[3 more characters]"
     );
+    // Closing-guillemet-only truncation boundary (`cap - 1` body chars inside
+    // guillemets): matches `con-ron`'s `display_acc_component` accounting
+    // where the closing guillemet carries 0 raw input characters.
+    let quoted_511 = format!("1{}", "a".repeat(MAX_RENDERED_NAME_CHARS - 2));
+    let r_q511 =
+        render_name_components_bounded(&[NameComponent::Str(&quoted_511)], MAX_RENDERED_NAME_CHARS);
+    assert!(r_q511.is_truncated());
+    assert_eq!(r_q511.omitted_chars(), 0);
+    assert_eq!(
+        r_q511.as_str(),
+        format!("\u{00AB}{quoted_511}\u{2026}[0 more characters]")
+    );
+    let quoted_63 = format!("1{}", "b".repeat(62));
+    let r_q63 = render_name_components_bounded(&[NameComponent::Str(&quoted_63)], 64);
+    assert!(r_q63.is_truncated());
+    assert_eq!(r_q63.omitted_chars(), 0);
+    assert_eq!(
+        r_q63.as_str(),
+        format!("\u{00AB}{quoted_63}\u{2026}[0 more characters]")
+    );
 
     // 4. Binder & built-in disambiguation in rendered propositions:
     // (a) swapped inner/outer `forall x, forall x, P x`;
@@ -1582,6 +1602,7 @@ fn render_safety_escaping_disambiguation_and_truncation() {
     // `proj`, `max`/`imax`/`(u + 2)`, free `bvar#free`, >64-char binder cap,
     // and `StrVal` containing `"` and `\`.
     let long_binder = "b".repeat(80);
+    let quoted_63_binder = format!("1{}", "b".repeat(62));
     let syn_exp = parse(
         &[
             r#"{"in":1,"str":{"pre":0,"str":"x"}}"#,
@@ -1600,6 +1621,8 @@ fn render_safety_escaping_disambiguation_and_truncation() {
             r#"{"in":14,"str":{"pre":0,"str":"FreeBVar"}}"#,
             r#"{"in":15,"str":{"pre":0,"str":"LongBinder"}}"#,
             r#"{"in":16,"str":{"pre":0,"str":"StrQuotes"}}"#,
+            &format!(r#"{{"in":17,"str":{{"pre":0,"str":"{quoted_63_binder}"}}}}"#),
+            r#"{"in":18,"str":{"pre":0,"str":"Quoted63Binder"}}"#,
             r#"{"il":1,"param":2}"#,
             r#"{"il":2,"param":3}"#,
             r#"{"il":3,"succ":1}"#,
@@ -1616,6 +1639,7 @@ fn render_safety_escaping_disambiguation_and_truncation() {
             r#"{"ie":7,"sort":6}"#,
             r#"{"ie":8,"forallE":{"name":9,"type":0,"body":1,"binderInfo":"default"}}"#,
             r#"{"ie":9,"strVal":"a\"b\\c"}"#,
+            r#"{"ie":10,"forallE":{"name":17,"type":0,"body":1,"binderInfo":"default"}}"#,
             r#"{"axiom":{"name":4,"levelParams":[],"type":0,"isUnsafe":false}}"#,
             r#"{"axiom":{"name":6,"levelParams":[],"type":0,"isUnsafe":false}}"#,
             r#"{"axiom":{"name":8,"levelParams":[],"type":0,"isUnsafe":false}}"#,
@@ -1626,6 +1650,7 @@ fn render_safety_escaping_disambiguation_and_truncation() {
             r#"{"axiom":{"name":14,"levelParams":[],"type":1,"isUnsafe":false}}"#,
             r#"{"axiom":{"name":15,"levelParams":[],"type":8,"isUnsafe":false}}"#,
             r#"{"axiom":{"name":16,"levelParams":[],"type":9,"isUnsafe":false}}"#,
+            r#"{"axiom":{"name":18,"levelParams":[],"type":10,"isUnsafe":false}}"#,
         ],
         &["ForallScope"],
     );
@@ -1653,6 +1678,12 @@ fn render_safety_escaping_disambiguation_and_truncation() {
             "(forall ({}\u{2026}[16 more characters]#0 : Prop), {}\u{2026}[16 more characters]#0)",
             "b".repeat(64),
             "b".repeat(64)
+        )
+    );
+    assert_eq!(
+        txt_of("Quoted63Binder"),
+        format!(
+            "(forall (\u{00AB}{quoted_63_binder}\u{2026}[0 more characters]#0 : Prop), \u{00AB}{quoted_63_binder}\u{2026}[0 more characters]#0)"
         )
     );
     assert_eq!(txt_of("StrQuotes"), "\"a\\u{0022}b\\\\c\"");
