@@ -160,8 +160,8 @@ A change of the release updates these together:
    the pinned `krino.canon/0` standard-axiom digests in
    `crates/krino-check/src/analyze.rs` and
    [Proof analysis and statement comparison](features/checking/analysis-comparison.md)
-   (verified against the pinned toolchain by `leanexport_analyze.rs` during the
-   `lean` step).
+   (verified against the pinned toolchain by `leanexport_analyze.rs` and
+   `leanexport_compare.rs` during the `lean` step).
 3. The entry of GMP in `third-party.toml`.
 4. The output that `corpus/core/` and `corpus/build/` expect, and
    `corpus/upstream-failures.toml`, when the new release gives another result

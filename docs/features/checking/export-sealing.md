@@ -15,11 +15,13 @@ statement-side export orchestration (`krino-export`), and compiled proof-checker
 pins, exit-code classification, exhaustive 5x4 six-state synthesis, and
 no-follow binary verification and private staging (`checker`; see
 [Dual proof checkers and synthesis](dual-checkers.md)), proof-side axiom and
-`krino.canon/0` standard-axiom canonical digest analysis (`analyze`; see
+`krino.canon/0` standard-axiom canonical digest analysis, statement-side
+comparison, and bounded safe proposition rendering (`analyze`, `compare`,
+`render`; see
 [Proof analysis and statement comparison](analysis-comparison.md)), as well as
 untrusted host dual-checker orchestration and pinned-toolchain frozen-sample
-end-to-end checker runs (`krino-check-runner`). Statement comparison and
-acceptance policy evaluation remain planned.
+end-to-end checker runs (`krino-check-runner`). Acceptance policy evaluation
+remains planned.
 
 ## Trust boundary
 
@@ -272,8 +274,9 @@ spawning):
   this check guarantees only that edits stay inside `spans`; it does not parse
   Lean or prove that `spans` belong strictly to theorem proof bodies (a span
   covering a `def` body leaves theorem signatures intact while turning a
-  depended-on definition into `sorry`). Comparing depended-on definitions
-  belongs to downstream statement comparison.
+  depended-on definition into `sorry`). Depended-on definitions are verified by
+  `krino-check`'s statement comparison (`compare.rs`; see
+  [Proof analysis and statement comparison](analysis-comparison.md#statement-comparison)).
 
 ### Bounded export orchestration (`krino-export`)
 
@@ -352,8 +355,9 @@ caller-owned `JobLayer<HostBackend, C>`:
   reported theorem name set matches `request.targets` 1-to-1 and that spans are
   valid non-overlapping UTF-8 ranges; it does not prove that reported byte
   ranges lie strictly inside theorem proof bodies rather than definitions
-  (comparing depended-on definitions belongs to downstream statement
-  comparison).
+  (depended-on definitions are verified by `krino-check`'s statement comparison
+  in `compare.rs`; see
+  [Proof analysis and statement comparison](analysis-comparison.md#statement-comparison)).
 - **Independent statement-side job and safe handoff reading.** After
   `krino-check` rewrites and verifies the source, statement-side compilation
   and export run in a fresh `Compile(ExecRight::None)` job with a new empty
@@ -604,6 +608,7 @@ Verification level: **A1** for trusted code in `crates/krino-check/`.
   (`crates/krino-check/tests/leanexport_header.rs`,
   `crates/krino-check/tests/leanexport_closure_seal.rs`,
   `crates/krino-check/tests/leanexport_analyze.rs`,
+  `crates/krino-check/tests/leanexport_compare.rs`,
   `crates/krino-export/tests/leanexport_pipeline.rs`,
   `crates/krino-check-runner/tests/pinned_corpus_e2e.rs`): marked
   `#[ignore = "requires pinned Lean toolchain"]` and executed automatically by
@@ -629,11 +634,11 @@ KRINO_LEAN_TOOLCHAIN_DIR="$PWD/target/lean/package" cargo test --manifest-path c
   (which starts no process) in `krino-check-runner`; see
   [Dual proof checkers and synthesis](dual-checkers.md). Proof-side axiom,
   `sorryAx`, `_native`, legacy-native, and standard-axiom canonical digest
-  analysis are implemented in `krino-check`; see
-  [Proof analysis and statement comparison](analysis-comparison.md). Statement
-  comparison (including verifying that depended-on definitions match between
-  proof and statement exports) and acceptance policy evaluation remain
-  planned. See [Scope](../../scope.md),
+  analysis, statement-side comparison (including verifying that depended-on
+  definitions match between proof and statement exports), and bounded safe
+  proposition rendering are implemented in `krino-check`; see
+  [Proof analysis and statement comparison](analysis-comparison.md). Acceptance
+  policy evaluation remains planned. See [Scope](../../scope.md),
   [Repository layout](../../layout.md), and
   [Third-party code and data](../../third-party.md).
 - Sealed manifests currently accept only uncompressed exports
