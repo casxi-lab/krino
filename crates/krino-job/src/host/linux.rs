@@ -43,6 +43,7 @@ static RUNTIME_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 static SCOPE_UNIT_SEQ: AtomicU64 = AtomicU64::new(1);
 const SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const START_WAIT_FOR_STOP: Duration = Duration::from_millis(500);
+const FALLBACK_PIPE_EOF_WAIT: Duration = Duration::from_millis(150);
 const SYNC_POLL_STEP: Duration = Duration::from_millis(5);
 const MAX_KILL_SCOPE_RETRIES: u8 = 5;
 const DEADLINE_POLL_STEP_MS: i32 = 10;
@@ -422,6 +423,8 @@ struct JobState {
     launcher_exit: Option<ReapedExit>,
     exit_observed_at: Option<Instant>,
     kill_requested_at: Option<Instant>,
+    pgrp_confirmed_empty: bool,
+    fallback_pipe_eof_wait_started_at: Option<Instant>,
     worker_pidfd: Option<sys::PidFd>,
     unit_name: Option<String>,
     state_prefix: Option<PathBuf>,
@@ -467,6 +470,8 @@ impl JobState {
             launcher_exit: None,
             exit_observed_at: None,
             kill_requested_at: None,
+            pgrp_confirmed_empty: false,
+            fallback_pipe_eof_wait_started_at: None,
             worker_pidfd: None,
             unit_name: None,
             state_prefix: None,
@@ -594,10 +599,33 @@ impl ActiveHostJob {
                 .is_some_and(|s| s.is_procs_empty().unwrap_or(false))
     }
 
-    fn is_pgrp_empty(&self) -> bool {
-        self.st
+    fn confirm_pgrp_empty(&mut self) -> bool {
+        if self.st.pgrp_confirmed_empty {
+            return true;
+        }
+        let empty = self
+            .st
             .owned_pgid
-            .is_none_or(|pg| sys::is_pgrp_empty(pg).unwrap_or(false))
+            .is_none_or(|pg| sys::is_pgrp_empty(pg).unwrap_or(false));
+        if empty && self.st.launcher_exit.is_some() {
+            self.st.pgrp_confirmed_empty = true;
+        }
+        empty
+    }
+
+    fn pipes_closed(&self) -> bool {
+        self.st.stdout.is_none() && self.st.stderr.is_none()
+    }
+
+    fn fallback_pipes_ready_for_finalize(&mut self, wait: Duration) -> bool {
+        if self.pipes_closed() {
+            return true;
+        }
+        let started = *self
+            .st
+            .fallback_pipe_eof_wait_started_at
+            .get_or_insert_with(Instant::now);
+        started.elapsed() >= wait
     }
 
     fn teardown_timed_out(&self, uses_cg: bool) -> bool {
@@ -648,7 +676,10 @@ impl ActiveHostJob {
     /// while `SIGKILL` sweeps background descendants.
     fn poll_exit(&mut self, uses_cg: bool) {
         if self.st.launcher_exit.is_some() {
-            if !uses_cg && let Some(pgid) = self.st.owned_pgid {
+            if !uses_cg
+                && !self.st.pgrp_confirmed_empty
+                && let Some(pgid) = self.st.owned_pgid
+            {
                 let _ = sys::reap_owned_pgrp(pgid);
             }
             return;
@@ -844,6 +875,8 @@ pub struct HostBackend {
     cgroup_root: PathBuf,
     #[cfg(test)]
     proc_cgroup_override: Option<String>,
+    #[cfg(test)]
+    fallback_pipe_eof_wait_override: Option<Duration>,
     self_cgroup: String,
     core_rlimit_bytes: u64,
     core_dump_caveat: Option<&'static str>,
@@ -906,6 +939,8 @@ impl HostBackend {
             cgroup_root: PathBuf::from("/sys/fs/cgroup"),
             #[cfg(test)]
             proc_cgroup_override: None,
+            #[cfg(test)]
+            fallback_pipe_eof_wait_override: None,
             self_cgroup: if uses_cgroup_v2 {
                 cgroup::read_self_cgroup_path()?
             } else {
@@ -1501,17 +1536,32 @@ impl HostBackend {
                     );
                 }
             } else if kill_req {
-                self.step_force_kill(id);
+                self.step_force_kill(id, chunk, max);
             } else if done {
                 self.step_normal_exit(id, chunk, max);
             }
         }
     }
 
-    fn step_force_kill(&mut self, id: JobId) {
+    fn fallback_pipe_eof_wait(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(d) = self.fallback_pipe_eof_wait_override {
+            return d;
+        }
+        FALLBACK_PIPE_EOF_WAIT
+    }
+
+    fn step_force_kill(&mut self, id: JobId, chunk: usize, max: usize) {
         let uses_cg = self.uses_cgroup_v2;
+        let pipe_wait = self.fallback_pipe_eof_wait();
         let ov = self.proc_cgroup_override();
-        let (cg_root, self_cg, records) = (&self.cgroup_root, &self.self_cgroup, &mut self.records);
+        let already_finished = self.finished_jobs.contains(&id);
+        let (cg_root, self_cg, records, channel) = (
+            &self.cgroup_root,
+            &self.self_cgroup,
+            &mut self.records,
+            &mut self.channel,
+        );
         let outcome = self.active.get_mut(&id).and_then(|j| {
             if uses_cg && j.st.scope.is_none() && !j.st.scope_closed {
                 let _ = Self::attach_from_proc(records, cg_root, self_cg, ov.as_deref(), j, false);
@@ -1527,14 +1577,21 @@ impl HostBackend {
                 }
                 return None;
             }
-            let done_ok = j.st.launcher_exit.is_some()
-                && if uses_cg {
-                    j.st.kill_issued && j.is_scope_empty()
-                } else {
-                    j.is_pgrp_empty()
-                };
-            if done_ok {
-                return Some(true);
+            if j.st.launcher_exit.is_some() {
+                if uses_cg {
+                    if j.st.kill_issued && j.is_scope_empty() {
+                        return Some(true);
+                    }
+                } else if j.confirm_pgrp_empty() {
+                    if !already_finished {
+                        j.drain_pipes(channel, chunk, max, true);
+                    }
+                    if j.fallback_pipes_ready_for_finalize(pipe_wait) || j.teardown_timed_out(false)
+                    {
+                        return Some(true);
+                    }
+                    return None;
+                }
             }
             if j.teardown_timed_out(uses_cg) {
                 j.kill_and_reap_launcher(Duration::from_millis(200));
@@ -1560,6 +1617,7 @@ impl HostBackend {
 
     fn step_normal_exit(&mut self, id: JobId, chunk: usize, max: usize) {
         let uses_cg = self.uses_cgroup_v2;
+        let pipe_wait = self.fallback_pipe_eof_wait();
         let ready = {
             let Some(j) = self.active.get_mut(&id) else {
                 return;
@@ -1573,8 +1631,9 @@ impl HostBackend {
                 j.drain_pipes(&mut self.channel, chunk, max, true);
             }
             if !uses_cg {
-                if j.is_pgrp_empty() {
-                    Some(true)
+                if j.confirm_pgrp_empty() {
+                    (j.fallback_pipes_ready_for_finalize(pipe_wait) || j.teardown_timed_out(false))
+                        .then_some(true)
                 } else {
                     j.teardown_timed_out(false).then_some(false)
                 }
@@ -1710,12 +1769,32 @@ impl HostBackend {
             job.issue_kill(false);
             while Instant::now() < dl {
                 job.poll_exit(false);
-                if job.st.launcher_exit.is_some() && job.is_pgrp_empty() {
+                if job.st.launcher_exit.is_some() && job.confirm_pgrp_empty() {
                     break;
                 }
                 std::thread::sleep(SYNC_POLL_STEP);
             }
-            !job.st.kill_fallback_direct && job.st.launcher_exit.is_some() && job.is_pgrp_empty()
+            let confirmed = !job.st.kill_fallback_direct
+                && job.st.launcher_exit.is_some()
+                && job.confirm_pgrp_empty();
+            if confirmed && !job.pipes_closed() {
+                let pipe_dl = dl.min(Instant::now() + self.fallback_pipe_eof_wait());
+                while !job.pipes_closed() && Instant::now() < pipe_dl {
+                    if !self.finished_jobs.contains(&job.id) {
+                        job.drain_pipes(
+                            &mut self.channel,
+                            FINALIZE_DRAIN_CHUNK,
+                            FINALIZE_DRAIN_MAX_CHUNKS,
+                            true,
+                        );
+                    }
+                    if job.pipes_closed() {
+                        break;
+                    }
+                    std::thread::sleep(SYNC_POLL_STEP);
+                }
+            }
+            confirmed
         };
         if !ok {
             job.st
@@ -2708,5 +2787,344 @@ mod tests {
         b.shutdown();
         assert_eq!(b.runtime_dir_cleanup_error(), None);
         assert!(!b.runtime_dir.exists());
+    }
+
+    #[test]
+    fn fallback_pipe_eof_wait_override_covers_transient_and_persistent_pipes() {
+        use crate::{CompletionKind, RunRoleConfig};
+        use std::io::Write;
+
+        let run_case = |wait_override: Duration, release_before_timeout: bool| {
+            let clock = ManualClock::new(10);
+            let mut backend = HostBackend::new(
+                clock.fork(),
+                HostBackendConfig::new(
+                    CgroupPolicy::ForceFallbackNoCgroup,
+                    OutputLimits::new(StreamLimit::new(4096), 64, 512, 32, 512, 100),
+                ),
+                |_| HostCommandSpec::new("/bin/true"),
+            )
+            .expect("fallback backend");
+            let w_pid_file = backend.runtime_dir.join("worker.pid");
+            let h_pid_file = backend.runtime_dir.join("holder.pid");
+            let gate_fifo = backend.runtime_dir.join("gate.fifo");
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&gate_fifo)
+                    .status()
+                    .expect("mkfifo")
+                    .success()
+            );
+            let mut gate_rw = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&gate_fifo)
+                .expect("open gate fifo");
+
+            let w_str = w_pid_file.to_string_lossy().into_owned();
+            let h_str = h_pid_file.to_string_lossy().into_owned();
+            let f_str = gate_fifo.to_string_lossy().into_owned();
+            backend.resolver = Box::new(move |_| {
+                HostCommandSpec::new("/bin/sh")
+                    .with_args([
+                        "-c",
+                        concat!(
+                            "printf '%s\\n' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
+                            "setsid /bin/sh -c ",
+                            "'printf \"%s\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; ",
+                            "read -r _ < \"$2\"' ",
+                            "krino-unit-holder \"$2\" \"$3\" </dev/null &\n",
+                            "while [ ! -e \"$2\" ]; do sleep 0.005; done\n",
+                            "exit 0\n",
+                        ),
+                        "krino-unit-worker",
+                        &w_str,
+                        &h_str,
+                        &f_str,
+                    ])
+                    .with_extra_env([("PATH", "/usr/bin:/bin")])
+                    .with_forward_budget_args(false)
+                    .with_parse_sideband_report(false)
+            });
+            backend.fallback_pipe_eof_wait_override = Some(wait_override);
+
+            let mut layer = JobLayer::new(backend, clock);
+            let session = layer.open_session().expect("session");
+            let job = layer
+                .submit_single(
+                    JobSpec::single(session, Versions::new(1, 0, 0)),
+                    WorkerRoleConfig::Run(RunRoleConfig::new()),
+                    JobBudget::new(1, 200),
+                    SnapshotDigest::zero(),
+                )
+                .expect("submit");
+
+            let reap_dl = Instant::now() + Duration::from_secs(10);
+            let holder_pid = loop {
+                layer.poll_backend();
+                if w_pid_file.exists() && h_pid_file.exists() {
+                    let w: u32 = fs::read_to_string(&w_pid_file)
+                        .expect("w pid")
+                        .trim()
+                        .parse()
+                        .expect("parse w");
+                    let h: u32 = fs::read_to_string(&h_pid_file)
+                        .expect("h pid")
+                        .trim()
+                        .parse()
+                        .expect("parse h");
+                    if !Path::new(&format!("/proc/{w}/stat")).exists() {
+                        break h;
+                    }
+                }
+                assert!(Instant::now() < reap_dl, "worker did not exit and reap");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+
+            if release_before_timeout {
+                layer.poll_backend();
+                assert!(
+                    layer.terminal(job).is_none(),
+                    "must remain pending during 5s pipe-EOF grace window"
+                );
+                gate_rw.write_all(b"go\n").expect("write gate");
+                gate_rw.flush().expect("flush gate");
+            }
+
+            let term_dl = Instant::now() + Duration::from_secs(5);
+            while layer.terminal(job).is_none() && Instant::now() < term_dl {
+                layer.poll_backend();
+                if layer.terminal(job).is_none() {
+                    let _ = layer.wait_one_event();
+                }
+            }
+            assert_eq!(
+                layer.terminal(job),
+                Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+                    CompletionKind::Standard
+                )))
+            );
+            let rec = layer.backend().record(job).expect("record").clone();
+            assert!(layer.shutdown().is_empty());
+
+            if !release_before_timeout {
+                let _ = gate_rw.write_all(b"go\n");
+                let _ = gate_rw.flush();
+            }
+            drop(gate_rw);
+            let clean_dl = Instant::now() + Duration::from_secs(3);
+            while Path::new(&format!("/proc/{holder_pid}/stat")).exists()
+                && Instant::now() < clean_dl
+            {
+                let _ = crate::host::reap_adopted_child_if_owned(holder_pid);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            rec
+        };
+
+        // Generous 5s override guarantees zero wall-clock flakiness on loaded CI.
+        let transient = run_case(Duration::from_secs(5), true);
+        assert_eq!(transient.teardown_scope, TeardownScope::ProcessGroupOnly);
+        assert!(transient.stop_timeline.last_worker_stopped_ns.is_some());
+        assert!(transient.stop_timeline.reusable_ns.is_some());
+
+        // Short 40ms override deterministically exercises timeout -> Unconfirmed.
+        let persistent = run_case(Duration::from_millis(40), false);
+        assert_eq!(persistent.teardown_scope, TeardownScope::Unconfirmed);
+        assert_eq!(persistent.stop_timeline.last_worker_stopped_ns, None);
+        assert_eq!(persistent.stop_timeline.reusable_ns, None);
+        assert!(
+            persistent
+                .teardown_note
+                .as_deref()
+                .is_some_and(|n| n.contains("inherited pipes remained open"))
+        );
+    }
+
+    #[test]
+    fn fallback_pipe_eof_wait_override_covers_force_kill_and_sync_shutdown() {
+        use crate::{CancelDetail, CancelReason, JobBudget, RunRoleConfig};
+        use std::io::Write;
+        use std::process::Command;
+
+        let spawn_stay_alive_case = |label: &str| {
+            let clock = ManualClock::new(10);
+            let mut backend = HostBackend::new(
+                clock.fork(),
+                HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, test_lim()),
+                |_| HostCommandSpec::new("/bin/true"),
+            )
+            .expect("fallback backend");
+            assert!(!backend.uses_cgroup_v2());
+
+            let dir = backend.runtime_dir.join(format!("unit-{label}"));
+            fs::create_dir_all(&dir).expect("create unit dir");
+            let w_pid_file = dir.join("worker.pid");
+            let h_pid_file = dir.join("holder.pid");
+            let gate_fifo = dir.join("gate.fifo");
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&gate_fifo)
+                    .status()
+                    .expect("mkfifo")
+                    .success()
+            );
+            let gate_rw = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&gate_fifo)
+                .expect("open gate fifo");
+
+            let w_str = w_pid_file.to_string_lossy().into_owned();
+            let h_str = h_pid_file.to_string_lossy().into_owned();
+            let f_str = gate_fifo.to_string_lossy().into_owned();
+            backend.resolver = Box::new(move |_| {
+                HostCommandSpec::new("/bin/sh")
+                    .with_args([
+                        "-c",
+                        concat!(
+                            "trap '' TERM\n",
+                            "printf '%s\\n' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
+                            "setsid /bin/sh -c ",
+                            "'printf \"%s\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; ",
+                            "read -r _ < \"$2\"' ",
+                            "krino-unit-holder \"$2\" \"$3\" </dev/null &\n",
+                            "while [ ! -e \"$2\" ]; do sleep 0.005; done\n",
+                            "while true; do sleep 1; done\n",
+                        ),
+                        "krino-unit-worker",
+                        &w_str,
+                        &h_str,
+                        &f_str,
+                    ])
+                    .with_extra_env([("PATH", "/usr/bin:/bin")])
+                    .with_forward_budget_args(false)
+                    .with_parse_sideband_report(false)
+            });
+            backend.fallback_pipe_eof_wait_override = Some(Duration::from_secs(5));
+
+            let mut layer = JobLayer::new(backend, clock.clone());
+            let session = layer.open_session().expect("session");
+            let job = layer
+                .submit_single(
+                    JobSpec::single(session, Versions::new(1, 0, 0)),
+                    WorkerRoleConfig::Run(RunRoleConfig::new()),
+                    JobBudget::new(1, 50),
+                    SnapshotDigest::zero(),
+                )
+                .expect("submit");
+
+            let ready_dl = Instant::now() + Duration::from_secs(10);
+            let (worker_pid, holder_pid) = loop {
+                layer.poll_backend();
+                if w_pid_file.exists() && h_pid_file.exists() {
+                    let w: u32 = fs::read_to_string(&w_pid_file)
+                        .expect("w pid")
+                        .trim()
+                        .parse()
+                        .expect("parse w");
+                    let h: u32 = fs::read_to_string(&h_pid_file)
+                        .expect("h pid")
+                        .trim()
+                        .parse()
+                        .expect("parse h");
+                    break (w, h);
+                }
+                assert!(Instant::now() < ready_dl, "worker/holder did not start");
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            (layer, clock, job, worker_pid, holder_pid, gate_rw)
+        };
+
+        let reap_holder = |holder_pid: u32| {
+            let clean_dl = Instant::now() + Duration::from_secs(3);
+            while Path::new(&format!("/proc/{holder_pid}/stat")).exists()
+                && Instant::now() < clean_dl
+            {
+                let _ = crate::host::reap_adopted_child_if_owned(holder_pid);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // 1. Force-kill path (`step_force_kill`) with generous 5s pipe-EOF wait.
+        {
+            let (mut layer, clock, job, worker_pid, holder_pid, mut gate_rw) =
+                spawn_stay_alive_case("force-kill-transient");
+            let _ = layer.cancel(job, CancelReason::UserStop);
+            clock.advance_ns(200);
+            layer.tick_clock();
+
+            let reap_dl = Instant::now() + Duration::from_secs(10);
+            while Path::new(&format!("/proc/{worker_pid}/stat")).exists() {
+                layer.poll_backend();
+                assert!(
+                    Instant::now() < reap_dl,
+                    "force-killed worker did not exit and reap"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+
+            layer.poll_backend();
+            assert!(
+                layer.terminal(job).is_none(),
+                "force-kill path must remain pending during 5s pipe-EOF grace window"
+            );
+
+            gate_rw.write_all(b"go\n").expect("write gate");
+            gate_rw.flush().expect("flush gate");
+
+            let term_dl = Instant::now() + Duration::from_secs(5);
+            while layer.terminal(job).is_none() && Instant::now() < term_dl {
+                layer.poll_backend();
+                if layer.terminal(job).is_none() {
+                    let _ = layer.wait_one_event();
+                }
+            }
+            assert_eq!(
+                layer.terminal(job),
+                Some(TerminalState::Cancelled(CancelDetail {
+                    reason: CancelReason::UserStop,
+                    forced: true,
+                    budget_note: None,
+                }))
+            );
+            let rec = layer.backend().record(job).expect("record").clone();
+            assert_eq!(rec.teardown_scope, TeardownScope::ProcessGroupOnly);
+            assert!(rec.stop_timeline.last_worker_stopped_ns.is_some());
+            assert!(rec.stop_timeline.reusable_ns.is_some());
+            assert!(layer.shutdown().is_empty());
+
+            drop(gate_rw);
+            reap_holder(holder_pid);
+        }
+
+        // 2. Synchronous shutdown path (`terminate_and_reap_sync`) with generous 5s pipe-EOF wait.
+        {
+            let (mut layer, _clock, job, worker_pid, holder_pid, mut gate_rw) =
+                spawn_stay_alive_case("sync-shutdown-transient");
+
+            let release_thread = std::thread::spawn(move || {
+                let dl = Instant::now() + Duration::from_secs(10);
+                while Path::new(&format!("/proc/{worker_pid}/stat")).exists() && Instant::now() < dl
+                {
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                // Brief pause so `terminate_and_reap_sync` enters its pipe-EOF wait loop.
+                std::thread::sleep(Duration::from_millis(30));
+                let _ = gate_rw.write_all(b"go\n");
+                let _ = gate_rw.flush();
+                drop(gate_rw);
+            });
+
+            assert!(layer.shutdown().is_empty());
+            release_thread.join().expect("join release thread");
+
+            let rec = layer.backend().record(job).expect("record").clone();
+            assert_eq!(rec.teardown_scope, TeardownScope::ProcessGroupOnly);
+            assert!(rec.stop_timeline.last_worker_stopped_ns.is_some());
+            assert!(rec.stop_timeline.reusable_ns.is_some());
+
+            reap_holder(holder_pid);
+        }
     }
 }

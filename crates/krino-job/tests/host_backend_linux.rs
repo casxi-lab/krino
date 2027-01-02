@@ -8,7 +8,8 @@
 #![cfg(target_os = "linux")]
 #![forbid(unsafe_code)]
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2907,4 +2908,166 @@ fn is_job_settled_true_on_pre_record_submit_failure() {
         })
     );
     backend.shutdown();
+}
+
+fn create_test_fifo(path: &Path) {
+    let _ = fs::remove_file(path);
+    let status = Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("spawn mkfifo");
+    assert!(
+        status.success(),
+        "mkfifo {} failed with {status}",
+        path.display()
+    );
+}
+
+fn spawn_fallback_detached_pipe_holder_job(
+    label: &str,
+) -> (
+    JobLayer<HostBackend, ManualClock>,
+    JobId,
+    PathBuf,
+    PathBuf,
+    PathBuf,
+    fs::File,
+) {
+    let worker_pid_file = unique_temp_path(&format!("{label}-worker.pid"));
+    let holder_pid_file = unique_temp_path(&format!("{label}-holder.pid"));
+    let gate_fifo = unique_temp_path(&format!("{label}-gate.fifo"));
+    let _ = fs::remove_file(&worker_pid_file);
+    let _ = fs::remove_file(&holder_pid_file);
+    create_test_fifo(&gate_fifo);
+    let gate_rw = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&gate_fifo)
+        .expect("open gate fifo O_RDWR");
+
+    let w_str = worker_pid_file.to_string_lossy().into_owned();
+    let h_str = holder_pid_file.to_string_lossy().into_owned();
+    let f_str = gate_fifo.to_string_lossy().into_owned();
+    let clock = ManualClock::new(10);
+    let backend = HostBackend::new(
+        clock.fork(),
+        HostBackendConfig::new(CgroupPolicy::ForceFallbackNoCgroup, default_limits()),
+        move |_| {
+            HostCommandSpec::new("/bin/sh")
+                .with_args([
+                    "-c",
+                    concat!(
+                        "printf '%s\\n' \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"\n",
+                        "setsid /bin/sh -c ",
+                        "'printf \"%s\\n\" \"$$\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; ",
+                        "read -r _ < \"$2\"' ",
+                        "krino-pipe-holder \"$2\" \"$3\" </dev/null &\n",
+                        "while [ ! -e \"$2\" ]; do sleep 0.005; done\n",
+                        "exit 0\n",
+                    ),
+                    "krino-pipe-worker",
+                    &w_str,
+                    &h_str,
+                    &f_str,
+                ])
+                .with_extra_env([("PATH", "/usr/bin:/bin")])
+                .with_forward_budget_args(false)
+                .with_parse_sideband_report(false)
+        },
+    )
+    .expect("fallback backend");
+    assert!(!backend.uses_cgroup_v2());
+    let mut layer = JobLayer::new(backend, clock);
+    let session = layer.open_session().expect("session");
+    let job = layer
+        .submit_single(
+            JobSpec::single(session, Versions::new(1, 0, 0)),
+            WorkerRoleConfig::Run(RunRoleConfig::new()),
+            JobBudget::new(1, 200),
+            sample_digest(0x77),
+        )
+        .expect("submit fallback pipe-holder job");
+    (
+        layer,
+        job,
+        worker_pid_file,
+        holder_pid_file,
+        gate_fifo,
+        gate_rw,
+    )
+}
+
+fn cleanup_detached_pipe_holder(
+    holder_pid: u32,
+    worker_pid_file: &Path,
+    holder_pid_file: &Path,
+    gate_fifo: &Path,
+) {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while is_pid_alive(holder_pid) && Instant::now() < deadline {
+        let _ = reap_adopted_child_if_owned(holder_pid);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = reap_adopted_child_if_owned(holder_pid);
+    assert!(
+        !is_pid_alive(holder_pid),
+        "detached pipe holder {holder_pid} must exit and be reaped"
+    );
+    let _ = fs::remove_file(worker_pid_file);
+    let _ = fs::remove_file(holder_pid_file);
+    let _ = fs::remove_file(gate_fifo);
+}
+
+#[test]
+fn fallback_persistent_open_pipe_times_out_as_unconfirmed() {
+    let (mut layer, job, worker_pid_file, holder_pid_file, gate_fifo, mut gate_rw) =
+        spawn_fallback_detached_pipe_holder_job("fb-persistent-eof");
+
+    // Wait until the worker has exited and been reaped by HostBackend while the
+    // detached holder continues holding the inherited pipe open past the grace window.
+    let wait_deadline = Instant::now() + Duration::from_secs(10);
+    let holder_pid = loop {
+        layer.poll_backend();
+        if worker_pid_file.exists() && holder_pid_file.exists() {
+            let w_pid = read_pid_file(&worker_pid_file);
+            let h_pid = read_pid_file(&holder_pid_file);
+            if !Path::new(&format!("/proc/{w_pid}/stat")).exists() {
+                break h_pid;
+            }
+        }
+        assert!(
+            Instant::now() < wait_deadline,
+            "timed out waiting for fallback worker to exit and be reaped"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    assert!(is_pid_alive(holder_pid));
+
+    drain_until(&mut layer, Duration::from_secs(5), |l| {
+        l.terminal(job).is_some()
+    });
+    assert_eq!(
+        layer.terminal(job),
+        Some(TerminalState::Completed(CompletedOutcome::Succeeded(
+            CompletionKind::Standard
+        )))
+    );
+    let rec = layer.backend().record(job).expect("fallback record");
+    assert_eq!(rec.teardown_scope, TeardownScope::Unconfirmed);
+    assert_eq!(rec.stop_timeline.last_worker_stopped_ns, None);
+    assert_eq!(rec.stop_timeline.reusable_ns, None);
+    assert!(
+        rec.teardown_note
+            .as_deref()
+            .is_some_and(|n| n.contains("inherited pipes remained open")),
+        "expected open-pipe teardown note, got {:?}",
+        rec.teardown_note
+    );
+    assert!(layer.shutdown().is_empty());
+
+    // Now release the detached holder and reap it cleanly.
+    gate_rw.write_all(b"go\n").expect("signal holder");
+    gate_rw.flush().expect("flush gate fifo");
+    drop(gate_rw);
+    cleanup_detached_pipe_holder(holder_pid, &worker_pid_file, &holder_pid_file, &gate_fifo);
 }
